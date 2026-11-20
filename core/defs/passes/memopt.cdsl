@@ -1,0 +1,1074 @@
+// Memory optimization directly over the live IR tables:
+// store-to-load forwarding, dead-store elimination, and private-slot cleanup
+// across both plain CFG blocks and state-threaded CFG/RVSDG regions.
+
+use std::core::*;
+use std::int::{le, less};
+use dialects::{builtin, cfg, fp, func, ptr, scf, state, vector};
+use ir::types::{BlockId, RegionId, TypeId, ValueId};
+use ir::{
+    AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    Yield, bool_attribute, int_aligned, int_attr_value,
+};
+use values::{Expr, Node};
+
+pub let MemRoot: Relation<OperationId>;
+// Seeded for byte-exact types: (ty, size_bytes, align_bytes).
+pub let TypeLayout: Relation<(TypeId, Int, Int)>;
+
+let StateTypeId: Relation<TypeId>;
+let PureNonMemKind: Relation<OperationKind>;
+let ExternalMemKind: Relation<OperationKind>;
+let ScopeOp: Relation<OperationId>;
+let ScopeRegion: Relation<RegionId>;
+let ScopeBlock: Relation<BlockId>;
+let EntryCfgBlock: Relation<BlockId>;
+let LiveCfgBlock: Relation<BlockId>;
+let CfgReach: Relation<(BlockId, BlockId)>;
+
+let ConstInt: Relation<(ValueId, Int)>;
+let HasWrapFlag: Relation<OperationId>;
+let Defined: Relation<ValueId>;
+
+let AllocInfo: Relation<(OperationId, ValueId, Int, Int)>;
+let IsPtrAddRes: Relation<ValueId>;
+let PtrOrigin: Relation<(ValueId, ValueId)>;
+let PtrOffset: Relation<(ValueId, ValueId, Int)>;
+let HasPtrOffset: Relation<ValueId>;
+let DirectSlot: Relation<(OperationKind, Int)>;
+let AllocEscapes: Relation<ValueId>;
+let PrivateAlloca: Relation<(OperationId, ValueId, Int, Int)>;
+let IsPrivateBase: Relation<ValueId>;
+
+let IsVolatile: Relation<OperationId>;
+let HasStateIn: Relation<OperationId>;
+let HasStateOut: Relation<OperationId>;
+let LoadOp: Relation<(OperationId, ValueId, ValueId, TypeId, Int, Int)>;
+let StoreOp: Relation<(OperationId, ValueId, ValueId, TypeId, Int, Int)>;
+let MemOpAddr: Relation<(OperationId, ValueId, Int)>;
+let IsByteExactOp: Relation<OperationId>;
+let DisjointOp: Relation<(OperationId, OperationId)>;
+let ValidPrivateStore: Relation<(OperationId, ValueId)>;
+
+let BlockBarrier: Relation<(BlockId, OperationId, Int)>;
+let PrivateBarrier: Relation<(BlockId, OperationId, Int)>;
+let IsPlainMemOp: Relation<OperationId>;
+let PlainStore: Relation<(BlockId, OperationId, Int, ValueId, ValueId, TypeId, Int, Int)>;
+let PlainLoad: Relation<(BlockId, OperationId, Int, ValueId, ValueId, TypeId, Int, Int)>;
+let SlfBlocked: Relation<(OperationId, OperationId)>;
+let DseBlocked: Relation<(OperationId, OperationId)>;
+let PrivateStoreObserved: Relation<OperationId>;
+
+let ThreadedStore: Relation<(OperationId, ValueId, ValueId, ValueId, ValueId, TypeId, Int, Int)>;
+let ThreadedLoad: Relation<(OperationId, ValueId, ValueId, ValueId, TypeId, Int, Int)>;
+let ThreadedLoadOut: Relation<(OperationId, ValueId)>;
+let StateHolds: Relation<(ValueId, ValueId, Int, TypeId, ValueId)>;
+let ArmHolds: Relation<(RegionId, Int, ValueId, Int, TypeId, ValueId)>;
+let SwitchCand: Relation<(OperationId, Int, ValueId, Int, TypeId, ValueId)>;
+let SwitchMiss: Relation<(OperationId, Int, ValueId, Int, TypeId, ValueId)>;
+let PredStateEdge: Relation<(BlockId, Int, OperationId, Int, ValueId)>;
+let EdgeHolds: Relation<(BlockId, Int, OperationId, Int, ValueId, Int, TypeId, ValueId)>;
+let BlockArgCand: Relation<(BlockId, Int, ValueId, Int, TypeId, ValueId)>;
+let BlockArgMiss: Relation<(BlockId, Int, ValueId, Int, TypeId, ValueId)>;
+let StateUsedOutside: Relation<(ValueId, OperationId)>;
+
+let ForwardLoadVal: Relation<(OperationId, ValueId)>;
+let IsForwardedLoad: Relation<OperationId>;
+let ForwardState: Relation<(ValueId, ValueId)>;
+let KillStore: Relation<OperationId>;
+let ReplaceVal: Relation<(ValueId, ValueId)>;
+let ReplaceChain: Relation<(ValueId, ValueId)>;
+let IsReplaced: Relation<ValueId>;
+let ReplaceRoot: Relation<(ValueId, ValueId)>;
+let EraseOp: Relation<OperationId>;
+let RewriteOpnd: Relation<(OperationId, Int, ValueId, RegionId)>;
+let RewriteYield: Relation<(RegionId, Int, ValueId, RegionId)>;
+let UsedPtrVal: Relation<ValueId>;
+let DeadPtrOp: Relation<OperationId>;
+let UsedAllocVal: Relation<ValueId>;
+let DeadAllocOp: Relation<OperationId>;
+
+let phase_setup = || -> Schedule {
+    let state_ty<c, decl, def, ty, args>: Rule((
+        TypeCtor(c, "builtin", "state", decl, def),
+        TypeTerm(ty, c, args)
+    ) -> StateTypeId(ty));
+    let s_load: Rule(() -> DirectSlot(ptr::load.kind, 0));
+    let s_store: Rule(() -> DirectSlot(ptr::store.kind, 1));
+    let s_ptradd: Rule(() -> DirectSlot(ptr::ptradd.kind, 0));
+
+    let p_const: Rule(() -> PureNonMemKind(builtin::constant.kind));
+    let p_addi: Rule(() -> PureNonMemKind(builtin::addi.kind));
+    let p_subi: Rule(() -> PureNonMemKind(builtin::subi.kind));
+    let p_muli: Rule(() -> PureNonMemKind(builtin::muli.kind));
+    let p_divsi: Rule(() -> PureNonMemKind(builtin::divsi.kind));
+    let p_divui: Rule(() -> PureNonMemKind(builtin::divui.kind));
+    let p_remsi: Rule(() -> PureNonMemKind(builtin::remsi.kind));
+    let p_remui: Rule(() -> PureNonMemKind(builtin::remui.kind));
+    let p_andi: Rule(() -> PureNonMemKind(builtin::andi.kind));
+    let p_ori: Rule(() -> PureNonMemKind(builtin::ori.kind));
+    let p_xori: Rule(() -> PureNonMemKind(builtin::xori.kind));
+    let p_shli: Rule(() -> PureNonMemKind(builtin::shli.kind));
+    let p_shrui: Rule(() -> PureNonMemKind(builtin::shrui.kind));
+    let p_shrsi: Rule(() -> PureNonMemKind(builtin::shrsi.kind));
+    let p_extsi: Rule(() -> PureNonMemKind(builtin::extsi.kind));
+    let p_extui: Rule(() -> PureNonMemKind(builtin::extui.kind));
+    let p_trunci: Rule(() -> PureNonMemKind(builtin::trunci.kind));
+    let p_bitcast: Rule(() -> PureNonMemKind(builtin::bitcast.kind));
+    let p_freeze: Rule(() -> PureNonMemKind(builtin::freeze.kind));
+    let p_refine: Rule(() -> PureNonMemKind(builtin::refine.kind));
+    let p_cmpi: Rule(() -> PureNonMemKind(builtin::cmpi.kind));
+    let p_f2p: Rule(() -> PureNonMemKind(builtin::fn_to_ptr.kind));
+    let p_p2f: Rule(() -> PureNonMemKind(builtin::ptr_to_fn.kind));
+    let p_mktup: Rule(() -> PureNonMemKind(builtin::make_tuple.kind));
+    let p_gettup: Rule(() -> PureNonMemKind(builtin::tuple_get.kind));
+    let p_mend: Rule(() -> PureNonMemKind(builtin::module_end.kind));
+    let p_fcap: Rule(() -> PureNonMemKind(fp::capture.kind));
+    let p_fmat: Rule(() -> PureNonMemKind(fp::materialize.kind));
+    let p_fadd: Rule(() -> PureNonMemKind(fp::add.kind));
+    let p_fsub: Rule(() -> PureNonMemKind(fp::sub.kind));
+    let p_fmul: Rule(() -> PureNonMemKind(fp::mul.kind));
+    let p_fdiv: Rule(() -> PureNonMemKind(fp::div.kind));
+    let p_fcmp: Rule(() -> PureNonMemKind(fp::cmp.kind));
+    let p_fsi: Rule(() -> PureNonMemKind(fp::from_si.kind));
+    let p_fui: Rule(() -> PureNonMemKind(fp::from_ui.kind));
+    let p_tsi: Rule(() -> PureNonMemKind(fp::to_si.kind));
+    let p_tui: Rule(() -> PureNonMemKind(fp::to_ui.kind));
+    let p_fconv: Rule(() -> PureNonMemKind(fp::convert.kind));
+    let p_alloca: Rule(() -> PureNonMemKind(ptr::alloca.kind));
+    let p_null: Rule(() -> PureNonMemKind(ptr::null.kind));
+    let p_pcmp: Rule(() -> PureNonMemKind(ptr::cmp.kind));
+    let p_ptradd: Rule(() -> PureNonMemKind(ptr::ptradd.kind));
+    let p_ptrdiff: Rule(() -> PureNonMemKind(ptr::ptrdiff.kind));
+    let p_disjoint: Rule(() -> PureNonMemKind(ptr::disjoint.kind));
+    let p_field: Rule(() -> PureNonMemKind(ptr::field.kind));
+    let p_entry: Rule(() -> PureNonMemKind(state::entry_state.kind));
+    let p_join: Rule(() -> PureNonMemKind(state::join.kind));
+    let p_split: Rule(() -> PureNonMemKind(state::split.kind));
+    let p_vlen: Rule(() -> PureNonMemKind(vector::vector_len.kind));
+    let p_vadd: Rule(() -> PureNonMemKind(vector::add.kind));
+    let p_vsub: Rule(() -> PureNonMemKind(vector::sub.kind));
+    let p_vmul: Rule(() -> PureNonMemKind(vector::mul.kind));
+    let p_ret: Rule(() -> PureNonMemKind(func::r#return.kind));
+    let p_br: Rule(() -> PureNonMemKind(cfg::br.kind));
+    let p_cbr: Rule(() -> PureNonMemKind(cfg::cond_br.kind));
+    let p_csw: Rule(() -> PureNonMemKind(cfg::r#switch.kind));
+    let p_yield: Rule(() -> PureNonMemKind(scf::r#yield.kind));
+
+    let x_call: Rule(() -> ExternalMemKind(func::call.kind));
+    let x_memcpy: Rule(() -> ExternalMemKind(ptr::memcpy.kind));
+    let x_memset: Rule(() -> ExternalMemKind(ptr::memset.kind));
+    let x_copy: Rule(() -> ExternalMemKind(ptr::copy.kind));
+
+    Schedule::Once(List(
+        state_ty, s_load, s_store, s_ptradd,
+        p_const, p_addi, p_subi, p_muli, p_divsi, p_divui, p_remsi, p_remui,
+        p_andi, p_ori, p_xori, p_shli, p_shrui, p_shrsi, p_extsi, p_extui,
+        p_trunci, p_bitcast, p_freeze, p_refine, p_cmpi, p_f2p, p_p2f,
+        p_mktup, p_gettup, p_mend,
+        p_fcap, p_fmat, p_fadd, p_fsub, p_fmul, p_fdiv, p_fcmp,
+        p_fsi, p_fui, p_tsi, p_tui, p_fconv,
+        p_alloca, p_null, p_pcmp, p_ptradd, p_ptrdiff, p_disjoint, p_field,
+        p_entry, p_join, p_split,
+        p_vlen, p_vadd, p_vsub, p_vmul,
+        p_ret, p_br, p_cbr, p_csw, p_yield,
+        x_call, x_memcpy, x_memset, x_copy
+    ))
+};
+
+let phase_scope = || -> Schedule {
+    let seed<op>: Rule(MemRoot(op) -> ScopeOp(op));
+    let reg<op, r, mode, sl, entry>: Rule((
+        ScopeOp(op),
+        Region(r, mode, OptOp::Some(op), sl, entry)
+    ) -> ScopeRegion(r));
+    let blk<r, b, pos>: Rule((
+        ScopeRegion(r),
+        Block(b, OptRegion::Some(r), pos)
+    ) -> ScopeBlock(b));
+    let graph_op<r, op, k, pos, d, loc>: Rule((
+        ScopeRegion(r),
+        Operation(op, k, Place::InGraph(r), pos, d, loc)
+    ) -> ScopeOp(op));
+    let blk_op<b, op, k, pos, d, loc>: Rule((
+        ScopeBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc)
+    ) -> ScopeOp(op));
+    let entry_blk<r, owner, sl, entry>: Rule((
+        ScopeRegion(r),
+        Region(r, "cfg", OptOp::Some(owner), sl, OptBlock::Some(entry))
+    ) -> (EntryCfgBlock(entry), LiveCfgBlock(entry)));
+    let succ_blk<b, term, k, pos, d, loc, edge, dst>: Rule((
+        LiveCfgBlock(b),
+        Operation(term, k, Place::InBlock(b), pos, d, loc),
+        Successor(term, edge, dst)
+    ) -> (LiveCfgBlock(dst), CfgReach(b, dst)));
+    let reach_trans<a, b, c>: Rule((CfgReach(a, b), CfgReach(b, c)) -> CfgReach(a, c));
+    Schedule::Saturate(List(
+        seed, reg, blk, graph_op, blk_op, entry_blk, succ_blk, reach_trans
+    ))
+};
+
+let phase_facts = || -> Schedule {
+    let const_i<op, pl, pos, d, loc, h, c, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::constant.kind, pl, pos, d, loc),
+        Attribute(AttrOwner::Op(op), "value", h),
+        int_attr_value(h) == c,
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> ConstInt(v, c));
+    let nsw<op, h>: Rule((
+        ScopeOp(op),
+        Attribute(AttrOwner::Op(op), "nsw", h),
+        bool_attribute(h) == true
+    ) -> HasWrapFlag(op));
+    let nuw<op, h>: Rule((
+        ScopeOp(op),
+        Attribute(AttrOwner::Op(op), "nuw", h),
+        bool_attribute(h) == true
+    ) -> HasWrapFlag(op));
+    let vol<op, h>: Rule((
+        ScopeOp(op),
+        Attribute(AttrOwner::Op(op), "volatile", h),
+        bool_attribute(h) == true
+    ) -> IsVolatile(op));
+    let st_in<op, sl, v, n, o, s, e, def, dsl, ty, decl>: Rule((
+        ScopeOp(op),
+        Operand(op, sl, Expr::At(v, n, o, s, e)),
+        Value(def, dsl, ValueSpec::Of(v, ty, decl)),
+        StateTypeId(ty)
+    ) -> HasStateIn(op));
+    let st_out<op, sl, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Value(Def::Result(op), sl, ValueSpec::Of(v, ty, decl)),
+        StateTypeId(ty)
+    ) -> HasStateOut(op));
+    let alloca_info<op, pl, pos, d, loc, hs, ha, sz, al, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::alloca.kind, pl, pos, d, loc),
+        Attribute(AttrOwner::Op(op), "size", hs),
+        int_attr_value(hs) == sz,
+        Attribute(AttrOwner::Op(op), "align", ha),
+        int_attr_value(ha) == al,
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> AllocInfo(op, v, sz, al));
+    let ptradd_res<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> IsPtrAddRes(v));
+    Schedule::Once(List(
+        const_i, nsw, nuw, vol, st_in, st_out, alloca_info, ptradd_res
+    ))
+};
+
+let phase_defined = || -> Schedule {
+    let d_const<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::constant.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_freeze<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::freeze.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_alloca<op, v, sz, al>: Rule(AllocInfo(op, v, sz, al) -> Defined(v));
+    let d_null<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::null.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_addi<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::addi.kind, pl, pos, d, loc),
+        !HasWrapFlag(op),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_subi<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::subi.kind, pl, pos, d, loc),
+        !HasWrapFlag(op),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_muli<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::muli.kind, pl, pos, d, loc),
+        !HasWrapFlag(op),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_andi<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::andi.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_ori<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::ori.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_xori<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::xori.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_extsi<op, pl, pos, d, loc, a, n1, o1, s1, e1, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::extsi.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Defined(a),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_extui<op, pl, pos, d, loc, a, n1, o1, s1, e1, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::extui.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Defined(a),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_trunci<op, pl, pos, d, loc, a, n1, o1, s1, e1, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::trunci.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Defined(a),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_bitcast<op, pl, pos, d, loc, a, n1, o1, s1, e1, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::bitcast.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Defined(a),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    let d_cmpi<op, pl, pos, d, loc, a, b, n1, o1, s1, e1, n2, o2, s2, e2, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, builtin::cmpi.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(a, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(b, n2, o2, s2, e2)),
+        Defined(a), Defined(b),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
+    ) -> Defined(v));
+    Schedule::Saturate(List(
+        d_const, d_freeze, d_alloca, d_null,
+        d_addi, d_subi, d_muli, d_andi, d_ori, d_xori,
+        d_extsi, d_extui, d_trunci, d_bitcast, d_cmpi
+    ))
+};
+
+let phase_ptrs = || -> Schedule {
+    let base_alloca<op, v, sz, al>: Rule(
+        AllocInfo(op, v, sz, al) -> (PtrOrigin(v, v), PtrOffset(v, v, 0), HasPtrOffset(v))
+    );
+    let base_load<op, pl, pos, d, loc, p, n, o, s, e>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::load.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(p, n, o, s, e)),
+        !IsPtrAddRes(p)
+    ) -> (PtrOrigin(p, p), PtrOffset(p, p, 0), HasPtrOffset(p)));
+    let base_store<op, pl, pos, d, loc, p, n, o, s, e>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::store.kind, pl, pos, d, loc),
+        Operand(op, 1, Expr::At(p, n, o, s, e)),
+        !IsPtrAddRes(p)
+    ) -> (PtrOrigin(p, p), PtrOffset(p, p, 0), HasPtrOffset(p)));
+    let base_ptradd<op, pl, pos, d, loc, p, n, o, s, e>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(p, n, o, s, e)),
+        !IsPtrAddRes(p)
+    ) -> (PtrOrigin(p, p), PtrOffset(p, p, 0), HasPtrOffset(p)));
+    let step_origin<op, pl, pos, d, loc, base, obj, n, o, s, e, q, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(base, n, o, s, e)),
+        PtrOrigin(base, obj),
+        Value(Def::Result(op), 0, ValueSpec::Of(q, ty, decl))
+    ) -> PtrOrigin(q, obj));
+    let step_offset<op, pl, pos, d, loc, base, obj, off, off_v, c, n1, o1, s1, e1, n2, o2, s2, e2, q, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(base, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(off_v, n2, o2, s2, e2)),
+        PtrOffset(base, obj, off),
+        ConstInt(off_v, c),
+        Value(Def::Result(op), 0, ValueSpec::Of(q, ty, decl))
+    ) -> (PtrOffset(q, obj, off + c), HasPtrOffset(q)));
+    Schedule::Saturate(List(
+        base_alloca, base_load, base_store, base_ptradd, step_origin, step_offset
+    ))
+};
+
+let phase_ptrs_fallback = || -> Schedule {
+    // Dynamic ptradds still anchor themselves for exact-same-pointer forwarding.
+    let dyn_self<q>: Rule((IsPtrAddRes(q), !HasPtrOffset(q)) -> PtrOffset(q, q, 0));
+    let esc_op<alloc_op, alloc_v, sz, al, derived, user, sl, k, pl, pos, d, loc, n, o, s, e>: Rule((
+        AllocInfo(alloc_op, alloc_v, sz, al),
+        PtrOrigin(derived, alloc_v),
+        Operand(user, sl, Expr::At(derived, n, o, s, e)),
+        Operation(user, k, pl, pos, d, loc),
+        !DirectSlot(k, sl)
+    ) -> AllocEscapes(alloc_v));
+    let esc_yield<alloc_op, alloc_v, sz, al, derived, reg, sl, n, o, s, e>: Rule((
+        AllocInfo(alloc_op, alloc_v, sz, al),
+        PtrOrigin(derived, alloc_v),
+        Yield(reg, sl, Expr::At(derived, n, o, s, e))
+    ) -> AllocEscapes(alloc_v));
+    Schedule::Once(List(dyn_self, esc_op, esc_yield))
+};
+
+let phase_accesses = || -> Schedule {
+    let priv<op, v, sz, al>: Rule((
+        AllocInfo(op, v, sz, al),
+        !AllocEscapes(v)
+    ) -> (PrivateAlloca(op, v, sz, al), IsPrivateBase(v)));
+    let load_acc<op, pl, pos, d, loc, addr, n, o, s, e, res, ty, decl, sz, al>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::load.kind, pl, pos, d, loc),
+        !IsVolatile(op),
+        Operand(op, 0, Expr::At(addr, n, o, s, e)),
+        Value(Def::Result(op), 0, ValueSpec::Of(res, ty, decl)),
+        TypeLayout(ty, sz, al)
+    ) -> (LoadOp(op, res, addr, ty, sz, al), MemOpAddr(op, addr, sz), IsByteExactOp(op)));
+    let store_acc<op, pl, pos, d, loc, val, addr, n1, o1, s1, e1, n2, o2, s2, e2, def, dsl, ty, decl, sz, al>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::store.kind, pl, pos, d, loc),
+        !IsVolatile(op),
+        Operand(op, 0, Expr::At(val, n1, o1, s1, e1)),
+        Operand(op, 1, Expr::At(addr, n2, o2, s2, e2)),
+        Value(def, dsl, ValueSpec::Of(val, ty, decl)),
+        TypeLayout(ty, sz, al)
+    ) -> (StoreOp(op, val, addr, ty, sz, al), MemOpAddr(op, addr, sz), IsByteExactOp(op)));
+    Schedule::Once(List(priv, load_acc, store_acc))
+};
+
+let phase_disjoint = || -> Schedule {
+    let diff_alloc<op1, p1, sz1, o1, a1, as1, aa1, op2, p2, sz2, o2, a2, as2, aa2>: Rule((
+        MemOpAddr(op1, p1, sz1),
+        MemOpAddr(op2, p2, sz2),
+        PtrOrigin(p1, o1), AllocInfo(a1, o1, as1, aa1),
+        PtrOrigin(p2, o2), AllocInfo(a2, o2, as2, aa2),
+        o1 != o2
+    ) -> DisjointOp(op1, op2));
+    let priv_other<op1, p1, sz1, o1, a1, as1, aa1, op2, p2, sz2, o2>: Rule((
+        MemOpAddr(op1, p1, sz1),
+        MemOpAddr(op2, p2, sz2),
+        PtrOrigin(p1, o1), PrivateAlloca(a1, o1, as1, aa1),
+        PtrOrigin(p2, o2),
+        o1 != o2
+    ) -> (DisjointOp(op1, op2), DisjointOp(op2, op1)));
+    let same_base_lt<op1, p1, sz1, op2, p2, sz2, base, off1, off2>: Rule((
+        MemOpAddr(op1, p1, sz1),
+        MemOpAddr(op2, p2, sz2),
+        PtrOffset(p1, base, off1),
+        PtrOffset(p2, base, off2),
+        le(off1 + sz1, off2) == true
+    ) -> (DisjointOp(op1, op2), DisjointOp(op2, op1)));
+    let valid_priv<st, val, addr, ty, sz, al, aop, av, asz, aal, off>: Rule((
+        StoreOp(st, val, addr, ty, sz, al),
+        Defined(val),
+        PtrOffset(addr, av, off),
+        PrivateAlloca(aop, av, asz, aal),
+        le(0, off) == true,
+        le(off + sz, asz) == true,
+        le(al, aal) == true,
+        int_aligned(off, al) == true
+    ) -> ValidPrivateStore(st, av));
+    Schedule::Once(List(diff_alloc, priv_other, same_base_lt, valid_priv))
+};
+
+let phase_plain_classify = || -> Schedule {
+    let p_store<b, op, pos, d, loc, val, addr, ty, sz, al>: Rule((
+        LiveCfgBlock(b),
+        Operation(op, ptr::store.kind, Place::InBlock(b), pos, d, loc),
+        !HasStateIn(op), !HasStateOut(op),
+        StoreOp(op, val, addr, ty, sz, al)
+    ) -> (PlainStore(b, op, pos, val, addr, ty, sz, al), IsPlainMemOp(op)));
+    let p_load<b, op, pos, d, loc, res, addr, ty, sz, al>: Rule((
+        LiveCfgBlock(b),
+        Operation(op, ptr::load.kind, Place::InBlock(b), pos, d, loc),
+        !HasStateIn(op), !HasStateOut(op),
+        LoadOp(op, res, addr, ty, sz, al)
+    ) -> (PlainLoad(b, op, pos, res, addr, ty, sz, al), IsPlainMemOp(op)));
+
+    // Threaded stores/loads (with state operand).
+    let th_store<op, val, addr, ty, sz, al, in_s, out_s, st_ty, st_decl, n, o, s, e>: Rule((
+        StoreOp(op, val, addr, ty, sz, al),
+        Operand(op, 2, Expr::At(in_s, n, o, s, e)),
+        Value(Def::Result(op), 0, ValueSpec::Of(out_s, st_ty, st_decl)),
+        StateTypeId(st_ty)
+    ) -> ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al));
+    let th_load<op, res, addr, ty, sz, al, in_s, n, o, s, e>: Rule((
+        LoadOp(op, res, addr, ty, sz, al),
+        HasStateIn(op),
+        Operand(op, 1, Expr::At(in_s, n, o, s, e))
+    ) -> ThreadedLoad(op, in_s, res, addr, ty, sz, al));
+    let th_load_out<op, res, addr, ty, sz, al, out_s, st_ty, st_decl>: Rule((
+        LoadOp(op, res, addr, ty, sz, al),
+        Value(Def::Result(op), 1, ValueSpec::Of(out_s, st_ty, st_decl)),
+        StateTypeId(st_ty)
+    ) -> ThreadedLoadOut(op, out_s));
+
+    // CFG predecessor state edges for non-entry BlockArg joins.
+    let pred_edge<src, term, k, pos, d, loc, edge, dst, psl, osl, edge_s, arg_s, ty, decl, n, o, s, e>: Rule((
+        LiveCfgBlock(src),
+        Operation(term, k, Place::InBlock(src), pos, d, loc),
+        Successor(term, edge, dst),
+        !EntryCfgBlock(dst),
+        SuccessorArgument(term, edge, psl, osl),
+        Operand(term, osl, Expr::At(edge_s, n, o, s, e)),
+        Value(Def::BlockArg(dst), psl, ValueSpec::Of(arg_s, ty, decl)),
+        StateTypeId(ty)
+    ) -> PredStateEdge(dst, psl, term, edge, edge_s));
+
+    // Barriers: whitelist pure non-memory ops; everything else (except plain
+    // loads/stores and external memory calls) blocks both private and escaping slots.
+    let bar_vol<b, op, k, pos, d, loc>: Rule((
+        LiveCfgBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc),
+        IsVolatile(op)
+    ) -> (BlockBarrier(b, op, pos), PrivateBarrier(b, op, pos)));
+    let bar_ext<b, op, k, pos, d, loc>: Rule((
+        LiveCfgBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc),
+        ExternalMemKind(k)
+    ) -> BlockBarrier(b, op, pos));
+    let bar_other<b, op, k, pos, d, loc>: Rule((
+        LiveCfgBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc),
+        !PureNonMemKind(k),
+        !ExternalMemKind(k),
+        !IsPlainMemOp(op)
+    ) -> (BlockBarrier(b, op, pos), PrivateBarrier(b, op, pos)));
+
+    Schedule::Seq(List(
+        Schedule::Once(List(p_store, p_load, th_store, th_load, th_load_out, pred_edge)),
+        Schedule::Once(List(bar_vol, bar_ext, bar_other))
+    ))
+};
+
+let phase_plain_slf_blockers = || -> Schedule {
+    let blk_store<b, st, p1, v1, a1, t1, sz1, al1, ld, p2, r2, a2, t2, sz2, al2, mid, pm, vm, am, tm, szm, alm>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        PlainLoad(b, ld, p2, r2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PlainStore(b, mid, pm, vm, am, tm, szm, alm),
+        less(p1, pm) == true,
+        less(pm, p2) == true,
+        !DisjointOp(mid, ld)
+    ) -> SlfBlocked(st, ld));
+    let blk_bar_nonpriv<b, st, p1, v1, a1, t1, sz1, al1, ld, p2, r2, a2, t2, sz2, al2, base, off, mid, pm>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        PlainLoad(b, ld, p2, r2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PtrOffset(a2, base, off),
+        !IsPrivateBase(base),
+        BlockBarrier(b, mid, pm),
+        less(p1, pm) == true,
+        less(pm, p2) == true
+    ) -> SlfBlocked(st, ld));
+    let blk_bar_priv<b, st, p1, v1, a1, t1, sz1, al1, ld, p2, r2, a2, t2, sz2, al2, mid, pm>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        PlainLoad(b, ld, p2, r2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PrivateBarrier(b, mid, pm),
+        less(p1, pm) == true,
+        less(pm, p2) == true
+    ) -> SlfBlocked(st, ld));
+    Schedule::Once(List(blk_store, blk_bar_nonpriv, blk_bar_priv))
+};
+
+let phase_plain_slf = || -> Schedule {
+    let fwd<b, st, p1, val, a1, ty, sz, al, ld, p2, res, a2, base, off>: Rule((
+        PlainStore(b, st, p1, val, a1, ty, sz, al),
+        PlainLoad(b, ld, p2, res, a2, ty, sz, al),
+        less(p1, p2) == true,
+        PtrOffset(a1, base, off),
+        PtrOffset(a2, base, off),
+        !SlfBlocked(st, ld)
+    ) -> (ForwardLoadVal(ld, val), IsForwardedLoad(ld)));
+    Schedule::Once(List(fwd))
+};
+
+let phase_plain_dse_blockers = || -> Schedule {
+    // An intervening non-disjoint, non-forwarded load or barrier blocks store overwrite DSE.
+    let blk_load<b, st1, p1, v1, a1, t1, sz1, al1, st2, p2, v2, a2, t2, sz2, al2, mid, pm, rm, am, tm, szm, alm>: Rule((
+        PlainStore(b, st1, p1, v1, a1, t1, sz1, al1),
+        PlainStore(b, st2, p2, v2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PlainLoad(b, mid, pm, rm, am, tm, szm, alm),
+        less(p1, pm) == true,
+        less(pm, p2) == true,
+        !DisjointOp(st1, mid),
+        !IsForwardedLoad(mid)
+    ) -> DseBlocked(st1, st2));
+    let blk_bar_nonpriv<b, st1, p1, v1, a1, t1, sz1, al1, st2, p2, v2, a2, t2, sz2, al2, base, off, mid, pm>: Rule((
+        PlainStore(b, st1, p1, v1, a1, t1, sz1, al1),
+        PlainStore(b, st2, p2, v2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PtrOffset(a1, base, off),
+        !IsPrivateBase(base),
+        BlockBarrier(b, mid, pm),
+        less(p1, pm) == true,
+        less(pm, p2) == true
+    ) -> DseBlocked(st1, st2));
+    let blk_bar_priv<b, st1, p1, v1, a1, t1, sz1, al1, st2, p2, v2, a2, t2, sz2, al2, mid, pm>: Rule((
+        PlainStore(b, st1, p1, v1, a1, t1, sz1, al1),
+        PlainStore(b, st2, p2, v2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PrivateBarrier(b, mid, pm),
+        less(p1, pm) == true,
+        less(pm, p2) == true
+    ) -> DseBlocked(st1, st2));
+
+    // A private store is observed if any reachable non-forwarded, non-disjoint load or private barrier follows it.
+    let obs_same<b, st, p1, v1, a1, t1, sz1, al1, av, ld, p2, r2, a2, t2, sz2, al2>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        ValidPrivateStore(st, av),
+        PlainLoad(b, ld, p2, r2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        PtrOrigin(a2, av),
+        !DisjointOp(st, ld),
+        !IsForwardedLoad(ld)
+    ) -> PrivateStoreObserved(st));
+    let obs_same_bar<b, st, p1, v1, a1, t1, sz1, al1, av, mid, pm>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        ValidPrivateStore(st, av),
+        PrivateBarrier(b, mid, pm),
+        less(p1, pm) == true
+    ) -> PrivateStoreObserved(st));
+    let obs_reach<b1, st, p1, v1, a1, t1, sz1, al1, av, b2, ld, p2, r2, a2, t2, sz2, al2>: Rule((
+        PlainStore(b1, st, p1, v1, a1, t1, sz1, al1),
+        ValidPrivateStore(st, av),
+        CfgReach(b1, b2),
+        PlainLoad(b2, ld, p2, r2, a2, t2, sz2, al2),
+        PtrOrigin(a2, av),
+        !DisjointOp(st, ld),
+        !IsForwardedLoad(ld)
+    ) -> PrivateStoreObserved(st));
+    let obs_reach_bar<b1, st, p1, v1, a1, t1, sz1, al1, av, b2, mid, pm>: Rule((
+        PlainStore(b1, st, p1, v1, a1, t1, sz1, al1),
+        ValidPrivateStore(st, av),
+        CfgReach(b1, b2),
+        PrivateBarrier(b2, mid, pm)
+    ) -> PrivateStoreObserved(st));
+
+    Schedule::Once(List(
+        blk_load, blk_bar_nonpriv, blk_bar_priv,
+        obs_same, obs_same_bar, obs_reach, obs_reach_bar
+    ))
+};
+
+let phase_plain_dse = || -> Schedule {
+    // Law S2: two identical writes to the exact same extent collapse into one.
+    let kill_ident<b, st1, p1, val, a1, ty, sz, al, st2, p2, a2, base, off>: Rule((
+        PlainStore(b, st1, p1, val, a1, ty, sz, al),
+        PlainStore(b, st2, p2, val, a2, ty, sz, al),
+        less(p1, p2) == true,
+        PtrOffset(a1, base, off),
+        PtrOffset(a2, base, off),
+        !DseBlocked(st1, st2)
+    ) -> KillStore(st1));
+    // Same-extent overwrite of a defined value.
+    let kill_same<b, st1, p1, v1, a1, t1, sz, al, st2, p2, v2, a2, t2, base, off>: Rule((
+        PlainStore(b, st1, p1, v1, a1, t1, sz, al),
+        PlainStore(b, st2, p2, v2, a2, t2, sz, al),
+        less(p1, p2) == true,
+        Defined(v1),
+        PtrOffset(a1, base, off),
+        PtrOffset(a2, base, off),
+        !DseBlocked(st1, st2)
+    ) -> KillStore(st1));
+    // Covering overwrite on a valid private alloca store.
+    let kill_cover<b, st1, p1, v1, a1, t1, sz1, al1, st2, p2, v2, a2, t2, sz2, al2, base, off1, off2>: Rule((
+        PlainStore(b, st1, p1, v1, a1, t1, sz1, al1),
+        PlainStore(b, st2, p2, v2, a2, t2, sz2, al2),
+        less(p1, p2) == true,
+        ValidPrivateStore(st1, base),
+        PtrOffset(a1, base, off1),
+        PtrOffset(a2, base, off2),
+        le(off2, off1) == true,
+        le(off1 + sz1, off2 + sz2) == true,
+        !DseBlocked(st1, st2)
+    ) -> KillStore(st1));
+    // End-of-lifetime dead store to a private non-escaping alloca.
+    let kill_priv_dead<b, st, p1, v1, a1, t1, sz1, al1, av>: Rule((
+        PlainStore(b, st, p1, v1, a1, t1, sz1, al1),
+        ValidPrivateStore(st, av),
+        !PrivateStoreObserved(st)
+    ) -> KillStore(st));
+    Schedule::Once(List(kill_ident, kill_same, kill_cover, kill_priv_dead))
+};
+
+let phase_state_linear = || -> Schedule {
+    let st_intro<op, in_s, out_s, val, addr, ty, sz, al, base, off>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        PtrOffset(addr, base, off)
+    ) -> StateHolds(out_s, base, off, ty, val));
+    let st_pass_diff_alloc<op, in_s, out_s, val, addr, ty, sz, al, o1, a1, as1, aa1, base, o2, off, bty, bval, a2, as2, aa2>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        StateHolds(in_s, base, off, bty, bval),
+        PtrOrigin(addr, o1), AllocInfo(a1, o1, as1, aa1),
+        PtrOrigin(base, o2), AllocInfo(a2, o2, as2, aa2),
+        o1 != o2
+    ) -> StateHolds(out_s, base, off, bty, bval));
+    let st_pass_priv<op, in_s, out_s, val, addr, ty, sz, al, o1, base, o2, off, bty, bval, a2, as2, aa2>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        StateHolds(in_s, base, off, bty, bval),
+        PtrOrigin(addr, o1),
+        PtrOrigin(base, o2),
+        PrivateAlloca(a2, o2, as2, aa2),
+        o1 != o2
+    ) -> StateHolds(out_s, base, off, bty, bval));
+    let st_pass_priv_store<op, in_s, out_s, val, addr, ty, sz, al, o1, a1, as1, aa1, base, o2, off, bty, bval>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        StateHolds(in_s, base, off, bty, bval),
+        PtrOrigin(addr, o1),
+        PrivateAlloca(a1, o1, as1, aa1),
+        PtrOrigin(base, o2),
+        o1 != o2
+    ) -> StateHolds(out_s, base, off, bty, bval));
+    let st_pass_nonoverlap<op, in_s, out_s, val, addr, ty, sz, al, base, off1, off2, bty, bval, bsz, bal>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        StateHolds(in_s, base, off2, bty, bval),
+        PtrOffset(addr, base, off1),
+        TypeLayout(bty, bsz, bal),
+        le(off1 + sz, off2) == true
+    ) -> StateHolds(out_s, base, off2, bty, bval));
+    let st_pass_nonoverlap2<op, in_s, out_s, val, addr, ty, sz, al, base, off1, off2, bty, bval, bsz, bal>: Rule((
+        ThreadedStore(op, in_s, out_s, val, addr, ty, sz, al),
+        StateHolds(in_s, base, off2, bty, bval),
+        PtrOffset(addr, base, off1),
+        TypeLayout(bty, bsz, bal),
+        le(off2 + bsz, off1) == true
+    ) -> StateHolds(out_s, base, off2, bty, bval));
+    let ld_pass<op, in_s, res, addr, ty, sz, al, out_s, base, off, bty, bval>: Rule((
+        ThreadedLoad(op, in_s, res, addr, ty, sz, al),
+        ThreadedLoadOut(op, out_s),
+        StateHolds(in_s, base, off, bty, bval)
+    ) -> StateHolds(out_s, base, off, bty, bval));
+    let sw_in<sw, sel, th, b, pred, pol, arm, sl, entry, psl, osl, in_s, port_s, ty, decl, n, o, s, e, base, off, bty, bval>: Rule((
+        ScopeOp(sw),
+        Control(sw, true, sel, th, b, pred, pol),
+        Region(arm, "graph", OptOp::Some(sw), sl, entry),
+        Binding(arm, "entry", psl, osl),
+        Operand(sw, osl, Expr::At(in_s, n, o, s, e)),
+        Value(Def::RegionPort(arm), psl, ValueSpec::Of(port_s, ty, decl)),
+        StateHolds(in_s, base, off, bty, bval)
+    ) -> StateHolds(port_s, base, off, bty, bval));
+    let loop_pass<lp, sel, g, b, pred, pol, body, sl, entry, psl, osl, csl, rsl, xsl, in_s, port_s, out_s, ty1, d1, ty2, d2, n1, o1, s1, e1, n2, o2, s2, e2, n3, o3, s3, e3, base, off, bty, bval>: Rule((
+        ScopeOp(lp),
+        Control(lp, g, sel, true, b, pred, pol),
+        Region(body, "graph", OptOp::Some(lp), sl, entry),
+        Binding(body, "entry", psl, osl),
+        Binding(body, "feedback", psl, csl),
+        Binding(body, "exit", rsl, xsl),
+        Operand(lp, osl, Expr::At(in_s, n1, o1, s1, e1)),
+        Value(Def::RegionPort(body), psl, ValueSpec::Of(port_s, ty1, d1)),
+        Yield(body, csl, Expr::At(port_s, n2, o2, s2, e2)),
+        Yield(body, xsl, Expr::At(port_s, n3, o3, s3, e3)),
+        Value(Def::Result(lp), rsl, ValueSpec::Of(out_s, ty2, d2)),
+        StateHolds(in_s, base, off, bty, bval)
+    ) -> StateHolds(out_s, base, off, bty, bval));
+    Schedule::Saturate(List(
+        st_intro, st_pass_diff_alloc, st_pass_priv, st_pass_priv_store,
+        st_pass_nonoverlap, st_pass_nonoverlap2, ld_pass, sw_in, loop_pass
+    ))
+};
+
+let phase_state_joins = || -> Schedule {
+    let sw_cand<sw, sel, th, b, pred, pol, arm, sl, entry, rsl, ysl, arm_s, n, o, s, e, base, off, ty, val>: Rule((
+        ScopeOp(sw),
+        Control(sw, true, sel, th, b, pred, pol),
+        Region(arm, "graph", OptOp::Some(sw), sl, entry),
+        Binding(arm, "exit", rsl, ysl),
+        Yield(arm, ysl, Expr::At(arm_s, n, o, s, e)),
+        StateHolds(arm_s, base, off, ty, val)
+    ) -> (ArmHolds(arm, rsl, base, off, ty, val), SwitchCand(sw, rsl, base, off, ty, val)));
+    let cfg_cand<dst, psl, term, edge, edge_s, base, off, ty, val>: Rule((
+        PredStateEdge(dst, psl, term, edge, edge_s),
+        StateHolds(edge_s, base, off, ty, val)
+    ) -> (EdgeHolds(dst, psl, term, edge, base, off, ty, val), BlockArgCand(dst, psl, base, off, ty, val)));
+    let sw_miss<sw, rsl, base, off, ty, val, arm, sl, entry>: Rule((
+        SwitchCand(sw, rsl, base, off, ty, val),
+        Region(arm, "graph", OptOp::Some(sw), sl, entry),
+        !ArmHolds(arm, rsl, base, off, ty, val)
+    ) -> SwitchMiss(sw, rsl, base, off, ty, val));
+    let cfg_miss<dst, psl, base, off, ty, val, term, edge, edge_s>: Rule((
+        BlockArgCand(dst, psl, base, off, ty, val),
+        PredStateEdge(dst, psl, term, edge, edge_s),
+        !EdgeHolds(dst, psl, term, edge, base, off, ty, val)
+    ) -> BlockArgMiss(dst, psl, base, off, ty, val));
+    let sw_join<sw, rsl, base, off, ty, val, out_s, st_ty, decl>: Rule((
+        SwitchCand(sw, rsl, base, off, ty, val),
+        !SwitchMiss(sw, rsl, base, off, ty, val),
+        Value(Def::Result(sw), rsl, ValueSpec::Of(out_s, st_ty, decl))
+    ) -> StateHolds(out_s, base, off, ty, val));
+    let cfg_join<dst, psl, base, off, ty, val, arg_s, st_ty, decl>: Rule((
+        BlockArgCand(dst, psl, base, off, ty, val),
+        !BlockArgMiss(dst, psl, base, off, ty, val),
+        Value(Def::BlockArg(dst), psl, ValueSpec::Of(arg_s, st_ty, decl))
+    ) -> StateHolds(arg_s, base, off, ty, val));
+    Schedule::Seq(List(
+        Schedule::Once(List(sw_cand, cfg_cand)),
+        Schedule::Once(List(sw_miss, cfg_miss)),
+        Schedule::Once(List(sw_join, cfg_join))
+    ))
+};
+
+let phase_state_fwd = || -> Schedule {
+    // In CFG blocks, forwarding a threaded load never drops demand on its input store.
+    let fwd_cfg_nost<op, in_s, res, addr, ty, sz, al, b, pos, d, loc, base, off, val>: Rule((
+        ThreadedLoad(op, in_s, res, addr, ty, sz, al),
+        Operation(op, ptr::load.kind, Place::InBlock(b), pos, d, loc),
+        PtrOffset(addr, base, off),
+        StateHolds(in_s, base, off, ty, val)
+    ) -> (ForwardLoadVal(op, val), IsForwardedLoad(op)));
+    let fwd_cfg_out<op, in_s, res, addr, ty, sz, al, out_s, b, pos, d, loc, base, off, val>: Rule((
+        ThreadedLoad(op, in_s, res, addr, ty, sz, al),
+        ThreadedLoadOut(op, out_s),
+        Operation(op, ptr::load.kind, Place::InBlock(b), pos, d, loc),
+        PtrOffset(addr, base, off),
+        StateHolds(in_s, base, off, ty, val)
+    ) -> ForwardState(out_s, in_s));
+    // In RVSDG graph regions, only forward a load that carries an output state
+    // so demand on `in_s` stays anchored through the forwarded state edge.
+    let fwd_graph<op, in_s, res, addr, ty, sz, al, out_s, r, pos, d, loc, base, off, val>: Rule((
+        ThreadedLoad(op, in_s, res, addr, ty, sz, al),
+        ThreadedLoadOut(op, out_s),
+        Operation(op, ptr::load.kind, Place::InGraph(r), pos, d, loc),
+        PtrOffset(addr, base, off),
+        StateHolds(in_s, base, off, ty, val)
+    ) -> (ForwardLoadVal(op, val), IsForwardedLoad(op), ForwardState(out_s, in_s)));
+
+    // Adjacent same-placement threaded DSE when `out1` has no other surviving consumer.
+    let used_other_op<st1, in1, out1, v1, a1, t1, sz1, al1, st2, out2, v2, a2, t2, sz2, al2, u, sl, n, o, s, e>: Rule((
+        ThreadedStore(st1, in1, out1, v1, a1, t1, sz1, al1),
+        ThreadedStore(st2, out1, out2, v2, a2, t2, sz2, al2),
+        Operand(u, sl, Expr::At(out1, n, o, s, e)),
+        u != st2
+    ) -> StateUsedOutside(out1, st2));
+    let used_other_slot<st1, in1, out1, v1, a1, t1, sz1, al1, st2, out2, v2, a2, t2, sz2, al2, sl, n, o, s, e>: Rule((
+        ThreadedStore(st1, in1, out1, v1, a1, t1, sz1, al1),
+        ThreadedStore(st2, out1, out2, v2, a2, t2, sz2, al2),
+        Operand(st2, sl, Expr::At(out1, n, o, s, e)),
+        sl != 2
+    ) -> StateUsedOutside(out1, st2));
+    let used_yield<st1, in1, out1, v1, a1, t1, sz1, al1, st2, out2, v2, a2, t2, sz2, al2, r, sl, n, o, s, e>: Rule((
+        ThreadedStore(st1, in1, out1, v1, a1, t1, sz1, al1),
+        ThreadedStore(st2, out1, out2, v2, a2, t2, sz2, al2),
+        Yield(r, sl, Expr::At(out1, n, o, s, e))
+    ) -> StateUsedOutside(out1, st2));
+
+    let dse_th_ident<st1, in1, out1, val, a1, ty, sz, al, st2, out2, a2, pl, p1, d1, l1, p2, d2, l2, base, off>: Rule((
+        ThreadedStore(st1, in1, out1, val, a1, ty, sz, al),
+        ThreadedStore(st2, out1, out2, val, a2, ty, sz, al),
+        Operation(st1, ptr::store.kind, pl, p1, d1, l1),
+        Operation(st2, ptr::store.kind, pl, p2, d2, l2),
+        PtrOffset(a1, base, off),
+        PtrOffset(a2, base, off),
+        !StateUsedOutside(out1, st2)
+    ) -> (KillStore(st1), ForwardState(out1, in1)));
+    let dse_th_same<st1, in1, out1, v1, a1, t1, sz, al, st2, out2, v2, a2, t2, pl, p1, d1, l1, p2, d2, l2, base, off>: Rule((
+        ThreadedStore(st1, in1, out1, v1, a1, t1, sz, al),
+        ThreadedStore(st2, out1, out2, v2, a2, t2, sz, al),
+        Operation(st1, ptr::store.kind, pl, p1, d1, l1),
+        Operation(st2, ptr::store.kind, pl, p2, d2, l2),
+        Defined(v1),
+        PtrOffset(a1, base, off),
+        PtrOffset(a2, base, off),
+        !StateUsedOutside(out1, st2)
+    ) -> (KillStore(st1), ForwardState(out1, in1)));
+
+    Schedule::Seq(List(
+        Schedule::Once(List(fwd_cfg_nost, fwd_cfg_out, fwd_graph)),
+        Schedule::Once(List(used_other_op, used_other_slot, used_yield)),
+        Schedule::Once(List(dse_th_ident, dse_th_same))
+    ))
+};
+
+let phase_apply = || -> Schedule {
+    let seed_ld<op, val, res, ty, decl>: Rule((
+        ForwardLoadVal(op, val),
+        Value(Def::Result(op), 0, ValueSpec::Of(res, ty, decl))
+    ) -> (ReplaceVal(res, val), EraseOp(op)));
+    let seed_st<old_s, new_s>: Rule(ForwardState(old_s, new_s) -> ReplaceVal(old_s, new_s));
+    let seed_kill<st>: Rule(KillStore(st) -> EraseOp(st));
+
+    let ch_base<a, b>: Rule(ReplaceVal(a, b) -> (ReplaceChain(a, b), IsReplaced(a)));
+    let ch_step<a, b, c>: Rule((ReplaceChain(a, b), ReplaceVal(b, c), a != c) -> ReplaceChain(a, c));
+    let ch_root<a, b>: Rule((ReplaceChain(a, b), !IsReplaced(b)) -> ReplaceRoot(a, b));
+
+    let find_opnd<op, sl, old, new, n, o, r, inv>: Rule((
+        ReplaceRoot(old, new),
+        Operand(op, sl, Expr::At(old, n, o, r, inv)),
+        !EraseOp(op)
+    ) -> RewriteOpnd(op, sl, new, r));
+    let find_yield<reg, sl, old, new, n, o, r, inv>: Rule((
+        ReplaceRoot(old, new),
+        Yield(reg, sl, Expr::At(old, n, o, r, inv))
+    ) -> RewriteYield(reg, sl, new, r));
+
+    let del_opnd<op, sl, new, r>: Rule(RewriteOpnd(op, sl, new, r) -> delete(Operand(op, sl)));
+    let del_yield<reg, sl, new, r>: Rule(RewriteYield(reg, sl, new, r) -> delete(Yield(reg, sl)));
+    let del_op<op, k, pl, pos, d, loc>: Rule((
+        EraseOp(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_eopnd<op, sl, expr>: Rule((
+        EraseOp(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+    let del_eattr<op, name, h>: Rule((
+        EraseOp(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_eres<op, sl, spec>: Rule((
+        EraseOp(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+
+    let put_opnd<op, sl, new, r>: Rule(
+        RewriteOpnd(op, sl, new, r)
+        -> Operand(op, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+    let put_yield<reg, sl, new, r>: Rule(
+        RewriteYield(reg, sl, new, r)
+        -> Yield(reg, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+
+    Schedule::Seq(List(
+        Schedule::Once(List(seed_ld, seed_st, seed_kill)),
+        Schedule::Saturate(List(ch_base, ch_step)),
+        Schedule::Once(List(ch_root)),
+        Schedule::Once(List(find_opnd, find_yield)),
+        Schedule::Once(List(del_opnd, del_yield, del_op, del_eopnd, del_eattr, del_eres)),
+        Schedule::Once(List(put_opnd, put_yield))
+    ))
+};
+
+let phase_cleanup_ptrs = || -> Schedule {
+    let u_opnd<op, sl, v, n, o, r, inv>: Rule(
+        Operand(op, sl, Expr::At(v, n, o, r, inv)) -> UsedPtrVal(v)
+    );
+    let u_yield<reg, sl, v, n, o, r, inv>: Rule(
+        Yield(reg, sl, Expr::At(v, n, o, r, inv)) -> UsedPtrVal(v)
+    );
+    let dead_ptradd<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl)),
+        !UsedPtrVal(v)
+    ) -> DeadPtrOp(op));
+    let del_pop<op, k, pl, pos, d, loc>: Rule((
+        DeadPtrOp(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_popnd<op, sl, expr>: Rule((
+        DeadPtrOp(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+    let del_pattr<op, name, h>: Rule((
+        DeadPtrOp(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_pres<op, sl, spec>: Rule((
+        DeadPtrOp(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+
+    let ua_opnd<op, sl, v, n, o, r, inv>: Rule(
+        Operand(op, sl, Expr::At(v, n, o, r, inv)) -> UsedAllocVal(v)
+    );
+    let ua_yield<reg, sl, v, n, o, r, inv>: Rule(
+        Yield(reg, sl, Expr::At(v, n, o, r, inv)) -> UsedAllocVal(v)
+    );
+    let dead_alloc<op, pl, pos, d, loc, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::alloca.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl)),
+        !UsedAllocVal(v)
+    ) -> DeadAllocOp(op));
+    let del_aop<op, k, pl, pos, d, loc>: Rule((
+        DeadAllocOp(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_aattr<op, name, h>: Rule((
+        DeadAllocOp(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_ares<op, sl, spec>: Rule((
+        DeadAllocOp(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+
+    Schedule::Seq(List(
+        Schedule::Once(List(u_opnd, u_yield)),
+        Schedule::Once(List(dead_ptradd)),
+        Schedule::Once(List(del_pop, del_popnd, del_pattr, del_pres)),
+        Schedule::Once(List(ua_opnd, ua_yield)),
+        Schedule::Once(List(dead_alloc)),
+        Schedule::Once(List(del_aop, del_aattr, del_ares))
+    ))
+};
+
+pub let transform = || -> Schedule {
+    Schedule::Seq(List(
+        phase_setup(),
+        phase_scope(),
+        phase_facts(),
+        phase_defined(),
+        phase_ptrs(),
+        phase_ptrs_fallback(),
+        phase_accesses(),
+        phase_disjoint(),
+        phase_plain_classify(),
+        phase_plain_slf_blockers(),
+        phase_plain_slf(),
+        phase_plain_dse_blockers(),
+        phase_plain_dse(),
+        phase_state_linear(),
+        phase_state_joins(),
+        phase_state_linear(),
+        phase_state_fwd(),
+        phase_apply(),
+        phase_cleanup_ptrs()
+    ))
+};
+
+extract rust phase_setup => "@ct";
+extract rust phase_scope => "@ct";
+extract rust phase_facts => "@ct";
+extract rust phase_defined => "@ct";
+extract rust phase_ptrs => "@ct";
+extract rust phase_ptrs_fallback => "@ct";
+extract rust phase_accesses => "@ct";
+extract rust phase_disjoint => "@ct";
+extract rust phase_plain_classify => "@ct";
+extract rust phase_plain_slf_blockers => "@ct";
+extract rust phase_plain_slf => "@ct";
+extract rust phase_plain_dse_blockers => "@ct";
+extract rust phase_plain_dse => "@ct";
+extract rust phase_state_linear => "@ct";
+extract rust phase_state_joins => "@ct";
+extract rust phase_state_fwd => "@ct";
+extract rust phase_apply => "@ct";
+extract rust phase_cleanup_ptrs => "@ct";

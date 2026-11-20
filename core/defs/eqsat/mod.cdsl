@@ -1,0 +1,12 @@
+// EqSat Equality Saturation Pass.
+use std::core::*;
+
+mod rewrites;
+pub use ir::lowering::{Evidence, seed, type_evidence};
+pub let project: List<Rule> = ir::lowering::project(rewrites::builtin_list);
+pub let builtin_rewrites: List<Rule> = ir::lowering::lower(rewrites::builtin_list);
+
+pub let run = |rules: List<Rewrite>, cost: CostModel| {
+    std::saturate(rules);
+    std::extract(cost)
+};

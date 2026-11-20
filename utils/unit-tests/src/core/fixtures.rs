@@ -8,18 +8,12 @@ use tir::func::FuncOp;
 use tir::parse::ir::parse_ir;
 use tir::{BlockHandle, Context, OpId, Operation, RegionId};
 #[allow(dead_code)]
-pub mod replace_rules {
-    include!(concat!(env!("OUT_DIR"), "/replace.rs"));
-}
-
-#[allow(dead_code)]
 pub mod ops {
     include!(concat!(env!("OUT_DIR"), "/core_fixtures.rs"));
 
     __cdsl_dep_DefOp!(tir::backend::MachineInstruction);
     __cdsl_dep_SetFlagsOp!(tir::backend::MachineInstruction);
     __cdsl_dep_ReadFlagsOp!(tir::backend::MachineInstruction);
-    __cdsl_test_TestInstOp!();
     __cdsl_test_AddTestOp!(tir::backend::MachineInstruction);
     __cdsl_test_BeqDecodeOp!();
     __cdsl_test_CmvDecodeOp!();

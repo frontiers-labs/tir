@@ -342,11 +342,10 @@ fn cfg_terminators_read_successors_without_legacy_blob_attributes() {
         .collect();
     {
         let mut db = context.database_mut();
-        let mut program =
-            super::fixtures::replace_rules::Program::load_local(&mut db, &[]).unwrap();
+        let mut program = super::eqsat::replace_rules::Program::load_local(&mut db, &[]).unwrap();
         for id in cfg_ops {
             program
-                .insert_strip_op((super::fixtures::replace_rules::OperationId::from_raw(
+                .insert_strip_op((super::eqsat::replace_rules::OperationId::from_raw(
                     id.number(),
                 ),))
                 .unwrap();

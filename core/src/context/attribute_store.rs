@@ -84,7 +84,6 @@ pub(super) fn case_name(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Optio
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn integer(
     context: &tir_egglog::PrimCtx<'_>,
     handle: i64,

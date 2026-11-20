@@ -36,7 +36,7 @@ use std::{
     any::Any,
     cell::{Cell, Ref, RefCell, RefMut},
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tir_adt::Sym;
 use tir_egglog::{Database, EGraph, RawValues, Read, Value as EggValue, Write};
@@ -100,9 +100,24 @@ struct Inner {
     terms: Rc<Terms>,
     engine: Rc<RefCell<EGraph>>,
     next_id: Arc<AtomicU32>,
+    saturation: Arc<Mutex<Option<Saturation>>>,
     origin: Cell<Option<crate::parse::Span>>,
     keys: keys::Keys,
     constructing: Cell<Option<OpId>>,
+}
+
+#[derive(Clone, Copy)]
+struct Saturation {
+    invocation: i64,
+    root: OpId,
+}
+
+pub(crate) struct SaturationScope<'a>(&'a Mutex<Option<Saturation>>);
+
+impl Drop for SaturationScope<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 impl Context {
@@ -149,8 +164,27 @@ impl Context {
             .unwrap_or_else(|error| panic!("IR segments_4: {error}"));
         op_spec::bind_native(&mut engine);
         ir_program::install_schema(engine.database_mut()).expect(stringify!(IR schema));
+        crate::passes::eqsat::generated::install_schema(engine.database_mut())
+            .expect(stringify!(EqSat schema));
         let keys = keys::install(&mut engine).expect(stringify!(IR entity keys));
         let next_id = Arc::new(AtomicU32::new(0));
+        let saturation = Arc::new(Mutex::new(None::<Saturation>));
+        let active_invocation = saturation.clone();
+        let active_root = saturation.clone();
+        let db = engine.database_mut();
+        use crate::passes::eqsat::generated;
+        generated::bind_ir_lowering_integer_attribute(db, attribute_store::integer).unwrap();
+        generated::bind_ir_lowering_literal_attribute(db, attribute_store::literal).unwrap();
+        generated::bind_values_invocation(db, move |_, _| {
+            Some((*active_invocation.lock().ok()?)?.invocation)
+        })
+        .unwrap();
+        generated::bind_values_invocation_root(db, move |_, _| {
+            Some(generated::OperationId::from_raw(
+                (*active_root.lock().ok()?)?.root.raw(),
+            ))
+        })
+        .unwrap();
         let engine = Rc::new(RefCell::new(engine));
         let terms = Rc::new(Terms::with_engine(engine.clone(), next_id.clone()));
         for schema in crate::schema::OP_SCHEMAS {
@@ -169,6 +203,7 @@ impl Context {
             })),
             engine,
             next_id,
+            saturation,
             terms,
             origin: Cell::new(None),
             keys,
@@ -222,6 +257,14 @@ impl Context {
             .map(|(table, _)| db.table_version(table))
             .sum();
         (db.id(), revision)
+    }
+
+    pub(crate) fn begin_eqsat(&self, root: OpId) -> SaturationScope<'_> {
+        *self.0.saturation.lock().unwrap() = Some(Saturation {
+            invocation: i64::from(self.mint()),
+            root,
+        });
+        SaturationScope(&self.0.saturation)
     }
 
     fn mint(&self) -> u32 {
