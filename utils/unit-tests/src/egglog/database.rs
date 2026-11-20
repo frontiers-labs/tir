@@ -657,7 +657,7 @@ fn adoption_preserves_selected_container_payload() {
     let held = db.container(Pair(a, a));
     db.insert_in(color, selected, &[held]).unwrap();
     db.rebuild().unwrap();
-    db.adopt_rows(color, &[selected], mark);
+    db.adopt_rows(color, &[selected], mark).unwrap();
     db.rebuild().unwrap();
     let adopted = db.rows(selected).next().unwrap()[0];
     assert_eq!(db.container_value::<Pair>(adopted), Some(&Pair(a, a)));
@@ -690,7 +690,7 @@ fn adoption_retains_nested_typed_containers_and_discards_unselected_payloads() {
     db.union_in(color, b, alias);
     db.union_in(color, a, z);
     db.rebuild().unwrap();
-    db.adopt_rows(color, &[selected], mark);
+    db.adopt_rows(color, &[selected], mark).unwrap();
     db.rebuild().unwrap();
 
     let adopted: Vec<_> = db.rows(selected).next().unwrap().values().collect();
@@ -723,7 +723,7 @@ fn rollback_forgets_speculative_container_interning() {
     let speculative = db.container(Pair(b, a));
     db.drop_color(color);
     let rollback = db.color(&[]);
-    db.adopt_rows(rollback, &[], mark);
+    db.adopt_rows(rollback, &[], mark).unwrap();
     assert_eq!(db.container_value::<Pair>(stable), Some(&Pair(a, a)));
     assert_eq!(db.container_value::<Pair>(speculative), None);
     let fresh = db.fresh(node);
@@ -762,7 +762,7 @@ fn selective_adoption_removes_base_rows_hidden_by_color_equality() {
     let color = db.color(&[]);
     db.union_in(color, b, a);
     db.rebuild().unwrap();
-    db.adopt_rows(color, &[r], mark);
+    db.adopt_rows(color, &[r], mark).unwrap();
     db.rebuild().unwrap();
     assert_eq!(rows(&db, r), [vec![a]]);
     assert_eq!(rows(&db, other), [vec![b]]);
@@ -974,4 +974,142 @@ mod argument_containers {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn set_indexing_vec_filtering_and_dag_postorder_work_on_eq_sorts() {
+    use tir_egglog::ast::{Command, Expr, Literal, Variant};
+    use tir_egglog::EGraph;
+
+    let span = tir_egglog::span!();
+    let call = |head: &str, args: Vec<Expr>| Expr::Call(span, head.into(), args);
+    let var = |name: &str| Expr::Var(span, name.into());
+    let int = |n: i64| Expr::Lit(span, Literal::Int(n));
+    let variant = |name: &str| Variant {
+        span,
+        name: name.into(),
+        types: vec![],
+        cost: None,
+        unextractable: false,
+    };
+
+    let mut eg = EGraph::default();
+    eg.run_program(vec![
+        Command::Datatype {
+            span,
+            name: "Node".into(),
+            variants: vec![variant("A"), variant("B"), variant("C"), variant("D")],
+        },
+        Command::Sort {
+            span,
+            name: "NSet".into(),
+            presort_and_args: Some(("Set".into(), vec![var("Node")])),
+        },
+        Command::Sort {
+            span,
+            name: "NVec".into(),
+            presort_and_args: Some(("Vec".into(), vec![var("Node")])),
+        },
+        Command::Sort {
+            span,
+            name: "NAdj".into(),
+            presort_and_args: Some(("Map".into(), vec![var("Node"), var("NVec")])),
+        },
+    ])
+    .unwrap();
+
+    let node = |name: &str| call(name, vec![]);
+    let set = call("set-of", vec![node("C"), node("A"), node("B")]);
+    let (_, idx0) = eg
+        .eval_expr(&call(
+            "set-index",
+            vec![set.clone(), call("set-get", vec![set.clone(), int(0)])],
+        ))
+        .unwrap();
+    let (_, idx2) = eg
+        .eval_expr(&call(
+            "set-index",
+            vec![set.clone(), call("set-get", vec![set.clone(), int(2)])],
+        ))
+        .unwrap();
+    assert_eq!(eg.value_to_base::<i64>(idx0), 0);
+    assert_eq!(eg.value_to_base::<i64>(idx2), 2);
+    assert!(eg
+        .eval_expr(&call("set-index", vec![set.clone(), node("D")]))
+        .is_err());
+
+    let (_, sliced) = eg
+        .eval_expr(&call(
+            "vec-slice",
+            vec![
+                call("vec-of", vec![node("A"), node("B"), node("C")]),
+                int(1),
+                int(3),
+            ],
+        ))
+        .unwrap();
+    let (_, expected_slice) = eg
+        .eval_expr(&call("vec-of", vec![node("B"), node("C")]))
+        .unwrap();
+    assert_eq!(sliced, expected_slice);
+
+    let (_, roundtrip_set) = eg
+        .eval_expr(&call(
+            "vec-to-set",
+            vec![call("set-to-vec", vec![set.clone()])],
+        ))
+        .unwrap();
+    let (_, orig_set) = eg.eval_expr(&set).unwrap();
+    assert_eq!(roundtrip_set, orig_set);
+
+    let m1 = call(
+        "map-of",
+        vec![
+            node("D"),
+            call("vec-of", vec![node("B"), node("C")]),
+            node("B"),
+            call("vec-of", vec![node("A")]),
+        ],
+    );
+    let m2 = call("map-of", vec![node("C"), call("vec-of", vec![node("A")])]);
+    let edges = call("map-union", vec![m1, m2]);
+    let order = call(
+        "dag-postorder",
+        vec![call("vec-of", vec![node("D")]), edges],
+    );
+    let (_, actual) = eg.eval_expr(&order).unwrap();
+    let (_, expected) = eg
+        .eval_expr(&call(
+            "vec-of",
+            vec![node("A"), node("B"), node("C"), node("D")],
+        ))
+        .unwrap();
+    assert_eq!(actual, expected);
+
+    let (_, filtered) = eg
+        .eval_expr(&call(
+            "vec-filter-not",
+            vec![order, call("set-of", vec![node("A"), node("B")])],
+        ))
+        .unwrap();
+    let (_, expected_filtered) = eg
+        .eval_expr(&call("vec-of", vec![node("C"), node("D")]))
+        .unwrap();
+    assert_eq!(filtered, expected_filtered);
+
+    let cyclic = call(
+        "map-of",
+        vec![
+            node("A"),
+            call("vec-of", vec![node("B")]),
+            node("B"),
+            call("vec-of", vec![node("A")]),
+        ],
+    );
+    assert!(eg
+        .eval_expr(&call(
+            "dag-postorder",
+            vec![call("vec-of", vec![node("A")]), cyclic],
+        ))
+        .is_err());
 }

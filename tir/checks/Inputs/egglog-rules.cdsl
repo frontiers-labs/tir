@@ -1,0 +1,23 @@
+use std::core::*;
+
+pub enum Place { Root }
+pub enum AttrOwner { Op(OperationId) }
+
+pub let Operation: Relation<(OperationId, String, Place, Int, Int, Pair<Int, Vec<OperationId>>)>;
+pub let Attribute: Table<(AttrOwner, String), Int, Merge::Unique>;
+pub let Marker: Relation<Int>;
+
+let seed: Rule(
+    () -> (Marker(1))
+);
+
+let write<id, kind, position, order, location>: Rule(
+    (Operation(id, kind, Place::Root, position, order, location)) ->
+    (
+        Attribute(AttrOwner::Op(id), "probe", 1),
+        Attribute(AttrOwner::Op(id), "probe", 2),
+    )
+);
+
+pub let execute: Schedule = Schedule::Once(List(seed));
+pub let reject: Schedule = Schedule::Once(List(write));
