@@ -4,11 +4,10 @@
 //! Machine instructions have no textual form, so these build the IR directly
 //! rather than through a `.tir` check.
 
-use tir::analysis::defuse::CLOBBERS_ATTR;
 use tir::attributes::{AttributeRole, AttributeValue, ImplicitReg, RegisterAttr};
 use tir::backend::dependence::Dependences;
 use tir::backend::regalloc::{RegClassId, RegClassInfo};
-use tir::backend::{verify_machine_ir, RegAssignment, RegClassType, SymbolOp};
+use tir::backend::{verify_machine_ir, RegAssignment, RegClassType, SymbolOp, CLOBBERS_ATTR};
 use tir::{BlockHandle, Context, OpId, Operation, ValueId};
 
 use super::fixtures::ops::{

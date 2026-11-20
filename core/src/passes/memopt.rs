@@ -53,12 +53,7 @@ impl Pass for MemoryOptPass {
         "memopt"
     }
 
-    fn run(
-        &mut self,
-        root: OpId,
-        context: &Context,
-        _analyses: &crate::analysis::AnalysisManager,
-    ) -> Result<(), PassError> {
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
         let layout = DataLayout::for_op(context, root);
         let type_layouts: Vec<(i64, i64, i64)> = context
             .types_where(|_| true)

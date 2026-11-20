@@ -62,12 +62,7 @@ impl Pass for LowerTestArithmetic {
         "lower-test-arithmetic"
     }
 
-    fn run(
-        &mut self,
-        root: OpId,
-        context: &Context,
-        _analyses: &tir::AnalysisManager,
-    ) -> Result<(), PassError> {
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
         let function = context.get_op(root).as_op::<FuncOp>().unwrap();
         let region = function.body_region().id();
         for id in function.body_region().op_ids() {
@@ -218,8 +213,7 @@ fn saturation_reads_edits_to_extracted_operations() {
         .unwrap()
         .result();
     let mut pass = EqSatPass::new();
-    let analyses = tir::AnalysisManager::new();
-    pass.run(factor.id(), &context, &analyses).unwrap();
+    pass.run(factor.id(), &context).unwrap();
     let tables_after_first = {
         let db = context.database();
         db.schema()
@@ -246,7 +240,7 @@ fn saturation_reads_edits_to_extracted_operations() {
     assert_eq!(product.operands()[1], args[2].id());
 
     replace_uses(&context, args[1].id(), zero);
-    pass.run(factor.id(), &context, &analyses).unwrap();
+    pass.run(factor.id(), &context).unwrap();
     assert_eq!(
         multiply().operands().as_slice(),
         &[args[0].id(), args[2].id()]
@@ -281,8 +275,7 @@ fn nested_extraction_preserves_uses_outside_the_pass_scope() {
         .find_map(|id| context.get_op(id).as_op::<tir::scf::ForOp>())
         .unwrap();
     let mut pass = EqSatPass::new();
-    let analyses = tir::AnalysisManager::new();
-    pass.run(loop_op.id(), &context, &analyses).unwrap();
+    pass.run(loop_op.id(), &context).unwrap();
     let addition = loop_op
         .regions()
         .next()
@@ -292,7 +285,7 @@ fn nested_extraction_preserves_uses_outside_the_pass_scope() {
         .find_map(|id| context.get_op(id).as_op::<ops::AddIOp>())
         .unwrap();
     replace_uses(&context, addition.operands()[1], low);
-    pass.run(loop_op.id(), &context, &analyses).unwrap();
+    pass.run(loop_op.id(), &context).unwrap();
     assert_eq!(returned_value(&context, &capture), high);
     assert!(context.has_value(high));
     tir::check_types(&context).unwrap();

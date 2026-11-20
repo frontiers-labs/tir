@@ -3,6 +3,7 @@ mod keys;
 mod op_spec;
 mod queries;
 mod records;
+mod revisions;
 
 #[allow(dead_code)]
 mod ir_program {
@@ -103,6 +104,7 @@ struct Inner {
     saturation: Arc<Mutex<Option<Saturation>>>,
     origin: Cell<Option<crate::parse::Span>>,
     keys: keys::Keys,
+    revisions: revisions::Revisions,
     constructing: Cell<Option<OpId>>,
 }
 
@@ -167,6 +169,7 @@ impl Context {
         crate::passes::eqsat::generated::install_schema(engine.database_mut())
             .expect(stringify!(EqSat schema));
         let keys = keys::install(&mut engine).expect(stringify!(IR entity keys));
+        let revisions = revisions::Revisions::new(engine.database());
         let next_id = Arc::new(AtomicU32::new(0));
         let saturation = Arc::new(Mutex::new(None::<Saturation>));
         let active_invocation = saturation.clone();
@@ -207,6 +210,7 @@ impl Context {
             terms,
             origin: Cell::new(None),
             keys,
+            revisions,
             constructing: Cell::new(None),
         }))
     }
@@ -243,20 +247,13 @@ impl Context {
         self.0.engine.borrow_mut()
     }
 
-    /// A conservative revision of the database containing the subtree.
-    pub fn subtree_revision(&self, _root: OpId) -> u64 {
-        self.ir_revision().1
+    /// A revision that advances whenever facts affecting `root`'s subtree change.
+    pub fn subtree_revision(&self, root: OpId) -> u64 {
+        self.0.revisions.subtree(self, root)
     }
 
     pub(crate) fn ir_revision(&self) -> (tir_egglog::DatabaseId, u64) {
-        let engine = self.0.engine.borrow();
-        let db = engine.database();
-        let revision = db
-            .schema()
-            .tables()
-            .map(|(table, _)| db.table_version(table))
-            .sum();
-        (db.id(), revision)
+        self.0.revisions.all(self.0.engine.borrow().database())
     }
 
     pub(crate) fn begin_eqsat(&self, root: OpId) -> SaturationScope<'_> {

@@ -16,12 +16,7 @@ impl Pass for ControlSimplifyPass {
         "control-simplify"
     }
 
-    fn run(
-        &mut self,
-        _op: OpId,
-        _context: &Context,
-        _analyses: &crate::analysis::AnalysisManager,
-    ) -> Result<(), PassError> {
+    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
         Err(PassError::InvalidRuleSet(
             stringify!(control-simplify is unavailable in the current IR).into(),
         ))

@@ -27,12 +27,7 @@ impl Pass for DeadCodeEliminationPass {
         "dce"
     }
 
-    fn run(
-        &mut self,
-        root: OpId,
-        context: &Context,
-        _analyses: &crate::analysis::AnalysisManager,
-    ) -> Result<(), PassError> {
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
         let mut engine = context.egraph();
         let mut program =
             generated::Program::load_local(engine.database_mut(), &[]).map_err(rule_err)?;
