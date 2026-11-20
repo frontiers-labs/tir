@@ -13,9 +13,8 @@ use std::collections::HashMap;
 
 use tir_adt::IndexMap;
 
-use crate::analysis::{Analysis, AnalysisManager};
 use crate::attributes::AttributeValue;
-use crate::builtin::{NamedType, TypeDefOp};
+use crate::builtin::{GlobalOp, NamedType, TypeDefOp};
 use crate::ty::TypeArg;
 use crate::{Context, OpId, Operation, Symbol, TypeId, Visibility};
 
@@ -76,6 +75,13 @@ impl SymbolTable {
     pub fn verify(&self, context: &Context) -> Result<(), crate::Error> {
         for (name, entries) in &self.symbols {
             for (index, entry) in entries.iter().enumerate() {
+                let operation = context.get_op(entry.op);
+                if let Some(global) = operation.clone().as_op::<GlobalOp>() {
+                    global.verify_storage()?;
+                }
+                if let Some(definition) = operation.as_op::<TypeDefOp>() {
+                    definition.verify_declaration(context)?;
+                }
                 let rendered = || format_symbol(context, name, entry.signature.as_deref());
                 for earlier in &entries[..index] {
                     if earlier.signature == entry.signature {
@@ -197,8 +203,6 @@ pub fn merge_modules(context: &Context, into: OpId, from: OpId) -> Result<(), cr
                 old != rename_type(context, new, &renames, &mut memo)
                     || existing.params() != definition.params()
                     || existing.layout_options() != definition.layout_options()
-                    || existing.layout_region().is_some()
-                    || definition.layout_region().is_some()
             })
             .map(|(_, definition)| definition.sym_name())
             .collect();
@@ -231,11 +235,7 @@ pub fn merge_modules(context: &Context, into: OpId, from: OpId) -> Result<(), cr
             }
         }
     }
-    let erase = |op: OpId| {
-        context
-            .erase_op(&crate::OperationRef::new(context.get_op(op)))
-            .map_err(|error| crate::Error::VerificationError(error.to_string()))
-    };
+    let mut erase = Vec::new();
     let mut moved = Vec::new();
     for op in source.op_ids() {
         let instance = context.get_op(op);
@@ -247,69 +247,95 @@ pub fn merge_modules(context: &Context, into: OpId, from: OpId) -> Result<(), cr
             && !renames.contains_key(&definition.sym_name())
         {
             if existing.body().is_some() || definition.body().is_none() {
-                erase(op)?;
+                erase.push(op);
                 continue;
             }
-            erase(existing.id())?;
+            erase.push(existing.id());
         }
-        source.remove_op(op);
-        context.insert(
-            crate::InsertionPoint::Block {
-                block: target.id(),
-                position: target.len() - 1,
-            },
-            op,
-        );
         moved.push(op);
     }
-    if !renames.is_empty() {
-        rename_types_in(context, &moved, &renames);
-    }
+    let mut surviving_target: Vec<OpId> = target
+        .op_ids()
+        .into_iter()
+        .filter(|op| !erase.contains(op))
+        .collect();
+    let split = surviving_target.len().saturating_sub(1);
+    surviving_target.splice(split..split, moved.iter().copied());
+    let placements: Vec<(OpId, crate::BlockId, i64)> = surviving_target
+        .into_iter()
+        .enumerate()
+        .map(|(position, op)| (op, target.id(), position as i64))
+        .collect();
+    let (moved_roots, renames_plan) = if renames.is_empty() {
+        (Vec::new(), MergeRenames::default())
+    } else {
+        (
+            moved.clone(),
+            collect_type_renames(context, &moved, &renames),
+        )
+    };
+    context.apply_module_merge(
+        &erase,
+        &placements,
+        &moved_roots,
+        &renames_plan.types,
+        &renames_plan.attrs,
+    );
     SymbolTable::build(context, into).verify(context)
 }
 
-// Rewrite the renamed names in every type the ops under `roots` hold: their
-// results, attributes, ports and block arguments.
-fn rename_types_in(context: &Context, roots: &[OpId], renames: &HashMap<String, String>) {
+#[derive(Default)]
+struct MergeRenames {
+    types: Vec<(TypeId, TypeId)>,
+    attrs: Vec<(OpId, String, AttributeValue)>,
+}
+
+// Collect the renamed types and attributes across every op under `roots`.
+fn collect_type_renames(
+    context: &Context,
+    roots: &[OpId],
+    renames: &HashMap<String, String>,
+) -> MergeRenames {
     let mut memo = HashMap::new();
-    let mut rename = |ty| rename_type(context, ty, renames, &mut memo);
+    let mut attrs = Vec::new();
     for op in context.subtree_ops(roots) {
         let instance = context.get_op(op);
         for result in instance.results().iter() {
-            context.retype_value(*result, rename(context.get_value(*result).ty()));
+            rename_type(context, context.get_value(*result).ty(), renames, &mut memo);
         }
         let renamed = instance
             .clone()
             .as_op::<TypeDefOp>()
             .and_then(|definition| renames.get(&definition.sym_name()));
-        let attributes = instance
-            .attributes()
-            .into_iter()
-            .map(|mut attribute| {
-                attribute.value = match renamed {
-                    Some(name) if context.resolve(attribute.name) == "sym_name" => {
-                        AttributeValue::from(name.as_str())
-                    }
-                    _ => attribute.value.map_types(&mut rename),
-                };
-                attribute
-            })
-            .collect();
-        context.set_op_attributes(op, attributes);
+        for attribute in instance.attributes() {
+            let name = context.resolve(attribute.name);
+            let updated = match renamed {
+                Some(new_name) if name == "sym_name" => AttributeValue::from(new_name.as_str()),
+                _ => attribute
+                    .value
+                    .clone()
+                    .map_types(&mut |ty| rename_type(context, ty, renames, &mut memo)),
+            };
+            if updated != attribute.value {
+                attrs.push((op, name.to_owned(), updated));
+            }
+        }
         for region in instance.regions().iter() {
             let region = context.get_region(*region);
             if region.is_nodes() {
                 for port in region.ports() {
-                    context.retype_value(port.id(), rename(port.ty()));
+                    rename_type(context, port.ty(), renames, &mut memo);
                 }
             }
             for block in region.block_ids() {
-                for (index, argument) in context.get_block(block).arguments().iter().enumerate() {
-                    context.retype_block_argument(block, index, rename(argument.ty()));
+                for argument in context.get_block(block).arguments() {
+                    rename_type(context, argument.ty(), renames, &mut memo);
                 }
             }
         }
     }
+    let types = memo.into_iter().filter(|(old, new)| old != new).collect();
+    MergeRenames { types, attrs }
 }
 
 fn rename_type(
@@ -365,15 +391,6 @@ fn rename_arg(
     }
 }
 
-pub(crate) fn signature_accepts(context: &Context, signature: &[TypeId], args: &[TypeId]) -> bool {
-    match signature.split_last() {
-        Some((&last, fixed)) if context.is_variadic_tail(last) => {
-            args.len() >= fixed.len() && &args[..fixed.len()] == fixed
-        }
-        _ => signature == args,
-    }
-}
-
 /// Renders a symbol as `@name(t1, t2)`, or `@name` when it has no signature.
 pub fn format_symbol(context: &Context, name: &str, signature: Option<&[TypeId]>) -> String {
     match signature {
@@ -382,12 +399,6 @@ pub fn format_symbol(context: &Context, name: &str, signature: Option<&[TypeId]>
             let types: Vec<_> = types.iter().map(|ty| context.type_to_string(*ty)).collect();
             format!("@{name}({})", types.join(", "))
         }
-    }
-}
-
-impl Analysis for SymbolTable {
-    fn build(_analyses: &AnalysisManager, context: &Context, op: OpId) -> Self {
-        Self::build(context, op)
     }
 }
 

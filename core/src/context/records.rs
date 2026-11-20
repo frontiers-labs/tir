@@ -1,5 +1,5 @@
 use tir_egglog::{
-    Database, Row, Value,
+    Database, NativeIdentity, Row, Value,
     sort::{PairContainer, VecContainer},
 };
 
@@ -119,7 +119,7 @@ impl Context {
         row.write(self);
     }
 
-    pub(crate) fn operation_kind(&self, id: OpId) -> Option<String> {
+    pub(crate) fn operation_kind(&self, id: OpId) -> Option<NativeIdentity> {
         Some(self.record::<OperationRow>(id.raw())?.kind)
     }
 
@@ -182,29 +182,11 @@ impl Context {
         edit(&mut row);
         self.write_value_record(row);
     }
-
-    pub(super) fn erase_value_record(&self, id: ValueId) {
-        let mut engine = self.engine();
-        let db = engine.database_mut();
-        let keys = &self.0.keys;
-        let v = db.find(Value::new(id.number()));
-        let old_keys: Vec<[Value; 2]> = db
-            .listed(keys.value_spec_by_id, &[v])
-            .flat_map(|spec_row| {
-                db.listed(keys.value_by_spec, &[spec_row[3]])
-                    .map(|vr| [vr[0], vr[1]])
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        for old_key in old_keys {
-            db.remove(keys.value_table, &old_key);
-        }
-    }
 }
 
 pub(super) struct OperationRow {
     pub(super) id: u32,
-    pub(super) kind: String,
+    pub(super) kind: NativeIdentity,
     pub(super) place: Place,
     pub(super) position: i64,
     pub(super) display: i64,
@@ -221,7 +203,7 @@ impl Record for OperationRow {
         let support = db.container_value::<VecContainer>(origin.data[1])?;
         Some(Self {
             id,
-            kind: db.base_value(row[1]),
+            kind: db.native_identity(row[1])?,
             place: Place::decode(db, keys, row[2]),
             position: db.base_value(row[3]),
             display: db.base_value(row[4]),

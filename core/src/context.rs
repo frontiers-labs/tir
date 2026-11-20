@@ -8,6 +8,10 @@ mod records;
 mod ir_program {
     include!(concat!(env!("OUT_DIR"), "/ir_program.rs"));
 }
+#[allow(dead_code)]
+mod fixups {
+    include!(concat!(env!("OUT_DIR"), "/fixups.rs"));
+}
 use crate::{
     Dialect, Error, OpId, Operation, OperationParser, TypeId,
     attributes::{AttributeValue, NamedAttribute},
@@ -17,9 +21,7 @@ use crate::{
         cfg::CfgDialect, fp::FpDialect, func::FuncDialect, scf::ScfDialect, state::StateDialect,
     },
     ir_formatter::IRFormatter,
-    operation::{
-        ImplementsOpInterface, OpHandle, OpNameId, downcast_op_interface, op_interface_converter,
-    },
+    operation::{ImplementsOpInterface, OpHandle, downcast_op_interface, op_interface_converter},
     parse::text::Parser as IRParser,
     ptr::PtrDialect,
     region::{RegionHandle, RegionId},
@@ -33,7 +35,7 @@ use std::sync::atomic::AtomicU32;
 use std::{
     any::Any,
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
 };
 use tir_adt::Sym;
@@ -62,12 +64,8 @@ struct Registry {
     reg_classes: HashMap<(crate::ty::Name, crate::ty::Name), crate::backend::regalloc::RegClassId>,
     spellings: Spellings,
     terms: Rc<Terms>,
-    segment_sizes: Sym,
     core_types: bool,
-    op_names: Vec<(&'static str, &'static str)>,
-    op_declarations: HashMap<String, (&'static str, &'static str)>,
     op_interfaces: Vec<op_spec::InterfaceRegistration>,
-    constructors: Option<Arc<HashMap<String, OpId>>>,
 }
 #[derive(Clone)]
 pub struct Names(Rc<RefCell<Registry>>);
@@ -105,7 +103,6 @@ struct Inner {
     origin: Cell<Option<crate::parse::Span>>,
     keys: keys::Keys,
     constructing: Cell<Option<OpId>>,
-    defines_types: Cell<bool>,
 }
 
 impl Context {
@@ -134,14 +131,14 @@ impl Context {
         ir_program::bind_bit_attribute(engine.database_mut(), attribute_store::bit_value)
             .unwrap_or_else(|error| panic!("IR bit attribute: {error}"));
         ir_program::bind_int_attr_value(engine.database_mut(), attribute_store::int_attr_value)
-            .unwrap_or_else(|error| panic!("IR int_attr_value: {error}"));
+            .unwrap_or_else(|error| panic!("IR int attr value: {error}"));
         ir_program::bind_fp_exceptions_observable(
             engine.database_mut(),
             attribute_store::fp_exceptions_observable,
         )
-        .unwrap_or_else(|error| panic!("IR fp_exceptions_observable: {error}"));
+        .unwrap_or_else(|error| panic!("IR fp exceptions observable: {error}"));
         ir_program::bind_int_aligned(engine.database_mut(), attribute_store::int_aligned)
-            .unwrap_or_else(|error| panic!("IR int_aligned: {error}"));
+            .unwrap_or_else(|error| panic!("IR int aligned: {error}"));
         ir_program::bind_inc_last_segment(engine.database_mut(), attribute_store::inc_last_segment)
             .unwrap_or_else(|error| panic!("IR inc_last_segment: {error}"));
         ir_program::bind_segments_1(engine.database_mut(), attribute_store::segments_1)
@@ -150,6 +147,7 @@ impl Context {
             .unwrap_or_else(|error| panic!("IR segments_2: {error}"));
         ir_program::bind_segments_4(engine.database_mut(), attribute_store::segments_4)
             .unwrap_or_else(|error| panic!("IR segments_4: {error}"));
+        op_spec::bind_native(&mut engine);
         ir_program::install_schema(engine.database_mut()).expect(stringify!(IR schema));
         let keys = keys::install(&mut engine).expect(stringify!(IR entity keys));
         let next_id = Arc::new(AtomicU32::new(0));
@@ -160,19 +158,14 @@ impl Context {
                 terms.intern_symbol(attribute.name);
             }
         }
-        let segment_sizes = terms.intern_symbol("operand_segment_sizes");
         Self(std::rc::Rc::new(Inner {
             registry: Rc::new(RefCell::new(Registry {
                 dialects: HashMap::new(),
                 reg_classes: HashMap::new(),
                 spellings: Spellings::new(terms.clone()),
                 terms: terms.clone(),
-                segment_sizes,
                 core_types: false,
-                op_names: Vec::new(),
-                op_declarations: op_spec::default_declarations(),
                 op_interfaces: Vec::new(),
-                constructors: None,
             })),
             engine,
             next_id,
@@ -180,13 +173,17 @@ impl Context {
             origin: Cell::new(None),
             keys,
             constructing: Cell::new(None),
-            defines_types: Cell::new(false),
         }))
     }
 
     /// Inspect the relations that own the live IR.
     pub fn database(&self) -> Ref<'_, Database> {
         Ref::map(self.0.engine.borrow(), EGraph::database)
+    }
+
+    /// Borrow the live IR relations mutably to run a compiled CDSL program.
+    pub fn database_mut(&self) -> RefMut<'_, Database> {
+        RefMut::map(self.0.engine.borrow_mut(), EGraph::database_mut)
     }
 
     /// Convert an unshared context into a standalone engine for Egglog experiments.
@@ -201,6 +198,10 @@ impl Context {
         drop(registry);
         drop(terms);
         Rc::into_inner(engine).map(RefCell::into_inner)
+    }
+
+    pub(crate) fn egraph(&self) -> RefMut<'_, EGraph> {
+        self.engine()
     }
 
     fn engine(&self) -> RefMut<'_, EGraph> {
@@ -388,80 +389,20 @@ impl Context {
         Op: ImplementsOpInterface<I>,
         I: ?Sized + 'static,
     {
-        self.register_op_interface::<I>(Op::dialect(), Op::name(), op_interface_converter::<Op, I>);
+        self.register_operation::<Op>();
+        self.install_op_interface::<I>(Op::native_identity(), op_interface_converter::<Op, I>);
     }
 
     pub(crate) fn get_dyn_op(&self, op: OpHandle) -> Box<dyn Operation> {
-        let dialect_name = self.op_identity(op.id).0;
-        let dialect = self.registry().dialects.get(dialect_name).unwrap().clone();
-        dialect.get_dyn_op(op)
+        let kind = self.operation_kind(op.id).expect("live operation");
+        self.operation_factory(kind)
+            .expect("registered operation constructor")(op)
     }
 
     pub(crate) fn get_op_interface<I: ?Sized + 'static>(&self, op: OpHandle) -> Option<Box<I>> {
         let converter = self.find_op_interface::<I>(&self.operation_kind(op.id)?)?;
         let erased = converter(op);
         downcast_op_interface::<I>(erased)
-    }
-
-    pub fn intern_fp_semantics(
-        &self,
-        semantics: impl Into<crate::fp::Semantics>,
-    ) -> Arc<crate::fp::Semantics> {
-        Arc::new(semantics.into())
-    }
-    pub fn intern_evaluation_contract(
-        &self,
-        contract: impl Into<crate::fp::EvaluationContract>,
-    ) -> Arc<crate::fp::EvaluationContract> {
-        Arc::new(contract.into())
-    }
-    pub(crate) fn intern_op_name(&self, dialect: &'static str, name: &'static str) -> OpNameId {
-        self.register_op_name(dialect, name);
-        let mut registry = self.registry_mut();
-        let identity = (dialect, name);
-        if let Some(index) = registry.op_names.iter().position(|held| *held == identity) {
-            return OpNameId::new(index as u32);
-        }
-        let id = OpNameId::new(registry.op_names.len() as u32);
-        registry.op_names.push(identity);
-        id
-    }
-    pub(crate) fn defines_types(&self) -> bool {
-        self.0.defines_types.get()
-    }
-    pub(crate) fn constructors(&self) -> Option<(Context, Arc<HashMap<String, OpId>>)> {
-        if !self.registry().core_types {
-            return None;
-        }
-        if let Some(names) = self.registry().constructors.clone() {
-            return Some((self.clone(), names));
-        }
-        self.0.defines_types.set(true);
-        let module = crate::dialects::layout::types::define(self);
-        self.0.defines_types.set(false);
-        let names = Arc::new(crate::layout::definitions_in(self, module.id()));
-        self.registry_mut().constructors = Some(names.clone());
-        Some((self.clone(), names))
-    }
-    pub(crate) fn scope_layouts(
-        &self,
-        _scope: OpId,
-        build: impl FnOnce() -> crate::layout::ModuleLayouts,
-    ) -> Arc<crate::layout::ModuleLayouts> {
-        Arc::new(build())
-    }
-    pub(crate) fn module_type_definitions(&self, module: OpId) -> Arc<HashMap<String, OpId>> {
-        Arc::new(crate::layout::definitions_in(self, module))
-    }
-    pub(crate) fn states_of(
-        &self,
-        values: impl IntoIterator<Item = ValueId>,
-        resource: crate::builtin::StateResource,
-    ) -> Vec<ValueId> {
-        values
-            .into_iter()
-            .filter(|value| self.state_resource(self.get_value(*value).ty()) == Some(resource))
-            .collect()
     }
 
     pub fn get_parser(&self, dialect: &str, name: &str) -> Result<OperationParser, Error> {
@@ -603,15 +544,6 @@ impl Context {
         self.region_of_port(id).is_some()
     }
 
-    pub fn grow_port(
-        &self,
-        op: OpId,
-        ty: TypeId,
-        init: Option<ValueId>,
-        latch: impl FnMut(RegionId, Option<ValueId>) -> Option<ValueId>,
-    ) -> ValueId {
-        self.grow_declared_port(op, ty, init, latch)
-    }
     fn filter_states(&self, ids: &[ValueId], states: bool) -> crate::operation::ValueIds {
         ids.iter()
             .copied()
@@ -751,6 +683,9 @@ impl Context {
     pub(crate) fn region_parent_op(&self, r: RegionId) -> Option<OpId> {
         self.record::<RegionRow>(r.raw())?.owner
     }
+    pub(crate) fn region_entry(&self, region: RegionId) -> Option<BlockId> {
+        self.record::<RegionRow>(region.raw())?.entry
+    }
     pub(crate) fn region_is_nodes(&self, r: RegionId) -> bool {
         self.record::<RegionRow>(r.raw())
             .is_some_and(|row| row.mode == "graph")
@@ -811,6 +746,27 @@ impl Context {
         self.indexed("Region", &[2], &[owner_val], &[3])
             .into_iter()
             .map(|r| RegionId::new(self.eq_raw(r[0])))
+            .collect()
+    }
+    pub(crate) fn op_successors(&self, op: OpId) -> Vec<(BlockId, Vec<usize>)> {
+        let op_key = self.eq_val(op.raw());
+        self.indexed(stringify!(Successor), &[0], &[op_key], &[1])
+            .into_iter()
+            .map(|row| {
+                let edge = row[1];
+                let dest = BlockId::new(self.eq_raw(row[2]));
+                let slots = self
+                    .indexed(
+                        stringify!(SuccessorArgument),
+                        &[0, 1],
+                        &[op_key, edge],
+                        &[2],
+                    )
+                    .into_iter()
+                    .map(|arg| self.integer(arg[3]) as usize)
+                    .collect();
+                (dest, slots)
+            })
             .collect()
     }
     pub(crate) fn block_arguments(&self, block: BlockId) -> Vec<Value> {
@@ -896,23 +852,6 @@ impl Context {
                 ops
             })
             .collect()
-    }
-    pub(crate) fn region_under(&self, region: RegionId, root: RegionId) -> bool {
-        if region == root {
-            return self.has_region(root);
-        }
-        self.region_parent_op(region).is_some_and(|op| {
-            let scoped = queries::reader_at(self);
-            let mut engine = self.engine();
-            let db = engine.database_mut();
-            let table = scoped.id(db).expect(stringify!(live reader table));
-            let index = db.add_kept_index(table, &[0, 1], &[]);
-            let key = [
-                db.find(EggValue::new(op.raw())),
-                db.find(EggValue::new(root.raw())),
-            ];
-            db.listed(index, &key).next().is_some()
-        })
     }
     fn operand_classes(&self, value: ValueId) -> Vec<EggValue> {
         self.0.keys.operand.classes(&self.database(), value)
@@ -1118,14 +1057,6 @@ impl Context {
     pub(crate) fn set_block_attr(&self, b: BlockId, name: &str, value: AttributeValue) {
         self.set_attribute(self.attr_owner_block(b), name, value);
     }
-    pub fn set_op_attributes(&self, op: OpId, attributes: Vec<NamedAttribute>) {
-        let owner = self.attr_owner_op(op);
-        self.erase_by("Attribute", &[0], &[owner]);
-        for attr in attributes {
-            self.set_attribute(owner, &self.resolve(attr.name), attr.value);
-        }
-        self.normalize_op(op);
-    }
     pub fn create_value(&self, ty: TypeId, defining_op: Option<OpId>) -> Value {
         let id = self.fresh_value();
         let (def, slot) = match defining_op {
@@ -1150,12 +1081,6 @@ impl Context {
             }
         });
     }
-    fn detach_value(&self, id: ValueId) {
-        self.edit_value_record(id, |r| {
-            r.def = Defines::Unbound(id);
-            r.slot = 0;
-        });
-    }
     pub fn add_operation(
         &self,
         insertion: crate::InsertionPoint,
@@ -1163,10 +1088,9 @@ impl Context {
     ) -> OpHandle {
         let id = self.fresh_op();
         self.0.constructing.set(Some(id));
-        let (dialect, name) = self.registry().op_names[op.name.index()];
         OperationRow {
             id: id.raw(),
-            kind: format!("{dialect}.{name}"),
+            kind: op.declaration,
             place: Place::Root,
             position: -1,
             display: -1,
@@ -1174,7 +1098,9 @@ impl Context {
             support: None,
         }
         .write(self);
-        self.set_op_operands(id, op.operands);
+        for (slot, value) in op.operands.into_iter().enumerate() {
+            self.set_op_operand(id, slot, value);
+        }
         for (slot, v) in op.results.into_iter().enumerate() {
             self.define_value(v, Defines::Result(id), slot);
         }
@@ -1184,7 +1110,10 @@ impl Context {
                 r.slot = slot as i64;
             });
         }
-        self.set_op_attributes(id, op.attributes);
+        let owner = self.attr_owner_op(id);
+        for attr in op.attributes {
+            self.set_attribute(owner, &self.resolve(attr.name), attr.value);
+        }
         self.0.constructing.set(None);
         self.insert(insertion, id);
         self.normalize_op(id);
@@ -1198,10 +1127,7 @@ impl Context {
     pub fn set_origin(&self, location: Option<crate::parse::Span>) -> Option<crate::parse::Span> {
         self.0.origin.replace(location)
     }
-    pub fn retype_value(&self, value: ValueId, ty: TypeId) {
-        self.edit_value_record(value, |r| r.ty = i64::from(ty.number()));
-    }
-    pub fn retype_block_argument(&self, block: BlockId, index: usize, ty: TypeId) {
+    pub(crate) fn retype_block_argument(&self, block: BlockId, index: usize, ty: TypeId) {
         if let Some(value) = self.block_arguments(block).get(index) {
             self.edit_value_record(value.id(), |r| {
                 r.ty = i64::from(ty.number());
@@ -1209,38 +1135,122 @@ impl Context {
             });
         }
     }
-    pub fn set_op_operand(&self, op: OpId, index: usize, value: ValueId) {
+    fn set_op_operand(&self, op: OpId, index: usize, value: ValueId) {
         self.put(
             "Operand",
             vec![self.eq_val(op.raw()), self.int(index as i64)],
             self.intern_operand_class(value),
         );
     }
-    pub fn set_op_operands(&self, op: OpId, operands: Vec<ValueId>) {
-        self.write_op_operands(op, operands);
-        self.normalize_op(op);
-    }
-    fn write_op_operands(&self, op: OpId, operands: Vec<ValueId>) {
-        for row in self.indexed("Operand", &[0], &[self.eq_val(op.raw())], &[]) {
-            self.delete("Operand", row[..2].to_vec());
-        }
-        for (slot, value) in operands.into_iter().enumerate() {
-            self.set_op_operand(op, slot, value);
-        }
-    }
-    pub fn set_op_result(&self, op: OpId, index: usize, value: ValueId) {
-        if let Some(old) = self.op_results(op).get(index) {
-            self.detach_value(*old);
-        }
-        self.define_value(value, Defines::Result(op), index);
-    }
-    pub fn replace_value_uses(&self, old: ValueId, new: ValueId) {
-        if old == new {
+    pub(crate) fn bind_forward_values(&self, bindings: &[(ValueId, ValueId)]) {
+        if bindings.iter().all(|(old, new)| old == new) {
             return;
         }
-        for use_site in self.uses_of(old) {
-            self.set_op_operand(use_site.op, use_site.index, new);
+        let mut engine = self.egraph();
+        let mut program =
+            fixups::Program::load_local(engine.database_mut(), &[]).expect("load fixups");
+        for &(old, new) in bindings {
+            if old != new {
+                program
+                    .insert_forward_ref((
+                        fixups::ValueId::from_raw(old.number()),
+                        fixups::ValueId::from_raw(new.number()),
+                    ))
+                    .expect("insert forward ref");
+            }
         }
+        program.bind_forward_values().expect("bind forward values");
+        program.rebuild().expect("rebuild after forward bind");
+    }
+    pub(crate) fn resolve_asm_labels(&self, labels: &HashMap<String, BlockId>) {
+        if labels.is_empty() {
+            return;
+        }
+        let encoded: Vec<(String, i64)> = labels
+            .iter()
+            .map(|(name, &block)| {
+                (
+                    name.clone(),
+                    attribute_store::encode_id(self, AttributeValue::Block(block)),
+                )
+            })
+            .collect();
+        let mut engine = self.egraph();
+        let mut program =
+            fixups::Program::load_local(engine.database_mut(), &[]).expect("load fixups");
+        for (name, target) in encoded {
+            program
+                .insert_asm_label((name, target))
+                .expect("insert asm label");
+        }
+        program.resolve_asm_labels().expect("resolve asm labels");
+        program.rebuild().expect("rebuild after asm label resolve");
+    }
+    pub(crate) fn apply_module_merge(
+        &self,
+        erase: &[OpId],
+        placements: &[(OpId, BlockId, i64)],
+        moved_roots: &[OpId],
+        type_renames: &[(TypeId, TypeId)],
+        attr_renames: &[(OpId, String, AttributeValue)],
+    ) {
+        if erase.is_empty()
+            && placements.is_empty()
+            && moved_roots.is_empty()
+            && type_renames.is_empty()
+            && attr_renames.is_empty()
+        {
+            return;
+        }
+        let encoded_attrs: Vec<(OpId, String, i64)> = attr_renames
+            .iter()
+            .map(|(op, name, value)| {
+                (
+                    *op,
+                    name.clone(),
+                    attribute_store::encode_id(self, value.clone()),
+                )
+            })
+            .collect();
+        let mut engine = self.egraph();
+        let mut program =
+            fixups::Program::load_local(engine.database_mut(), &[]).expect("load fixups");
+        for &op in erase {
+            program
+                .insert_merge_erase((fixups::OperationId::from_raw(op.number()),))
+                .expect("insert merge erase");
+        }
+        for &(op, block, position) in placements {
+            program
+                .insert_merge_place((
+                    fixups::OperationId::from_raw(op.number()),
+                    fixups::BlockId::from_raw(block.number()),
+                    position,
+                ))
+                .expect("insert merge place");
+        }
+        for &op in moved_roots {
+            program
+                .insert_merge_moved_root((fixups::OperationId::from_raw(op.number()),))
+                .expect("insert merge moved root");
+        }
+        for &(old, new) in type_renames {
+            let new_raw = i64::from(new.number());
+            program
+                .insert_merge_type_rename((i64::from(old.number()), new_raw, new_raw))
+                .expect("insert merge type rename");
+        }
+        for (op, name, handle) in encoded_attrs {
+            program
+                .insert_merge_attr_rename((
+                    fixups::OperationId::from_raw(op.number()),
+                    name,
+                    handle,
+                ))
+                .expect("insert merge attr rename");
+        }
+        program.merge_modules().expect("merge modules");
+        program.rebuild().expect("rebuild after module merge");
     }
     pub fn create_region(&self) -> RegionHandle {
         let id = self.fresh_region();
@@ -1253,16 +1263,6 @@ impl Context {
         }
         .write(self);
         self.get_region(id)
-    }
-    pub fn create_nodes_region(
-        &self,
-        ports: Vec<Value>,
-        ops: Vec<OpId>,
-        results: Vec<ValueId>,
-    ) -> RegionHandle {
-        let region = self.create_region();
-        self.set_region_nodes(region.id(), ports, ops, results);
-        region
     }
     pub(crate) fn set_region_nodes(
         &self,
@@ -1334,7 +1334,7 @@ impl Context {
             row.position = position;
         });
     }
-    pub fn set_region_results(&self, region: RegionId, results: Vec<ValueId>) {
+    fn set_region_results(&self, region: RegionId, results: Vec<ValueId>) {
         for row in self.indexed("Yield", &[0], &[self.eq_val(region.raw())], &[]) {
             self.delete("Yield", row[..2].to_vec());
         }
@@ -1372,235 +1372,15 @@ impl Context {
             self.edit_record::<RegionRow>(region.raw(), |r| r.entry = Some(block));
         }
     }
-    pub(crate) fn remove_block_from_region(&self, region: RegionId, block: BlockId) -> bool {
-        if self.parent_region(block) != Some(region) {
-            return false;
-        }
-        self.edit_record::<BlockRow>(block.raw(), |r| r.region = None);
-        if self
-            .record::<RegionRow>(region.raw())
-            .expect("live region")
-            .entry
-            == Some(block)
-        {
-            let next = self.region_blocks(region).first().copied();
-            self.edit_record::<RegionRow>(region.raw(), |r| r.entry = next);
-        }
-        true
-    }
-    pub fn reorder_region_blocks(
-        &self,
-        region: RegionId,
-        blocks: Vec<BlockId>,
-    ) -> Result<(), String> {
-        let original = self.region_blocks(region);
-        let mut remaining: HashSet<_> = original.iter().copied().collect();
-        if self.region_is_nodes(region)
-            || blocks.len() != original.len()
-            || blocks.first() != original.first()
-            || blocks.iter().any(|block| !remaining.remove(block))
-        {
-            return Err("block order must be a permutation preserving the entry".into());
-        }
-        for (slot, block) in blocks.into_iter().enumerate() {
-            self.edit_record::<BlockRow>(block.raw(), |r| r.layout = slot as i64);
-        }
-        Ok(())
-    }
-    pub(crate) fn set_block_ops(&self, block: BlockId, ops: Vec<OpId>) {
+    fn set_block_ops(&self, block: BlockId, ops: Vec<OpId>) {
         for (slot, op) in ops.into_iter().enumerate() {
             self.place(op, Placement::Block(block, slot));
         }
     }
-    pub(crate) fn remove_op_from_block(&self, block: BlockId, op: OpId) -> bool {
-        if self.parent_block(op) != Some(block) {
-            return false;
-        }
-        self.place(op, Placement::Root);
-        true
-    }
-    pub(crate) fn replace_op_in_block(&self, block: BlockId, old: OpId, new: OpId) -> bool {
-        let Some(row) = self.record::<OperationRow>(old.raw()) else {
-            return false;
-        };
-        if row.place != Place::Block(block) {
-            return false;
-        }
-        self.place(new, Placement::Block(block, row.position as usize));
-        self.place(old, Placement::Root);
-        true
-    }
-    pub fn remove_from_region(&self, region: RegionId, op: OpId) {
-        if self.parent_nodes_region(op) == Some(region) {
-            self.place(op, Placement::Root);
-        }
-    }
-    pub fn append_block_argument(&self, block: BlockId, ty: TypeId) -> Value {
-        let value = self.create_value(ty, None);
-        self.adopt_block_argument(block, value.id());
-        value
-    }
-    pub fn adopt_block_argument(&self, block: BlockId, value: ValueId) {
-        self.define_value(
-            value,
-            Defines::BlockArgument(block),
-            self.block_arguments(block).len(),
-        );
-    }
-    fn edit_segments(&self, op: OpId, edit: impl FnOnce(&mut [AttributeValue])) {
-        let sym = self.registry().segment_sizes;
-        if let Some(AttributeValue::Array(mut values)) = self.op_attr_sym(op, sym) {
-            edit(&mut values);
-            self.set_attribute(
-                self.attr_owner_op(op),
-                &self.resolve(sym),
-                AttributeValue::Array(values),
-            );
-        }
-    }
-    pub fn append_operand(&self, op: OpId, value: ValueId) {
-        self.set_op_operand(op, self.op_operands(op).len(), value);
-        self.edit_segments(op, |sizes| {
-            if let Some(AttributeValue::UInt(last)) = sizes.last_mut() {
-                *last += 1;
-            }
-        });
-        self.normalize_op(op);
-    }
-    pub fn adopt_result(&self, op: OpId, value: ValueId) {
-        self.insert_result_at(op, self.op_results(op).len(), value);
-    }
-    pub fn append_result(&self, op: OpId, ty: TypeId) -> ValueId {
+    pub(crate) fn append_result(&self, op: OpId, ty: TypeId) -> ValueId {
         let value = self.create_value(ty, None).id();
-        self.adopt_result(op, value);
+        self.define_value(value, Defines::Result(op), self.op_results(op).len());
         value
-    }
-    pub(crate) fn remove_operand(&self, op: OpId, index: usize) {
-        let mut values = self.op_operands(op).to_vec();
-        values.remove(index);
-        self.write_op_operands(op, values);
-        self.edit_segments(op, |sizes| {
-            let mut start = 0;
-            for size in sizes {
-                if let AttributeValue::UInt(size) = size {
-                    if index < start + *size as usize {
-                        *size -= 1;
-                        break;
-                    }
-                    start += *size as usize;
-                }
-            }
-        });
-        self.normalize_op(op);
-    }
-    pub(crate) fn insert_operand_at(
-        &self,
-        op: OpId,
-        index: usize,
-        value: ValueId,
-        group_end: usize,
-    ) {
-        let mut values = self.op_operands(op).to_vec();
-        values.insert(index, value);
-        self.write_op_operands(op, values);
-        self.edit_segments(op, |sizes| {
-            let mut end = 0;
-            let mut chosen = None;
-            for (i, size) in sizes.iter().enumerate() {
-                if let AttributeValue::UInt(size) = size {
-                    end += *size as usize;
-                    if end == group_end {
-                        chosen = Some(i);
-                    }
-                }
-            }
-            if let Some(AttributeValue::UInt(size)) = chosen.and_then(|i| sizes.get_mut(i)) {
-                *size += 1;
-            }
-        });
-        self.normalize_op(op);
-    }
-    fn set_results(&self, op: OpId, values: &[ValueId]) {
-        for old in self.op_results(op) {
-            self.detach_value(old);
-        }
-        for (slot, value) in values.iter().enumerate() {
-            self.define_value(*value, Defines::Result(op), slot);
-        }
-    }
-    pub(crate) fn insert_result_at(&self, op: OpId, index: usize, value: ValueId) {
-        let mut values = self.op_results(op).to_vec();
-        values.insert(index, value);
-        self.set_results(op, &values);
-    }
-    pub(crate) fn remove_result(&self, op: OpId, index: usize) {
-        let mut values = self.op_results(op).to_vec();
-        values.remove(index);
-        self.set_results(op, &values);
-    }
-    pub(crate) fn remove_region_port(&self, region: RegionId, index: usize) {
-        let mut values = self.region_ports(region);
-        let removed = values.remove(index);
-        self.detach_value(removed.id());
-        for (slot, value) in values.into_iter().enumerate() {
-            self.define_value(value.id(), Defines::RegionPort(region), slot);
-        }
-    }
-    pub(crate) fn insert_region_port(&self, region: RegionId, index: usize, value: Value) {
-        let owner = Defines::RegionPort(region);
-        let ports: Vec<_> = self.definitions(owner).collect();
-        for (slot, &port) in ports[index..].iter().enumerate().rev() {
-            self.define_value(port, owner, index + slot + 1);
-        }
-        self.define_value(value.id(), owner, index);
-    }
-    pub(crate) fn insert_region_result(&self, region: RegionId, index: usize, value: ValueId) {
-        let mut values = self.region_results(region);
-        values.insert(index, value);
-        self.set_region_results(region, values);
-    }
-    pub(crate) fn remove_operation(&self, op: OpId) {
-        self.remove_operation_except(op, &[]);
-    }
-    pub(crate) fn remove_operation_except(&self, root: OpId, keep: &[ValueId]) {
-        let ops = self.subtree_ops(&[root]);
-        for op in ops {
-            for r in self.op_regions(op) {
-                for b in self.region_blocks(r) {
-                    for v in self.definitions(Defines::BlockArgument(b)) {
-                        if !keep.contains(&v) {
-                            self.erase_value_record(v);
-                        }
-                    }
-                    self.erase_by("Attribute", &[0], &[self.attr_owner_block(b)]);
-                    self.erase_by("Block", &[0], &[self.eq_val(b.raw())]);
-                }
-                for v in self.definitions(Defines::RegionPort(r)) {
-                    if !keep.contains(&v) {
-                        self.erase_value_record(v);
-                    }
-                }
-                for table in ["Yield", "Binding", "Region"] {
-                    self.erase_by(table, &[0], &[self.eq_val(r.raw())]);
-                }
-            }
-            for v in self.definitions(Defines::Result(op)) {
-                if !keep.contains(&v) {
-                    self.erase_value_record(v);
-                }
-            }
-            self.erase_by("Attribute", &[0], &[self.attr_owner_op(op)]);
-            for table in [
-                "Operand",
-                "Successor",
-                "SuccessorArgument",
-                "Arm",
-                "Control",
-                "Operation",
-            ] {
-                self.erase_by(table, &[0], &[self.eq_val(op.raw())]);
-            }
-        }
     }
 }
 

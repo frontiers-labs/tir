@@ -17,6 +17,7 @@ mod writer;
 pub use ascii::render_ascii;
 pub use elf::{EM_AARCH64, EM_RISCV, EM_X86_64, write_elf};
 pub use elf_read::{ElfFile, ElfReadError, ElfRela, ElfSection, ElfSymbol, parse_elf, reloc_name};
+pub(crate) use encodings::can_encode_attributes;
 pub use encodings::{
     CmpOp, DecodeField, DecodeFieldKind, DecodeShape, DecodeSpec, EncodeField, EncodeShape,
     EncodeSpec, FieldRun, Guard, PatchField, decode_with, encode_with, encoded_width, patch_with,

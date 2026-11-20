@@ -44,9 +44,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
 
     let context = Context::with_default_dialects();
     context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
-    let module = tir::parse::ir::parse_ir::<ModuleOp>(&context, &input)
-        .map_err(|(span, err)| format!("failed to parse input at byte {}: {err:?}", span.0))?;
-    crate::common::attach_declared_data_layout(&context, &module)?;
+    let module = crate::common::parse_declared_tir(&context, &input)?;
     if let Some(path) = &args.merge {
         let other = tir::parse::ir::parse_ir::<ModuleOp>(&context, &read_input(Some(path))?)
             .map_err(|(span, err)| {
@@ -54,6 +52,8 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
             })?;
         tir::symbol_table::merge_modules(&context, module.id(), other.id())?;
     }
+
+    tir::check_types(&context).map_err(|error| error.to_string())?;
 
     if !args.passes.is_empty() {
         let pipeline = args.passes.join(",");
@@ -65,6 +65,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
         })?;
         pm.run(&context, module.id())
             .map_err(|e| format!("pass pipeline failed: {e}"))?;
+        tir::check_types(&context).map_err(|error| error.to_string())?;
     }
 
     if args.print_affine {
@@ -72,8 +73,8 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     }
 
     if args.verify {
-        tir::verify_op_tree(&context, module.id())
-            .map_err(|e| format!("verification failed: {e}"))?;
+        tir::SymbolTable::build(&context, module.id()).verify(&context)?;
+        tir::verify_state_forks(&context, module.id())?;
     }
 
     let mut rendered = String::new();

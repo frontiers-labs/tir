@@ -3,7 +3,7 @@ use std::core::*;
 pub enum Place { Root }
 pub enum AttrOwner { Op(OperationId) }
 
-pub let Operation: Relation<(OperationId, String, Place, Int, Int, Pair<Int, Vec<OperationId>>)>;
+pub let Operation: Relation<(OperationId, OperationKind, Place, Int, Int, Pair<Int, Vec<OperationId>>)>;
 pub let Attribute: Table<(AttrOwner, String), Int, Merge::Unique>;
 pub let Marker: Relation<Int>;
 

@@ -1,7 +1,7 @@
 use crate::attributes::AttributeValue;
 use crate::{
     BlockId, BranchGuard, BranchTerminator, CaseGuard, Context, Error, Operation, Terminator,
-    ValueId, dialect, operation,
+    ValueId, dialect,
 };
 
 use crate as tir;
@@ -18,45 +18,49 @@ dialect! {
     }
 }
 
-operation! {
-    BranchOp {
-        name: "br",
-        dialect: "cfg",
-        scheme: "(_*) -> ()",
-        format: "custom",
-        operands: O { dest_args },
-        attributes: A {
-            dest: "Block",
-        },
-        interfaces: [Terminator, BranchTerminator],
-    }
-}
+__cdsl_cfg_BranchOp!();
 
 impl Terminator for BranchOp {
     fn successors(&self) -> Vec<BlockId> {
-        vec![self.dest()]
+        vec![self.target()]
     }
 }
 
 impl BranchTerminator for BranchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if !edges.is_empty() {
+            return edges;
+        }
         vec![(self.dest(), (0..self.operands().len()).collect())]
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
-        vec![(self.dest(), self.dest_args())]
+        vec![(self.target(), self.dest_args())]
     }
 }
 
 impl BranchOp {
+    fn target(&self) -> BlockId {
+        self.0
+            .context
+            .op_successors(self.0.id)
+            .first()
+            .map_or_else(|| self.dest(), |(dest, _)| *dest)
+    }
+
     /// The values forwarded to the destination block's arguments.
     pub fn dest_args(&self) -> Vec<ValueId> {
-        self.operands().to_vec()
+        let operands = self.operands();
+        if let Some((_, slots)) = self.0.context.op_successors(self.0.id).into_iter().next() {
+            return slots.into_iter().map(|slot| operands[slot]).collect();
+        }
+        operands.to_vec()
     }
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         fmt.write("cfg.br ")?;
-        print_successor(fmt, &context, self.dest(), &self.dest_args())?;
+        print_successor(fmt, &context, self.target(), &self.dest_args())?;
         fmt.write("\n")
     }
 
@@ -65,63 +69,57 @@ impl BranchOp {
         context: &Context,
     ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
         let (dest, dest_args) = parse_successor(parser, context)?;
-        let op = BranchOp::new(
-            context,
-            dest_args,
-            tir::attributes::AttributeValue::Block(dest),
-            Default::default(),
-            tir::InsertionPoint::Root,
-        );
+        let op = BranchOpBuilder::new(context)
+            .dest_args(dest_args)
+            .dest(dest)
+            .build();
         Ok(Box::new(op))
     }
 }
 
-operation! {
-    CondBranchOp {
-        name: "cond_br",
-        dialect: "cfg",
-        scheme: "(int<1>, _*, _*) -> ()",
-        format: "custom",
-        operands: O { condition, true_args, false_args },
-        attributes: A {
-            true_dest: "Block",
-            false_dest: "Block",
-        },
-        interfaces: [Terminator, BranchTerminator, BranchGuard],
-    }
-}
+__cdsl_cfg_CondBranchOp!();
 
 impl Terminator for CondBranchOp {
     fn successors(&self) -> Vec<BlockId> {
-        vec![self.true_dest(), self.false_dest()]
+        self.edges().into_iter().map(|(dest, _)| dest).collect()
     }
 }
 
 impl BranchTerminator for CondBranchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        vec![
-            (self.true_dest(), self.args_range(1).collect()),
-            (self.false_dest(), self.args_range(2).collect()),
-        ]
+        self.edges()
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
-        vec![
-            (self.true_dest(), self.true_args()),
-            (self.false_dest(), self.false_args()),
-        ]
+        let operands = self.operands();
+        self.edges()
+            .into_iter()
+            .map(|(dest, slots)| (dest, slots.into_iter().map(|slot| operands[slot]).collect()))
+            .collect()
     }
 }
 
 impl BranchGuard for CondBranchOp {
     fn guarded_successors(&self) -> Vec<(BlockId, ValueId, bool)> {
+        let edges = self.edges();
         vec![
-            (self.true_dest(), self.condition(), true),
-            (self.false_dest(), self.condition(), false),
+            (edges[0].0, self.condition(), true),
+            (edges[1].0, self.condition(), false),
         ]
     }
 }
 
 impl CondBranchOp {
+    fn edges(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if edges.len() == 2 {
+            return edges;
+        }
+        vec![
+            (self.true_dest(), self.args_range(1).collect()),
+            (self.false_dest(), self.args_range(2).collect()),
+        ]
+    }
+
     pub fn condition(&self) -> ValueId {
         self.operands()[0]
     }
@@ -129,13 +127,23 @@ impl CondBranchOp {
     /// The values forwarded to the true successor's block arguments, the
     /// states among them last.
     pub fn true_args(&self) -> Vec<ValueId> {
-        self.operands()[self.args_range(1)].to_vec()
+        let operands = self.operands();
+        self.edges()[0]
+            .1
+            .iter()
+            .map(|&slot| operands[slot])
+            .collect()
     }
 
     /// The values forwarded to the false successor's block arguments, the
     /// states among them last.
     pub fn false_args(&self) -> Vec<ValueId> {
-        self.operands()[self.args_range(2)].to_vec()
+        let operands = self.operands();
+        self.edges()[1]
+            .1
+            .iter()
+            .map(|&slot| operands[slot])
+            .collect()
     }
 
     // Operand layout is [condition, true_args.., false_args..], one declared
@@ -146,10 +154,14 @@ impl CondBranchOp {
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
-        fmt.write(format!("cfg.cond_br %{}, ", self.condition().number()))?;
-        print_successor(fmt, &context, self.true_dest(), &self.true_args())?;
+        let edges = self.successor_operands();
+        fmt.write(format!(
+            "cfg.cond_br %{}, ",
+            fmt.value_number(self.condition())
+        ))?;
+        print_successor(fmt, &context, edges[0].0, &edges[0].1)?;
         fmt.write(", ")?;
-        print_successor(fmt, &context, self.false_dest(), &self.false_args())?;
+        print_successor(fmt, &context, edges[1].0, &edges[1].1)?;
         fmt.write("\n")
     }
 
@@ -158,36 +170,23 @@ impl CondBranchOp {
         context: &Context,
     ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
         let condition = parse_value_id(parser, context)?;
-        parser.expect_token(",")?;
+        expect_token(parser, ",")?;
         let (true_dest, true_args) = parse_successor(parser, context)?;
-        parser.expect_token(",")?;
+        expect_token(parser, ",")?;
         let (false_dest, false_args) = parse_successor(parser, context)?;
 
-        let op = CondBranchOp::new(
-            context,
-            condition,
-            true_args,
-            false_args,
-            tir::attributes::AttributeValue::Block(true_dest),
-            tir::attributes::AttributeValue::Block(false_dest),
-            Default::default(),
-            tir::InsertionPoint::Root,
-        );
+        let op = CondBranchOpBuilder::new(context)
+            .condition(condition)
+            .true_args(true_args)
+            .false_args(false_args)
+            .true_dest(true_dest)
+            .false_dest(false_dest)
+            .build();
         Ok(Box::new(op))
     }
 }
 
-operation! {
-    SwitchOp {
-        name: "switch",
-        dialect: "cfg",
-        scheme: "(int<_>, _*) -> ()",
-        format: "custom",
-        verifier: "true",
-        operands: O { selector, args },
-        interfaces: [Terminator, BranchTerminator, CaseGuard],
-    }
-}
+__cdsl_cfg_SwitchOp!();
 
 /// The successor blocks, one per case and the default last.
 const DESTS: &str = "dests";
@@ -206,34 +205,22 @@ fn unsigned_list(values: impl IntoIterator<Item = u64>) -> AttributeValue {
     )
 }
 
-impl SwitchOp {
+impl SwitchOpBuilder {
     /// Take `cases[i].1` where the selector's bits are `cases[i].0`, and
     /// `default` where they are none of them, each entered on its values.
-    pub fn with_successors(
-        context: &Context,
-        selector: ValueId,
-        cases: Vec<(u64, Successor)>,
-        default: Successor,
-        mut parts: tir::NewOpParts,
-        insertion: tir::InsertionPoint,
-    ) -> Self {
+    pub fn successors(self, cases: Vec<(u64, Successor)>, default: Successor) -> Self {
         let (values, edges): (Vec<u64>, Vec<Successor>) = cases.into_iter().unzip();
         let edges = edges.into_iter().chain([default]).collect::<Vec<_>>();
         let dests = edges.iter().map(|(dest, _)| AttributeValue::Block(*dest));
         let counts = edges.iter().map(|(_, args)| args.len() as u64);
         let args = edges.iter().flat_map(|(_, args)| args.clone()).collect();
-        parts.attributes.splice(
-            ..0,
-            [
-                context.named_attribute(
-                    DESTS,
-                    AttributeValue::Array(dests.collect::<Vec<_>>().into()),
-                ),
-                context.named_attribute(CASES, unsigned_list(values)),
-                context.named_attribute(ARG_COUNTS, unsigned_list(counts)),
-            ],
-        );
-        Self::new(context, selector, args, parts, insertion)
+        self.args(args)
+            .attr(
+                DESTS,
+                AttributeValue::Array(dests.collect::<Vec<_>>().into()),
+            )
+            .attr(CASES, unsigned_list(values))
+            .attr(ARG_COUNTS, unsigned_list(counts))
     }
 }
 
@@ -255,7 +242,11 @@ impl SwitchOp {
         }
     }
 
-    fn edges(&self) -> Vec<Successor> {
+    fn edge_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if !edges.is_empty() {
+            return edges;
+        }
         let dests = match self.attr(DESTS) {
             Some(AttributeValue::Array(items)) => items
                 .iter()
@@ -266,24 +257,32 @@ impl SwitchOp {
                 .collect(),
             _ => Vec::new(),
         };
-        let operands = self.operands();
         let mut start = 1;
+        let len = self.operands().len();
         dests
             .into_iter()
             .zip(self.unsigned(ARG_COUNTS))
             .map(|(dest, count)| {
-                let end = (start + count as usize).min(operands.len());
-                let args = operands[start.min(end)..end].to_vec();
+                let end = (start + count as usize).min(len);
+                let slots = (start.min(end)..end).collect();
                 start = end;
-                (dest, args)
+                (dest, slots)
             })
+            .collect()
+    }
+
+    fn edges(&self) -> Vec<Successor> {
+        let operands = self.operands();
+        self.edge_slots()
+            .into_iter()
+            .map(|(dest, slots)| (dest, slots.into_iter().map(|slot| operands[slot]).collect()))
             .collect()
     }
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         let selector = self.selector();
-        fmt.write(format!("cfg.switch %{} : ", selector.number()))?;
+        fmt.write(format!("cfg.switch %{} : ", fmt.value_number(selector)))?;
         context.print_type(context.get_value(selector).ty(), fmt)?;
         fmt.write(", [\n")?;
         fmt.push();
@@ -313,16 +312,16 @@ impl SwitchOp {
     ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
         use tir::parse::common::Cursor;
         let selector = parse_value_id(parser, context)?;
-        parser.expect_token(":")?;
+        expect_token(parser, ":")?;
         let ty = parse_arg_type(parser, context)?;
         let width = context
             .terms()
             .bit_width(ty)
             .map_or(64, |width| width as u32);
-        parser.expect_token(",")?;
-        parser.expect_token("[")?;
-        parser.expect_token("default")?;
-        parser.expect_token(":")?;
+        expect_token(parser, ",")?;
+        expect_token(parser, "[")?;
+        expect_token(parser, "default")?;
+        expect_token(parser, ":")?;
         let default = parse_successor(parser, context)?;
         let mut cases = Vec::new();
         while parser.parse_token(",") {
@@ -330,64 +329,16 @@ impl SwitchOp {
             let case = parser
                 .parse_number()
                 .ok_or((span, Error::ExpectedToken("case value")))?;
-            parser.expect_token(":")?;
+            expect_token(parser, ":")?;
             let successor = parse_successor(parser, context)?;
             cases.push((crate::binding::truncate_bits(case, width), successor));
         }
-        parser.expect_token("]")?;
-        let op = SwitchOp::with_successors(
-            context,
-            selector,
-            cases,
-            default,
-            Default::default(),
-            tir::InsertionPoint::Root,
-        );
+        expect_token(parser, "]")?;
+        let op = SwitchOpBuilder::new(context)
+            .selector(selector)
+            .successors(cases, default)
+            .build();
         Ok(Box::new(op))
-    }
-}
-
-impl tir::Verifiable for SwitchOp {
-    fn verify_impl(&self, context: &Context) -> Result<(), Error> {
-        let fail = |message: String| Err(Error::VerificationError(format!("cfg.switch {message}")));
-        for name in [CASES, ARG_COUNTS] {
-            if let Some(AttributeValue::Array(items)) = self.attr(name)
-                && items
-                    .iter()
-                    .any(|item| !matches!(item, AttributeValue::UInt(_)))
-            {
-                return fail(format!("{name} must be unsigned integers"));
-            }
-        }
-        let edges = self.edges();
-        let cases = self.cases();
-        let counts = self.unsigned(ARG_COUNTS);
-        if edges.len() != cases.len() + 1 || counts.len() != edges.len() {
-            return fail(format!(
-                "names {} successors for {} cases: each case and the default has one",
-                edges.len(),
-                cases.len()
-            ));
-        }
-        if counts.iter().sum::<u64>() as usize + 1 != self.operands().len() {
-            return fail("forwards values its successors do not take".to_string());
-        }
-        let width = context
-            .terms()
-            .bit_width(context.get_value(self.selector()).ty())
-            .map_or(64, |width| width as u32);
-        let mut seen = std::collections::HashSet::new();
-        for &case in &cases {
-            if crate::binding::truncate_bits(case as i64, width) != case {
-                return fail(format!(
-                    "case {case:#x} does not fit its {width}-bit selector"
-                ));
-            }
-            if !seen.insert(case) {
-                return fail(format!("names case {case:#x} twice"));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -399,16 +350,7 @@ impl Terminator for SwitchOp {
 
 impl BranchTerminator for SwitchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        let mut start = 1;
-        self.edges()
-            .into_iter()
-            .map(|(dest, args)| {
-                let end = start + args.len();
-                let slots = (start..end).collect();
-                start = end;
-                (dest, slots)
-            })
-            .collect()
+        self.edge_slots()
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
         self.edges()
@@ -421,7 +363,7 @@ impl CaseGuard for SwitchOp {
     }
 
     fn cases(&self) -> Vec<u64> {
-        self.unsigned(CASES)
+        tir::binding::gamma_cases(&self.0, self.edge_slots().len())
     }
 }
 
@@ -471,7 +413,7 @@ fn parse_successor(
                 }
                 break;
             }
-            parser.expect_token(":")?;
+            expect_token(parser, ":")?;
             loop {
                 arg_types.push(parse_arg_type(parser, context)?);
                 if parser.parse_token(",") {
@@ -480,7 +422,7 @@ fn parse_successor(
                 break;
             }
         }
-        parser.expect_token(")")?;
+        expect_token(parser, ")")?;
     }
 
     let block = parser.resolve_region_block_label(context, &label, &arg_types)?;
@@ -506,4 +448,16 @@ fn parse_arg_type(
     parser
         .parse_type(context)?
         .ok_or_else(|| (parser.span(), Error::ExpectedType))
+}
+
+fn expect_token(
+    parser: &mut tir::parse::text::Parser,
+    token: &'static str,
+) -> Result<(), (tir::parse::Span, Error)> {
+    use tir::parse::common::Cursor;
+    if parser.parse_token(token) {
+        Ok(())
+    } else {
+        Err((parser.span(), Error::ExpectedToken(token)))
+    }
 }

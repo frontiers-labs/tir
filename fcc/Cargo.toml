@@ -9,12 +9,16 @@ logos = "0.16.1"
 chumsky.workspace = true
 ariadne = { workspace = true }
 tir = { path = "../core" }
+tir-egglog.workspace = true
 tir-riscv.workspace = true
 tir-arm64.workspace = true
 tir-x86_64.workspace = true
 clap = { version = "4.6.0", features = ["derive"] }
 tir-adt.workspace = true
 tir-symbolic.workspace = true
+
+[build-dependencies]
+tir-cdsl.workspace = true
 
 [lib]
 bench = false
