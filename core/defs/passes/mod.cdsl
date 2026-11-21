@@ -1,3 +1,4 @@
 pub mod dce;
 pub mod fixups;
 pub mod memopt;
+pub mod restructure;
