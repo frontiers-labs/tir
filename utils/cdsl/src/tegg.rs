@@ -10,11 +10,50 @@ use crate::{
     tegg_core::{self, Bind, ColReq, VmNode},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContainerKind {
+    Vec,
+    Set,
+    MultiSet,
+    Map,
+    Pair,
+}
+
+impl ContainerKind {
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Vec => 3,
+            Self::Set => 4,
+            Self::MultiSet => 5,
+            Self::Map => 6,
+            Self::Pair => 7,
+        }
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Vec | Self::Set | Self::MultiSet => 1,
+            Self::Map | Self::Pair => 2,
+        }
+    }
+
+    pub fn presort_name(self) -> &'static str {
+        match self {
+            Self::Vec => "Vec",
+            Self::Set => "Set",
+            Self::MultiSet => "MultiSet",
+            Self::Map => "Map",
+            Self::Pair => "Pair",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortClass {
     EqSort,
     BaseSort,
     ContainerSort,
+    Container(ContainerKind, Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +95,7 @@ pub struct IrTable {
     pub cols: Vec<String>,
     pub keys: Option<usize>,
     pub merge: MergeKind,
+    pub unextractable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -244,8 +284,20 @@ fn pp_action(a: &IrAction, out: &mut String) {
 pub fn pp_egg(prog: &IrProgram) -> String {
     let mut out = String::with_capacity(512);
     for s in &prog.sorts {
-        if s.class == SortClass::EqSort {
-            let _ = writeln!(out, "(sort {})", s.name);
+        match &s.class {
+            SortClass::EqSort => {
+                let _ = writeln!(out, "(sort {})", s.name);
+            }
+            SortClass::Container(kind, args) => {
+                let _ = writeln!(
+                    out,
+                    "(sort {} ({} {}))",
+                    s.name,
+                    kind.presort_name(),
+                    args.join(" ")
+                );
+            }
+            SortClass::BaseSort | SortClass::ContainerSort => {}
         }
     }
     for t in &prog.tables {
@@ -255,7 +307,17 @@ pub fn pp_egg(prog: &IrProgram) -> String {
             }
             TableKind::Constructor => {
                 let (out_s, ins) = t.cols.split_last().unwrap();
-                let _ = writeln!(out, "(constructor {} ({}) {out_s})", t.name, ins.join(" "));
+                let flag = if t.unextractable {
+                    " :unextractable"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "(constructor {} ({}) {out_s}{flag})",
+                    t.name,
+                    ins.join(" ")
+                );
             }
             TableKind::Function => {
                 let (out_s, ins) = t.cols.split_last().unwrap();
@@ -360,6 +422,7 @@ struct VmTable {
     keys: usize,
     merge: Option<VmMerge>,
     shapes: Vec<usize>,
+    unextractable: bool,
 }
 
 struct VmExtern {
@@ -607,12 +670,13 @@ impl Writer {
 enum CmpItem {
     Eq(IrAtom, IrAtom),
     Cmp(&'static str, IrAtom, IrAtom),
-    Prim(String, Vec<IrAtom>, IrAtom),
+    Prim(String, Vec<IrAtom>, IrAtom, Option<usize>),
 }
 
 struct SchemaEnv<'a> {
     sort_ids: HashMap<String, usize>,
-    sorts: Vec<(String, u32)>,
+    sorts: Vec<(String, u32, Vec<usize>)>,
+    container_meta: HashMap<usize, (ContainerKind, Vec<usize>)>,
     s_i64: usize,
     s_bool: usize,
     s_str: usize,
@@ -633,6 +697,7 @@ impl<'a> SchemaEnv<'a> {
         let mut env = Self {
             sort_ids: HashMap::with_capacity(16),
             sorts: Vec::with_capacity(16),
+            container_meta: HashMap::new(),
             s_i64: 0,
             s_bool: 0,
             s_str: 0,
@@ -647,19 +712,34 @@ impl<'a> SchemaEnv<'a> {
             indexes: Vec::new(),
             index_ids: HashMap::new(),
         };
-        env.s_i64 = env.add_sort("i64", 1);
-        env.s_bool = env.add_sort("bool", 1);
-        env.s_str = env.add_sort("String", 1);
-        env.s_unit = env.add_sort("Unit", 1);
+        env.s_i64 = env.add_sort("i64", 1, Vec::new());
+        env.s_bool = env.add_sort("bool", 1, Vec::new());
+        env.s_str = env.add_sort("String", 1, Vec::new());
+        env.s_unit = env.add_sort("Unit", 1, Vec::new());
+        let mut pending_containers: HashMap<&str, (ContainerKind, &[String])> = HashMap::new();
         for s in &prog.sorts {
-            let c = match s.class {
-                SortClass::EqSort => 0,
-                SortClass::BaseSort => 1,
-                SortClass::ContainerSort => 2,
-            };
-            let id = env.add_sort(&s.name, c);
-            if s.name == "BigInt" {
-                env.s_bigint = Some(id);
+            match &s.class {
+                SortClass::EqSort => {
+                    env.add_sort(&s.name, 0, Vec::new());
+                }
+                SortClass::BaseSort => {
+                    let id = env.add_sort(&s.name, 1, Vec::new());
+                    if s.name == "BigInt" {
+                        env.s_bigint = Some(id);
+                    }
+                }
+                SortClass::ContainerSort => {
+                    env.add_sort(&s.name, 2, Vec::new());
+                }
+                SortClass::Container(kind, args) => {
+                    pending_containers.insert(s.name.as_str(), (*kind, args.as_slice()));
+                }
+            }
+        }
+        // Register container sorts in strict topological order (inner sort id < outer sort id).
+        for s in &prog.sorts {
+            if matches!(s.class, SortClass::Container(..)) {
+                env.register_container_topo(&s.name, &pending_containers, 0);
             }
         }
         for e in &prog.externs {
@@ -710,18 +790,49 @@ impl<'a> SchemaEnv<'a> {
                 keys,
                 merge,
                 shapes,
+                unextractable: t.unextractable,
             });
         }
         env
     }
 
-    fn add_sort(&mut self, name: &str, cls: u32) -> usize {
+    fn register_container_topo(
+        &mut self,
+        name: &str,
+        pending: &HashMap<&str, (ContainerKind, &[String])>,
+        depth: usize,
+    ) -> usize {
+        if let Some(&id) = self.sort_ids.get(name) {
+            return id;
+        }
+        if depth > 32 {
+            return self.ensure_sort(name);
+        }
+        if let Some(&(kind, args)) = pending.get(name) {
+            let mut arg_ids = Vec::with_capacity(args.len());
+            for a in args {
+                let aid = if pending.contains_key(a.as_str()) {
+                    self.register_container_topo(a, pending, depth + 1)
+                } else {
+                    self.ensure_sort(a)
+                };
+                arg_ids.push(aid);
+            }
+            let id = self.add_sort(name, kind.code(), arg_ids.clone());
+            self.container_meta.insert(id, (kind, arg_ids));
+            id
+        } else {
+            self.ensure_sort(name)
+        }
+    }
+
+    fn add_sort(&mut self, name: &str, cls: u32, args: Vec<usize>) -> usize {
         if let Some(&id) = self.sort_ids.get(name) {
             return id;
         }
         let id = self.sorts.len();
         self.sort_ids.insert(name.to_owned(), id);
-        self.sorts.push((name.to_owned(), cls));
+        self.sorts.push((name.to_owned(), cls, args));
         id
     }
 
@@ -735,11 +846,40 @@ impl<'a> SchemaEnv<'a> {
             }
             _ => 0,
         };
-        let id = self.add_sort(name, cls);
+        let id = self.add_sort(name, cls, Vec::new());
         if name == "BigInt" {
             self.s_bigint = Some(id);
         }
         id
+    }
+
+    fn find_container(
+        &self,
+        kind: ContainerKind,
+        elems: &[usize],
+        expected: Option<usize>,
+    ) -> Option<usize> {
+        if let Some(exp) = expected
+            && let Some((ek, eargs)) = self.container_meta.get(&exp)
+            && *ek == kind
+            && (elems.is_empty() || eargs.as_slice() == elems)
+        {
+            return Some(exp);
+        }
+        if !elems.is_empty() {
+            for (&sid, (k, args)) in &self.container_meta {
+                if *k == kind && args.as_slice() == elems {
+                    return Some(sid);
+                }
+            }
+        }
+        None
+    }
+
+    fn container_elems(&self, sid: usize) -> Option<(ContainerKind, &[usize])> {
+        self.container_meta
+            .get(&sid)
+            .map(|(k, args)| (*k, args.as_slice()))
     }
 
     fn get_extern(&mut self, name: &str, inputs: Vec<usize>, output: usize) -> usize {
@@ -757,7 +897,13 @@ impl<'a> SchemaEnv<'a> {
         id
     }
 
-    fn resolve_prim(&mut self, name: &str, arg_sorts: &[usize]) -> (usize, usize) {
+    #[allow(clippy::cognitive_complexity)]
+    fn resolve_prim_expected(
+        &mut self,
+        name: &str,
+        arg_sorts: &[usize],
+        expected_sort: Option<usize>,
+    ) -> (usize, usize) {
         // 1. Exact match in explicitly declared externs
         for (en, ins, out) in &self.declared_externs {
             if en == name && ins.as_slice() == arg_sorts {
@@ -777,11 +923,15 @@ impl<'a> SchemaEnv<'a> {
             let (_, ins, out) = matches.into_iter().next().unwrap();
             return (self.get_extern(name, ins, out), out);
         }
-        // 3. Built-in tir_egglog primitives
+        // 3. Built-in tir_egglog container primitives
         let s_i64 = self.s_i64;
+        let s_unit = self.s_unit;
+        if let Some((ins, out)) = self.resolve_container_prim(name, arg_sorts, expected_sort) {
+            return (self.get_extern(name, ins, out), out);
+        }
+        // 4. Built-in tir_egglog scalar/BigInt/NativeIdentity primitives
         let s_bool = self.s_bool;
         let s_str = self.s_str;
-        let s_unit = self.s_unit;
         let first = arg_sorts.first().copied().unwrap_or(s_i64);
         let (ins, out) = match name {
             "!=" | "value-eq" => (vec![first, first], s_unit),
@@ -827,9 +977,307 @@ impl<'a> SchemaEnv<'a> {
                 let nid = self.ensure_sort("NativeIdentity");
                 (Vec::new(), nid)
             }
-            _ => (arg_sorts.to_vec(), s_i64),
+            _ => (arg_sorts.to_vec(), expected_sort.unwrap_or(s_i64)),
         };
         (self.get_extern(name, ins, out), out)
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    fn resolve_container_prim(
+        &self,
+        name: &str,
+        arg_sorts: &[usize],
+        expected_sort: Option<usize>,
+    ) -> Option<(Vec<usize>, usize)> {
+        let s_i64 = self.s_i64;
+        let s_unit = self.s_unit;
+        match name {
+            "vec-empty" => {
+                let c = self.find_container(ContainerKind::Vec, &[], expected_sort)?;
+                Some((Vec::new(), c))
+            }
+            "vec-of" => {
+                if arg_sorts.is_empty() {
+                    let c = self.find_container(ContainerKind::Vec, &[], expected_sort)?;
+                    Some((Vec::new(), c))
+                } else {
+                    let e = arg_sorts[0];
+                    let c = self.find_container(ContainerKind::Vec, &[e], expected_sort)?;
+                    Some((vec![e; arg_sorts.len()], c))
+                }
+            }
+            "vec-append" => {
+                if arg_sorts.is_empty() {
+                    let c = self.find_container(ContainerKind::Vec, &[], expected_sort)?;
+                    Some((Vec::new(), c))
+                } else {
+                    let c = arg_sorts[0];
+                    Some((vec![c; arg_sorts.len()], c))
+                }
+            }
+            "vec-push" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], c))
+            }
+            "vec-pop" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], c))
+            }
+            "vec-length" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "vec-contains" | "vec-not-contains" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_unit))
+            }
+            "vec-get" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, s_i64], elems[0]))
+            }
+            "vec-set" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, s_i64, elems[0]], c))
+            }
+            "vec-remove" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, s_i64], c))
+            }
+            "vec-slice" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, s_i64, s_i64], c))
+            }
+            "vec-to-set" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let s = self.find_container(ContainerKind::Set, &[elems[0]], expected_sort)?;
+                Some((vec![c], s))
+            }
+            "vec-filter-not" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let s = arg_sorts
+                    .get(1)
+                    .copied()
+                    .or_else(|| self.find_container(ContainerKind::Set, &[elems[0]], None))?;
+                Some((vec![c, s], c))
+            }
+            "vec-union" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, c], c))
+            }
+            "vec-range" => {
+                let c = self.find_container(ContainerKind::Vec, &[s_i64], expected_sort)?;
+                Some((vec![s_i64], c))
+            }
+            "set-empty" => {
+                let c = self.find_container(ContainerKind::Set, &[], expected_sort)?;
+                Some((Vec::new(), c))
+            }
+            "set-of" => {
+                if arg_sorts.is_empty() {
+                    let c = self.find_container(ContainerKind::Set, &[], expected_sort)?;
+                    Some((Vec::new(), c))
+                } else {
+                    let e = arg_sorts[0];
+                    let c = self.find_container(ContainerKind::Set, &[e], expected_sort)?;
+                    Some((vec![e; arg_sorts.len()], c))
+                }
+            }
+            "singleton" => {
+                let e = *arg_sorts.first()?;
+                let c = self.find_container(ContainerKind::Set, &[e], expected_sort)?;
+                Some((vec![e], c))
+            }
+            "set-get" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, s_i64], elems[0]))
+            }
+            "set-index" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_i64))
+            }
+            "set-to-vec" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                let v = self.find_container(ContainerKind::Vec, &[elems[0]], expected_sort)?;
+                Some((vec![c], v))
+            }
+            "set-insert" | "set-remove" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], c))
+            }
+            "set-length" | "cardinality" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "set-contains" | "set-not-contains" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_unit))
+            }
+            "set-union" | "set-diff" | "set-intersect" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, c], c))
+            }
+            "multiset-of" => {
+                if arg_sorts.is_empty() {
+                    let c = self.find_container(ContainerKind::MultiSet, &[], expected_sort)?;
+                    Some((Vec::new(), c))
+                } else {
+                    let e = arg_sorts[0];
+                    let c = self.find_container(ContainerKind::MultiSet, &[e], expected_sort)?;
+                    Some((vec![e; arg_sorts.len()], c))
+                }
+            }
+            "multiset-single" => {
+                let e = *arg_sorts.first()?;
+                let c = self.find_container(ContainerKind::MultiSet, &[e], expected_sort)?;
+                Some((vec![e, s_i64], c))
+            }
+            "multiset-pick" | "multiset-pick-max" | "multiset-union-values" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c], elems[0]))
+            }
+            "multiset-insert" | "multiset-remove" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], c))
+            }
+            "multiset-remove-swapped" => {
+                let c = *arg_sorts.get(1)?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![elems[0], c], c))
+            }
+            "multiset-subtract"
+            | "multiset-subtract-swapped"
+            | "multiset-intersection"
+            | "multiset-sum" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, c], c))
+            }
+            "multiset-reset-counts" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], c))
+            }
+            "multiset-length" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "multiset-count" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_i64))
+            }
+            "multiset-contains" | "multiset-not-contains" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_unit))
+            }
+            "multiset-contains-swapped" | "multiset-not-contains-swapped" => {
+                let c = *arg_sorts.get(1)?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![elems[0], c], s_unit))
+            }
+            "map-empty" => {
+                let c = self.find_container(ContainerKind::Map, &[], expected_sort)?;
+                Some((Vec::new(), c))
+            }
+            "map-of" => {
+                if arg_sorts.is_empty() {
+                    let c = self.find_container(ContainerKind::Map, &[], expected_sort)?;
+                    Some((Vec::new(), c))
+                } else {
+                    let k = *arg_sorts.first()?;
+                    let v = *arg_sorts.get(1)?;
+                    let c = self.find_container(ContainerKind::Map, &[k, v], expected_sort)?;
+                    let mut ins = Vec::with_capacity(arg_sorts.len());
+                    for _ in 0..(arg_sorts.len() / 2) {
+                        ins.push(k);
+                        ins.push(v);
+                    }
+                    Some((ins, c))
+                }
+            }
+            "map-get" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], elems[1]))
+            }
+            "map-insert" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0], elems[1]], c))
+            }
+            "map-remove" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], c))
+            }
+            "map-union" | "map-union-sets" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, c], c))
+            }
+            "map-sets-index" => {
+                let c = *arg_sorts.first()?;
+                let (_, map_elems) = self.container_elems(c)?;
+                let (_, set_elems) = self.container_elems(map_elems[1])?;
+                Some((vec![c, map_elems[0], set_elems[0]], s_i64))
+            }
+            "map-sets-total" | "map-sum" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "map-sets-get" => {
+                let c = *arg_sorts.first()?;
+                let (_, map_elems) = self.container_elems(c)?;
+                let (_, set_elems) = self.container_elems(map_elems[1])?;
+                Some((vec![c, s_i64], set_elems[0]))
+            }
+            "map-prefix-sum" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c, s_i64], s_i64))
+            }
+            "dag-postorder" => {
+                let v = *arg_sorts.first()?;
+                let m = *arg_sorts.get(1)?;
+                Some((vec![v, m], v))
+            }
+            "map-length" => {
+                let c = *arg_sorts.first()?;
+                Some((vec![c], s_i64))
+            }
+            "map-contains" | "map-not-contains" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c, elems[0]], s_unit))
+            }
+            "pair" => {
+                let a = *arg_sorts.first()?;
+                let b = *arg_sorts.get(1)?;
+                let c = self.find_container(ContainerKind::Pair, &[a, b], expected_sort)?;
+                Some((vec![a, b], c))
+            }
+            "pair-first" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c], elems[0]))
+            }
+            "pair-second" => {
+                let c = *arg_sorts.first()?;
+                let (_, elems) = self.container_elems(c)?;
+                Some((vec![c], elems[1]))
+            }
+            _ => None,
+        }
     }
 
     fn get_index(&mut self, tid: usize, order: Vec<usize>) -> usize {
@@ -926,18 +1374,81 @@ fn collect_ruleset_consts(rules: &[IrRule]) -> (Vec<VmLit>, HashMap<VmLit, usize
     (consts, const_map)
 }
 
+fn child_expected_sort(
+    env: &SchemaEnv<'_>,
+    op: &str,
+    expected_sort: Option<usize>,
+    arg_idx: usize,
+) -> Option<usize> {
+    let c = expected_sort?;
+    let (_, elems) = env.container_elems(c)?;
+    match op {
+        "vec-of" | "set-of" | "multiset-of" => elems.first().copied(),
+        "vec-append"
+        | "set-union"
+        | "set-diff"
+        | "set-intersect"
+        | "map-union"
+        | "map-union-sets"
+        | "multiset-sum"
+        | "multiset-subtract"
+        | "multiset-subtract-swapped"
+        | "multiset-intersection" => Some(c),
+        "vec-slice" => (arg_idx == 0).then_some(c),
+        "vec-filter-not" => match arg_idx {
+            0 => Some(c),
+            1 => env.find_container(ContainerKind::Set, &[elems[0]], None),
+            _ => None,
+        },
+        "vec-to-set" => env.find_container(ContainerKind::Vec, &[elems[0]], None),
+        "set-to-vec" => env.find_container(ContainerKind::Set, &[elems[0]], None),
+        "dag-postorder" => match arg_idx {
+            0 => Some(c),
+            1 => env.find_container(ContainerKind::Map, &[elems[0], c], None),
+            _ => None,
+        },
+        "vec-push" | "set-insert" | "set-remove" | "multiset-insert" | "multiset-remove" => {
+            if arg_idx == 0 {
+                Some(c)
+            } else {
+                elems.first().copied()
+            }
+        }
+        "vec-set" => match arg_idx {
+            0 => Some(c),
+            2 => elems.first().copied(),
+            _ => None,
+        },
+        "map-of" => elems.get(arg_idx % 2).copied(),
+        "map-insert" => match arg_idx {
+            0 => Some(c),
+            1 => elems.first().copied(),
+            2 => elems.get(1).copied(),
+            _ => None,
+        },
+        "pair" => elems.get(arg_idx).copied(),
+        _ => None,
+    }
+}
+
 fn flatten_fact_atom(
     a: &IrAtom,
-    table_ids: &HashMap<String, usize>,
+    expected_sort: Option<usize>,
+    env: &SchemaEnv<'_>,
     flat_pos: &mut Vec<(String, Vec<IrAtom>)>,
     flat_cmp: &mut Vec<CmpItem>,
     tmp_n: &mut usize,
 ) -> IrAtom {
     match a {
-        IrAtom::Call(f, args) if table_ids.contains_key(f) => {
+        IrAtom::Call(f, args) if env.table_ids.contains_key(f) => {
+            let tid = env.table_ids[f];
+            let cols = &env.vtables[tid].cols;
             let mut fargs: Vec<IrAtom> = args
                 .iter()
-                .map(|x| flatten_fact_atom(x, table_ids, flat_pos, flat_cmp, tmp_n))
+                .enumerate()
+                .map(|(i, x)| {
+                    flatten_fact_atom(x, cols.get(i).copied(), env, flat_pos, flat_cmp, tmp_n)
+                })
                 .collect();
             *tmp_n += 1;
             let out = IrAtom::Var(format!("__t{}", *tmp_n));
@@ -948,11 +1459,15 @@ fn flatten_fact_atom(
         IrAtom::Call(op, args) => {
             let fargs: Vec<IrAtom> = args
                 .iter()
-                .map(|x| flatten_fact_atom(x, table_ids, flat_pos, flat_cmp, tmp_n))
+                .enumerate()
+                .map(|(i, x)| {
+                    let child_exp = child_expected_sort(env, op, expected_sort, i);
+                    flatten_fact_atom(x, child_exp, env, flat_pos, flat_cmp, tmp_n)
+                })
                 .collect();
             *tmp_n += 1;
             let out = IrAtom::Var(format!("__t{}", *tmp_n));
-            flat_cmp.push(CmpItem::Prim(op.clone(), fargs, out.clone()));
+            flat_cmp.push(CmpItem::Prim(op.clone(), fargs, out.clone(), expected_sort));
             out
         }
         other => other.clone(),
@@ -965,7 +1480,7 @@ struct FlatFacts {
     cmp: Vec<CmpItem>,
 }
 
-fn flatten_facts(facts: &[IrFact], table_ids: &HashMap<String, usize>) -> FlatFacts {
+fn flatten_facts(facts: &[IrFact], env: &SchemaEnv<'_>) -> FlatFacts {
     let mut flat_pos = Vec::new();
     let mut flat_neg = Vec::new();
     let mut flat_cmp = Vec::new();
@@ -973,70 +1488,111 @@ fn flatten_facts(facts: &[IrFact], table_ids: &HashMap<String, usize>) -> FlatFa
     for f in facts {
         match f {
             IrFact::Row(tbl, args) => {
-                let fargs = args
-                    .iter()
-                    .map(|x| {
-                        flatten_fact_atom(x, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n)
-                    })
-                    .collect();
-                if table_ids.contains_key(tbl) {
+                if let Some(&tid) = env.table_ids.get(tbl) {
+                    let cols = &env.vtables[tid].cols;
+                    let fargs = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            flatten_fact_atom(
+                                x,
+                                cols.get(i).copied(),
+                                env,
+                                &mut flat_pos,
+                                &mut flat_cmp,
+                                &mut tmp_n,
+                            )
+                        })
+                        .collect();
                     flat_pos.push((tbl.clone(), fargs));
                 } else {
+                    let fargs = args
+                        .iter()
+                        .map(|x| {
+                            flatten_fact_atom(
+                                x,
+                                None,
+                                env,
+                                &mut flat_pos,
+                                &mut flat_cmp,
+                                &mut tmp_n,
+                            )
+                        })
+                        .collect();
                     tmp_n += 1;
                     let out = IrAtom::Var(format!("__t{tmp_n}"));
-                    flat_cmp.push(CmpItem::Prim(tbl.clone(), fargs, out));
+                    flat_cmp.push(CmpItem::Prim(tbl.clone(), fargs, out, None));
                 }
             }
             IrFact::NotRow(tbl, args) => {
+                let cols = env.table_ids.get(tbl).map(|&tid| &env.vtables[tid].cols);
                 let fargs = args
                     .iter()
-                    .map(|x| {
-                        flatten_fact_atom(x, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n)
+                    .enumerate()
+                    .map(|(i, x)| {
+                        flatten_fact_atom(
+                            x,
+                            cols.and_then(|cs| cs.get(i).copied()),
+                            env,
+                            &mut flat_pos,
+                            &mut flat_cmp,
+                            &mut tmp_n,
+                        )
                     })
                     .collect();
                 flat_neg.push((tbl.clone(), fargs));
             }
             IrFact::Eq(IrAtom::Var(v), IrAtom::Call(tbl, args))
             | IrFact::Eq(IrAtom::Call(tbl, args), IrAtom::Var(v))
-                if table_ids.contains_key(tbl) =>
+                if env.table_ids.contains_key(tbl) =>
             {
+                let tid = env.table_ids[tbl];
+                let cols = &env.vtables[tid].cols;
                 let mut fargs: Vec<IrAtom> = args
                     .iter()
-                    .map(|x| {
-                        flatten_fact_atom(x, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n)
+                    .enumerate()
+                    .map(|(i, x)| {
+                        flatten_fact_atom(
+                            x,
+                            cols.get(i).copied(),
+                            env,
+                            &mut flat_pos,
+                            &mut flat_cmp,
+                            &mut tmp_n,
+                        )
                     })
                     .collect();
                 fargs.push(IrAtom::Var(v.clone()));
                 flat_pos.push((tbl.clone(), fargs));
             }
             IrFact::Eq(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Eq(fa, fb));
             }
             IrFact::Neq(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Cmp("!=", fa, fb));
             }
             IrFact::Lt(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Cmp("<", fa, fb));
             }
             IrFact::Le(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Cmp("<=", fa, fb));
             }
             IrFact::Gt(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Cmp(">", fa, fb));
             }
             IrFact::Ge(a, b) => {
-                let fa = flatten_fact_atom(a, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
-                let fb = flatten_fact_atom(b, table_ids, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fa = flatten_fact_atom(a, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
+                let fb = flatten_fact_atom(b, None, env, &mut flat_pos, &mut flat_cmp, &mut tmp_n);
                 flat_cmp.push(CmpItem::Cmp(">=", fa, fb));
             }
         }
@@ -1048,6 +1604,21 @@ fn flatten_facts(facts: &[IrFact], table_ids: &HashMap<String, usize>) -> FlatFa
     }
 }
 
+fn is_polymorphic_zero_ary_prim(op: &str, args_len: usize) -> bool {
+    args_len == 0
+        && matches!(
+            op,
+            "vec-empty"
+                | "vec-of"
+                | "vec-append"
+                | "set-empty"
+                | "set-of"
+                | "map-empty"
+                | "map-of"
+                | "multiset-of"
+        )
+}
+
 struct RuleCompiler<'a, 'b> {
     env: &'b mut SchemaEnv<'a>,
     const_map: &'b HashMap<VmLit, usize>,
@@ -1055,8 +1626,87 @@ struct RuleCompiler<'a, 'b> {
     reg_sorts: Vec<usize>,
     next_reg: usize,
     steps: Vec<VmStep>,
-    actions: Vec<VmAction>,
+    action_links: Vec<NodePayload>,
     used_idxs: &'b mut Vec<usize>,
+}
+
+fn infer_arg_sorts(env: &SchemaEnv<'_>, rules: &[IrRule]) -> HashMap<u32, usize> {
+    fn walk_atom(
+        env: &SchemaEnv<'_>,
+        atom: &IrAtom,
+        expected: Option<usize>,
+        out: &mut HashMap<u32, usize>,
+    ) {
+        match atom {
+            IrAtom::Arg(n) => {
+                if let Some(s) = expected {
+                    out.entry(*n).or_insert(s);
+                }
+            }
+            IrAtom::Call(f, xs) => {
+                if let Some(&tid) = env.table_ids.get(f) {
+                    let cols = &env.vtables[tid].cols;
+                    for (i, x) in xs.iter().enumerate() {
+                        walk_atom(env, x, cols.get(i).copied(), out);
+                    }
+                } else {
+                    for (i, x) in xs.iter().enumerate() {
+                        let exp = child_expected_sort(env, f, expected, i);
+                        walk_atom(env, x, exp, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashMap::new();
+    for r in rules {
+        for f in &r.facts {
+            match f {
+                IrFact::Row(t, xs) | IrFact::NotRow(t, xs) => {
+                    if let Some(&tid) = env.table_ids.get(t) {
+                        let cols = &env.vtables[tid].cols;
+                        for (i, x) in xs.iter().enumerate() {
+                            walk_atom(env, x, cols.get(i).copied(), &mut out);
+                        }
+                    }
+                }
+                IrFact::Eq(a, b)
+                | IrFact::Neq(a, b)
+                | IrFact::Lt(a, b)
+                | IrFact::Le(a, b)
+                | IrFact::Gt(a, b)
+                | IrFact::Ge(a, b) => {
+                    walk_atom(env, a, None, &mut out);
+                    walk_atom(env, b, None, &mut out);
+                }
+            }
+        }
+        for a in &r.actions {
+            match a {
+                IrAction::Insert(t, xs) | IrAction::Delete(t, xs) | IrAction::Subsume(t, xs) => {
+                    if let Some(&tid) = env.table_ids.get(t) {
+                        let cols = &env.vtables[tid].cols;
+                        for (i, x) in xs.iter().enumerate() {
+                            walk_atom(env, x, cols.get(i).copied(), &mut out);
+                        }
+                    }
+                }
+                IrAction::Union(x, y) => {
+                    walk_atom(env, x, None, &mut out);
+                    walk_atom(env, y, None, &mut out);
+                }
+                IrAction::Call(_, xs) => {
+                    for x in xs {
+                        walk_atom(env, x, None, &mut out);
+                    }
+                }
+                IrAction::Panic(_) => {}
+            }
+        }
+    }
+    out
 }
 
 impl<'a, 'b> RuleCompiler<'a, 'b> {
@@ -1064,12 +1714,14 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         env: &'b mut SchemaEnv<'a>,
         consts: &[VmLit],
         const_map: &'b HashMap<VmLit, usize>,
+        arg_sorts: &HashMap<u32, usize>,
         used_idxs: &'b mut Vec<usize>,
     ) -> Self {
         let reg_sorts: Vec<usize> = consts
             .iter()
             .map(|c| match c {
-                VmLit::Int(_) | VmLit::Arg(_) => env.s_i64,
+                VmLit::Int(_) => env.s_i64,
+                VmLit::Arg(n) => arg_sorts.get(n).copied().unwrap_or(env.s_i64),
                 VmLit::Str(_) => env.s_str,
                 VmLit::Bool(_) => env.s_bool,
                 VmLit::Unit => env.s_unit,
@@ -1083,7 +1735,7 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             reg_sorts,
             next_reg,
             steps: Vec::new(),
-            actions: Vec::new(),
+            action_links: Vec::new(),
             used_idxs,
         }
     }
@@ -1228,51 +1880,110 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn hoist_act_prims(
+    fn drain_ready_cmps(
         &mut self,
-        atom: &IrAtom,
-        cache: &mut HashMap<*const IrAtom, usize>,
+        flat_cmp: &[CmpItem],
+        cmp_done: &mut [bool],
     ) -> Result<(), Error> {
+        loop {
+            let mut progressed = false;
+            for (i, item) in flat_cmp.iter().enumerate() {
+                if cmp_done[i] {
+                    continue;
+                }
+                match item {
+                    CmpItem::Eq(a, b) => {
+                        if let (Some(ra), Some(rb)) = (self.known_reg(a), self.known_reg(b)) {
+                            self.steps.push(VmStep::Same(ra, rb));
+                            cmp_done[i] = true;
+                            progressed = true;
+                        } else if let (IrAtom::Var(v), Some(rb)) = (a, self.known_reg(b))
+                            && v != "_"
+                        {
+                            self.vars.insert(v.clone(), rb);
+                            cmp_done[i] = true;
+                            progressed = true;
+                        } else if let (Some(ra), IrAtom::Var(v)) = (self.known_reg(a), b)
+                            && v != "_"
+                        {
+                            self.vars.insert(v.clone(), ra);
+                            cmp_done[i] = true;
+                            progressed = true;
+                        }
+                    }
+                    CmpItem::Cmp(op, a, b) => {
+                        if let (Some(ra), Some(rb)) = (self.known_reg(a), self.known_reg(b)) {
+                            let sa = self.reg_sorts.get(ra).copied().unwrap_or(self.env.s_i64);
+                            let sb = self.reg_sorts.get(rb).copied().unwrap_or(sa);
+                            let (p, out_sort) = self.env.resolve_prim_expected(op, &[sa, sb], None);
+                            let out = self.alloc_reg(out_sort);
+                            self.steps
+                                .push(VmStep::Prim(p, 0, vec![ra, rb], Bind::New(out)));
+                            cmp_done[i] = true;
+                            progressed = true;
+                        }
+                    }
+                    CmpItem::Prim(op, args, out, exp) => {
+                        if args.iter().all(|x| self.known_reg(x).is_some()) {
+                            let resolved_exp = exp.or_else(|| {
+                                self.known_reg(out)
+                                    .and_then(|r| self.reg_sorts.get(r).copied())
+                            });
+                            if is_polymorphic_zero_ary_prim(op, args.len())
+                                && resolved_exp.is_none()
+                            {
+                                continue;
+                            }
+                            let rargs: Vec<usize> =
+                                args.iter().map(|x| self.known_reg(x).unwrap()).collect();
+                            let arg_sorts: Vec<usize> = rargs
+                                .iter()
+                                .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
+                                .collect();
+                            let (p, out_sort) =
+                                self.env.resolve_prim_expected(op, &arg_sorts, resolved_exp);
+                            let b = self.bind_atoms(std::slice::from_ref(out), &[out_sort])?[0];
+                            self.steps.push(VmStep::Prim(p, 0, rargs, b));
+                            cmp_done[i] = true;
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn infer_act_atom_sort(&self, atom: &IrAtom) -> Option<usize> {
         match atom {
-            IrAtom::Call(f, args) if self.env.table_ids.contains_key(f) => {
-                for x in args {
-                    self.hoist_act_prims(x, cache)?;
-                }
-                Ok(())
+            IrAtom::Int(_) => Some(self.env.s_i64),
+            IrAtom::Arg(n) => self
+                .const_map
+                .get(&VmLit::Arg(*n))
+                .and_then(|&r| self.reg_sorts.get(r).copied()),
+            IrAtom::Bool(_) => Some(self.env.s_bool),
+            IrAtom::Str(_) => Some(self.env.s_str),
+            IrAtom::Unit => Some(self.env.s_unit),
+            IrAtom::Var(v) => self
+                .vars
+                .get(v)
+                .and_then(|&r| self.reg_sorts.get(r).copied()),
+            IrAtom::Call(f, _) if self.env.table_ids.contains_key(f) => {
+                let tid = self.env.table_ids[f];
+                self.env.vtables[tid].cols.last().copied()
             }
-            IrAtom::Call(op, args) => {
-                let mut rargs = Vec::with_capacity(args.len());
-                for x in args {
-                    self.hoist_act_prims(x, cache)?;
-                    let r = if let Some(&reg) = cache.get(&(x as *const IrAtom)) {
-                        reg
-                    } else {
-                        self.resolve_bound(x)?
-                    };
-                    rargs.push(r);
-                }
-                let arg_sorts: Vec<usize> = rargs
-                    .iter()
-                    .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
-                    .collect();
-                let (p, out_sort) = self.env.resolve_prim(op, &arg_sorts);
-                let out = self.alloc_reg(out_sort);
-                self.steps.push(VmStep::Prim(p, 0, rargs, Bind::New(out)));
-                cache.insert(atom as *const IrAtom, out);
-                Ok(())
-            }
-            _ => Ok(()),
+            _ => None,
         }
     }
 
     fn eval_act_atom(
         &mut self,
         atom: &IrAtom,
-        cache: &HashMap<*const IrAtom, usize>,
+        expected_sort: Option<usize>,
     ) -> Result<usize, Error> {
-        if let Some(&reg) = cache.get(&(atom as *const IrAtom)) {
-            return Ok(reg);
-        }
         match atom {
             IrAtom::Int(n) => Ok(self.const_map[&VmLit::Int(*n)]),
             IrAtom::Bool(b) => Ok(self.const_map[&VmLit::Bool(*b)]),
@@ -1286,18 +1997,42 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
                 .ok_or_else(|| Error(format!("TEGG planner: unbound action var {v}"))),
             IrAtom::Call(f, args) if self.env.table_ids.contains_key(f) => {
                 let tid = self.env.table_ids[f];
-                let out_sort = *self.env.vtables[tid].cols.last().unwrap_or(&self.env.s_i64);
+                let cols = self.env.vtables[tid].cols.clone();
+                let out_sort = *cols.last().unwrap_or(&self.env.s_i64);
                 let mut rargs = Vec::with_capacity(args.len());
-                for x in args {
-                    rargs.push(self.eval_act_atom(x, cache)?);
+                for (i, x) in args.iter().enumerate() {
+                    rargs.push(self.eval_act_atom(x, cols.get(i).copied())?);
                 }
                 let out = self.alloc_reg(out_sort);
-                self.actions.push(VmAction::Entry(tid, rargs, out));
+                self.action_links
+                    .last_mut()
+                    .unwrap()
+                    .actions
+                    .push(VmAction::Entry(tid, rargs, out));
                 Ok(out)
             }
-            IrAtom::Call(op, _) => Err(Error(format!(
-                "TEGG planner: unhoisted action primitive {op}"
-            ))),
+            IrAtom::Call(op, args) => {
+                let mut rargs = Vec::with_capacity(args.len());
+                for (i, x) in args.iter().enumerate() {
+                    let child_exp = child_expected_sort(self.env, op, expected_sort, i);
+                    rargs.push(self.eval_act_atom(x, child_exp)?);
+                }
+                let arg_sorts: Vec<usize> = rargs
+                    .iter()
+                    .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
+                    .collect();
+                let (p, out_sort) = self
+                    .env
+                    .resolve_prim_expected(op, &arg_sorts, expected_sort);
+                let out = self.alloc_reg(out_sort);
+                let ctx = usize::from(matches!(op.as_str(), "vec-union" | "multiset-union-values"));
+                self.action_links.push(NodePayload {
+                    step: VmStep::Prim(p, ctx, rargs, Bind::New(out)),
+                    actions: Vec::new(),
+                    rules: Vec::new(),
+                });
+                Ok(out)
+            }
         }
     }
 
@@ -1314,21 +2049,15 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         let flat_pos = &flat.pos;
         let flat_neg = &flat.neg;
         let flat_cmp = &flat.cmp;
-        // 1. Evaluate 0-ary primitives first (e.g. NativeIdentity declarations) so they can serve as lookup keys!
-        let mut remaining_cmp = Vec::with_capacity(flat_cmp.len());
-        for item in flat_cmp {
-            if let CmpItem::Prim(op, args, out) = item
-                && args.is_empty()
-            {
-                let (p, out_sort) = self.env.resolve_prim(op, &[]);
-                let b = self.bind_atoms(std::slice::from_ref(out), &[out_sort])?[0];
-                self.steps.push(VmStep::Prim(p, 0, Vec::new(), b));
-            } else {
-                remaining_cmp.push(item);
-            }
-        }
+        let mut cmp_done = vec![false; flat_cmp.len()];
 
-        // 2. Plan positive table joins in greedy bound-first order (starting with Slice::New fact if any)
+        // 1. Evaluate 0-ary ready primitives (e.g. NativeIdentity declarations, known-sort vec-empty)
+        //    so they can serve as lookup keys!
+        self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
+
+        // 2. Plan positive table joins in greedy bound-first order (starting with Slice::New fact),
+        //    interleaving ready primitives (like `vec-get`) and equalities after each join so
+        //    dependent joins use O(1) indexed `Expand`/`Lookup` instead of Cartesian scans.
         let mut done = vec![false; flat_pos.len()];
         for step_i in 0..flat_pos.len() {
             let pick = if step_i == 0
@@ -1336,7 +2065,6 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             {
                 new_idx
             } else {
-                // Prefer a fact with the most already-known columns
                 let mut best = None;
                 let mut best_score = 0usize;
                 for (i, (_, args)) in flat_pos.iter().enumerate() {
@@ -1361,65 +2089,11 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             done[pick] = true;
             let (tbl, args) = &flat_pos[pick];
             self.plan_positive_row(tbl, args, slices[pick])?;
+            self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
         }
 
-        // 3. Comparisons & remaining primitives (fixed-point loop so chained prims/eqs resolve in dependency order)
-        let mut cmp_done = vec![false; remaining_cmp.len()];
-        loop {
-            let mut progressed = false;
-            for (i, item) in remaining_cmp.iter().enumerate() {
-                if cmp_done[i] {
-                    continue;
-                }
-                match item {
-                    CmpItem::Eq(a, b) => {
-                        if let (Some(ra), Some(rb)) = (self.known_reg(a), self.known_reg(b)) {
-                            self.steps.push(VmStep::Same(ra, rb));
-                            cmp_done[i] = true;
-                            progressed = true;
-                        } else if let (IrAtom::Var(v), Some(rb)) = (a, self.known_reg(b)) {
-                            self.vars.insert(v.clone(), rb);
-                            cmp_done[i] = true;
-                            progressed = true;
-                        } else if let (Some(ra), IrAtom::Var(v)) = (self.known_reg(a), b) {
-                            self.vars.insert(v.clone(), ra);
-                            cmp_done[i] = true;
-                            progressed = true;
-                        }
-                    }
-                    CmpItem::Cmp(op, a, b) => {
-                        if let (Some(ra), Some(rb)) = (self.known_reg(a), self.known_reg(b)) {
-                            let sa = self.reg_sorts.get(ra).copied().unwrap_or(self.env.s_i64);
-                            let sb = self.reg_sorts.get(rb).copied().unwrap_or(sa);
-                            let (p, out_sort) = self.env.resolve_prim(op, &[sa, sb]);
-                            let out = self.alloc_reg(out_sort);
-                            self.steps
-                                .push(VmStep::Prim(p, 0, vec![ra, rb], Bind::New(out)));
-                            cmp_done[i] = true;
-                            progressed = true;
-                        }
-                    }
-                    CmpItem::Prim(op, args, out) => {
-                        if args.iter().all(|x| self.known_reg(x).is_some()) {
-                            let rargs: Vec<usize> =
-                                args.iter().map(|x| self.known_reg(x).unwrap()).collect();
-                            let arg_sorts: Vec<usize> = rargs
-                                .iter()
-                                .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
-                                .collect();
-                            let (p, out_sort) = self.env.resolve_prim(op, &arg_sorts);
-                            let b = self.bind_atoms(std::slice::from_ref(out), &[out_sort])?[0];
-                            self.steps.push(VmStep::Prim(p, 0, rargs, b));
-                            cmp_done[i] = true;
-                            progressed = true;
-                        }
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
+        // 3. Verify all comparisons & primitives resolved.
+        self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
         if let Some(idx) = cmp_done.iter().position(|&d| !d) {
             return Err(Error(format!(
                 "TEGG planner: unresolved comparison/primitive #{idx} in rule {rule_name}"
@@ -1445,104 +2119,119 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             self.steps.push(VmStep::Absent(idx, key));
         }
 
-        // 5a. Hoist all action-side primitive calls into query steps before any
-        // `VmAction::Entry` allocates an action register, preserving strict
-        // sequential register width (`Bind::New(w)`) required by the TEGG loader.
-        let mut act_prim_cache: HashMap<*const IrAtom, usize> = HashMap::new();
-        for act in rule_actions {
-            match act {
-                IrAction::Insert(_, args)
-                | IrAction::Delete(_, args)
-                | IrAction::Subsume(_, args)
-                | IrAction::Call(_, args) => {
-                    for x in args {
-                        self.hoist_act_prims(x, &mut act_prim_cache)?;
-                    }
-                }
-                IrAction::Union(a, b) => {
-                    self.hoist_act_prims(a, &mut act_prim_cache)?;
-                    self.hoist_act_prims(b, &mut act_prim_cache)?;
-                }
-                IrAction::Panic(_) => {}
-            }
-        }
-
-        // 5b. Compile actions
-        for act in rule_actions {
-            match act {
-                IrAction::Insert(tbl, args) => {
-                    let tid = *self.env.table_ids.get(tbl).ok_or_else(|| {
-                        Error(format!("TEGG planner: unknown action table {tbl}"))
-                    })?;
-                    let tm = self.env.table_meta[tbl];
-                    let mut rargs = Vec::with_capacity(args.len());
-                    for x in args {
-                        rargs.push(self.eval_act_atom(x, &act_prim_cache)?);
-                    }
-                    if tm.kind == TableKind::Constructor && rargs.len() + 1 == tm.cols.len() {
-                        let out_sort =
-                            *self.env.vtables[tid].cols.last().unwrap_or(&self.env.s_i64);
-                        let out = self.alloc_reg(out_sort);
-                        self.actions.push(VmAction::Entry(tid, rargs, out));
-                    } else {
-                        self.actions.push(VmAction::Set(tid, rargs));
-                    }
-                }
-                IrAction::Union(a, b) => {
-                    let ra = self.eval_act_atom(a, &act_prim_cache)?;
-                    let rb = self.eval_act_atom(b, &act_prim_cache)?;
-                    self.actions.push(VmAction::Union(ra, rb));
-                }
-                IrAction::Delete(tbl, args) => {
-                    let tid = self.env.table_ids[tbl];
-                    let mut rargs = Vec::with_capacity(args.len());
-                    for x in args {
-                        rargs.push(self.eval_act_atom(x, &act_prim_cache)?);
-                    }
-                    self.actions.push(VmAction::Delete(tid, rargs));
-                }
-                IrAction::Subsume(tbl, args) => {
-                    let tid = self.env.table_ids[tbl];
-                    let mut rargs = Vec::with_capacity(args.len());
-                    for x in args {
-                        rargs.push(self.eval_act_atom(x, &act_prim_cache)?);
-                    }
-                    self.actions.push(VmAction::Subsume(tid, rargs));
-                }
-                IrAction::Call(op, args) => {
-                    let mut rargs = Vec::with_capacity(args.len());
-                    for x in args {
-                        rargs.push(self.eval_act_atom(x, &act_prim_cache)?);
-                    }
-                    let arg_sorts: Vec<usize> = rargs
-                        .iter()
-                        .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
-                        .collect();
-                    let (p, _) = self.env.resolve_prim(op, &arg_sorts);
-                    // Context::Write = 1
-                    self.actions.push(VmAction::Call(p, 1, rargs));
-                }
-                IrAction::Panic(msg) => {
-                    self.actions.push(VmAction::Panic(msg.clone()));
-                }
-            }
-        }
-
         // Empty-fact `once` rule: synthesize a trivial valid query step `Same(unit_reg, unit_reg)`.
         if self.steps.is_empty() {
             let ureg = self.const_map[&VmLit::Unit];
             self.steps.push(VmStep::Same(ureg, ureg));
         }
 
-        // 6. Build bottom-up chain via formally verified `tegg_core::build_chain`
-        let leaf_step = self.steps.pop().unwrap();
-        self.steps.reverse();
-        let leaf_payload = NodePayload {
-            step: leaf_step,
-            actions: self.actions,
+        // 5. Compile actions onto a chain rooted at the last query step, spawning child
+        //    `Step::Prim` nodes whenever an action primitive runs after constructor `Entry`s.
+        let q_leaf = self.steps.pop().unwrap();
+        self.action_links.push(NodePayload {
+            step: q_leaf,
+            actions: Vec::new(),
             rules: vec![rule_idx],
-        };
-        let parent_payloads: Vec<NodePayload> = self
+        });
+
+        for act in rule_actions {
+            match act {
+                IrAction::Insert(tbl, args) => {
+                    let tid = *self.env.table_ids.get(tbl).ok_or_else(|| {
+                        Error(format!("TEGG planner: unknown action table {tbl}"))
+                    })?;
+                    let cols = self.env.vtables[tid].cols.clone();
+                    let kind = self.env.table_meta[tbl].kind;
+                    let mut rargs = Vec::with_capacity(args.len());
+                    for (i, x) in args.iter().enumerate() {
+                        rargs.push(self.eval_act_atom(x, cols.get(i).copied())?);
+                    }
+                    if kind == TableKind::Constructor && rargs.len() + 1 == cols.len() {
+                        let out_sort = *cols.last().unwrap_or(&self.env.s_i64);
+                        let out = self.alloc_reg(out_sort);
+                        self.action_links
+                            .last_mut()
+                            .unwrap()
+                            .actions
+                            .push(VmAction::Entry(tid, rargs, out));
+                    } else {
+                        self.action_links
+                            .last_mut()
+                            .unwrap()
+                            .actions
+                            .push(VmAction::Set(tid, rargs));
+                    }
+                }
+                IrAction::Union(a, b) => {
+                    let exp_a = self.infer_act_atom_sort(b);
+                    let ra = self.eval_act_atom(a, exp_a)?;
+                    let exp_b = self.reg_sorts.get(ra).copied();
+                    let rb = self.eval_act_atom(b, exp_b)?;
+                    self.action_links
+                        .last_mut()
+                        .unwrap()
+                        .actions
+                        .push(VmAction::Union(ra, rb));
+                }
+                IrAction::Delete(tbl, args) => {
+                    let tid = *self.env.table_ids.get(tbl).ok_or_else(|| {
+                        Error(format!("TEGG planner: unknown delete table {tbl}"))
+                    })?;
+                    let cols = self.env.vtables[tid].cols.clone();
+                    let mut rargs = Vec::with_capacity(args.len());
+                    for (i, x) in args.iter().enumerate() {
+                        rargs.push(self.eval_act_atom(x, cols.get(i).copied())?);
+                    }
+                    self.action_links
+                        .last_mut()
+                        .unwrap()
+                        .actions
+                        .push(VmAction::Delete(tid, rargs));
+                }
+                IrAction::Subsume(tbl, args) => {
+                    let tid = *self.env.table_ids.get(tbl).ok_or_else(|| {
+                        Error(format!("TEGG planner: unknown subsume table {tbl}"))
+                    })?;
+                    let cols = self.env.vtables[tid].cols.clone();
+                    let mut rargs = Vec::with_capacity(args.len());
+                    for (i, x) in args.iter().enumerate() {
+                        rargs.push(self.eval_act_atom(x, cols.get(i).copied())?);
+                    }
+                    self.action_links
+                        .last_mut()
+                        .unwrap()
+                        .actions
+                        .push(VmAction::Subsume(tid, rargs));
+                }
+                IrAction::Call(op, args) => {
+                    let mut rargs = Vec::with_capacity(args.len());
+                    for x in args {
+                        rargs.push(self.eval_act_atom(x, None)?);
+                    }
+                    let arg_sorts: Vec<usize> = rargs
+                        .iter()
+                        .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
+                        .collect();
+                    let (p, _) = self.env.resolve_prim_expected(op, &arg_sorts, None);
+                    // Context::Write = 1
+                    self.action_links
+                        .last_mut()
+                        .unwrap()
+                        .actions
+                        .push(VmAction::Call(p, 1, rargs));
+                }
+                IrAction::Panic(msg) => {
+                    self.action_links
+                        .last_mut()
+                        .unwrap()
+                        .actions
+                        .push(VmAction::Panic(msg.clone()));
+                }
+            }
+        }
+
+        // 6. Build bottom-up chain via formally verified `tegg_core::build_chain`
+        let mut all_payloads: Vec<NodePayload> = self
             .steps
             .into_iter()
             .map(|st| NodePayload {
@@ -1551,8 +2240,11 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
                 rules: Vec::new(),
             })
             .collect();
+        all_payloads.extend(self.action_links);
+        let leaf_payload = all_payloads.pop().unwrap();
+        all_payloads.reverse();
         let taken = std::mem::take(nodes);
-        let (next_nodes, root_id) = tegg_core::build_chain(taken, leaf_payload, parent_payloads);
+        let (next_nodes, root_id) = tegg_core::build_chain(taken, leaf_payload, all_payloads);
         *nodes = next_nodes;
         Ok(root_id)
     }
@@ -1583,19 +2275,21 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
         }
 
         let (consts, const_map) = collect_ruleset_consts(&rs.rules);
+        let arg_sorts = infer_arg_sorts(&env, &rs.rules);
         let mut used_idxs: Vec<usize> = Vec::new();
         let mut roots = Vec::with_capacity(rs.rules.len());
         let mut first = Vec::with_capacity(rs.rules.len());
         let mut all_factless = !rs.rules.is_empty();
 
         for (i, r) in rs.rules.iter().enumerate() {
-            let flat = flatten_facts(&r.facts, &env.table_ids);
+            let flat = flatten_facts(&r.facts, &env);
             if !flat.pos.is_empty() || !flat.neg.is_empty() {
                 all_factless = false;
             }
             // Seminaive variants for `roots`
             if flat.pos.is_empty() {
-                let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+                let rc =
+                    RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
                 roots.push(rc.compile_variant(i, &r.name, &flat, &r.actions, &[], &mut nodes)?);
             } else {
                 for v in 0..flat.pos.len() {
@@ -1610,7 +2304,13 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
                             }
                         })
                         .collect();
-                    let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+                    let rc = RuleCompiler::new(
+                        &mut env,
+                        &consts,
+                        &const_map,
+                        &arg_sorts,
+                        &mut used_idxs,
+                    );
                     roots.push(
                         rc.compile_variant(i, &r.name, &flat, &r.actions, &slices, &mut nodes)?,
                     );
@@ -1618,7 +2318,7 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
             }
             // Naive variant (`Slice::All`) for `first`
             let all_slices = vec![2usize; flat.pos.len()];
-            let rc = RuleCompiler::new(&mut env, &consts, &const_map, &mut used_idxs);
+            let rc = RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
             first.push(rc.compile_variant(
                 i,
                 &r.name,
@@ -1655,9 +2355,12 @@ fn serialize_tegg(
     let mut w = Writer::new();
     // sorts
     w.usize(env.sorts.len());
-    for (name, cls) in &env.sorts {
+    for (name, cls, args) in &env.sorts {
         w.str(name);
         w.u32(*cls);
+        for &a in args {
+            w.usize(a);
+        }
     }
     // consts (default values)
     w.u32(0);
@@ -1679,7 +2382,7 @@ fn serialize_tegg(
         w.u32(0); // symmetries
         w.u32(u32::MAX);
         w.u32(u32::MAX); // cost = None
-        w.u32(0); // unextractable = false
+        w.u32(u32::from(t.unextractable)); // unextractable
         w.u32(0); // has_default = false
         w.u32(0); // default = 0
     }

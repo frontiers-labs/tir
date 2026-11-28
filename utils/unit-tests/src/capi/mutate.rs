@@ -1,5 +1,5 @@
 //! Exercises construction (textual op build + block/region creation) and
-//! structural mutation (insert/remove), verified through inspection and print.
+//! block insertion, verified through inspection and print.
 
 use std::ffi::CString;
 
@@ -63,7 +63,7 @@ fn func_body_block(ctx: Ctx, module: u32) -> u32 {
 }
 
 #[test]
-fn insert_and_remove_in_parsed_module() {
+fn insert_in_parsed_module() {
     let ctx = tir_context_create();
     let module = parse_module(ctx, MODULE);
     assert_ne!(module, TIR_INVALID_ID);
@@ -78,10 +78,6 @@ fn insert_and_remove_in_parsed_module() {
     assert_eq!(unsafe { tir_block_op(ctx, body, 0) }, constant);
     assert!(render(ctx, module).contains("value = 7"));
 
-    assert!(unsafe { tir_block_remove_op(ctx, body, constant) });
-    assert_eq!(unsafe { tir_block_num_ops(ctx, body) }, before);
-    assert!(!render(ctx, module).contains("value = 7"));
-
     unsafe { tir_context_destroy(ctx) };
 }
 
@@ -91,8 +87,6 @@ fn mutation_error_paths() {
     // Inserting an unknown op id fails.
     let block = unsafe { tir_block_create(ctx, std::ptr::null(), 0) };
     assert!(!unsafe { tir_block_append_op(ctx, block, 9999) });
-    // Removing an op that isn't in the block fails.
-    assert!(!unsafe { tir_block_remove_op(ctx, block, 9999) });
     // Parsing nonsense reports an error.
     assert_eq!(parse_op_text(ctx, "%% not an op"), TIR_INVALID_ID);
     unsafe { tir_context_destroy(ctx) };

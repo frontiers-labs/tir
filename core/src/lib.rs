@@ -55,22 +55,17 @@ mod cdsl_operations {
     include!(concat!(env!("OUT_DIR"), "/vector_ops.rs"));
 }
 
-pub mod analysis;
 pub mod attributes;
 pub mod backend;
 pub mod binding;
 mod block;
-mod clone;
-pub use clone::{clone_op, clone_region_with_mapping};
 mod context;
 mod diagnostics;
 mod dialect;
 mod dialects;
-mod edits;
 mod error;
 mod idmap;
 pub mod interfaces;
-mod intrinsic;
 mod ir_formatter;
 pub mod layout;
 pub mod memstats;
@@ -110,7 +105,6 @@ pub use interfaces::{
     RegionBinding, ResourceAccess, ResourceEffect, ResourceEffects, SameOperandAndResultType,
     Speculatable, Subtractive, Symbol, Terminator, Theta, Visibility,
 };
-pub use intrinsic::Intrinsic;
 pub use ir_formatter::IRFormatter;
 pub use layout::{DataLayout, Endianness, LAYOUT_SPEC, data_layout_spec};
 pub use operand::Operand;
@@ -120,8 +114,8 @@ pub use operation::{
     check_opdef_attributes, downcast_op_interface, erase_op_interface, op_interface_converter,
 };
 pub use pass::{
-    OperationRef, PASSES, Pass, PassError, PassInfo, PassManager, PassTarget, parse_pipeline,
-    registered_passes, report_pass_timing,
+    PASSES, Pass, PassError, PassInfo, PassManager, PassTarget, parse_pipeline, registered_passes,
+    report_pass_timing,
 };
 pub use print::print_ir;
 pub use region::{RegionHandle, RegionId, RegionKind};

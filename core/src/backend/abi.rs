@@ -1,4 +1,4 @@
-use crate::analysis::defuse::PhysReg;
+use crate::backend::PhysReg;
 use crate::{Context, TypeId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

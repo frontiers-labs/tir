@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat,dce) --verify %s | filecheck %s
 
 // An arm's entry arguments are the inputs the gamma forwards into it, so

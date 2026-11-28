@@ -1,0 +1,16 @@
+// RUN: tir opt --pass func.func(eqsat) --verify %s | filecheck %s
+
+module {
+  func.func @factor(%left: !i32, %right: !i32, %scale: !i32) -> !i32 {
+    %l = muli %left, %scale : !i32
+    %r = muli %right, %scale : !i32
+    %sum = addi %l, %r : !i32
+    -> %sum
+  }
+  module_end
+}
+
+// CHECK-LABEL: func.func @factor(%[[LEFT:[0-9]+]]: !i32, %[[RIGHT:[0-9]+]]: !i32, %[[SCALE:[0-9]+]]: !i32)
+// CHECK: %[[SUM:[0-9]+]] = addi %[[LEFT]], %[[RIGHT]] : !i32
+// CHECK: %[[PRODUCT:[0-9]+]] = muli %[[SUM]], %[[SCALE]] : !i32
+// CHECK: -> %[[PRODUCT]]

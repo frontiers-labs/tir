@@ -1,8 +1,5 @@
-//! Dead code elimination pass driven by `core/defs/passes/dce.cdsl` and cached
-//! `analysis::value_info` facts.
+//! Dead code elimination pass executed in CDSL (`core/defs/passes/dce.cdsl`).
 
-use crate::analysis::value_info;
-use crate::passes::common::{erase_operations, rule_error};
 use crate::{Context, OpId, Pass, PassError};
 
 #[allow(dead_code)]
@@ -21,37 +18,24 @@ impl DeadCodeEliminationPass {
 
 crate::register_pass!(DeadCodeEliminationPass, "dce");
 
+fn rule_err(error: impl std::fmt::Display) -> PassError {
+    PassError::InvalidRuleSet(error.to_string())
+}
+
 impl Pass for DeadCodeEliminationPass {
     fn name(&self) -> &'static str {
         "dce"
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        if !context.has_operation(op) {
-            return Ok(());
-        }
-        let facts = value_info::analyze(context, op)?;
-        let bindings = facts.bindings();
-        let tables = bindings.iter().map(|&(_, t)| t).collect::<Vec<_>>();
-        let (mut db, cloned) = context
-            .eqsat_database_with_tables(&tables)
-            .map_err(rule_error)?;
-        let inputs = bindings
-            .iter()
-            .zip(&cloned)
-            .map(|(&(name, _), table)| (name, table))
-            .collect::<Vec<_>>();
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
+        let mut engine = context.egraph();
         let mut program =
-            generated::Program::load_with_tables(&mut db, &inputs).map_err(rule_error)?;
-        program.run_dce().map_err(rule_error)?;
-        let removals = program
-            .dce_dead()
-            .map(|row| {
-                row.map(|(id,)| context.get_op(OpId::from_number(id.raw())))
-                    .map_err(rule_error)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(program);
-        erase_operations(context, removals)
+            generated::Program::load_local(engine.database_mut(), &[]).map_err(rule_err)?;
+        program
+            .insert_dce_root((generated::OperationId::from_raw(root.number()),))
+            .map_err(rule_err)?;
+        program.transform().map_err(rule_err)?;
+        program.rebuild().map_err(rule_err)?;
+        Ok(())
     }
 }

@@ -5,9 +5,12 @@ use std::{
 
 use tir_egglog::{Database, DatabaseId, Error, TableId, Value};
 
-use super::{Context, ir_program, records};
+use super::{
+    Context, ir_program,
+    keys::Keys,
+    records::{Defines, OperationRow, Place},
+};
 use crate::{BlockId, OpId, RegionId, ValueId};
-use records::{BlockRow, OperationRow, Record, RegionRow, ValueRow};
 
 type ResolveTable = fn(&Database) -> Result<TableId, Error>;
 
@@ -43,7 +46,6 @@ const TABLES: &[(ResolveTable, Fact)] = &[
     (ir_program::table_type_term, Fact::Type),
     (ir_program::table_type_ctor, Fact::TypeConstructor),
     (ir_program::table_symbol, Fact::Registry),
-    (ir_program::table_op_spec, Fact::Registry),
 ];
 
 pub(super) struct Revisions {
@@ -66,33 +68,27 @@ enum Owner {
 }
 
 impl Owner {
-    fn operation(id: u32) -> Self {
-        Self::Operation(OpId::new(id))
+    fn from_place(place: Place) -> Option<Self> {
+        match place {
+            Place::Root => None,
+            Place::Block(block) => Some(Self::Block(block)),
+            Place::Graph(region) => Some(Self::Region(region)),
+        }
     }
 
-    fn block(id: u32) -> Self {
-        Self::Block(BlockId::new(id))
-    }
-
-    fn region(id: u32) -> Self {
-        Self::Region(RegionId::new(id))
-    }
-
-    fn named(kind: &str, id: i64) -> Option<Self> {
-        let id = u32::try_from(id).ok()?;
-        match kind {
-            "operation" | "result" => Some(Self::operation(id)),
-            "block" => Some(Self::block(id)),
-            "region" | "graph" => Some(Self::region(id)),
-            _ => None,
+    fn from_defines(def: Defines) -> Option<Self> {
+        match def {
+            Defines::Unbound(_) => None,
+            Defines::Result(op) => Some(Self::Operation(op)),
+            Defines::BlockArgument(block) => Some(Self::Block(block)),
+            Defines::RegionPort(region) => Some(Self::Region(region)),
         }
     }
 
     fn parent(self, context: &Context) -> Option<Self> {
         match self {
             Self::Operation(op) => {
-                let row = context.record::<OperationRow>(op.raw())?;
-                Self::named(&row.placement, row.container)
+                Self::from_place(context.record::<OperationRow>(op.raw())?.place)
             }
             Self::Block(block) => context.parent_region(block).map(Self::Region),
             Self::Region(region) => context.region_parent_op(region).map(Self::Operation),
@@ -110,39 +106,50 @@ struct Changed {
 }
 
 impl Changed {
-    fn record(&mut self, db: &Database, fact: Fact, cells: &[Value]) {
-        let base = db.base_values();
-        let ordinal = |column: usize| db.base_value::<i64>(cells[column]);
+    fn record(&mut self, db: &Database, keys: &Keys, fact: Fact, cells: &[Value]) {
         let owner = match fact {
             Fact::Operation => {
-                let row = OperationRow::decode(cells, base);
-                self.owners.insert(Owner::operation(row.id));
-                Owner::named(&row.placement, row.container)
+                let id = OpId::new(db.find(cells[0]).raw());
+                self.owners.insert(Owner::Operation(id));
+                Owner::from_place(Place::decode(db, keys, cells[2]))
             }
             Fact::Block => {
-                let row = BlockRow::decode(cells, base);
-                u32::try_from(row.region).ok().map(Owner::region)
+                let id = BlockId::new(db.find(cells[0]).raw());
+                self.owners.insert(Owner::Block(id));
+                keys.decode_opt_region(db, cells[1]).map(Owner::Region)
             }
             Fact::Region => {
-                let row = RegionRow::decode(cells, base);
-                u32::try_from(row.owner).ok().map(Owner::operation)
+                let id = RegionId::new(db.find(cells[0]).raw());
+                self.owners.insert(Owner::Region(id));
+                keys.decode_opt_op(db, cells[2]).map(Owner::Operation)
             }
             Fact::Value => {
-                let row = ValueRow::decode(cells, base);
-                self.values.insert(ValueId::from_number(row.id));
-                Owner::named(&row.definition, row.owner)
+                if let Some((raw, _, _)) = keys.decode_value_spec(db, cells[2]) {
+                    let value = ValueId::from_number(raw);
+                    self.values.insert(value);
+                    Owner::from_defines(Defines::decode(db, keys, cells[0], value))
+                } else {
+                    None
+                }
             }
-            Fact::OwnedByOperation => Some(Owner::operation(ordinal(0) as u32)),
-            Fact::OwnedByRegion => Some(Owner::region(ordinal(0) as u32)),
-            Fact::Operand | Fact::Yield => {
-                self.used_values
-                    .insert(ValueId::from_number(ordinal(2) as u32));
-                Some(match fact {
-                    Fact::Operand => Owner::operation(ordinal(0) as u32),
-                    _ => Owner::region(ordinal(0) as u32),
-                })
+            Fact::OwnedByOperation => Some(Owner::Operation(OpId::new(db.find(cells[0]).raw()))),
+            Fact::OwnedByRegion => Some(Owner::Region(RegionId::new(db.find(cells[0]).raw()))),
+            Fact::Operand => {
+                if let Some(value) = keys.operand.decode(db, cells[2]) {
+                    self.used_values.insert(value);
+                }
+                Some(Owner::Operation(OpId::new(db.find(cells[0]).raw())))
             }
-            Fact::Attribute => Owner::named(&db.base_value::<String>(cells[0]), ordinal(1)),
+            Fact::Yield => {
+                if let Some(value) = keys.operand.decode(db, cells[2]) {
+                    self.used_values.insert(value);
+                }
+                Some(Owner::Region(RegionId::new(db.find(cells[0]).raw())))
+            }
+            Fact::Attribute => keys
+                .decode_attr_op(db, cells[0])
+                .map(Owner::Operation)
+                .or_else(|| keys.decode_attr_block(db, cells[0]).map(Owner::Block)),
             Fact::Type => {
                 self.types.insert(cells[0]);
                 None
@@ -157,20 +164,25 @@ impl Changed {
     }
 
     fn include_value_dependencies(&mut self, context: &Context) {
-        for ty in self.types.drain() {
-            for column in [1, 5] {
-                for row in context.indexed(ValueRow::TABLE, &[column], &[ty], &[]) {
-                    let id = ValueId::from_number(context.integer(row[0]) as u32);
-                    self.values.insert(id);
-                    let kind = context.string(row[2]);
-                    self.owners
-                        .extend(Owner::named(&kind, context.integer(row[3])));
+        if !self.types.is_empty() {
+            let engine = context.0.engine.borrow();
+            let db = engine.database();
+            let keys = &context.0.keys;
+            let changed_types = std::mem::take(&mut self.types);
+            for spec_row in db.rows(keys.value_spec) {
+                if changed_types.contains(&spec_row[1]) || changed_types.contains(&spec_row[2]) {
+                    let value = ValueId::from_number(db.find(spec_row[0]).raw());
+                    self.values.insert(value);
+                    if let Some(val_row) = keys.lookup_value_row(db, spec_row[3]) {
+                        let def = Defines::decode(db, keys, val_row[0], value);
+                        self.owners.extend(Owner::from_defines(def));
+                    }
                 }
             }
         }
         for value in self.used_values.drain() {
-            if let Some(row) = context.record::<ValueRow>(value.number()) {
-                self.owners.extend(Owner::named(&row.definition, row.owner));
+            if let Some(row) = context.value_record(value) {
+                self.owners.extend(Owner::from_defines(row.def));
             }
         }
         for value in self.values.drain() {
@@ -233,7 +245,7 @@ impl Revisions {
             }
             for (table, fact) in watched() {
                 for change in db.take_row_changes(table) {
-                    changed.record(db, fact, &change);
+                    changed.record(db, &context.0.keys, fact, &change);
                 }
             }
         }

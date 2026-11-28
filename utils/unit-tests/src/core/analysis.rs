@@ -1,9 +1,9 @@
 //! CFG memoization and def-use analysis.
 
 use tir::{
-    analysis::{cfg, DefUse},
     builtin::{ops, IntegerType, UnitType},
     func::ops as func_ops,
+    passes::restructure::{cfg_scope, CfgScopeFacts},
     Context, Operation,
 };
 
@@ -17,7 +17,7 @@ fn chains_over_ssa_ops() {
     let arg_id = arg.id();
     let block = context.create_block(vec![arg]);
     region.add_block(block.id());
-    let func = func_ops::lambda(&context, "f", UnitType::new(&context), &region).build();
+    let _func = func_ops::lambda(&context, "f", UnitType::new(&context), &region).build();
 
     let b = block;
     let dead = ops::constant(&context, 7, i32).at(b.end()).build();
@@ -34,18 +34,19 @@ fn chains_over_ssa_ops() {
         .at(b.end())
         .build();
 
-    let du = DefUse::new(&context, func.id());
-
     // The block argument is read twice by the add and defined by no op.
     assert_eq!(context.users_of(arg_id), [sum.id(), sum.id()]);
-    assert!(du.defs_of(arg_id.number()).is_empty());
+    assert_eq!(context.get_value(arg_id).defining_op(), None);
 
-    assert_eq!(du.defs_of(sum_val.number()), [sum.id()]);
+    assert_eq!(context.get_value(sum_val).defining_op(), Some(sum.id()));
     assert_eq!(context.users_of(sum_val), [call.id()]);
 
     // Call arguments count as uses, and its result chains on.
     assert!(context.is_used(sum_val));
-    assert_eq!(du.defs_of(call_result.number()), [call.id()]);
+    assert_eq!(
+        context.get_value(call_result).defining_op(),
+        Some(call.id())
+    );
     assert_eq!(context.users_of(call_result), [ret.id()]);
 
     assert!(!context.is_used(dead.result()));
@@ -87,27 +88,23 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     let [b_spare, b_return] = b.body().op_ids()[..] else {
         panic!("expected a spare constant and a return");
     };
-    let scope = |op| cfg::scope(&context, op).unwrap();
+    let scope = |op| cfg_scope(&context, op).unwrap();
     let before_a = scope(a.id());
-    let ops = |facts: &cfg::ScopeFacts, db: &tir_egglog::Database| {
+    let ops = |facts: &CfgScopeFacts, db: &tir_egglog::Database| {
         facts
             .ops(db)
             .unwrap()
+            .map(|row| row.map(|(op,)| op.raw()))
             .collect::<Result<BTreeSet<_>, _>>()
             .unwrap()
     };
-    let keys = |ids: &[tir::OpId]| {
-        ids.iter()
-            .map(|id| (i64::from(id.number()),))
-            .collect::<BTreeSet<_>>()
-    };
+    let keys = |ids: &[tir::OpId]| ids.iter().map(|id| id.number()).collect::<BTreeSet<_>>();
 
-    assert!(b.body().remove_op(b_spare));
+    context.insert(tir::InsertionPoint::Root, b_spare);
     let before_b = scope(b.id());
     let after_unrelated_edit = scope(a.id());
     {
-        let engine = context.egraph();
-        let db = engine.database();
+        let db = &context.database();
         assert_eq!(
             before_a.table_ops().id(db).unwrap(),
             after_unrelated_edit.table_ops().id(db).unwrap()
@@ -127,36 +124,24 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     let after_a = scope(a.id());
     let after_b = scope(b.id());
     {
-        let engine = context.egraph();
-        let db = engine.database();
+        let db = &context.database();
         assert_eq!(ops(&after_a, db), keys(&[a.id(), a_return]));
         assert_eq!(ops(&after_b, db), keys(&[b.id(), moved, b_return]));
         assert_eq!(ops(&before_a, db), keys(&[a.id(), moved, a_return]));
         assert_eq!(ops(&before_b, db), keys(&[b.id(), b_return]));
     }
 
-    let destination = a.body().id();
-    {
-        let mut engine = context.egraph();
-        let db = engine.database_mut();
-        let table = db.table("Operation").unwrap();
-        let id = db.base(i64::from(moved.number()));
-        let old: Vec<_> = db
-            .rows(table)
-            .find(|row| row[0] == id)
-            .unwrap()
-            .values()
-            .collect();
-        let mut new = old.clone();
-        new[3] = db.base(i64::from(destination.number()));
-        db.remove(table, &old);
-        db.insert(table, &new).unwrap();
-    }
+    context.insert(
+        tir::InsertionPoint::Block {
+            block: a.body().id(),
+            position: 0,
+        },
+        moved,
+    );
 
     let restored_a = scope(a.id());
     let restored_b = scope(b.id());
-    let engine = context.egraph();
-    let db = engine.database();
+    let db = &context.database();
     assert_eq!(ops(&restored_a, db), keys(&[a.id(), moved, a_return]));
     assert_eq!(ops(&restored_b, db), keys(&[b.id(), b_return]));
 }
@@ -224,11 +209,10 @@ fn cfg_analysis_identifies_loops_branches_and_memory_chains() {
     let [irr, gis, mem] = funcs.as_slice() else {
         panic!("expected three functions");
     };
-    let irr = cfg::scope(&context, irr.id()).unwrap();
-    let gis = cfg::scope(&context, gis.id()).unwrap();
-    let mem = cfg::scope(&context, mem.id()).unwrap();
-    let engine = context.egraph();
-    let db = engine.database();
+    let irr = cfg_scope(&context, irr.id()).unwrap();
+    let gis = cfg_scope(&context, gis.id()).unwrap();
+    let mem = cfg_scope(&context, mem.id()).unwrap();
+    let db = &context.database();
 
     // One two-block irreducible SCC with one exit and no tail-loop witness.
     assert_eq!(irr.irred_loop(db).unwrap().count(), 1);

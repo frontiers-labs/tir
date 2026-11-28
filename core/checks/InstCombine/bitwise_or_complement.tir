@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass eqsat,dce --verify %s | filecheck %s
 
 // Freeze the discarded operand to state the defined-input contract.

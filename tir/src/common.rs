@@ -7,7 +7,7 @@ use std::{
 
 use clap::{Args, ValueEnum};
 use tir::backend::TargetMachine;
-use tir::{Context, Operation, builtin::ModuleOp};
+use tir::{Context, builtin::ModuleOp};
 
 /// The target flags a code-generating tool takes besides `--march`, which is
 /// the tool's own: only a tool that can read the target from its input makes it
@@ -75,62 +75,46 @@ pub fn parse_module(
         }
         InputKind::Tir => {
             let input = read_input(input_path)?;
-            let module = parse_tir(context, &input)?;
-            attach_data_layout(context, &module, target);
+            let module = parse_tir_with_target(context, &input, target)?;
             Ok((module, true))
         }
         InputKind::Llvm => {
             let input = read_input(input_path)?;
-            let module =
-                tir_llvm::import_str(context, &input, target.data_layout(context).as_ref())
-                    .map_err(|e| format!("llvm import failed: {e}"))?;
-            let mut attributes = context.get_op(module.id()).attributes().to_vec();
-            if let Some(value) = target.target_env() {
-                attributes.push(context.named_attribute(tir::TARGET_ENV, value));
-            }
-            context.set_op_attributes(module.id(), attributes);
+            let module = tir_llvm::import_str(
+                context,
+                &input,
+                target.data_layout(context).as_ref(),
+                target.target_env().as_ref(),
+            )
+            .map_err(|e| format!("llvm import failed: {e}"))?;
             Ok((module, true))
         }
         InputKind::Auto => unreachable!(),
     }
 }
 
-/// Give `module` the data layout of `target`, the one its code is lowered
-/// against, so the verifier and every pass read that layout from the IR. Entries
-/// the module declares itself override the target's key by key, which is how
-/// the backend already combines the two.
-pub fn attach_data_layout(context: &Context, module: &ModuleOp, target: &dyn TargetMachine) {
-    let Some(layout) = tir::DataLayout::for_op_with_default(
-        context,
-        module.id(),
-        target.data_layout(context).as_ref(),
-    ) else {
-        return;
-    };
-    let name = context.intern(tir::LAYOUT_SPEC);
-    let mut attributes = context.get_op(module.id()).attributes().to_vec();
-    match attributes
-        .iter_mut()
-        .find(|attribute| attribute.name == name)
-    {
-        Some(attribute) => attribute.value = layout.spec(),
-        None => attributes.push(context.named_attribute(tir::LAYOUT_SPEC, layout.spec())),
-    }
-    context.set_op_attributes(module.id(), attributes);
+/// Parse a TIR module and merge `target`'s default data layout into its
+/// `layout.spec` before the module is constructed.
+pub fn parse_tir_with_target(
+    context: &Context,
+    input: &str,
+    target: &dyn TargetMachine,
+) -> Result<ModuleOp, Box<dyn Error>> {
+    tir::parse::ir::parse_module_with_layout(context, input, |_| Ok(target.data_layout(context)))
+        .map_err(|(span, err)| format!("failed to parse input at byte {}: {err:?}", span.0).into())
 }
 
-/// Give a TIR `module` the data layout of the target its `target_env` `arch`
-/// names. A module that names no target keeps whatever layout it declares:
-/// nothing else says how wide its pointers are.
-pub fn attach_declared_data_layout(context: &Context, module: &ModuleOp) -> Result<(), String> {
-    let Some(arch) =
-        tir::TargetEnv::for_op(context, module.id()).and_then(|env| env.arch().map(str::to_string))
-    else {
-        return Ok(());
-    };
-    let target = tir::backend::select_target(&arch, None, None)?;
-    attach_data_layout(context, module, target.as_ref());
-    Ok(())
+/// Parse a TIR module and merge the default data layout of the target named by
+/// its `target_env` `arch`, if any.
+pub fn parse_declared_tir(context: &Context, input: &str) -> Result<ModuleOp, Box<dyn Error>> {
+    tir::parse::ir::parse_module_with_layout(context, input, |env| {
+        let Some(arch) = env.and_then(|env| env.arch()) else {
+            return Ok(None);
+        };
+        let target = tir::backend::select_target(arch, None, None)?;
+        Ok(target.data_layout(context))
+    })
+    .map_err(|(span, err)| format!("failed to parse input at byte {}: {err:?}", span.0).into())
 }
 
 /// Whether the input holds TIR, LLVM IR or assembly, resolving [`InputKind::Auto`] by

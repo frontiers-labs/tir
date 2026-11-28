@@ -47,7 +47,7 @@ pub fn analyze(
     let layout = target
         .layout_spec(context, machine.as_ref())
         .expect("a modeled target declares its layout");
-    analyze_with_target(context, ast, options, target, layout)
+    analyze_with_target(context, ast, options, target, layout, machine.target_env())
 }
 
 /// Analyze `ast` for `target`, whose types `layout` lays out. The types are
@@ -58,6 +58,7 @@ pub fn analyze_with_target(
     options: LangOptions,
     target: TargetProfile,
     layout: tir::attributes::AttributeValue,
+    target_env: Option<tir::attributes::AttributeValue>,
 ) -> Result<TypedAst, Vec<Diagnostic>> {
     let (types, records, layouts, diagnostics) = {
         let mut analyzer = Analyzer {
@@ -75,7 +76,7 @@ pub fn analyze_with_target(
             next_entity: 0,
             records: Vec::new(),
             record_indices: HashMap::new(),
-            layouts: Layouts::new(context, layout),
+            layouts: Layouts::new(context, layout, target_env),
         };
         analyzer.translation_unit();
         let names = analyzer.records.iter().map(|record| record.name.as_str());

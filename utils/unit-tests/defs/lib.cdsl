@@ -1,21 +1,14 @@
 use std::core::*;
-use std::ir::BackendReg;
 
 pub mod dialects;
 pub mod eqsat;
+pub mod replace;
 
 pub let def_reg = op {
     dialect: "dep",
     name: "def",
     rust_name: "DefOp",
     signature: () -> (regs: ..BackendReg),
-    macro_def: true,
-};
-
-pub let update_param = op {
-    dialect: "dep",
-    rust_name: "UpdateParamOp",
-    signature: (rs: Option<BackendReg>) -> (regs: ..BackendReg),
     macro_def: true,
 };
 
@@ -37,14 +30,6 @@ pub let add = op {
     dialect: "test",
     rust_name: "AddTestOp",
     signature: (rs: BackendReg) -> (rd: BackendReg),
-    macro_def: true,
-};
-
-pub let exit = op {
-    dialect: "test",
-    rust_name: "ExitOp",
-    signature: (values: ..Any) -> (),
-    interfaces: (Terminator, NonLocalExit),
     macro_def: true,
 };
 

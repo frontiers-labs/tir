@@ -206,6 +206,36 @@ impl Program {
         result
     }
 
+    pub fn from_static_local(
+        bytes: &'static [u8],
+        db: &mut Database,
+        inputs: &[(&str, &LocalTable)],
+    ) -> Result<(Self, Vec<(String, LocalTable)>), LoadError> {
+        let (file, code) = file::decode_static(bytes)?;
+        let local_names: Vec<String> = file
+            .tables
+            .iter()
+            .filter(|decl| {
+                !inputs.iter().any(|(alias, _)| *alias == decl.name)
+                    && db.schema().table_named(&decl.name).is_none()
+            })
+            .map(|decl| decl.name.clone())
+            .collect();
+        let refs: Vec<&str> = local_names.iter().map(String::as_str).collect();
+        let result = Self::bound(file, code, db, &refs, inputs);
+        match result {
+            Ok((program, tables)) => Ok((program, local_names.into_iter().zip(tables).collect())),
+            Err(err) => {
+                db.collect_local_tables();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn release_locals(&mut self) {
+        self.local_tables.clear();
+    }
+
     fn bound(
         file: ProgramFile,
         code: file::Code,
@@ -318,12 +348,29 @@ impl Program {
         schedule: &Schedule,
         args: &[Value],
     ) -> Result<RunReport, Error> {
+        self.run_in_with(db, color, schedule, args, "", &mut [])
+    }
+
+    /// Runs the schedule in one color with extra rulesets running in lockstep
+    /// during each iteration of `extra_at`.
+    pub fn run_in_with(
+        &mut self,
+        db: &mut Database,
+        color: Color,
+        schedule: &Schedule,
+        args: &[Value],
+        extra_at: &str,
+        extras: &mut [(&mut Program, &str)],
+    ) -> Result<RunReport, Error> {
         if !db.colors.contains(color) {
             return Err(Error::Unsupported(
                 "cannot run in a dropped color".to_owned(),
             ));
         }
         self.prepare(db, Some(args))?;
+        for (program, _) in &mut *extras {
+            program.prepare(db, Some(args))?;
+        }
         db.rebuild()?;
         let report_level = self.level;
         if color == Color::BASE {
@@ -333,22 +380,123 @@ impl Program {
                 {
                     return Ok(RunReport::default());
                 }
-                let round = self.round(db, &[&config.ruleset])?;
-                let iteration = Self::step_rounds(db, true, false, report_level, &mut [round])?;
+                let mut rounds = Vec::with_capacity(1 + extras.len());
+                rounds.push(self.round(db, &[&config.ruleset])?);
+                if config.ruleset == extra_at {
+                    for (program, name) in &mut *extras {
+                        rounds.push(program.round(db, &[name])?);
+                    }
+                }
+                let iteration = Self::step_rounds(db, true, false, report_level, &mut rounds)?;
                 Ok(RunReport::of(&config.ruleset, iteration, report_level))
             });
         }
         self.color_last.resize(self.file.rulesets.len(), Vec::new());
+        for (program, _) in &mut *extras {
+            program
+                .color_last
+                .resize(program.file.rulesets.len(), Vec::new());
+        }
         let mut last = vec![None; self.file.rulesets.len()];
+        let mut extra_lasts: Vec<Vec<Option<u32>>> = extras
+            .iter()
+            .map(|(p, _)| vec![None; p.file.rulesets.len()])
+            .collect();
         let report = schedule.execute(&mut |_, config| {
             if let Some(facts) = &config.until
                 && self.matches_color(db, color, &until_name(facts))?
             {
                 return Ok(RunReport::default());
             }
-            let iteration = self.step_color(db, color, &config.ruleset, &mut last)?;
+            let iteration = if config.ruleset == extra_at && !extras.is_empty() {
+                Self::step_color_with(
+                    db,
+                    color,
+                    report_level,
+                    self,
+                    &config.ruleset,
+                    &mut last,
+                    extras,
+                    &mut extra_lasts,
+                )?
+            } else {
+                self.step_color(db, color, &config.ruleset, &mut last)?
+            };
             Ok(RunReport::of(&config.ruleset, iteration, report_level))
         })?;
+        db.rebuild()?;
+        Ok(report)
+    }
+
+    /// Saturate all `programs` jointly in `color` until fixpoint.
+    pub fn saturate_in(
+        db: &mut Database,
+        color: Color,
+        programs: &mut [(&mut Program, &str)],
+        args: &[Value],
+    ) -> Result<RunReport, Error> {
+        Self::saturate_in_limit(db, color, programs, args, None)
+    }
+
+    /// Saturate all `programs` jointly in `color`, stopping at fixpoint or after
+    /// `max_iterations` iterations when given.
+    pub fn saturate_in_limit(
+        db: &mut Database,
+        color: Color,
+        programs: &mut [(&mut Program, &str)],
+        args: &[Value],
+        max_iterations: Option<usize>,
+    ) -> Result<RunReport, Error> {
+        if !db.colors.contains(color) {
+            return Err(Error::Unsupported(
+                "cannot run in a dropped color".to_owned(),
+            ));
+        }
+        if programs.is_empty() {
+            return Ok(RunReport::default());
+        }
+        for (program, _) in &mut *programs {
+            program.prepare(db, Some(args))?;
+        }
+        db.rebuild()?;
+        let level = programs[0].0.level;
+        let mut report = RunReport::default();
+        if color == Color::BASE {
+            let mut iters = 0usize;
+            while max_iterations.is_none_or(|limit| iters < limit) {
+                iters += 1;
+                let mut rounds = Vec::with_capacity(programs.len());
+                for (program, name) in &mut *programs {
+                    rounds.push(program.round(db, &[name])?);
+                }
+                let iteration = Self::step_rounds(db, true, false, level, &mut rounds)?;
+                let updated = iteration.rule_set_report.changed;
+                report.union(RunReport::of(programs[0].1, iteration, level));
+                if !updated {
+                    break;
+                }
+            }
+            return Ok(report);
+        }
+        let mut lasts: Vec<Vec<Option<u32>>> = programs
+            .iter_mut()
+            .map(|(program, _)| {
+                program
+                    .color_last
+                    .resize(program.file.rulesets.len(), Vec::new());
+                vec![None; program.file.rulesets.len()]
+            })
+            .collect();
+        let mut iters = 0usize;
+        while max_iterations.is_none_or(|limit| iters < limit) {
+            iters += 1;
+            let iteration = Self::step_color_slice(db, color, level, programs, &mut lasts)?;
+            let updated = iteration.rule_set_report.changed;
+            report.union(RunReport::of(programs[0].1, iteration, level));
+            if !updated {
+                break;
+            }
+        }
         db.rebuild()?;
         Ok(report)
     }
@@ -379,35 +527,53 @@ impl Program {
         name: &str,
         last: &mut [Option<u32>],
     ) -> Result<IterationReport, Error> {
-        let mut decls = Vec::new();
-        self.decls(name, &mut decls)?;
-        self.check_arguments(&decls)?;
+        let level = self.level;
+        Self::step_color_with(db, color, level, self, name, last, &mut [], &mut [])
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one lockstep colored iteration")]
+    fn step_color_with(
+        db: &mut Database,
+        color: Color,
+        level: ReportLevel,
+        primary: &mut Program,
+        primary_name: &str,
+        primary_last: &mut [Option<u32>],
+        extras: &mut [(&mut Program, &str)],
+        extra_lasts: &mut [Vec<Option<u32>>],
+    ) -> Result<IterationReport, Error> {
         let (now, before) = (db.colors.timestamp(), db.colors.changes());
         let start = Instant::now();
         let mut rule_reports = Reports::default();
         let mut writes = Vec::new();
-        let mut failed = Ok(());
-        for decl in decls {
-            let color_last = &self.color_last[decl];
-            if !self.naive
-                && self.file.rulesets[decl].once
-                && color_last.get(color.index()).is_some_and(|&last| last != 0)
-            {
-                continue;
+        let mut failed = Self::search_one_color(
+            primary,
+            db,
+            color,
+            primary_name,
+            primary_last,
+            now,
+            level,
+            &mut writes,
+            &mut rule_reports,
+        );
+        if failed.is_ok() {
+            for ((program, name), last) in extras.iter_mut().zip(extra_lasts.iter_mut()) {
+                failed = Self::search_one_color(
+                    program,
+                    db,
+                    color,
+                    name,
+                    last,
+                    now,
+                    level,
+                    &mut writes,
+                    &mut rule_reports,
+                );
+                if failed.is_err() {
+                    break;
+                }
             }
-            let since = last[decl].filter(|_| !self.naive).map(|at| [at]);
-            let (found, matches, result) =
-                exec::search_colors(self, db, decl, &[color], since.as_ref().map(|at| &at[..]));
-            writes.push(found);
-            self.report(self.level, decl, matches, &mut rule_reports);
-            failed = result;
-            if failed.is_err() {
-                break;
-            }
-            last[decl] = Some(now);
-            let color_last = &mut self.color_last[decl];
-            color_last.resize(db.colors.len(), 0);
-            color_last[color.index()] = now;
         }
         let searched = Instant::now();
         exec::Writes::apply_colors(writes, db)?;
@@ -423,6 +589,93 @@ impl Program {
             },
             rebuild_time: applied.elapsed(),
         })
+    }
+
+    fn step_color_slice(
+        db: &mut Database,
+        color: Color,
+        level: ReportLevel,
+        programs: &mut [(&mut Program, &str)],
+        lasts: &mut [Vec<Option<u32>>],
+    ) -> Result<IterationReport, Error> {
+        let (now, before) = (db.colors.timestamp(), db.colors.changes());
+        let start = Instant::now();
+        let mut rule_reports = Reports::default();
+        let mut writes = Vec::new();
+        let mut failed = Ok(());
+        for ((program, name), last) in programs.iter_mut().zip(lasts.iter_mut()) {
+            failed = Self::search_one_color(
+                program,
+                db,
+                color,
+                name,
+                last,
+                now,
+                level,
+                &mut writes,
+                &mut rule_reports,
+            );
+            if failed.is_err() {
+                break;
+            }
+        }
+        let searched = Instant::now();
+        exec::Writes::apply_colors(writes, db)?;
+        let applied = Instant::now();
+        db.rebuild_colors()?;
+        failed?;
+        Ok(IterationReport {
+            rule_set_report: RuleSetReport {
+                changed: db.colors.changes() != before,
+                rule_reports,
+                search_and_apply_time: searched - start,
+                merge_time: applied - searched,
+            },
+            rebuild_time: applied.elapsed(),
+        })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one program search in a color")]
+    fn search_one_color(
+        program: &mut Program,
+        db: &mut Database,
+        color: Color,
+        name: &str,
+        last: &mut [Option<u32>],
+        now: u32,
+        level: ReportLevel,
+        writes: &mut Vec<exec::Writes>,
+        rule_reports: &mut Reports,
+    ) -> Result<(), Error> {
+        let mut decls = Vec::new();
+        program.decls(name, &mut decls)?;
+        program.check_arguments(&decls)?;
+        for decl in decls {
+            let color_last = &program.color_last[decl];
+            if !program.naive
+                && program.file.rulesets[decl].once
+                && (last[decl].is_some()
+                    || color_last.get(color.index()).is_some_and(|&at| at != 0))
+            {
+                continue;
+            }
+            let since = last[decl].filter(|_| !program.naive).map(|at| [at]);
+            let (found, matches, result) = exec::search_colors(
+                program,
+                db,
+                decl,
+                &[color],
+                since.as_ref().map(|at| &at[..]),
+            );
+            writes.push(found);
+            program.report(level, decl, matches, rule_reports);
+            result?;
+            last[decl] = Some(now);
+            let color_last = &mut program.color_last[decl];
+            color_last.resize(db.colors.len(), 0);
+            color_last[color.index()] = now;
+        }
+        Ok(())
     }
 
     // The names of the rulesets, combined ones and queries included.
