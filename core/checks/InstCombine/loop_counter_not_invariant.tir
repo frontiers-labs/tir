@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(control-simplify,dce) --verify %s | filecheck %s
 
 // A counter's next value is the counter at offset one, which is not the

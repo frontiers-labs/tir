@@ -1,12 +1,7 @@
 // Algebraic, bitwise, cast, floating-point, and pointer rewrite rules.
-//
-// Every rule below is written directly over typed dialect `OpDef`s and
-// lowered via `std::ir::rewrites::lower_eqsat_rewrites` during EqSat
-// compilation (and reused for standalone `RuleCollection`s like
-// `add_zero_rewrites` / `builtin_rewrites`).
 
 use std::core::*;
-use std::ir::rewrites::{
+use ir::rewrites::{
     all_ones, defined, layout_scoped, no_attr, not_i1, same_type, wrapping,
 };
 use dialects::builtin::{
@@ -74,10 +69,8 @@ let trunc_extsi<x>:  Rewrite((trunci(extsi(x)), same_type) -> x);
 let fp_roundtrip<x>: Rewrite((fp::materialize(fp::capture(x)), no_attr("semantics")) -> x);
 let ptradd_zero<p>:  Rewrite((ptr::ptradd(p, constant(0)), layout_scoped, same_type) -> p);
 
-// ── 6. Composed Rewrite Collections ──────────────────────────────────────────
-
-// Full algebraic + cast + FP + pointer rewrite suite run by the built-in EqSat pass.
-pub let algebraic_rewrites: List<Rewrite> = List(
+// TODO make sure all rules are added
+pub let builtin_list: List<Rewrite> = List(
     add_zero, or_zero, xor_zero, sub_zero, shl_zero, shrui_zero, shrsi_zero,
     and_self, or_self, mul_one, and_all, divui_one, divsi_one,
     and_zero, mul_zero, xor_self, sub_self, or_all, and_complement, or_complement, remsi_one,
@@ -88,11 +81,4 @@ pub let algebraic_rewrites: List<Rewrite> = List(
     trunc_extui, trunc_extsi, fp_roundtrip, ptradd_zero,
 );
 
-// Standalone `RuleCollection` subsets (reusing the exact same `Rewrite` values!).
-let add_zero_guarded<x>: Rewrite((addi(x, constant(0)), defined(x)) -> x);
-pub let add_zero_list: List<Rewrite> = List(add_zero_guarded);
-pub let builtin_list: List<Rewrite> = List(xor_self, add_zero_guarded);
-
-extract rust algebraic_rewrites => "@ct";
-extract rust add_zero_list      => "@ct";
 extract rust builtin_list       => "@ct";

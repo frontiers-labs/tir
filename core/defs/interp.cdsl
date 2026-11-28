@@ -1,40 +1,53 @@
-
 // Each domain is activated on one graph path. Theta's predicate, feedback, and
 // exit have separate domains so a continuation cannot observe an exit effect.
 use std::core::*;
 use std::int::less;
-use std::ir::{OperationId, OperationKind, ValueId};
+use ir::scope::{DependsOn, dependencies, readers};
+use ir::types::{BlockId, RegionId, TypeId, ValueId};
+use ir::{
+    Arm, AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    Yield, bool_attribute, case_attribute,
+};
+use values::Expr;
 
 pub enum Domain {
-    Root(Int),
-    ArmBody(Domain, Int),
-    Predicate(Domain, Int),
-    Feedback(Domain, Int),
-    Exit(Domain, Int)
+    Root(RegionId),
+    ArmBody(Domain, RegionId),
+    Predicate(Domain, RegionId),
+    Feedback(Domain, RegionId),
+    Exit(Domain, RegionId),
 }
 pub enum Label {
-    Cfg(Int),
+    Cfg(BlockId),
     Enter(Domain, OperationId),
     Test(Label, Int),
     Eval(Domain, OperationId),
     Start(Domain),
     At(Domain, OperationId),
-    End(Domain)
+    End(Domain),
 }
+pub enum Slot {
+    None,
+    Val(ValueId),
+    Temp(OperationId, Int),
+}
+
 pub let InterpRoot: Relation<OperationId>;
-let FunctionBody: Relation<(OperationId, Int, String, Int)>;
+let FunctionBody: Relation<(OperationId, RegionId, String, OptBlock)>;
 pub let Entry: Relation<(OperationId, Label)>;
-let Active: Relation<(OperationId, Domain, Int)>;
+let Active: Relation<(OperationId, Domain, RegionId)>;
 let Need: Relation<(Domain, ValueId)>;
 let Compute: Relation<(Domain, OperationId)>;
 let ResultNeeded: Relation<(Domain, OperationId, Int)>;
-let Nested: Relation<(Domain, Domain, OperationId, Int)>;
+let Nested: Relation<(Domain, Domain, OperationId, RegionId)>;
 let Gamma: Relation<(Domain, OperationId, ValueId)>;
-let Theta: Relation<(Domain, OperationId, Int, ValueId)>;
+let Theta: Relation<(Domain, OperationId, RegionId, ValueId)>;
 let ControlOp: Relation<OperationId>;
-let DefRegion: Relation<(ValueId, Int)>;
-let StateTy: Relation<Int>;
+let DefRegion: Relation<(ValueId, RegionId)>;
+let StateTy: Relation<TypeId>;
 let Rank: Table<OperationId, Int, Merge::Max>;
+let RankGroup: Table<(Domain, Int), Set<OperationId>, Merge::With(set_merge)>;
 let Placed: Relation<(Domain, OperationId)>;
 let Before: Relation<(Domain, OperationId, OperationId)>;
 let Middle: Relation<(Domain, OperationId, OperationId)>;
@@ -46,39 +59,43 @@ let Site: Relation<(OperationId, Label, Int, OperationId, OperationKind)>;
 let Owned: Relation<(OperationId, Label)>;
 let Param: Relation<(Label, Int, ValueId)>;
 pub let Flow: Relation<{ block: Label, side: Int, target: Label }>;
-let BindArg: Relation<(Label, Int, ValueId, ValueId)>;
-let Code: Relation<(Label, Int, OperationId, String, Int, Int, Int)>;
-pub let Arg: Relation<{ operation: OperationId, slot: Int, value: Int }>;
+let BindArg: Relation<(Label, Int, Slot, Slot)>;
+let Code: Relation<(Label, Int, OperationId, String, Slot, Slot, Slot)>;
+pub let CallCallee: Relation<{ operation: OperationId, callee: OperationId }>;
+pub let CallArg: Relation<{ operation: OperationId, slot: Int, value: Slot }>;
 let Selected: Relation<OperationId>;
 pub let ErrorOp: Relation<(OperationId, OperationKind)>;
-let Defines: Relation<(Label, Int)>;
-let Reads: Relation<(Label, Int)>;
-let Live: Relation<(Label, Int)>;
-pub let OutParam: Relation<{ block: Label, position: Int, order: Int, value: Int }>;
-pub let OutArg: Relation<{ block: Label, side: Int, position: Int, order: Int, value: Int }>;
+let Defines: Relation<(Label, Slot)>;
+let Reads: Relation<(Label, Slot)>;
+let Live: Relation<(Label, Slot)>;
+let IsSlotNone: Relation<Slot>;
+pub let SlotOf: Relation<(Slot, ValueId)>;
+pub let OutParam: Relation<{ block: Label, position: Int, order: Int, key: Slot, value: Slot }>;
+pub let OutArg: Relation<{ block: Label, side: Int, position: Int, order: Int, key: Slot, value: Slot }>;
+
 let demand = || -> Schedule {
-    let func<f, r, m, e, place, home, pos, display, loc>: Rule((
+    let func<f, r, m, e, place, pos, display, loc>: Rule((
         InterpRoot(f),
-        Operation(f, dialects::func::func.kind, place, home, pos, display, loc),
-        Region(r, m, f, 0, e)
+        Operation(f, dialects::func::func.kind, place, pos, display, loc),
+        Region(r, m, OptOp::Some(f), 0, e)
     )
         -> FunctionBody(f, r, m, e));
-    let cfg<f, r, e>: Rule(FunctionBody(f, r, "cfg", e) -> Entry(f, Label::Cfg(e)));
+    let cfg<f, r, e>: Rule(FunctionBody(f, r, "cfg", OptBlock::Some(e)) -> Entry(f, Label::Cfg(e)));
     let graph<f, r, e>: Rule(FunctionBody(f, r, "graph", e)
         -> (Entry(f, Label::Start(Domain::Root(r))), Active(f, Domain::Root(r), r)));
     let yield_root<f, r, e, s, v>: Rule((FunctionBody(f, r, "graph", e), Output(r, s, v))
         -> Need(Domain::Root(r), v));
     let result_home<v, t, o, s, dt, k, r, p, h, l>: Rule((
-        Value(v, t, "result", o, s, dt),
-        Operation(o, k, "graph", r, p, h, l)
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
+        Operation(o, k, Place::InGraph(r), p, h, l)
     )
         -> DefRegion(v, r));
-    let port_home<v, t, r, s, dt>: Rule(Value(v, t, "region", r, s, dt) -> DefRegion(v, r));
+    let port_home<v, t, r, s, dt>: Rule(Value(Def::RegionPort(r), s, ValueSpec::Of(v, t, dt)) -> DefRegion(v, r));
     let value<f, d, r, v, t, o, s, dt, k, p, h, l>: Rule((
         Active(f, d, r),
         Need(d, v),
-        Value(v, t, "result", o, s, dt),
-        Operation(o, k, "graph", r, p, h, l)
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
+        Operation(o, k, Place::InGraph(r), p, h, l)
     )
         -> (Compute(d, o), ResultNeeded(d, o, s)));
     let operands<d, o, s, v>: Rule((Compute(d, o), !ControlOp(o), Input(o, s, v)) -> Need(d, v));
@@ -101,7 +118,7 @@ let demand = || -> Schedule {
     let theta<f, d, r, o, s, b, p, v>: Rule((
         Active(f, d, r),
         Compute(d, o),
-        Control(o, false, s, true, b, p, "true"),
+        Control(o, false, s, true, OptRegion::Some(b), p, "true"),
         Output(b, p, v)
     )
         -> (
@@ -131,11 +148,11 @@ let demand = || -> Schedule {
         -> Need(d, v));
     let state_ty<t, c, a, k, decl, def>: Rule((TypeTerm(t, c, a), TypeCtor(c, k, "state", decl, def))
         -> StateTy(t));
-    let cfg_block<f, r, e, b, layout>: Rule((FunctionBody(f, r, "cfg", e), Block(b, r, layout))
+    let cfg_block<f, r, e, b, layout>: Rule((FunctionBody(f, r, "cfg", e), Block(b, OptRegion::Some(r), layout))
         -> Owned(f, Label::Cfg(b)));
     let cfg_op<f, b, o, k, p, h, l>: Rule((
         Owned(f, Label::Cfg(b)),
-        Operation(o, k, "block", b, p, h, l)
+        Operation(o, k, Place::InBlock(b), p, h, l)
     )
         -> Site(f, Label::Cfg(b), p, o, k));
     let predicate_result<d, r, o, s>: Rule(ResultNeeded(Domain::Predicate(d, r), o, s)
@@ -145,9 +162,9 @@ let demand = || -> Schedule {
         Active(f, d, r),
         Need(d, v),
         DeferredValue(v),
-        Value(v, t, "result", o, s, dt),
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
         ControlOp(o),
-        Operation(o, k, "graph", home, p, h, l),
+        Operation(o, k, Place::InGraph(home), p, h, l),
         home != r
     )
         -> (Compute(d, o), ResultNeeded(d, o, s), ExternalControl(o)));
@@ -155,7 +172,7 @@ let demand = || -> Schedule {
         Theta(d, o, r, p),
         Nested(child, d, o, r),
         Need(child, v),
-        Value(v, t, "region", r, j, dt)
+        Value(Def::RegionPort(r), j, ValueSpec::Of(v, t, dt))
     )
         -> VisiblePort(o, j, v));
     let shared_feedback<d, o, r, p, j, v, i, w>: Rule((
@@ -175,16 +192,16 @@ let demand = || -> Schedule {
     let deferred<f, d, r, o, home, k, p, h, l, v, t, s, dt>: Rule((
         Active(f, d, r),
         Need(d, v),
-        Value(v, t, "result", o, s, dt),
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
         Deferred(o),
-        Operation(o, k, "graph", home, p, h, l),
+        Operation(o, k, Place::InGraph(home), p, h, l),
         home != r
     )
         -> (Compute(d, o), Cached(o), ResultNeeded(d, o, s)));
     let direct_rank<d, o, v, s, t, prev, j, dt, n>: Rule((
         Compute(d, o),
         Input(o, s, v),
-        Value(v, t, "result", prev, j, dt),
+        Value(Def::Result(prev), j, ValueSpec::Of(v, t, dt)),
         Rank(prev, n)
     )
         -> Rank(o, (n + 1)));
@@ -196,17 +213,17 @@ let demand = || -> Schedule {
         Rank(prev, n)
     )
         -> Rank(o, (n + 1)));
-    let graph_call<d, o, k, r, p, h, l, callee, t, target, dt>: Rule((
+    let graph_call<d, o, place, p, h, l, callee, t, target, dt>: Rule((
         Compute(d, o),
-        Operation(o, dialects::func::call.kind, k, r, p, h, l),
+        Operation(o, dialects::func::call.kind, place, p, h, l),
         Input(o, 0, callee),
-        Value(callee, t, "result", target, 0, dt)
+        Value(Def::Result(target), 0, ValueSpec::Of(callee, t, dt))
     )
         -> InterpRoot(target));
     let call<f, l, p, o, callee, t, target, dt>: Rule((
         Site(f, l, p, o, dialects::func::call.kind),
         Input(o, 0, callee),
-        Value(callee, t, "result", target, 0, dt)
+        Value(Def::Result(target), 0, ValueSpec::Of(callee, t, dt))
     )
         -> InterpRoot(target));
     Schedule::Saturate(List(func, cfg, graph, yield_root, result_home, port_home, value, operands, gamma, arm,
@@ -214,7 +231,7 @@ let demand = || -> Schedule {
         pred_op, external_control, all_ports, shared_feedback, shared_initial, deferred,
         direct_rank, rank, dep, graph_call, call))
 };
-let PredOp: Relation<(Domain, Int, OperationId)>;
+let PredOp: Relation<(Domain, RegionId, OperationId)>;
 let placement = || -> Schedule {
     let captured_theta<d, o, r, p>: Rule((Theta(d, o, r, p), ExternalControl(o)) -> ReplayTheta(o));
     let captured_gamma<d, o, v>: Rule((Gamma(d, o, v), ExternalControl(o)) -> RepeatGamma(o));
@@ -256,6 +273,10 @@ let placement = || -> Schedule {
     Schedule::Once(List(captured_theta, captured_gamma, feedback_theta, exit_theta, again_gamma, exit_gamma,
         root, arm, pred, again, done))
 };
+let rank_groups = || -> Schedule {
+    let group<d, o, x>: Rule((Placed(d, o), Rank(o, x)) -> RankGroup(d, x, set_of(List(o))));
+    Schedule::Once(List(group))
+};
 let ordering = || -> Schedule {
     let depth<d, a, b, x, y>: Rule((
         Placed(d, a),
@@ -265,12 +286,13 @@ let ordering = || -> Schedule {
         less(x, y) == true
     )
         -> Before(d, a, b));
-    let tie<d, a, b, x>: Rule((
+    let tie<d, a, b, x, s>: Rule((
         Placed(d, a),
         Placed(d, b),
         Rank(a, x),
         Rank(b, x),
-        less(a, b) == true
+        RankGroup(d, x, s),
+        less(set_index(s, a), set_index(s, b)) == true
     )
         -> Before(d, a, b));
     let links<d, a, b>: Rule(Before(d, a, b) -> (HasNext(d, a), HasPrev(d, b)));
@@ -284,7 +306,7 @@ let layout = || -> Schedule {
     let operation_site<f, d, r, o, k, home, p, h, l>: Rule((
         Placed(d, o),
         Active(f, d, r),
-        Operation(o, k, "graph", home, p, h, l),
+        Operation(o, k, Place::InGraph(home), p, h, l),
         !Cached(o)
     )
         -> (Owned(f, Label::At(d, o)), Site(f, Label::At(d, o), 0, o, k)));
@@ -297,13 +319,13 @@ let layout = || -> Schedule {
         -> Flow(Label::At(d, o), 0, n));
     let root_param<f, r, e, v, t, i, dt>: Rule((
         FunctionBody(f, r, "graph", e),
-        Value(v, t, "region", r, i, dt),
+        Value(Def::RegionPort(r), i, ValueSpec::Of(v, t, dt)),
         !StateTy(t)
     )
         -> Param(Label::Start(Domain::Root(r)), i, v));
     let cfg_param<f, b, v, t, i, dt>: Rule((
         Owned(f, Label::Cfg(b)),
-        Value(v, t, "block", b, i, dt),
+        Value(Def::BlockArg(b), i, ValueSpec::Of(v, t, dt)),
         !StateTy(t)
     )
         -> Param(Label::Cfg(b), i, v));
@@ -317,7 +339,7 @@ let layout = || -> Schedule {
         -> (Flow(Label::At(d, o), 0, Label::Start(Domain::Predicate(d, r))), Selected(o)));
     let theta_test<d, o, r, v>: Rule(Theta(d, o, r, v)
         -> (
-        Code(Label::End(Domain::Predicate(d, r)), 0, o, "branch", (0 - 1), v, (0 - 1)),
+        Code(Label::End(Domain::Predicate(d, r)), 0, o, "branch", Slot::None, Slot::Val(v), Slot::None),
         Flow(Label::End(Domain::Predicate(d, r)), 0, Label::Start(Domain::Feedback(d, r))),
         Flow(Label::End(Domain::Predicate(d, r)), 1, Label::Start(Domain::Exit(d, r))),
         Flow(Label::End(Domain::Feedback(d, r)), 0, Label::Start(Domain::Predicate(d, r)))
@@ -331,41 +353,41 @@ let layout = || -> Schedule {
         Flow(Label::End(child), 0, n),
         Next(d, o, n),
         ResultNeeded(d, o, j),
-        Value(v, t, "result", o, j, dt),
+        Value(Def::Result(o), j, ValueSpec::Of(v, t, dt)),
         !StateTy(t),
         Binding(r, "exit", j, i),
         Output(r, i, w)
     )
-        -> BindArg(Label::End(child), 0, v, w));
+        -> BindArg(Label::End(child), 0, Slot::Val(v), Slot::Val(w)));
     let init<d, o, r, p, v, t, j, dt, i, w>: Rule((
         Theta(d, o, r, p),
         VisiblePort(o, j, v),
-        Value(v, t, "region", r, j, dt),
+        Value(Def::RegionPort(r), j, ValueSpec::Of(v, t, dt)),
         !StateTy(t),
         Binding(r, "entry", j, i),
         Input(o, i, w),
         !ReplayTheta(o)
     )
-        -> BindArg(Label::At(d, o), 0, v, w));
+        -> BindArg(Label::At(d, o), 0, Slot::Val(v), Slot::Val(w)));
     let replay_init<d, o, r, p, v, t, j, dt, i, w>: Rule((
         Theta(d, o, r, p),
         VisiblePort(o, j, v),
-        Value(v, t, "region", r, j, dt),
+        Value(Def::RegionPort(r), j, ValueSpec::Of(v, t, dt)),
         !StateTy(t),
         Binding(r, "entry", j, i),
         Input(o, i, w),
         ReplayTheta(o)
     )
-        -> BindArg(Label::Enter(d, o), 0, v, w));
+        -> BindArg(Label::Enter(d, o), 0, Slot::Val(v), Slot::Val(w)));
     let carry<d, o, r, p, v, t, j, dt, i, w>: Rule((
         Theta(d, o, r, p),
         VisiblePort(o, j, v),
-        Value(v, t, "region", r, j, dt),
+        Value(Def::RegionPort(r), j, ValueSpec::Of(v, t, dt)),
         !StateTy(t),
         Binding(r, "feedback", j, i),
         Output(r, i, w)
     )
-        -> BindArg(Label::End(Domain::Feedback(d, r)), 0, v, w));
+        -> BindArg(Label::End(Domain::Feedback(d, r)), 0, Slot::Val(v), Slot::Val(w)));
     Schedule::Saturate(List(endpoints, operation_site, empty, first, next, last, plain, root_param, cfg_param,
         cfg_edge, theta_start, theta_test, arm_done, loop_done, exported, init, replay_init,
         carry))
@@ -375,66 +397,66 @@ let select = || -> Schedule {
         Site(f, l, p, o, dialects::ptr::load.kind),
         !SpecialLoad(o),
         Input(o, 0, addr),
-        Value(v, t, "result", o, 0, dt),
+        Value(Def::Result(o), 0, ValueSpec::Of(v, t, dt)),
         IntegerType(t)
     )
-        -> Code(l, p, o, "load", v, addr, (0 - 1)));
+        -> Code(l, p, o, "load", Slot::Val(v), Slot::Val(addr), Slot::None));
     let state_entry<f, l, p, o>: Rule(Site(f, l, p, o, dialects::state::entry_state.kind) -> Selected(o));
     let state_join<f, l, p, o>: Rule(Site(f, l, p, o, dialects::state::join.kind) -> Selected(o));
     let state_split<f, l, p, o>: Rule(Site(f, l, p, o, dialects::state::split.kind) -> Selected(o));
     let constant<f, l, p, o, v, t, dt>: Rule((
         Site(f, l, p, o, dialects::builtin::constant.kind),
-        Value(v, t, "result", o, 0, dt)
+        Value(Def::Result(o), 0, ValueSpec::Of(v, t, dt))
     )
-        -> Code(l, p, o, "constant", v, (0 - 1), (0 - 1)));
+        -> Code(l, p, o, "constant", Slot::Val(v), Slot::None, Slot::None));
     let arithmetic<f, l, p, o, v, t, dt, a, b, k, m, s, u>: Rule((
         Site(f, l, p, o, k),
         Arithmetic(k, m, s, u),
-        Value(v, t, "result", o, 0, dt),
+        Value(Def::Result(o), 0, ValueSpec::Of(v, t, dt)),
         Input(o, 0, a),
         Input(o, 1, b)
     )
-        -> Code(l, p, o, m, v, a, b));
+        -> Code(l, p, o, m, Slot::Val(v), Slot::Val(a), Slot::Val(b)));
     let cmp<f, l, p, o, v, t, dt, a, b, h, k, kind, field, label>: Rule((
         Site(f, l, p, o, kind),
         PredicateMethod(kind, field, label, k),
-        Value(v, t, "result", o, 0, dt),
+        Value(Def::Result(o), 0, ValueSpec::Of(v, t, dt)),
         Input(o, 0, a),
         Input(o, 1, b),
-        Attribute("operation", o, field, h),
-        label == eqsat::eqsat_attr_case(h)
+        Attribute(AttrOwner::Op(o), field, h),
+        label == case_attribute(h)
     )
-        -> Code(l, p, o, k, v, a, b));
+        -> Code(l, p, o, k, Slot::Val(v), Slot::Val(a), Slot::Val(b)));
     let assume<f, l, p, o, v, k>: Rule((Site(f, l, p, o, k), RequireBit(k), Input(o, 0, v))
-        -> Code(l, p, o, "require", (0 - 1), v, (0 - 1)));
+        -> Code(l, p, o, "require", Slot::None, Slot::Val(v), Slot::None));
     let cfg_return<f, l, p, o, v>: Rule((Site(f, l, p, o, dialects::func::r#return.kind), Input(o, 0, v))
-        -> Code(l, p, o, "return", (0 - 1), v, (0 - 1)));
-    let graph_return<f, r, e, i, v, t, k, owner, j, dt>: Rule((
+        -> Code(l, p, o, "return", Slot::None, Slot::Val(v), Slot::None));
+    let graph_return<f, r, e, i, v, t, def, j, dt>: Rule((
         FunctionBody(f, r, "graph", e),
         Output(r, i, v),
-        Value(v, t, k, owner, j, dt),
+        Value(def, j, ValueSpec::Of(v, t, dt)),
         !StateTy(t)
     )
-        -> Code(Label::End(Domain::Root(r)), 0, f, "return", (0 - 1), v, (0 - 1)));
+        -> Code(Label::End(Domain::Root(r)), 0, f, "return", Slot::None, Slot::Val(v), Slot::None));
     let cfg_jump<f, l, p, o>: Rule(Site(f, l, p, o, dialects::cfg::br.kind)
-        -> Code(l, p, o, "jump", (0 - 1), (0 - 1), (0 - 1)));
+        -> Code(l, p, o, "jump", Slot::None, Slot::None, Slot::None));
     let cfg_branch<f, l, p, o, v>: Rule((Site(f, l, p, o, dialects::cfg::cond_br.kind), Input(o, 0, v))
-        -> Code(l, p, o, "branch", (0 - 1), v, (0 - 1)));
+        -> Code(l, p, o, "branch", Slot::None, Slot::Val(v), Slot::None));
     let call<f, l, p, o, v, t, dt, c, ft, g, fd>: Rule((
         Site(f, l, p, o, dialects::func::call.kind),
         Input(o, 0, c),
-        Value(c, ft, "result", g, 0, fd),
-        Value(v, t, "result", o, 0, dt)
+        Value(Def::Result(g), 0, ValueSpec::Of(c, ft, fd)),
+        Value(Def::Result(o), 0, ValueSpec::Of(v, t, dt))
     )
-        -> (Code(l, p, o, "call", v, (0 - 1), (0 - 1)), Arg(o, (0 - 1), g)));
-    let call_arg<f, l, p, o, i, v, t, k, h, s, dt>: Rule((
+        -> (Code(l, p, o, "call", Slot::Val(v), Slot::None, Slot::None), CallCallee(o, g)));
+    let call_arg<f, l, p, o, i, v, t, def, s, dt>: Rule((
         Site(f, l, p, o, dialects::func::call.kind),
         less(int_lit(0), i) == true,
         Input(o, i, v),
-        Value(v, t, k, h, s, dt),
+        Value(def, s, ValueSpec::Of(v, t, dt)),
         !StateTy(t)
     )
-        -> (Arg(o, i, v), Reads(l, v)));
+        -> (CallArg(o, i, Slot::Val(v)), Reads(l, Slot::Val(v))));
     Schedule::Saturate(List(load_op, state_entry, state_join, state_split, constant, arithmetic, cmp, assume,
         cfg_return, graph_return, cfg_jump, cfg_branch, call, call_arg))
 };
@@ -444,60 +466,62 @@ let operands = || -> Schedule {
         Emit(l, p, i, o, m, v, a, b)
     )
         -> Selected(o));
-    let dst<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), less(v, int_lit(0)) == false)
+    let dst<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), !IsSlotNone(v))
         -> Defines(l, v));
-    let left<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), less(a, int_lit(0)) == false)
+    let left<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), !IsSlotNone(a))
         -> Reads(l, a));
-    let right<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), less(b, int_lit(0)) == false)
+    let right<l, p, o, k, v, a, b>: Rule((Code(l, p, o, k, v, a, b), !IsSlotNone(b))
         -> Reads(l, b));
-    let declared<l, i, v>: Rule(Param(l, i, v) -> (Defines(l, v), OutParam(l, 0, i, v)));
-    let given<l, s, to, i, v, w>: Rule((Flow(l, s, to), Param(to, i, v), BindArg(l, s, v, w))
-        -> (Reads(l, w), OutArg(l, s, 0, i, w)));
+    let declared<l, i, v>: Rule(Param(l, i, v)
+        -> (Defines(l, Slot::Val(v)), OutParam(l, 0, i, Slot::None, Slot::Val(v))));
+    let given<l, s, to, i, v, w>: Rule((Flow(l, s, to), Param(to, i, v), BindArg(l, s, Slot::Val(v), w))
+        -> (Reads(l, w), OutArg(l, s, 0, i, Slot::None, w)));
     Schedule::Saturate(List(selected, dst, left, right, declared, given))
 };
 let liveness = || -> Schedule {
     let use_value<l, v>: Rule((Reads(l, v), !Defines(l, v)) -> Live(l, v));
     let renamed<l, s, to, v, w>: Rule((Flow(l, s, to), Live(to, v), BindArg(l, s, v, w))
-        -> (Reads(l, w), OutArg(l, s, 1, v, w)));
+        -> (Reads(l, w), OutArg(l, s, 1, 0, v, w)));
     let passthrough<l, s, to, v>: Rule((Flow(l, s, to), Live(to, v), !Renamed(l, s, v))
-        -> (Reads(l, v), OutArg(l, s, 1, v, v)));
-    let carried<l, v>: Rule(Live(l, v) -> OutParam(l, 1, v, v));
+        -> (Reads(l, v), OutArg(l, s, 1, 0, v, v)));
+    let carried<l, v>: Rule(Live(l, v) -> OutParam(l, 1, 0, v, v));
     Schedule::Saturate(List(use_value, renamed, passthrough, carried))
 };
-let Renamed: Relation<(Label, Int, Int)>;
+let Renamed: Relation<(Label, Int, Slot)>;
 let bindings = || -> Schedule {
     let renamed<l, s, v, w>: Rule(BindArg(l, s, v, w) -> Renamed(l, s, v));
     let unknown<f, l, p, o, k>: Rule((Site(f, l, p, o, k), !Selected(o)) -> ErrorOp(o, k));
     Schedule::Once(List(renamed, unknown))
 };
 let classify = || -> Schedule {
-    let switch<o, pl, r, p, h, l>: Rule(Operation(o, dialects::cfg::r#switch.kind, pl, r, p, h, l) -> SwitchOp(o));
+    let switch<o, pl, p, h, l>: Rule(Operation(o, dialects::cfg::r#switch.kind, pl, p, h, l) -> SwitchOp(o));
     let gamma_op<o, s, h, b, p, k>: Rule(Control(o, true, s, h, b, p, k) -> ControlOp(o));
     let theta_op<o, g, s, b, p, k>: Rule(Control(o, g, s, true, b, p, k) -> ControlOp(o));
-    let nsw<o, h, k, m, s, u, pl, r, p, d, l>: Rule((
-        Operation(o, k, pl, r, p, d, l),
+    let nsw<o, h, k, m, s, u, pl, p, d, l>: Rule((
+        Operation(o, k, pl, p, d, l),
         Arithmetic(k, m, s, u),
-        Attribute("operation", o, s, h),
-        eqsat::eqsat_attr_bool(h) == true
+        Attribute(AttrOwner::Op(o), s, h),
+        bool_attribute(h) == true
     )
         -> SignedOverflow(o));
-    let nuw<o, h, k, m, s, u, pl, r, p, d, l>: Rule((
-        Operation(o, k, pl, r, p, d, l),
+    let nuw<o, h, k, m, s, u, pl, p, d, l>: Rule((
+        Operation(o, k, pl, p, d, l),
         Arithmetic(k, m, s, u),
-        Attribute("operation", o, u, h),
-        eqsat::eqsat_attr_bool(h) == true
+        Attribute(AttrOwner::Op(o), u, h),
+        bool_attribute(h) == true
     )
         -> UnsignedOverflow(o));
     Schedule::Once(List(switch, gamma_op, theta_op, nsw, nuw))
 };
 
-pub let Emit: Relation<{ block: Label, position: Int, step: Int, operation: OperationId, opcode: String, output: Int, lhs: Int, rhs: Int }>;
-pub let Temp: Relation<(Int, Int)>; // virtual slot, value with the same width (-1 denotes i1)
-let Scratch: Relation<(OperationId, Int, Int, Int, Int, Int)>;
+pub let Emit: Relation<{ block: Label, position: Int, step: Int, operation: OperationId, opcode: String, output: Slot, lhs: Slot, rhs: Slot }>;
+pub let TempBool: Relation<Slot>;
+pub let TempLike: Relation<(Slot, ValueId)>;
+let Scratch: Relation<(OperationId, Slot, Slot, Slot, Slot, Slot)>;
 let OrderCmp: Relation<(String, Bool, Bool, Bool)>; // signed, swap, invert
-let Compare: Relation<(Label, Int, OperationId, Bool, Bool, Int, Int, Int)>;
+let Compare: Relation<(Label, Int, OperationId, Bool, Bool, ValueId, ValueId, ValueId)>;
 let Equality: Relation<(String, Bool)>;
-let CmpResult: Relation<(Label, Int, OperationId, Int, Int, Bool)>;
+let CmpResult: Relation<(Label, Int, OperationId, ValueId, Slot, Bool)>;
 let Plain: Relation<String>;
 let expand = || -> Schedule {
     let eq: Rule(() -> Equality("eq", false));
@@ -510,24 +534,22 @@ let expand = || -> Schedule {
     let sle: Rule(() -> OrderCmp("sle", true, true, true));
     let sgt: Rule(() -> OrderCmp("sgt", true, true, false));
     let sge: Rule(() -> OrderCmp("sge", true, false, true));
-    let normal<l, p, o, k, v, a, b, s, n>: Rule((Code(l, p, o, k, v, a, b), OrderCmp(k, s, false, n))
+    let normal<l, p, o, k, v, a, b, s, n>: Rule((Code(l, p, o, k, Slot::Val(v), Slot::Val(a), Slot::Val(b)), OrderCmp(k, s, false, n))
         -> Compare(l, p, o, s, n, v, a, b));
-    let reverse<l, p, o, k, v, a, b, s, n>: Rule((Code(l, p, o, k, v, a, b), OrderCmp(k, s, true, n))
+    let reverse<l, p, o, k, v, a, b, s, n>: Rule((Code(l, p, o, k, Slot::Val(v), Slot::Val(a), Slot::Val(b)), OrderCmp(k, s, true, n))
         -> Compare(l, p, o, s, n, v, b, a));
-    let temps<l, p, o, k, v, a, b, base>: Rule((
-        Code(l, p, o, k, v, a, b),
-        base == (0 - ((o * 16) + 2))
-    )
-        -> Scratch(o, base, (base - 1), (base - 2), (base - 3), (base - 4)));
-    let cmp_dst<l, p, o, k, v, a, b>: Rule(Code(l, p, o, k, v, a, b)
-        -> CmpResult(l, p, o, v, v, false));
+    let temps<l, p, o, k, v, a, b>: Rule(
+        Code(l, p, o, k, v, a, b)
+        -> Scratch(o, Slot::Temp(o, 0), Slot::Temp(o, 1), Slot::Temp(o, 2), Slot::Temp(o, 3), Slot::Temp(o, 4)));
+    let cmp_dst<l, p, o, k, v, a, b>: Rule(Code(l, p, o, k, Slot::Val(v), a, b)
+        -> CmpResult(l, p, o, v, Slot::Val(v), false));
     let negated<l, p, o, k, v, a, b, m, x, y, z, t>: Rule((
-        Code(l, p, o, k, v, a, b),
+        Code(l, p, o, k, Slot::Val(v), a, b),
         Scratch(o, m, x, y, z, t)
     )
         -> CmpResult(l, p, o, v, z, true));
     let equal<l, p, o, k, v, a, b, n, d>: Rule((
-        Code(l, p, o, k, v, a, b),
+        Code(l, p, o, k, Slot::Val(v), a, b),
         Equality(k, n),
         CmpResult(l, p, o, v, d, n)
     )
@@ -536,30 +558,30 @@ let expand = || -> Schedule {
         Compare(l, p, o, false, n, v, a, b),
         CmpResult(l, p, o, v, d, n)
     )
-        -> Emit(l, p, 3, o, "ult", d, a, b));
+        -> Emit(l, p, 3, o, "ult", d, Slot::Val(a), Slot::Val(b)));
     let signed<l, p, o, n, v, a, b, d, m, x, y, z, t>: Rule((
         Compare(l, p, o, true, n, v, a, b),
         CmpResult(l, p, o, v, d, n),
         Scratch(o, m, x, y, z, t)
     )
         -> (
-        Temp(m, a),
-        Temp(x, a),
-        Temp(y, a),
-        Emit(l, p, 0, o, "signbit", m, a, a),
-        Emit(l, p, 1, o, "add", x, a, m),
-        Emit(l, p, 2, o, "add", y, b, m),
+        TempLike(m, a),
+        TempLike(x, a),
+        TempLike(y, a),
+        Emit(l, p, 0, o, "signbit", m, Slot::Val(a), Slot::Val(a)),
+        Emit(l, p, 1, o, "add", x, Slot::Val(a), m),
+        Emit(l, p, 2, o, "add", y, Slot::Val(b), m),
         Emit(l, p, 3, o, "ult", d, x, y)
     ));
     let invert_order<l, p, o, v, a, b, s>: Rule(Compare(l, p, o, s, true, v, a, b)
         -> Invert(l, p, o, v));
-    let invert_eq<l, p, o, v, a, b>: Rule(Code(l, p, o, "ne", v, a, b) -> Invert(l, p, o, v));
+    let invert_eq<l, p, o, v, a, b>: Rule(Code(l, p, o, "ne", Slot::Val(v), a, b) -> Invert(l, p, o, v));
     let invert<l, p, o, v, m, x, y, z, t>: Rule((Invert(l, p, o, v), Scratch(o, m, x, y, z, t))
         -> (
-        Temp(z, (0 - 1)),
-        Temp(t, (0 - 1)),
+        TempBool(z),
+        TempBool(t),
         Emit(l, p, 4, o, "zero", t, t, t),
-        Emit(l, p, 5, o, "eq", v, z, t)
+        Emit(l, p, 5, o, "eq", Slot::Val(v), z, t)
     ));
     let keep<l, p, o, k, d, a, b>: Rule((Code(l, p, o, k, d, a, b), Plain(k))
         -> Emit(l, p, 0, o, k, d, a, b));
@@ -579,8 +601,8 @@ let expand = || -> Schedule {
         const_kind, add_kind, sub_kind, ret_kind, branch_kind, jump_kind, call_kind,
         require_kind, load_kind))
 };
-let Invert: Relation<(Label, Int, OperationId, Int)>;
-let IntegerType: Relation<Int>;
+let Invert: Relation<(Label, Int, OperationId, ValueId)>;
+let IntegerType: Relation<TypeId>;
 let LoadMetadata: Relation<String>;
 pub let BadLoadAttr: Relation<(OperationId, String)>;
 let SpecialLoad: Relation<OperationId>;
@@ -591,12 +613,13 @@ let memory_attrs = || -> Schedule {
     )
         -> IntegerType(t));
     let segments: Rule(() -> LoadMetadata("operand_segment_sizes"));
-    Schedule::Once(List(integer, segments))
+    let none_slot: Rule(() -> IsSlotNone(Slot::None));
+    Schedule::Once(List(integer, segments, none_slot))
 };
 let load_attrs = || -> Schedule {
-    let flag<o, k, v, pl, h, p, d, l>: Rule((
-        Operation(o, dialects::ptr::load.kind, pl, h, p, d, l),
-        Attribute("operation", o, k, v),
+    let flag<o, k, v, pl, p, d, l>: Rule((
+        Operation(o, dialects::ptr::load.kind, pl, p, d, l),
+        Attribute(AttrOwner::Op(o), k, v),
         !LoadMetadata(k)
     )
         -> (SpecialLoad(o), BadLoadAttr(o, k)));
@@ -608,8 +631,8 @@ let ExternalControl: Relation<OperationId>;
 let Deferred: Relation<OperationId>;
 let DeferredValue: Relation<ValueId>;
 let Cached: Relation<OperationId>;
-let CacheFlag: Relation<(OperationId, Int)>;
-let Activation: Relation<(Domain, Int)>;
+let CacheFlag: Relation<(OperationId, Slot)>;
+let Activation: Relation<(Domain, RegionId)>;
 let effects = || -> Schedule {
     let theta_effect<o, g, s, r, p, k>: Rule(Control(o, g, s, true, r, p, k) -> StructuredEffect(o));
     let arm_effect<o, def, k, r, s, v>: Rule((Arm(o, def, k, r), Output(r, s, v), DeferredValue(v))
@@ -620,16 +643,16 @@ let effects = || -> Schedule {
         DeferredValue(v)
     )
         -> StructuredEffect(o));
-    let structure_result<o, v, t, s, dt>: Rule((StructuredEffect(o), Value(v, t, "result", o, s, dt))
+    let structure_result<o, v, t, s, dt>: Rule((StructuredEffect(o), Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)))
         -> DeferredValue(v));
-    let read<o, r, p, h, l>: Rule(Operation(o, dialects::ptr::load.kind, "graph", r, p, h, l) -> Deferred(o));
-    let invoke<o, r, p, h, l>: Rule(Operation(o, dialects::func::call.kind, "graph", r, p, h, l) -> Deferred(o));
-    let result<o, v, t, s, dt>: Rule((Deferred(o), Value(v, t, "result", o, s, dt))
+    let read<o, r, p, h, l>: Rule(Operation(o, dialects::ptr::load.kind, Place::InGraph(r), p, h, l) -> Deferred(o));
+    let invoke<o, r, p, h, l>: Rule(Operation(o, dialects::func::call.kind, Place::InGraph(r), p, h, l) -> Deferred(o));
+    let result<o, v, t, s, dt>: Rule((Deferred(o), Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)))
         -> DeferredValue(v));
     let dependent<o, v, s, r, k, p, h, l>: Rule((
         Input(o, s, v),
         DeferredValue(v),
-        Operation(o, k, "graph", r, p, h, l),
+        Operation(o, k, Place::InGraph(r), p, h, l),
         !ControlOp(o)
     )
         -> Deferred(o));
@@ -650,51 +673,51 @@ let caching = || -> Schedule {
     let repeat_arm<o, r, def, k, child, p, disp, loc, name>: Rule((
         RepeatGamma(o),
         Arm(o, def, k, r),
-        Operation(child, name, "graph", r, p, disp, loc),
+        Operation(child, name, Place::InGraph(r), p, disp, loc),
         Deferred(child)
     )
         -> Cached(child));
     let nested_repeat<o, r, def, key, g, k, p, h, l>: Rule((
         RepeatGamma(o),
         Arm(o, def, key, r),
-        Operation(g, k, "graph", r, p, h, l),
+        Operation(g, k, Place::InGraph(r), p, h, l),
         ControlOp(g)
     )
         -> (RepeatGamma(g), ReplayTheta(g)));
     let replay_effect<o, child, r, b, k, p, h, name, pos, disp, loc>: Rule((
         ReplayTheta(o),
-        Control(o, false, p, true, r, h, k),
+        Control(o, false, p, true, OptRegion::Some(r), h, k),
         Encloses(r, b),
-        Operation(child, name, "graph", b, pos, disp, loc),
+        Operation(child, name, Place::InGraph(b), pos, disp, loc),
         Deferred(child)
     )
         -> Cached(child));
-    let flag<o>: Rule(Cached(o) -> CacheFlag(o, (0 - ((o * 16) + 15))));
+    let flag<o>: Rule(Cached(o) -> CacheFlag(o, Slot::Temp(o, 15)));
     Schedule::Saturate(List(root, arm, loop_body, repeat_arm, nested_repeat, replay_effect, flag))
 };
 let cached_code = || -> Schedule {
     let fresh<o, flag, r, k, p, h, l, d>: Rule((
         CacheFlag(o, flag),
-        Operation(o, k, "graph", r, p, h, l),
+        Operation(o, k, Place::InGraph(r), p, h, l),
         Activation(d, r)
     )
         -> (
-        Temp(flag, (0 - 1)),
-        Code(Label::Start(d), 0, o, "zero", flag, (0 - 1), (0 - 1)),
+        TempBool(flag),
+        Code(Label::Start(d), 0, o, "zero", flag, Slot::None, Slot::None),
         Defines(Label::Start(d), flag)
     ));
     let placeholder<o, r, k, p, h, l, d, v, t, s, dt>: Rule((
         Cached(o),
-        Operation(o, k, "graph", r, p, h, l),
+        Operation(o, k, Place::InGraph(r), p, h, l),
         Activation(d, r),
-        Value(v, t, "result", o, s, dt),
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
         !StateTy(t)
     )
-        -> Code(Label::Start(d), 0, o, "zero", v, (0 - 1), (0 - 1)));
+        -> Code(Label::Start(d), 0, o, "zero", Slot::Val(v), Slot::None, Slot::None));
     let cached_site<f, d, r, o, k, home, p, h, l, n, flag>: Rule((
         Placed(d, o),
         Active(f, d, r),
-        Operation(o, k, "graph", home, p, h, l),
+        Operation(o, k, Place::InGraph(home), p, h, l),
         Next(d, o, n),
         CacheFlag(o, flag)
     )
@@ -702,11 +725,11 @@ let cached_code = || -> Schedule {
         Owned(f, Label::Eval(d, o)),
         Owned(f, Label::At(d, o)),
         Site(f, Label::Eval(d, o), 0, o, k),
-        Code(Label::At(d, o), 0, o, "branch", (0 - 1), flag, (0 - 1)),
+        Code(Label::At(d, o), 0, o, "branch", Slot::None, flag, Slot::None),
         Reads(Label::At(d, o), flag),
         Flow(Label::At(d, o), 0, n),
         Flow(Label::At(d, o), 1, Label::Eval(d, o)),
-        Code(Label::Eval(d, o), 1, o, "one", flag, (0 - 1), (0 - 1)),
+        Code(Label::Eval(d, o), 1, o, "one", flag, Slot::None, Slot::None),
         Defines(Label::Eval(d, o), flag),
         Flow(Label::Eval(d, o), 0, n)
     ));
@@ -715,52 +738,52 @@ let cached_code = || -> Schedule {
 
 let UnsignedOverflow: Relation<OperationId>;
 let SignedOverflow: Relation<OperationId>;
-let OverflowOrder: Relation<(Label, Int, OperationId, Int, Int, Int, Int)>;
+let OverflowOrder: Relation<(Label, Int, OperationId, ValueId, ValueId, ValueId, ValueId)>;
 let overflow = || -> Schedule {
     // For signed addition, a negative rhs makes the result smaller unless it
     // overflowed. Subtraction reverses that comparison. Adding the sign bit
     // maps signed order to the VM's unsigned order at every integer width.
-    let signed_add<l, p, o, v, a, b>: Rule((Code(l, p, o, "add", v, a, b), SignedOverflow(o))
+    let signed_add<l, p, o, v, a, b>: Rule((Code(l, p, o, "add", Slot::Val(v), Slot::Val(a), Slot::Val(b)), SignedOverflow(o))
         -> OverflowOrder(l, p, o, v, b, v, a));
-    let signed_sub<l, p, o, v, a, b>: Rule((Code(l, p, o, "sub", v, a, b), SignedOverflow(o))
+    let signed_sub<l, p, o, v, a, b>: Rule((Code(l, p, o, "sub", Slot::Val(v), Slot::Val(a), Slot::Val(b)), SignedOverflow(o))
         -> OverflowOrder(l, p, o, v, b, a, v));
     let signed_test<l, p, o, v, b, left, right, mask, x, y, sign, cmp>: Rule((
         OverflowOrder(l, p, o, v, b, left, right),
         Scratch(o, mask, x, y, sign, cmp)
     )
         -> (
-        Temp(mask, b),
-        Temp(x, b),
-        Temp(y, b),
-        Temp(sign, (0 - 1)),
-        Temp(cmp, (0 - 1)),
-        Emit(l, p, 1, o, "signbit", mask, b, b),
-        Emit(l, p, 2, o, "add", x, left, mask),
-        Emit(l, p, 3, o, "add", y, right, mask),
+        TempLike(mask, b),
+        TempLike(x, b),
+        TempLike(y, b),
+        TempBool(sign),
+        TempBool(cmp),
+        Emit(l, p, 1, o, "signbit", mask, Slot::Val(b), Slot::Val(b)),
+        Emit(l, p, 2, o, "add", x, Slot::Val(left), mask),
+        Emit(l, p, 3, o, "add", y, Slot::Val(right), mask),
         Emit(l, p, 4, o, "ult", cmp, x, y),
-        Emit(l, p, 5, o, "ult", sign, b, mask),
+        Emit(l, p, 5, o, "ult", sign, Slot::Val(b), mask),
         Emit(l, p, 6, o, "eq", cmp, sign, cmp),
-        Emit(l, p, 7, o, "poison_if", v, v, cmp)
+        Emit(l, p, 7, o, "poison_if", Slot::Val(v), Slot::Val(v), cmp)
     ));
     let unsigned_add<l, p, o, v, a, b, m, x, y, z, flag>: Rule((
-        Code(l, p, o, "add", v, a, b),
+        Code(l, p, o, "add", Slot::Val(v), Slot::Val(a), Slot::Val(b)),
         UnsignedOverflow(o),
         Scratch(o, m, x, y, z, flag)
     )
         -> (
-        Temp(flag, (0 - 1)),
-        Emit(l, p, 8, o, "ult", flag, v, a),
-        Emit(l, p, 9, o, "poison_if", v, v, flag)
+        TempBool(flag),
+        Emit(l, p, 8, o, "ult", flag, Slot::Val(v), Slot::Val(a)),
+        Emit(l, p, 9, o, "poison_if", Slot::Val(v), Slot::Val(v), flag)
     ));
     let unsigned_sub<l, p, o, v, a, b, m, x, y, z, flag>: Rule((
-        Code(l, p, o, "sub", v, a, b),
+        Code(l, p, o, "sub", Slot::Val(v), Slot::Val(a), Slot::Val(b)),
         UnsignedOverflow(o),
         Scratch(o, m, x, y, z, flag)
     )
         -> (
-        Temp(flag, (0 - 1)),
-        Emit(l, p, 8, o, "ult", flag, a, b),
-        Emit(l, p, 9, o, "poison_if", v, v, flag)
+        TempBool(flag),
+        Emit(l, p, 8, o, "ult", flag, Slot::Val(a), Slot::Val(b)),
+        Emit(l, p, 9, o, "poison_if", Slot::Val(v), Slot::Val(v), flag)
     ));
     Schedule::Saturate(List(signed_add, signed_sub, signed_test, unsigned_add, unsigned_sub))
 };
@@ -778,7 +801,7 @@ let choices = || -> Schedule {
         Placed(d, o),
         Gamma(d, o, v),
         Arm(o, false, k, a),
-        Region(a, "graph", o, j, e)
+        Region(a, "graph", OptOp::Some(o), j, e)
     )
         -> Choice(f, Label::At(d, o), o, v, j, Label::Start(Domain::ArmBody(d, a)), k));
     let graph_default<f, d, r, o, v, a, j, e>: Rule((
@@ -786,7 +809,7 @@ let choices = || -> Schedule {
         Placed(d, o),
         Gamma(d, o, v),
         Arm(o, true, "", a),
-        Region(a, "graph", o, j, e)
+        Region(a, "graph", OptOp::Some(o), j, e)
     )
         -> DefaultChoice(f, Label::At(d, o), o, v, j, Label::Start(Domain::ArmBody(d, a))));
     let cfg_case<f, l, p, o, v, j, to, next>: Rule((
@@ -840,24 +863,18 @@ let dispatch = || -> Schedule {
         Successor(o, s, to),
         SuccessorArgument(o, s, i, j),
         Input(o, j, v),
-        Value(w, t, "block", to, i, dt),
+        Value(Def::BlockArg(to), i, ValueSpec::Of(w, t, dt)),
         Dispatch(Label::Cfg(b), s, src, side)
     )
-        -> BindArg(src, side, w, v));
-    let condition<l, o, selector, v, base, m, flag>: Rule((
-        CaseTest(l, o, selector),
-        v == selector,
-        base == (0 - (o * 16)),
-        m == (base - 8),
-        flag == (base - 9)
-    )
+        -> BindArg(src, side, Slot::Val(w), Slot::Val(v)));
+    let condition<l, o, v>: Rule(CaseTest(l, o, v)
         -> (
-        Temp(m, v),
-        Temp(flag, (0 - 1)),
-        Reads(l, v),
-        Emit(l, 0, 0, o, "case_literal", m, v, v),
-        Emit(l, 0, 1, o, "eq", flag, v, m),
-        Emit(l, 0, 2, o, "branch", flag, flag, flag)
+        TempLike(Slot::Temp(o, 8), v),
+        TempBool(Slot::Temp(o, 9)),
+        Reads(l, Slot::Val(v)),
+        Emit(l, 0, 0, o, "case_literal", Slot::Temp(o, 8), Slot::Val(v), Slot::Val(v)),
+        Emit(l, 0, 1, o, "eq", Slot::Temp(o, 9), Slot::Val(v), Slot::Temp(o, 8)),
+        Emit(l, 0, 2, o, "branch", Slot::Temp(o, 9), Slot::Temp(o, 9), Slot::Temp(o, 9))
     ));
     Schedule::Saturate(List(cfg_default, first, test, next, last, only, ordinary, arg, condition))
 };
@@ -883,7 +900,7 @@ let instruction_kinds = || -> Schedule {
     Schedule::Once(List(add, sub, eq, ne, ult, ule, ugt, uge, slt, sle, sgt, sge, assume))
 };
 
-let PredResult: Relation<(Domain, Int, OperationId, Int)>;
+let PredResult: Relation<(Domain, RegionId, OperationId, Int)>;
 let RepeatGamma: Relation<OperationId>;
 pub let ReachBlock: Relation<{ function: OperationId, block: Label }>;
 let reachable = || -> Schedule {
@@ -897,23 +914,31 @@ let Alias: Relation<(ValueId, ValueId)>;
 let IsAlias: Relation<ValueId>;
 let Source: Relation<(ValueId, ValueId)>;
 let Input: Relation<(OperationId, Int, ValueId)>;
-let Output: Relation<(Int, Int, ValueId)>;
+let Output: Relation<(RegionId, Int, ValueId)>;
 let aliases = || -> Schedule {
-    let arm_port<o, def, k, r, j, i, v, t, dt, w>: Rule((
+    let arm_port<o, def, k, r, j, i, v, t, dt, w, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
         Arm(o, def, k, r),
         Binding(r, "entry", j, i),
-        Value(v, t, "region", r, j, dt),
-        Operand(o, i, w)
+        Value(Def::RegionPort(r), j, ValueSpec::Of(v, t, dt)),
+        Operand(o, i, Expr::At(w, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))
     )
         -> (Alias(v, w), IsAlias(v)));
     Schedule::Once(List(arm_port))
 };
 let resolve_ports = || -> Schedule {
-    let direct<v, t, k, owner, s, dt>: Rule((Value(v, t, k, owner, s, dt), !IsAlias(v))
+    let direct<v, t, def, s, dt>: Rule((Value(def, s, ValueSpec::Of(v, t, dt)), !IsAlias(v))
         -> Source(v, v));
     let bound<v, w, source>: Rule((Alias(v, w), Source(w, source)) -> Source(v, source));
-    let operand<o, s, v, w>: Rule((Operand(o, s, v), Source(v, w)) -> Input(o, s, w));
-    let result<r, s, v, w>: Rule((Yield(r, s, v), Source(v, w)) -> Output(r, s, w));
+    let operand<o, s, v, w, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Operand(o, s, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Source(v, w)
+    )
+        -> Input(o, s, w));
+    let result<r, s, v, w, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Yield(r, s, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Source(v, w)
+    )
+        -> Output(r, s, w));
     Schedule::Saturate(List(direct, bound, operand, result))
 };
 
@@ -926,43 +951,52 @@ let terminators = || -> Schedule {
 };
 let finish = || -> Schedule {
     let fallthrough<f, l, to>: Rule((ReachBlock(f, l), Flow(l, 0, to), !HasTerminator(l))
-        -> Emit(l, 9223372036854775807, 0, f, "jump", (0 - 1), (0 - 1), (0 - 1)));
+        -> Emit(l, 9223372036854775807, 0, f, "jump", Slot::None, Slot::None, Slot::None));
     Schedule::Once(List(fallthrough))
+};
+let slot_values = || -> Schedule {
+    let emit_out<l, p, i, o, k, v, a, b>: Rule(Emit(l, p, i, o, k, Slot::Val(v), a, b) -> SlotOf(Slot::Val(v), v));
+    let emit_lhs<l, p, i, o, k, d, v, b>: Rule(Emit(l, p, i, o, k, d, Slot::Val(v), b) -> SlotOf(Slot::Val(v), v));
+    let emit_rhs<l, p, i, o, k, d, a, v>: Rule(Emit(l, p, i, o, k, d, a, Slot::Val(v)) -> SlotOf(Slot::Val(v), v));
+    let param<l, pos, ord, key, v>: Rule(OutParam(l, pos, ord, key, Slot::Val(v)) -> SlotOf(Slot::Val(v), v));
+    let arg<l, s, pos, ord, key, v>: Rule(OutArg(l, s, pos, ord, key, Slot::Val(v)) -> SlotOf(Slot::Val(v), v));
+    let call_arg<o, s, v>: Rule(CallArg(o, s, Slot::Val(v)) -> SlotOf(Slot::Val(v), v));
+    Schedule::Once(List(emit_out, emit_lhs, emit_rhs, param, arg, call_arg))
 };
 
 let VisiblePort: Relation<(OperationId, Int, ValueId)>;
 let ReplayTheta: Relation<OperationId>;
-let LexicalParent: Relation<(Int, Int)>;
-let Encloses: Relation<(Int, Int)>;
-let DeclaredIn: Relation<(Int, ValueId, Int)>;
-let FlagIn: Relation<(Int, Int)>;
-let Completed: Relation<(OperationId, Int)>;
+let LexicalParent: Relation<(RegionId, RegionId)>;
+let Encloses: Relation<(RegionId, RegionId)>;
+let DeclaredIn: Relation<(RegionId, ValueId, TypeId)>;
+let FlagIn: Relation<(RegionId, Slot)>;
+let Completed: Relation<(OperationId, Slot)>;
 let theta_cache = || -> Schedule {
     let lexical<r, m, o, s, e, k, home, p, h, l>: Rule((
-        Region(r, m, o, s, e),
-        Operation(o, k, "graph", home, p, h, l)
+        Region(r, m, OptOp::Some(o), s, e),
+        Operation(o, k, Place::InGraph(home), p, h, l)
     )
         -> LexicalParent(home, r));
     let body<d, o, r, p>: Rule(Theta(d, o, r, p) -> Encloses(r, r));
     let inner<r, t, n>: Rule((Encloses(r, t), LexicalParent(t, n)) -> Encloses(r, n));
-    let port<v, t, r, s, dt>: Rule(Value(v, t, "region", r, s, dt) -> DeclaredIn(r, v, t));
+    let port<v, t, r, s, dt>: Rule(Value(Def::RegionPort(r), s, ValueSpec::Of(v, t, dt)) -> DeclaredIn(r, v, t));
     let result<v, t, o, s, dt, k, r, p, h, l>: Rule((
-        Value(v, t, "result", o, s, dt),
-        Operation(o, k, "graph", r, p, h, l)
+        Value(Def::Result(o), s, ValueSpec::Of(v, t, dt)),
+        Operation(o, k, Place::InGraph(r), p, h, l)
     )
         -> DeclaredIn(r, v, t));
-    let flag<o>: Rule(ReplayTheta(o) -> Completed(o, (0 - ((o * 16) + 14))));
+    let flag<o>: Rule(ReplayTheta(o) -> Completed(o, Slot::Temp(o, 14)));
     Schedule::Saturate(List(lexical, body, inner, port, result, flag))
 };
 let theta_code = || -> Schedule {
     let inner_cache<o, flag, k, r, p, h, l>: Rule((
         CacheFlag(o, flag),
-        Operation(o, k, "graph", r, p, h, l)
+        Operation(o, k, Place::InGraph(r), p, h, l)
     )
         -> FlagIn(r, flag));
     let inner_theta<o, flag, k, r, p, h, l>: Rule((
         Completed(o, flag),
-        Operation(o, k, "graph", r, p, h, l)
+        Operation(o, k, Place::InGraph(r), p, h, l)
     )
         -> FlagIn(r, flag));
     let initial_flag<o, d, r, p, inner, bit, home, k, pos, h, l, start>: Rule((
@@ -970,21 +1004,21 @@ let theta_code = || -> Schedule {
         Theta(d, o, r, p),
         Encloses(r, inner),
         FlagIn(inner, bit),
-        Operation(o, k, "graph", home, pos, h, l),
+        Operation(o, k, Place::InGraph(home), pos, h, l),
         Activation(start, home)
     )
         -> (
-        Code(Label::Start(start), 0, o, "zero", bit, (0 - 1), (0 - 1)),
+        Code(Label::Start(start), 0, o, "zero", bit, Slot::None, Slot::None),
         Defines(Label::Start(start), bit)
     ));
     let first<o, bit, home, k, p, h, l, start>: Rule((
         Completed(o, bit),
-        Operation(o, k, "graph", home, p, h, l),
+        Operation(o, k, Place::InGraph(home), p, h, l),
         Activation(start, home)
     )
         -> (
-        Temp(bit, (0 - 1)),
-        Code(Label::Start(start), 0, o, "zero", bit, (0 - 1), (0 - 1)),
+        TempBool(bit),
+        Code(Label::Start(start), 0, o, "zero", bit, Slot::None, Slot::None),
         Defines(Label::Start(start), bit)
     ));
     let initial_slots<o, d, r, p, inner, v, t, home, k, pos, h, l, start>: Rule((
@@ -993,10 +1027,10 @@ let theta_code = || -> Schedule {
         Encloses(r, inner),
         DeclaredIn(inner, v, t),
         !StateTy(t),
-        Operation(o, k, "graph", home, pos, h, l),
+        Operation(o, k, Place::InGraph(home), pos, h, l),
         Activation(start, home)
     )
-        -> Code(Label::Start(start), 0, o, "zero", v, (0 - 1), (0 - 1)));
+        -> Code(Label::Start(start), 0, o, "zero", Slot::Val(v), Slot::None, Slot::None));
     let resume<f, d, home, o, r, p, flag>: Rule((
         Active(f, d, home),
         Placed(d, o),
@@ -1008,9 +1042,9 @@ let theta_code = || -> Schedule {
         Flow(Label::At(d, o), 0, Label::Start(Domain::Exit(d, r))),
         Flow(Label::At(d, o), 1, Label::Enter(d, o)),
         Flow(Label::Enter(d, o), 0, Label::Start(Domain::Predicate(d, r))),
-        Code(Label::At(d, o), 0, o, "branch", (0 - 1), flag, (0 - 1)),
+        Code(Label::At(d, o), 0, o, "branch", Slot::None, flag, Slot::None),
         Reads(Label::At(d, o), flag),
-        Code(Label::Start(Domain::Exit(d, r)), 0, o, "one", flag, (0 - 1), (0 - 1)),
+        Code(Label::Start(Domain::Exit(d, r)), 0, o, "one", flag, Slot::None, Slot::None),
         Defines(Label::Start(Domain::Exit(d, r)), flag),
         Selected(o)
     ));
@@ -1018,7 +1052,10 @@ let theta_code = || -> Schedule {
 };
 
 pub let compile = || -> Schedule {
-    Schedule::Seq(List(memory_attrs(),
+    Schedule::Seq(List(
+        Schedule::Saturate(readers),
+        Schedule::Saturate(dependencies),
+        memory_attrs(),
         load_attrs(),
         instruction_kinds(),
         classify(),
@@ -1030,6 +1067,7 @@ pub let compile = || -> Schedule {
         theta_cache(),
         caching(),
         theta_cache(),
+        rank_groups(),
         ordering(),
         layout(),
         choices(),
@@ -1044,11 +1082,13 @@ pub let compile = || -> Schedule {
         liveness(),
         reachable(),
         terminators(),
-        finish()))
+        finish(),
+        slot_values()))
 };
 
 extract rust demand => "@ct";
 extract rust placement => "@ct";
+extract rust rank_groups => "@ct";
 extract rust ordering => "@ct";
 extract rust layout => "@ct";
 extract rust select => "@ct";
@@ -1071,5 +1111,6 @@ extract rust aliases => "@ct";
 extract rust resolve_ports => "@ct";
 extract rust terminators => "@ct";
 extract rust finish => "@ct";
+extract rust slot_values => "@ct";
 extract rust theta_cache => "@ct";
 extract rust theta_code => "@ct";

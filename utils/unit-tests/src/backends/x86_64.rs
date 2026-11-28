@@ -67,11 +67,11 @@ fn zero_count_shift_reads_prior_carry() {
         .into_iter()
         .flat_map(|block| context.get_block(block).op_ids().to_vec())
         .collect();
-    let carry = tir::analysis::execution_regs(&context.get_op(ops[0])).phys_defs[0];
-    assert!(tir::analysis::execution_regs(&context.get_op(ops[1]))
+    let carry = tir::backend::execution_regs(&context.get_op(ops[0])).phys_defs[0];
+    assert!(tir::backend::execution_regs(&context.get_op(ops[1]))
         .phys_uses
         .contains(&carry));
-    assert!(tir::analysis::execution_regs(&context.get_op(ops[2]))
+    assert!(tir::backend::execution_regs(&context.get_op(ops[2]))
         .phys_uses
         .contains(&carry));
 }

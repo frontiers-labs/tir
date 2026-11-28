@@ -11,6 +11,7 @@ use tir_adt::FxBuildHasher;
 
 use super::code::{Action, ActionRef, Bind, Binds, Node, NodeRef, Reg, Slice, Step, StepRef};
 use crate::ast::Literal;
+use crate::sort::{ContainerSpec, container_spec, register_container_spec};
 use crate::{
     Database, ExternId, F64, LocalTable, Merge, Shape, SortId, SortKind, TableId, TableKind, Value,
 };
@@ -32,6 +33,7 @@ pub(crate) enum SortClass {
 pub(crate) struct SortDecl {
     pub(crate) name: String,
     pub(crate) class: SortClass,
+    pub(crate) container: Option<(ContainerSpec, Vec<u32>)>,
 }
 
 // A constant as a literal of its sort, so a load interns it into the
@@ -398,7 +400,15 @@ pub(crate) fn encode(file: &ProgramFile) -> Vec<u8> {
     let mut w = Writer::default();
     w.list(&file.sorts, |w, sort| {
         w.string(&sort.name);
-        w.word(sort.class as u32);
+        match &sort.container {
+            Some((spec, args)) => {
+                w.word(spec.code());
+                for &arg in args {
+                    w.word(arg);
+                }
+            }
+            None => w.word(sort.class as u32),
+        }
     });
     w.list(&file.consts, |w, decl| {
         w.word(decl.sort);
@@ -805,12 +815,32 @@ fn load(storage: Storage) -> Load<(ProgramFile, Code)> {
         bytes: as_bytes(all),
         strings: &strings,
     };
-    let sorts = r.list(|r| {
+    let sort_count = r.word()? as usize;
+    ensure(sort_count <= r.words.len() - r.at, "truncated")?;
+    let mut sorts = Vec::with_capacity(sort_count);
+    for idx in 0..sort_count {
         let name = r.string()?;
-        const CLASSES: [SortClass; 3] = [SortClass::Eq, SortClass::Base, SortClass::Container];
-        let class = CLASSES[r.below(3, "sort kind")? as usize];
-        Ok(SortDecl { name, class })
-    })?;
+        let tag = r.below(8, "sort kind")?;
+        let (class, container) = match tag {
+            0 => (SortClass::Eq, None),
+            1 => (SortClass::Base, None),
+            2 => (SortClass::Container, None),
+            _ => {
+                let spec =
+                    ContainerSpec::from_code(tag).ok_or(LoadError::Malformed("sort kind"))?;
+                let mut args = Vec::with_capacity(spec.arity());
+                for _ in 0..spec.arity() {
+                    args.push(r.below(idx, "sort")?);
+                }
+                (SortClass::Container, Some((spec, args)))
+            }
+        };
+        sorts.push(SortDecl {
+            name,
+            class,
+            container,
+        });
+    }
     let consts = r.list(|r| {
         let sort = r.below(sorts.len(), "sort")?;
         let value = r.constant(0)?;
@@ -1351,14 +1381,47 @@ pub(super) fn bind(
             SortKind::Container(_) => SortClass::Container,
         };
         let found = db.schema().sort_named(&decl.name);
-        sorts.push(match found {
-            Some(id) if class(db.schema().sort(id).kind()) == decl.class => id,
+        let id = match found {
+            Some(id) if class(db.schema().sort(id).kind()) == decl.class => {
+                if let Some((spec, args)) = &decl.container {
+                    let expected: Vec<SortId> = args.iter().map(|&a| sorts[a as usize]).collect();
+                    let matches = container_spec(db.schema().sort(id).arcsort()).is_some_and(
+                        |(have_spec, have_elems)| {
+                            have_spec == *spec
+                                && have_elems.len() == expected.len()
+                                && have_elems.iter().zip(&expected).all(|(have, &want)| {
+                                    db.schema().sort_named(have.name()) == Some(want)
+                                })
+                        },
+                    );
+                    if !matches {
+                        return Err(LoadError::SortMismatch {
+                            name: decl.name.clone(),
+                        });
+                    }
+                }
+                id
+            }
             None if decl.class == SortClass::Eq => db.add_sort(&decl.name, SortKind::Eq),
+            None if decl.class == SortClass::Container => {
+                let Some((spec, args)) = &decl.container else {
+                    return Err(LoadError::SortMismatch {
+                        name: decl.name.clone(),
+                    });
+                };
+                let elems: Vec<SortId> = args.iter().map(|&a| sorts[a as usize]).collect();
+                register_container_spec(db, &decl.name, *spec, &elems).map_err(|_| {
+                    LoadError::SortMismatch {
+                        name: decl.name.clone(),
+                    }
+                })?
+            }
             _ => {
                 let name = decl.name.clone();
                 return Err(LoadError::SortMismatch { name });
             }
-        });
+        };
+        sorts.push(id);
     }
     let sort = |s: &u32| sorts[*s as usize];
     let consts: Vec<Value> = (file.consts.iter())

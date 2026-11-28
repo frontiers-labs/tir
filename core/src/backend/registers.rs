@@ -1,12 +1,101 @@
 use std::collections::HashMap;
 
-use tir::attributes::{AttributeValue, RegisterAttr};
+use tir::attributes::{AttributeRole, AttributeValue, RegisterAttr};
 use tir::ty::{Ctor, Kind, Param, TypeArg, TypeCtor, TypeSpelling};
 use tir::{Context, Error, OpHandle, TypeId, ValueId, parse::Span};
 use tir_symbolic::term::{no_carrier, valid};
 
-use crate::analysis::defuse::PhysReg;
 use crate::backend::regalloc::RegClassId;
+use crate::backend::{InstrInfo, MachineInstruction};
+
+/// A physical register's architectural view and encoding index.
+pub type PhysReg = (RegClassId, u16);
+
+/// The array of physical registers an operation destroys, such as caller-saved registers.
+pub const CLOBBERS_ATTR: &str = stringify!(clobbers);
+/// The array of additional physical registers an operation reads.
+pub const USES_ATTR: &str = stringify!(uses);
+
+/// Ordered SSA and physical register accesses of one operation.
+#[derive(Clone, Debug, Default)]
+pub struct OpRegs {
+    pub defs: Vec<ValueId>,
+    pub uses: Vec<ValueId>,
+    pub phys_defs: Vec<PhysReg>,
+    pub phys_uses: Vec<PhysReg>,
+}
+
+/// Read the data ports, physical register literals, and additional register uses and clobbers.
+pub fn op_regs(op: &OpHandle) -> OpRegs {
+    let instruction = op.clone().as_interface::<dyn MachineInstruction>();
+    op_regs_with_info(
+        op,
+        instruction.as_ref().map(|instruction| instruction.info()),
+    )
+}
+
+fn op_regs_with_info(op: &OpHandle, info: Option<&InstrInfo>) -> OpRegs {
+    let mut regs = OpRegs {
+        defs: op.value_results().to_vec(),
+        uses: op.value_operands().to_vec(),
+        phys_defs: Vec::new(),
+        phys_uses: Vec::new(),
+    };
+    for &(name, role) in info.into_iter().flat_map(|info| info.register_attrs) {
+        if let Some(register) = register_attr(op, name) {
+            if matches!(role, AttributeRole::Def | AttributeRole::ReadWrite) {
+                regs.phys_defs.push(register);
+            }
+            if matches!(role, AttributeRole::Use | AttributeRole::ReadWrite) {
+                regs.phys_uses.push(register);
+            }
+        }
+    }
+    let physical = |attr: &str, into: &mut Vec<PhysReg>| {
+        op.context.with_attr(op.id, attr, |registers| {
+            let AttributeValue::Array(registers) = registers else {
+                return;
+            };
+            for register in registers.iter() {
+                if let AttributeValue::Register(RegisterAttr::Physical { class, index }) = register
+                {
+                    into.push((*class, *index));
+                }
+            }
+        });
+    };
+    physical(CLOBBERS_ATTR, &mut regs.phys_defs);
+    physical(USES_ATTR, &mut regs.phys_uses);
+    regs
+}
+
+/// Include the instruction behavior's fixed registers and reads implied by
+/// writes that preserve the rest of a physical register.
+pub fn execution_regs(op: &OpHandle) -> OpRegs {
+    let instruction = op.clone().as_interface::<dyn MachineInstruction>();
+    let info = instruction.as_ref().map(|instruction| instruction.info());
+    let mut regs = op_regs_with_info(op, info);
+    let implicit_regs = info.map_or(&[][..], |info| info.implicit_regs);
+    for implicit in implicit_regs {
+        let register = (implicit.class, implicit.index);
+        match implicit.role {
+            AttributeRole::None => {}
+            AttributeRole::Def | AttributeRole::Clobber => regs.phys_defs.push(register),
+            AttributeRole::Use => regs.phys_uses.push(register),
+            AttributeRole::ReadWrite => {
+                regs.phys_uses.push(register);
+                regs.phys_defs.push(register);
+            }
+        }
+    }
+    regs.phys_uses.extend(
+        regs.phys_defs
+            .iter()
+            .copied()
+            .filter(|(class, _)| class.view.merge),
+    );
+    regs
+}
 
 static REG: Ctor = Ctor::new(TypeCtor {
     dialect: "backend",
@@ -109,23 +198,6 @@ pub fn reg_class_type_parser(
     }
 }
 
-/// A fresh value of `class`: the type a machine instruction reads it through.
-pub fn fresh_reg(context: &Context, class: RegClassId) -> ValueId {
-    context
-        .create_value(RegClassType::new(context, class), None)
-        .id()
-}
-
-/// Give a value with no register class the class a machine instruction first
-/// reads it through. Selection retypes the mid-end values it binds — a
-/// constant or stack allocation a target pass materializes later, a call
-/// argument — so every value a machine instruction names is a register.
-pub fn retype_untyped(context: &Context, value: ValueId, class: RegClassId) {
-    if value_class(context, value).is_none() {
-        context.retype_value(value, RegClassType::new(context, class));
-    }
-}
-
 /// The register class `value` holds, or `None` if it is not a register — or no
 /// longer exists, which printing a stale reference must survive.
 pub fn value_class(context: &Context, value: ValueId) -> Option<RegClassId> {
@@ -177,19 +249,6 @@ pub fn slot_pin(op: &OpHandle, name: &str) -> Option<PhysReg> {
         AttributeValue::Register(RegisterAttr::Physical { class, index }) => Some((*class, *index)),
         _ => None,
     }
-}
-
-/// Require `op`'s slot `name` to hold `register`.
-pub fn pin_slot(context: &Context, op: &OpHandle, name: &str, register: PhysReg) {
-    let mut pins = match op.attr(PINS_ATTR) {
-        Some(AttributeValue::Dict(pins)) => *pins,
-        _ => std::collections::BTreeMap::new(),
-    };
-    pins.insert(name.to_string(), phys_attr(register));
-    let mut attributes = op.attributes().to_vec();
-    attributes.retain(|attribute| context.resolve(attribute.name) != PINS_ATTR);
-    attributes.push(context.named_attribute(PINS_ATTR, AttributeValue::Dict(Box::new(pins))));
-    context.set_op_attributes(op.id, attributes);
 }
 
 impl RegAssignment {

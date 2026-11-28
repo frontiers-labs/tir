@@ -349,6 +349,43 @@ impl Colors {
         let key: Vec<u32> = (0..table.schema.keys).map(|c| table.cell(row, c)).collect();
         table.remove(row, hash_row(&key));
     }
+
+    // Live colors at or above `color`: those `drop_color(color)` removes.
+    pub(crate) fn gone_with(&self, color: Color) -> Vec<bool> {
+        let mut gone = vec![false; self.len()];
+        let above = self.alive.iter().filter(|&&c| c >= color.0);
+        for c in above.map(|&c| c as usize) {
+            let parents = self.parents(c as u32);
+            gone[c] = c == color.index() || parents.iter().any(|p| gone[p.index()]);
+        }
+        gone
+    }
+
+    // Whether any live color outside `gone` holds an id made from `mark` on.
+    pub(crate) fn other_holds_from(&self, gone: &[bool], mark: u32) -> bool {
+        let row_holds = |table: &Table| {
+            (0..table.len() as u32).any(|row| {
+                if !table.is_live(row) {
+                    return false;
+                }
+                let c = table.cell(row, 0) as usize;
+                !gone.get(c).copied().unwrap_or(false)
+                    && table
+                        .schema
+                        .ids
+                        .iter()
+                        .any(|&column| table.cell(row, column) >= mark)
+            })
+        };
+        self.rows
+            .iter()
+            .chain(&self.removed)
+            .chain([&self.classes])
+            .any(row_holds)
+            || self.unions.iter().any(|&(c, a, b)| {
+                !gone.get(c as usize).copied().unwrap_or(false) && (a >= mark || b >= mark)
+            })
+    }
 }
 
 // The schema of the color rows of a base table: a color column first.

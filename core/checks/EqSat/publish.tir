@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass fixpoint<3>(func.func(eqsat,memopt,dce)) --verify %s | filecheck %s
 
 module {

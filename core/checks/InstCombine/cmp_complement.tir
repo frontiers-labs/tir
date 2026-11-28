@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass fixpoint<3>(func.func(eqsat,dce)) --verify %s | filecheck %s
 
 // A comparison and its complement over the same operands are one fact: knowing

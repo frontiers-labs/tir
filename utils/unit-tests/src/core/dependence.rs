@@ -4,16 +4,14 @@
 //! Machine instructions have no textual form, so these build the IR directly
 //! rather than through a `.tir` check.
 
-use tir::analysis::defuse::CLOBBERS_ATTR;
 use tir::attributes::{AttributeRole, AttributeValue, ImplicitReg, RegisterAttr};
 use tir::backend::dependence::Dependences;
 use tir::backend::regalloc::{RegClassId, RegClassInfo};
-use tir::backend::{verify_machine_ir, RegAssignment, RegClassType, SymbolOp};
+use tir::backend::{verify_machine_ir, RegAssignment, RegClassType, SymbolOp, CLOBBERS_ATTR};
 use tir::{BlockHandle, Context, OpId, Operation, ValueId};
 
 use super::fixtures::ops::{
     DefOp, DefOpBuilder, ReadFlagsOp, ReadFlagsOpBuilder, SetFlagsOp, SetFlagsOpBuilder,
-    UpdateParamOp, UpdateParamOpBuilder,
 };
 use super::fixtures::{asm_symbol, instr_info, r, reg_class};
 
@@ -38,7 +36,6 @@ static READS_FLAGS: [ImplicitReg; 1] = [ImplicitReg {
 }];
 
 instr_info!(DefOp, "def", &[]);
-instr_info!(UpdateParamOp, "update_param", &[]);
 instr_info!(SetFlagsOp, "set_flags", &WRITES_FLAGS);
 instr_info!(ReadFlagsOp, "read_flags", &READS_FLAGS);
 
@@ -206,11 +203,10 @@ fn an_assignment_makes_values_register_resources() {
 fn clobbers_are_edges() {
     let context = context();
     let (define, value) = def_reg(&context);
-    let barrier = flag_def(&context, value);
-    let reader = flag_use(&context, value);
-    context.set_op_attributes(
-        barrier,
-        vec![context.named_attribute(
+    let barrier = SetFlagsOpBuilder::new(&context)
+        .rs(value)
+        .result_types(vec![RegClassType::new(&context, r())])
+        .attr(
             CLOBBERS_ATTR,
             AttributeValue::Array(
                 vec![AttributeValue::Register(RegisterAttr::Physical {
@@ -219,8 +215,10 @@ fn clobbers_are_edges() {
                 })]
                 .into(),
             ),
-        )],
-    );
+        )
+        .build()
+        .id();
+    let reader = flag_use(&context, value);
     let (_, block) = asm_symbol(&context, &[define, barrier, reader]);
 
     let graph = graph(&context, &block, &RegAssignment::default());
@@ -229,30 +227,4 @@ fn clobbers_are_edges() {
         [0, 1],
         "the reader follows the clobber"
     );
-}
-
-proptest::proptest! {
-    #[test]
-    #[ignore = "IR migration: the fixture requires multiple definitions of one block parameter"]
-    fn parameter_updates_admit_topological_orders(count in 1usize..16, seed in proptest::prelude::any::<u64>()) {
-        let context = context();
-        UpdateParamOp::register_interfaces(&context);
-        let ty = RegClassType::new(&context, r());
-        let parameter = context.create_value(ty, None);
-        let value = parameter.id();
-        let block = context.create_block(vec![parameter]);
-        let mut updates = Vec::new();
-        for _ in 0..count {
-            let update = UpdateParamOpBuilder::new(&context)
-                .rs(value)
-                .result_types(vec![ty])
-                .build()
-                .id();
-            context.set_op_result(update, 0, value);
-            context.insert(block.end(), update);
-            updates.push(update);
-        }
-        let dependences = graph(&context, &block, &RegAssignment::default());
-        proptest::prop_assert_eq!(dependences.shuffle(seed), Some(updates));
-    }
 }

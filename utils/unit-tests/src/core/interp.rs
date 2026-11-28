@@ -301,6 +301,7 @@ module {layout.spec = #layout_spec} {
 
 #[test]
 fn destructure_preserves_captured_read_demand() {
+    use tir::{func::FuncOp, Operation, PassManager};
     for (capture, loads, result) in [
         (r#"%captured = ptr.load %addr : !i32"#, 1, 21),
         (
@@ -491,7 +492,7 @@ fn direct_call_checks_the_callee_precondition() {
         let caller = super::fixtures::module_ops(&ctx, module.id())
             .into_iter()
             .filter_map(|id| ctx.get_op(id).as_op::<FuncOp>())
-            .last()
+            .next_back()
             .unwrap();
         tir::interp::build(&caller).unwrap()
     };

@@ -94,6 +94,7 @@ pub fn parse_and_insert<
 >(
     context: &Context,
     desc: &InstrDesc,
+    encode: Option<&'static super::binary::EncodeSpec>,
     parser: &mut Parser<'src, Token<'src>>,
     insertion: tir::InsertionPoint,
     build: F,
@@ -105,17 +106,12 @@ pub fn parse_and_insert<
     if matches!(parser.peek(), Some(Token::Comma)) {
         return Err(());
     }
-    let op = build(attributes).map_err(|_| ())?;
-    let handle = context.get_op(op.id());
-    if let Some(instruction) = handle
-        .clone()
-        .as_interface::<dyn super::MachineInstruction>()
-        && let Some(encoding) = instruction.info().encode
-        && super::binary::encode_with(&handle, encoding, &RegAssignment::default()).is_err()
+    if let Some(encoding) = encode
+        && !super::binary::can_encode_attributes(context, &attributes, encoding)
     {
-        context.remove_operation(op.id());
         return Err(());
     }
+    let op = build(attributes).map_err(|_| ())?;
     context.insert(insertion, op.id());
     Ok(())
 }

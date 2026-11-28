@@ -29,7 +29,9 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
     crate::common::parse_tir(&context, &input)
         .map_err(|err| format!("{}: {err}", args.input.display()))?;
-    let mut egraph = context.egraph();
+    let mut egraph = context
+        .into_egraph()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::ResourceBusy))?;
     if let Some(path) = args.rules {
         let mut program =
             tir_cdsl::compile_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;

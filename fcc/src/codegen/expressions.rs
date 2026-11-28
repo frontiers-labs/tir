@@ -690,11 +690,7 @@ impl FnCodegen<'_> {
         let result_ty = IntegerType::new(self.context, 32);
 
         let rhs_block = self.new_block();
-        let merge = self.new_block();
-        let result = self
-            .context
-            .append_block_argument(merge.id(), result_ty)
-            .id();
+        let (merge, result) = self.new_block_with_arg(result_ty);
 
         let short_circuit = i64::from(kind == AstKind::LogOr);
         let short_circuit = b::constant(self.context, short_circuit, result_ty)
@@ -747,11 +743,7 @@ impl FnCodegen<'_> {
 
         let then_block = self.new_block();
         let else_block = self.new_block();
-        let merge = self.new_block();
-        let result = self
-            .context
-            .append_block_argument(merge.id(), result_ty)
-            .id();
+        let (merge, result) = self.new_block_with_arg(result_ty);
 
         self.branch_on(condition, &then_block, &else_block);
         for (arm, block) in [(then_node, then_block), (else_node, else_block)] {

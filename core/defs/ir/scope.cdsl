@@ -1,0 +1,86 @@
+use std::core::*;
+use ir::types::RegionId;
+use ir::{Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, Value, ValueSpec, Yield};
+use values::Expr;
+
+pub let ReaderAt: Relation<(OperationId, RegionId, OperationId)>;
+pub let DependsOn: Relation<(RegionId, OperationId, OperationId)>;
+pub let CyclePath: Relation<(RegionId, OperationId, OperationId)>;
+
+let role_name = |rule: Rule| -> Atom {
+    match rule {
+        Rule::Clause(name, _, _) => Atom::StrLit(name),
+        _ => Atom::UnitLit,
+    }
+};
+
+pub let graph_role = { let graph: Rule(() -> ()); role_name(graph) };
+pub let block_role = { let block: Rule(() -> ()); role_name(block) };
+pub let result_role = { let result: Rule(() -> ()); role_name(result) };
+pub let region_role = { let region: Rule(() -> ()); role_name(region) };
+pub let entry_role = { let entry: Rule(() -> ()); role_name(entry) };
+pub let operation_role = { let operation: Rule(() -> ()); role_name(operation) };
+
+pub let readers: List<Rule> = {
+    let member<node, kind, home, index, display, loc, mode, owner, slot, entry>: Rule((
+        Operation(node, kind, Place::InGraph(home), index, display, loc), Region(home, mode, owner, slot, entry)
+    ) -> ReaderAt(node, home, node));
+    let block_member<node, kind, block, index, display, loc, home, order>: Rule((
+        Operation(node, kind, Place::InBlock(block), index, display, loc), Block(block, OptRegion::Some(home), order)
+    ) -> ReaderAt(node, home, node));
+    let enclosing<reader, inner, rep, owner, mode, slot, entry, outer, outer_rep>: Rule((
+        ReaderAt(reader, inner, rep), Region(inner, mode, OptOp::Some(owner), slot, entry),
+        ReaderAt(owner, outer, outer_rep)
+    ) -> ReaderAt(reader, outer, outer_rep));
+    List(member, block_member, enclosing)
+};
+
+pub let dependencies: List<Rule> = {
+    let operand<reader, row, v, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Operand(reader, row, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Value(Def::Result(producer), slot, ValueSpec::Of(v, ty, decl)),
+        ReaderAt(reader, region, rep),
+        Operation(producer, kind, Place::InGraph(region), position, display, loc)
+    ) -> DependsOn(region, rep, producer));
+    let yielded<inner, row, v, mode, owner, port, entry, ty, producer, slot, decl, region, rep, kind, position, display, loc, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Yield(inner, row, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Region(inner, mode, OptOp::Some(owner), port, entry),
+        Value(Def::Result(producer), slot, ValueSpec::Of(v, ty, decl)),
+        ReaderAt(owner, region, rep),
+        Operation(producer, kind, Place::InGraph(region), position, display, loc)
+    ) -> DependsOn(region, rep, producer));
+    List(operand, yielded)
+};
+
+pub let cycles: List<Rule> = {
+    let direct<r, from, to>: Rule(DependsOn(r, from, to) -> CyclePath(r, from, to));
+    let through<r, from, middle, to>: Rule((
+        CyclePath(r, from, middle), DependsOn(r, middle, to)
+    ) -> CyclePath(r, from, to));
+    List(direct, through)
+};
+
+let invalid_output: String;
+
+pub let written_table = rec |rule: Rule| -> String {
+    match rule {
+        Rule::Forall(f) => written_table(f(Atom::VarId(0))),
+        Rule::Clause(_, _, actions) => match actions {
+            List::Cons(action, _) => match action {
+                Action::Insert(table, _) => table,
+                _ => invalid_output,
+            },
+            _ => invalid_output,
+        },
+        _ => invalid_output,
+    }
+};
+
+let output_of = |rules: List<Rule>| -> String {
+    match rules {
+        List::Cons(rule, _) => written_table(rule),
+        _ => invalid_output,
+    }
+};
+
+pub let outputs = { reader_at: output_of(readers), depends_on: output_of(dependencies) };

@@ -92,70 +92,52 @@ enum LoweredExpr {
     Address { ptr: ValueId, elem: TypeId },
 }
 
-/// The λ and δ values a function body names before the module holds their
-/// definitions. Each becomes a placeholder, bound once the whole module is in.
-#[derive(Default)]
+/// The λ and δ values of the module, populated from top-level definitions
+/// before function bodies lower. An undeclared external named inside a body
+/// gets its declaration at the end of the module on first use.
 struct Symbols {
-    order: Vec<(String, ValueId)>,
+    module_body: tir::BlockHandle,
     by_name: HashMap<String, ValueId>,
 }
 
 impl Symbols {
-    fn data(&mut self, context: &Context, name: &str) -> ValueId {
-        self.value(context, name, PtrType::opaque(context))
-    }
-
-    fn function(&mut self, context: &Context, name: &str, signature: &Signature) -> ValueId {
-        let ty = FnType::new(
-            context,
-            &signature.argument_types(context),
-            signature.ret.ty,
-        );
-        self.value(context, name, ty)
-    }
-
-    fn value(&mut self, context: &Context, name: &str, ty: TypeId) -> ValueId {
-        if let Some(value) = self.by_name.get(name) {
-            return *value;
+    fn new(module_body: tir::BlockHandle) -> Self {
+        Self {
+            module_body,
+            by_name: HashMap::new(),
         }
-        let value = context.create_value(ty, None).id();
+    }
+
+    fn define(&mut self, name: &str, value: ValueId) {
+        self.by_name.entry(name.to_string()).or_insert(value);
+    }
+
+    fn data(&mut self, context: &Context, name: &str) -> ValueId {
+        if let Some(&value) = self.by_name.get(name) {
+            return value;
+        }
+        let declaration = b::global_external(context, name)
+            .at(self.module_body.end())
+            .build();
+        let value = declaration.address();
         self.by_name.insert(name.to_string(), value);
-        self.order.push((name.to_string(), value));
         value
     }
 
-    fn bind(self, context: &Context, module: &ModuleOp) {
-        let mut defined = HashMap::new();
-        for op in module.body().iter(context.clone()) {
-            let Some(symbol) = op.clone().as_interface::<dyn tir::Symbol>() else {
-                continue;
-            };
-            if let Some(&result) = op.results().first() {
-                defined.insert(symbol.symbol_name(), result);
-            }
+    fn function(&mut self, context: &Context, name: &str, signature: &Signature) -> ValueId {
+        if let Some(&value) = self.by_name.get(name) {
+            return value;
         }
-        let mut bindings = HashMap::new();
-        for (name, placeholder) in self.order {
-            if let Some(&value) = defined.get(&name) {
-                bindings.insert(placeholder, value);
-                continue;
-            }
-            let declaration = match FnType::signature_of(context, placeholder) {
-                Some((params, ret)) => {
-                    let declaration = func_ops::declare_op(context, &name, ret, &params);
-                    context.insert(module.body().end(), declaration.id());
-                    declaration.id()
-                }
-                None => b::global_external(context, &name)
-                    .at(module.body().end())
-                    .build()
-                    .id(),
-            };
-            bindings.insert(placeholder, context.get_op(declaration).results()[0]);
-        }
-        for (&old, &new) in &bindings {
-            context.replace_value_uses(old, new);
-        }
+        let declaration = func_ops::declare_op(
+            context,
+            name,
+            signature.ret.ty,
+            &signature.argument_types(context),
+        );
+        context.insert(self.module_body.end(), declaration.id());
+        let value = declaration.fn_value();
+        self.by_name.insert(name.to_string(), value);
+        value
     }
 }
 
@@ -213,7 +195,7 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
         }
     }
     let mut signatures = HashMap::new();
-    let mut symbols = Symbols::default();
+    let mut symbols = Symbols::new(module.body());
     let mut globals = HashMap::new();
     let mut global_strings = BTreeMap::new();
     let mut defined_functions = HashSet::new();
@@ -290,7 +272,7 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
     for (value, name) in &global_strings {
         let mut bytes = decode_c_escapes(value).into_bytes();
         bytes.push(0);
-        b::global_bytes(context, name, bytes, 1)
+        let global = b::global_bytes(context, name, bytes, 1)
             .attr(
                 "sym_visibility",
                 AttributeValue::Str("private".to_string().into()),
@@ -298,8 +280,10 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
             .attr("section", AttributeValue::Str(".rodata".to_string().into()))
             .at(module.body().end())
             .build();
+        symbols.define(name, global.address());
     }
 
+    let mut functions = Vec::new();
     for item in items {
         match ast.get_node(item).kind {
             AstKind::Prototype => {
@@ -317,26 +301,23 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                 let declaration =
                     func_ops::declare_op(context, name, sig.ret.ty, &sig.argument_types(context));
                 context.insert(module.body().end(), declaration.id());
+                symbols.define(name, declaration.fn_value());
             }
             AstKind::Function => {
-                let func_op = lower_function(
+                let AstLeaf::Function { name, .. } = ast.get_leaf_data(item).unwrap() else {
+                    unreachable!("function node carries a function payload");
+                };
+                let entity = node_entity(typed, item);
+                let signature = &signatures[&entity];
+                let (func_op, region, param_ids) = create_function_shell(
                     context,
-                    typed,
-                    item,
-                    &signatures,
-                    &globals,
-                    &global_strings,
-                    &mut symbols,
+                    name,
+                    signature,
+                    internal_functions.contains(&entity),
                     module.body().end(),
-                )?;
-                if internal_functions.contains(&node_entity(typed, item)) {
-                    let mut attributes = func_op.attributes().to_vec();
-                    attributes.push(context.named_attribute(
-                        "sym_visibility",
-                        AttributeValue::Str("private".to_string().into()),
-                    ));
-                    context.set_op_attributes(func_op.id(), attributes);
-                }
+                );
+                symbols.define(name, func_op.fn_value());
+                functions.push((item, func_op, region, param_ids));
             }
             AstKind::Global => {
                 let AstLeaf::Global { is_extern, .. } = ast.get_leaf_data(item).unwrap() else {
@@ -353,9 +334,10 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                         && !defined_globals.contains(&entity)
                         && declared_globals.insert(entity)
                     {
-                        b::global_external(context, &global.name)
+                        let op = b::global_external(context, &global.name)
                             .at(module.body().end())
                             .build();
+                        symbols.define(&global.name, op.address());
                         continue;
                     }
                     // A tentative definition reserves storage only when no
@@ -368,7 +350,8 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                                 AttributeValue::Str("private".to_string().into()),
                             );
                         }
-                        definition.at(module.body().end()).build();
+                        let op = definition.at(module.body().end()).build();
+                        symbols.define(&global.name, op.address());
                     }
                     continue;
                 };
@@ -423,13 +406,27 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                         AttributeValue::Str("private".to_string().into()),
                     );
                 }
-                definition.at(module.body().end()).build();
+                let op = definition.at(module.body().end()).build();
+                symbols.define(&global.name, op.address());
             }
             AstKind::RecordDecl | AstKind::EnumDecl | AstKind::Typedef | AstKind::Attribute => {}
             _ => unreachable!("top-level item was checked before emission"),
         }
     }
-    symbols.bind(context, &module);
+    for (item, func_op, region, param_ids) in functions {
+        lower_function(
+            context,
+            typed,
+            item,
+            &func_op,
+            region,
+            &param_ids,
+            &signatures,
+            &globals,
+            &global_strings,
+            &mut symbols,
+        )?;
+    }
     b::module_end(context).at(module.body().end()).build();
     Ok(module)
 }
@@ -575,28 +572,13 @@ fn crosses_loop_boundary(ast: &Ast, statement: NodeId, in_loop: bool) -> bool {
         .any(|child| crosses_loop_boundary(ast, child, in_loop))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The explicit destination joins the existing frontend inputs."
-)]
-fn lower_function(
+fn create_function_shell(
     context: &Context,
-    typed: &TypedAst,
-    func: NodeId,
-    signatures: &HashMap<EntityId, Signature>,
-    globals: &HashMap<EntityId, Global>,
-    strings: &BTreeMap<String, String>,
-    symbols: &mut Symbols,
+    name: &str,
+    signature: &Signature,
+    is_private: bool,
     insertion: tir::InsertionPoint,
-) -> Result<impl Operation, Diagnostic> {
-    // The function's rows share chunks with no other function's.
-
-    let ast = typed.ast();
-    let AstLeaf::Function { name, .. } = ast.get_leaf_data(func).unwrap() else {
-        unreachable!("function node carries a function payload");
-    };
-    let signature = &signatures[&node_entity(typed, func)];
-
+) -> (func_ops::FuncOp, tir::RegionId, Vec<ValueId>) {
     // Entry block arguments carry the incoming parameter values; parameters are
     // the function node's leading children.
     let mut param_values = Vec::new();
@@ -630,7 +612,7 @@ fn lower_function(
 
     let mut func_builder = func_ops::func(
         context,
-        name.as_str(),
+        name,
         signature.ret.ty,
         FnType::new(
             context,
@@ -639,6 +621,12 @@ fn lower_function(
         ),
         Some(region.id()),
     );
+    if is_private {
+        func_builder = func_builder.attr(
+            "sym_visibility",
+            AttributeValue::Str("private".to_string().into()),
+        );
+    }
     if signature.ret.indirect {
         func_builder = func_builder.result_address();
     }
@@ -651,6 +639,30 @@ fn lower_function(
         func_builder = func_builder.noalias(&noalias);
     }
     let func_op = func_builder.at(insertion).build();
+    (func_op, region.id(), param_ids)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The explicit destination joins the existing frontend inputs."
+)]
+fn lower_function(
+    context: &Context,
+    typed: &TypedAst,
+    func: NodeId,
+    func_op: &func_ops::FuncOp,
+    region: tir::RegionId,
+    param_ids: &[ValueId],
+    signatures: &HashMap<EntityId, Signature>,
+    globals: &HashMap<EntityId, Global>,
+    strings: &BTreeMap<String, String>,
+    symbols: &mut Symbols,
+) -> Result<(), Diagnostic> {
+    let ast = typed.ast();
+    let AstLeaf::Function { name, .. } = ast.get_leaf_data(func).unwrap() else {
+        unreachable!("function node carries a function payload");
+    };
+    let signature = &signatures[&node_entity(typed, func)];
     let indirect_return = signature.ret.indirect.then(|| param_ids[0]);
     let parameter_start = usize::from(signature.ret.indirect);
 
@@ -670,7 +682,7 @@ fn lower_function(
         terminated: false,
         return_slot: None,
         result_type: None,
-        region: region.id(),
+        region,
         exit_block: None,
         label_blocks: HashMap::new(),
         structured_loops: false,
@@ -680,5 +692,5 @@ fn lower_function(
     };
     cg.lower_body(func, &param_ids[parameter_start..], &signature.params)?;
 
-    Ok(func_op)
+    Ok(())
 }

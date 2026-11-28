@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{BackendReg, Block, Cfg, Ptr, State, UInt};
+use ir::types::{Block, Cfg, Ptr, UInt};
 
 pub let section = op {
     signature: () -> (),

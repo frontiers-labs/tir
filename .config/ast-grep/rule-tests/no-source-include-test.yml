@@ -1,5 +1,6 @@
 id: no-source-include
 valid:
+  - 'include!(concat!(env!(stringify!(OUT_DIR)), stringify!(/), stringify!(signature_sites), stringify!(.rs)));'
   - 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));'
   - 'std::include! { concat!(env!("OUT_DIR"), "/generated.rs") }'
   - 'include!(env!("OUT_DIR"));'
