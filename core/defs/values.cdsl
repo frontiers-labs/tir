@@ -1,0 +1,24 @@
+use std::core::*;
+use ir::types::{RegionId, TypeId, ValueId};
+
+pub type Invocation;
+
+extract rust Invocation => i64;
+extract egglog Invocation => i64;
+
+pub enum Node {
+    Anchor(ValueId),
+    Apply(OperationKind, TypeId, Vec<Expr>, Vec<BigInt>),
+}
+
+pub enum Expr {
+    At(ValueId, Node, Vec<OperationId>, RegionId, Invocation),
+}
+
+extract egglog Node => "values::Node";
+extract egglog Expr => "values::Expr";
+
+pub let invocation: Bool -> Invocation;
+pub let invocation_root: Bool -> OperationId;
+pub let FreshOp: Fresh<(Invocation, RegionId, Node), OperationId>;
+pub let FreshVal: Fresh<(Invocation, RegionId, Node), ValueId>;

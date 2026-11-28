@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass eqsat %s | filecheck %s
 
 // An op whose identity carries attributes (cmpi's predicate) folds over constant

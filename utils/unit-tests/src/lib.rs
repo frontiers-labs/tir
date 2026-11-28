@@ -111,7 +111,6 @@ mod core {
     mod context;
     mod dependence;
     mod dialects;
-    mod edits;
     mod encodings;
     mod eqsat;
     mod fixtures;
@@ -139,5 +138,7 @@ mod egglog {
     mod colors;
     mod database;
     mod engine;
+    mod extract;
     mod groups;
+    mod program;
 }

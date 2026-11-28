@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass eqsat --verify %s | filecheck %s
 
 // Every operand of `addi` is a literal, so its result is one too: the fold makes

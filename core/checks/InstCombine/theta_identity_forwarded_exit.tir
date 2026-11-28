@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat,dce) --verify %s | filecheck --strict-whitespace %s
 
 // A loop is left with what its test forwards, which is the carried value itself

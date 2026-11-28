@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[allow(dead_code)]
@@ -8,6 +8,7 @@ mod generated {
 
 use generated::{Class, Index, OperationId};
 type Label = Class<generated::Label>;
+type Slot = Class<generated::Slot>;
 
 use super::*;
 use crate::attributes::AttributeValue;
@@ -56,7 +57,7 @@ type Result<T> = std::result::Result<T, BuildError>;
 pub fn build(entry: &FuncOp) -> Result<Program> {
     let ctx = &entry.handle().context;
     crate::check_types(ctx).map_err(|err| BuildError::Unsupported(err.to_string()))?;
-    let mut db = ctx.eqsat_database()?;
+    let (mut db, _) = ctx.eqsat_database_with_tables(&[])?;
     let mut rules = generated::Program::load(&mut db)?;
     let root = OperationId::from_raw(entry.id().number());
     rules.insert_interp_root((root,))?;
@@ -116,7 +117,8 @@ struct Indexes {
     cases: Index<Label, generated::CaseBitsClassRow>,
     flow: Index<Label, generated::FlowClassRow>,
     args: Index<Label, generated::OutArgClassRow>,
-    calls: Index<OperationId, generated::ArgRow>,
+    callees: Index<OperationId, generated::CallCalleeRow>,
+    call_args: Index<OperationId, generated::CallArgClassRow>,
 }
 
 impl Indexes {
@@ -128,7 +130,8 @@ impl Indexes {
             cases: rules.index_case_bits_by_block(),
             flow: rules.index_flow_by_block(),
             args: rules.index_out_arg_by_block(),
-            calls: rules.index_arg_by_operation(),
+            callees: rules.index_call_callee_by_operation(),
+            call_args: rules.index_call_arg_by_operation(),
         }
     }
 }
@@ -157,34 +160,42 @@ fn ordered<R, K: Ord>(
 
 struct Slots<'a> {
     ctx: &'a Context,
-    temp_types: BTreeMap<i64, i64>,
+    slot_values: BTreeMap<Slot, ValueId>,
+    temp_bools: BTreeSet<Slot>,
+    temp_likes: BTreeMap<Slot, ValueId>,
     pointer_width: Option<u32>,
-    numbers: BTreeMap<i64, Reg>,
+    numbers: BTreeMap<Slot, Reg>,
     widths: Vec<u32>,
 }
 
 impl Slots<'_> {
-    fn reg(&mut self, v: i64) -> Result<Reg> {
+    fn value_width(&self, id: ValueId) -> Result<u32> {
+        let ty = self.ctx.get_value(id).ty();
+        if crate::ptr::PtrType::view(self.ctx, ty).is_some() {
+            self.pointer_width.ok_or_else(|| {
+                BuildError::Unsupported(
+                    "pointer argument needs a layout with a pointer width".into(),
+                )
+            })
+        } else {
+            width(self.ctx, ty)
+        }
+    }
+
+    fn reg(&mut self, v: Slot) -> Result<Reg> {
         if let Some(r) = self.numbers.get(&v) {
             return Ok(*r);
         }
-        let like = self.temp_types.get(&v).copied().unwrap_or(v);
-        let w = if like == -1 {
+        let w = if let Some(&id) = self.slot_values.get(&v) {
+            self.value_width(id)?
+        } else if self.temp_bools.contains(&v) {
             1
+        } else if let Some(&id) = self.temp_likes.get(&v) {
+            self.value_width(id)?
         } else {
-            let id = u32::try_from(like).map_err(|_| {
-                BuildError::Unsupported(format!("missing type for virtual slot {v}"))
-            })?;
-            let ty = self.ctx.get_value(ValueId::from_number(id)).ty();
-            if crate::ptr::PtrType::view(self.ctx, ty).is_some() {
-                self.pointer_width.ok_or_else(|| {
-                    BuildError::Unsupported(
-                        "pointer argument needs a layout with a pointer width".into(),
-                    )
-                })?
-            } else {
-                width(self.ctx, ty)?
-            }
+            return Err(BuildError::Unsupported(format!(
+                "missing type for virtual slot {v:?}"
+            )));
         };
         let r = Reg(self.widths.len() as u32);
         self.widths.push(w);
@@ -219,9 +230,23 @@ fn materialize(
         .enumerate()
         .map(|(i, &l)| (l, i as u32))
         .collect();
+    let slot_values = rules
+        .slot_of_classes(tir_egglog::Color::BASE)
+        .map(|r| r.map(|(slot, v)| (slot, ValueId::from_number(v.raw()))))
+        .collect::<std::result::Result<_, _>>()?;
+    let temp_bools = rules
+        .temp_bool_classes(tir_egglog::Color::BASE)
+        .map(|r| r.map(|(slot,)| slot))
+        .collect::<std::result::Result<_, _>>()?;
+    let temp_likes = rules
+        .temp_like_classes(tir_egglog::Color::BASE)
+        .map(|r| r.map(|(slot, v)| (slot, ValueId::from_number(v.raw()))))
+        .collect::<std::result::Result<_, _>>()?;
     let mut slots = Slots {
         ctx,
-        temp_types: rules.temp().collect::<std::result::Result<_, _>>()?,
+        slot_values,
+        temp_bools,
+        temp_likes,
         pointer_width: crate::layout::DataLayout::for_op(ctx, op(function).id)
             .and_then(|l| l.pointer_size()),
         numbers: BTreeMap::new(),
@@ -235,9 +260,9 @@ fn materialize(
         edges: vec![],
     };
     for label in labels {
-        let params = ordered(rules.listed(&ix.params, label)?, |r| (r.1, r.2))?
+        let params = ordered(rules.listed(&ix.params, label)?, |r| (r.1, r.2, r.3))?
             .into_iter()
-            .map(|(_, _, _, value)| slots.reg(value))
+            .map(|(_, _, _, _, value)| slots.reg(value))
             .collect::<Result<Vec<_>>>()?;
         if label == entry {
             let function_op = op(function)
@@ -251,13 +276,13 @@ fn materialize(
             }
         }
         let mut targets = BTreeMap::new();
-        let arguments = ordered(rules.listed(&ix.args, label)?, |r| (r.2, r.3))?;
+        let arguments = ordered(rules.listed(&ix.args, label)?, |r| (r.2, r.3, r.4))?;
         for flow in rules.listed(&ix.flow, label)? {
             let (_, side, target) = flow?;
             let arguments = arguments
                 .iter()
                 .filter(|r| r.1 == side)
-                .map(|r| slots.reg(r.4))
+                .map(|r| slots.reg(r.5))
                 .collect::<Result<Vec<_>>>()?;
             let dest = *block_ids
                 .get(&target)
@@ -337,7 +362,10 @@ fn materialize(
                         crate::layout::DataLayout::for_op(ctx, load.id).ok_or_else(|| {
                             BuildError::Unsupported("load has no pointer layout".into())
                         })?;
-                    let result_ty = ctx.get_value(ValueId::from_number(output as u32)).ty();
+                    let output_val = *slots.slot_values.get(&output).ok_or_else(|| {
+                        BuildError::Unsupported("load output is not an IR value".into())
+                    })?;
+                    let result_ty = ctx.get_value(output_val).ty();
                     if layout.pointer_size() != Some(slots.widths[address.0 as usize])
                         || layout
                             .layout_of(result_ty)
@@ -355,15 +383,15 @@ fn materialize(
                 "branch" => Inst::Branch(slots.reg(lhs)?, edge(0)?, edge(1)?),
                 "jump" => Inst::Jump(edge(0)?),
                 "call" => {
-                    let args = ordered(rules.listed(&ix.calls, operation)?, |r| r.1)?;
-                    let (target, values) = args
-                        .split_first()
+                    let (_, target) = rules
+                        .listed(&ix.callees, operation)?
+                        .next()
+                        .transpose()?
                         .ok_or_else(|| BuildError::Unsupported("missing callee".into()))?;
-                    let target = u32::try_from(target.2)
-                        .map_err(|_| BuildError::Unsupported("invalid callee ID".into()))?;
                     let callee = *functions
-                        .get(&OperationId::from_raw(target))
+                        .get(&target)
                         .ok_or_else(|| BuildError::Unsupported("callee has no body".into()))?;
+                    let values = ordered(rules.listed(&ix.call_args, operation)?, |r| r.1)?;
                     let id = Args(f.args.len() as u32);
                     f.args.push(
                         values

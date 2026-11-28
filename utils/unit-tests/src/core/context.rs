@@ -1,8 +1,6 @@
 //! Context tests: staged regions, port growth, interning and spine bumps.
 
-use tir::{
-    builtin, func::FuncOp, scf, BlockHandle, Commutative, Context, OpId, Operation, Use, ValueId,
-};
+use tir::{builtin, func::FuncOp, scf, BlockHandle, Commutative, Context, OpId, Operation, Use};
 
 use super::fixtures;
 
@@ -126,30 +124,6 @@ fn module_with_function(context: &Context) -> (OpId, OpId, BlockHandle) {
 }
 
 #[test]
-fn adopting_a_value_makes_the_block_define_it() {
-    let context = Context::with_default_dialects();
-    let (_, _, body) = module_with_function(&context);
-    let i32 = builtin::IntegerType::new(&context, 32);
-    let input = context.create_value(i32, None);
-    let produced = builtin::ops::addi(&context, input.id(), input.id(), i32).build();
-    let result = context.get_op(produced.id()).results()[0];
-    let reader = builtin::ops::addi(&context, result, result, i32).build();
-    context.insert(body.end(), reader.id());
-
-    context.adopt_block_argument(body.id(), result);
-
-    let block = context.get_block(body.id());
-    assert_eq!(block.arguments().len(), 1);
-    assert_eq!(block.arguments()[0].id(), result);
-    assert!(context.is_block_argument(result));
-    assert_eq!(context.get_value(result).defining_op(), None);
-    assert_eq!(
-        context.get_op(reader.id()).operands().as_slice(),
-        vec![result; 2]
-    );
-}
-
-#[test]
 fn parent_block_tracks_membership() {
     let context = Context::with_default_dialects();
     let i32 = builtin::IntegerType::new(&context, 32);
@@ -165,15 +139,9 @@ fn parent_block_tracks_membership() {
     assert_eq!(context.parent_block(add.id()), Some(block.id()));
     assert_eq!(context.get_op(add.id()).parent_block(), Some(block.id()));
 
-    // Replacing swaps the parent over to the new op; the old op is detached.
-    let sub = builtin::ops::subi(&context, a.id(), b.id(), i32).build();
-    assert!(block.replace_op(add.id(), sub.id()));
+    // Moving back to root clears it.
+    context.insert(tir::InsertionPoint::Root, add.id());
     assert_eq!(context.parent_block(add.id()), None);
-    assert_eq!(context.parent_block(sub.id()), Some(block.id()));
-
-    // Removing clears it.
-    assert!(block.remove_op(sub.id()));
-    assert_eq!(context.parent_block(sub.id()), None);
 }
 
 #[test]
@@ -184,45 +152,46 @@ fn parent_region_tracks_membership() {
 
     region.add_block(block.id());
     assert_eq!(context.parent_region(block.id()), Some(region.id()));
-
-    assert!(region.remove_block(block.id()));
-    assert_eq!(context.parent_region(block.id()), None);
 }
 
 #[test]
-fn replacing_value_uses_reaches_a_nested_region() {
+fn forward_references_bind_across_nested_regions() {
     let context = Context::with_default_dialects();
-    let (_, _, body) = module_with_function(&context);
-    let i32 = builtin::IntegerType::new(&context, 32);
-    let a = context.create_value(i32, None);
-    let b = context.create_value(i32, None);
-    let bound = context.create_value(i32, None);
-
-    let body_region = context.create_region();
-    let counter = context.create_value(i32, None);
-    let body_block = context.create_block(vec![counter]);
-    body_region.add_block(body_block.id());
-    let nested = builtin::ops::addi(&context, a.id(), a.id(), i32).build();
-    context.insert(body_block.end(), nested.id());
-    scf::ops::r#yield(&context, vec![])
-        .at(body_block.end())
-        .build();
-    scf::nodes::ForOpBuilder::new(&context)
-        .lb(bound.id())
-        .inits(vec![])
-        .ub(bound.id())
-        .step(bound.id())
-        .body(body_region.id())
-        .result_types(vec![i32])
-        .at(body.end())
-        .build();
-
-    context.replace_value_uses(a.id(), b.id());
-
-    assert_eq!(
-        context.get_op(nested.id()).operands().as_slice(),
-        vec![b.id(); 2]
+    let module = fixtures::parse_in(
+        &context,
+        r#"module {
+            %caller = func.func @caller(%n: !i32) -> !i32 {
+                %z = constant {value = 0} : !i32
+                %s = constant {value = 1} : !i32
+                %i, %r = scf.for %c = %z to %n step %s (%acc = %z) {
+                    %v = func.call %callee(%acc : !i32) -> !i32
+                    -> %v
+                }
+                -> %r
+            }
+            %callee = func.func @callee(%x: !i32) -> !i32 {
+                -> %x
+            }
+            module_end
+        }"#,
     );
+    let ops = fixtures::module_ops(&context, module.id());
+    let callee_val = context.get_op(ops[1]).results()[0];
+    let caller_region = context.get_op(ops[0]).regions()[0];
+    let loop_op = context
+        .get_region(caller_region)
+        .op_ids()
+        .into_iter()
+        .find(|&id| context.get_op(id).is::<scf::ForOp>())
+        .expect("for op");
+    let call_op = context
+        .get_region(context.get_op(loop_op).regions()[0])
+        .op_ids()
+        .into_iter()
+        .find(|&id| context.get_op(id).is::<tir::func::CallOp>())
+        .expect("call op");
+    assert_eq!(context.get_op(call_op).operands()[0], callee_val);
+    tir::check_types(&context).expect("bound forward call verifies");
 }
 
 #[test]
@@ -282,139 +251,11 @@ fn uses_of_lists_each_operand_slot() {
     assert!(!context.is_used(add.result()));
 }
 
-fn add_fixture(context: &Context) -> (ValueId, ValueId, OpId) {
-    let (_, _, body) = module_with_function(context);
-    let i32_ty = builtin::IntegerType::new(context, 32);
-    let c = builtin::ops::constant(context, 1, i32_ty).build();
-    context.insert(body.end(), c.id());
-    let d = builtin::ops::constant(context, 2, i32_ty).build();
-    context.insert(body.end(), d.id());
-    let add = builtin::ops::addi(context, c.result(), c.result(), i32_ty).build();
-    context.insert(body.end(), add.id());
-    (c.result(), d.result(), add.id())
-}
-
-#[test]
-fn setting_one_operand_moves_one_use() {
-    let context = Context::with_default_dialects();
-    let (c, d, add) = add_fixture(&context);
-
-    context.set_op_operand(add, 1, d);
-
-    assert_eq!(context.uses_of(c), [Use::new(add, 0)]);
-    assert_eq!(context.uses_of(d), [Use::new(add, 1)]);
-}
-
-#[test]
-fn setting_every_operand_relinks_the_uses() {
-    let context = Context::with_default_dialects();
-    let (c, d, add) = add_fixture(&context);
-
-    context.set_op_operands(add, vec![d]);
-
-    assert!(!context.is_used(c));
-    assert_eq!(context.uses_of(d), [Use::new(add, 0)]);
-}
-
-#[test]
-fn use_indices_follow_a_port_into_its_place() {
-    let context = Context::with_default_dialects();
-    let (_, d, add) = add_fixture(&context);
-    let token = context
-        .create_value(tir::builtin::StateType::memory(&context), None)
-        .id();
-
-    context.append_operand(add, token);
-    context.append_operand(add, d);
-
-    let operands = context.get_op(add).operands();
-    for r#use in context.uses_of(d) {
-        assert_eq!(operands[r#use.index], d);
-    }
-    assert_eq!(context.uses_of(token), [Use::new(add, 2)]);
-}
-
-#[test]
-fn replacing_value_uses_reaches_a_detached_op() {
-    let context = Context::with_default_dialects();
-    let (c, d, _) = add_fixture(&context);
-    let i32_ty = builtin::IntegerType::new(&context, 32);
-    let detached = builtin::ops::addi(&context, c, c, i32_ty).build();
-
-    context.replace_value_uses(c, d);
-
-    assert_eq!(context.get_op(detached.id()).operands().as_slice(), [d; 2]);
-    assert!(!context.is_used(c));
-    assert_eq!(context.use_count(d), 4);
-}
-
 #[test]
 fn stored_entities_keep_their_size_budget() {
     // An attribute is its interned name plus an `AttributeValue`, whose widest
     // variant is `RegisterAttr::Assigned`.
     assert_eq!(std::mem::size_of::<tir::attributes::NamedAttribute>(), 32);
-}
-
-#[test]
-fn growing_an_op_promotes_its_run_and_keeps_its_uses() {
-    let context = Context::with_default_dialects();
-    let (c, d, add) = add_fixture(&context);
-    let i32_ty = builtin::IntegerType::new(&context, 32);
-
-    let extra: Vec<ValueId> = (0..5)
-        .map(|_| context.create_value(i32_ty, None).id())
-        .collect();
-    for value in &extra {
-        context.append_operand(add, *value);
-    }
-
-    let operands = context.get_op(add).operands();
-    assert_eq!(operands.len(), 7);
-    for (index, value) in operands.iter().enumerate() {
-        assert!(
-            context.uses_of(*value).contains(&Use::new(add, index)),
-            "operand {index} lost its use list entry"
-        );
-    }
-    assert!(context.uses_of(c).iter().all(|r#use| r#use.op == add));
-    assert!(context.uses_of(d).iter().all(|r#use| r#use.op == add));
-}
-
-proptest::proptest! {
-    #[test]
-    fn block_permutations_preserve_identity(keys in proptest::collection::vec(proptest::num::u32::ANY, 2..24)) {
-        let context = Context::with_default_dialects();
-        let (_, function, entry) = module_with_function(&context);
-        let body = context.get_op(function).regions()[0];
-        let region = context.get_region(body);
-        let i32 = builtin::IntegerType::new(&context, 32);
-        let value = context.create_value(i32, None);
-        let add = builtin::ops::addi(&context, value.id(), value.id(), i32).build();
-        context.insert(entry.end(), add.id());
-        let result = context.get_op(add.id()).results()[0];
-        for _ in &keys {
-            region.add_block(context.create_block(vec![]).id());
-        }
-        let original = region.block_ids();
-        let mut tail: Vec<_> = original[1..].iter().copied().zip(&keys).collect();
-        tail.sort_by_key(|(_, key)| *key);
-        let order: Vec<_> = std::iter::once(original[0]).chain(tail.into_iter().map(|(block, _)| block)).collect();
-        let contents = entry.op_ids();
-        context.reorder_region_blocks(body, order.clone()).unwrap();
-        proptest::prop_assert_eq!(region.block_ids(), order.clone());
-        proptest::prop_assert_eq!(entry.op_ids(), contents);
-        proptest::prop_assert!(context.has_value(result));
-        for block in original {
-            proptest::prop_assert_eq!(context.parent_region(block), Some(body));
-        }
-        let mut duplicate = order.clone();
-        duplicate[1] = duplicate[0];
-        proptest::prop_assert!(context.reorder_region_blocks(body, duplicate).is_err());
-        let mut changed_entry = order.clone();
-        changed_entry.swap(0, 1);
-        proptest::prop_assert!(context.reorder_region_blocks(body, changed_entry).is_err());
-        proptest::prop_assert_eq!(region.block_ids(), order);
-    }
 }
 
 #[test]
@@ -424,7 +265,13 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
     let context = Context::with_default_dialects();
     let ty = builtin::IntegerType::new(&context, 32);
     let block = context.create_block(vec![]);
-    let graph = context.create_nodes_region(vec![], vec![], vec![]);
+    let graph_module =
+        fixtures::parse_in(&context, "module {\nfunc.func @g() {\n->\n}\nmodule_end\n}");
+    let graph = context.get_region(
+        context
+            .get_op(fixtures::module_ops(&context, graph_module.id())[0])
+            .regions()[0],
+    );
     let root = builtin::ops::constant(&context, 0, ty)
         .at(InsertionPoint::Root)
         .build();
@@ -457,4 +304,142 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
     context.insert(InsertionPoint::Root, tail.id());
     assert_eq!(block.op_ids(), vec![head.id()]);
     assert_eq!(context.insertion_point(tail.id()), InsertionPoint::Root);
+}
+
+#[test]
+fn cfg_terminators_read_successors_without_legacy_blob_attributes() {
+    let context = Context::with_default_dialects();
+    let module = super::fixtures::parse_in(
+        &context,
+        r#"module {
+            func.func @dispatch(%p: !i1, %x: !i32, %s: !i32) -> !i32 {
+                cfg.cond_br %p, ^arm(%x : !i32), ^sw(%s : !i32)
+              ^arm(%a: !i32):
+                cfg.br ^done(%a : !i32)
+              ^sw(%k: !i32):
+                cfg.switch %k : !i32, [
+                  default: ^done(%x : !i32),
+                  10: ^done(%k : !i32)
+                ]
+              ^done(%r: !i32):
+                func.return %r
+            }
+            module_end
+        }"#,
+    );
+
+    let mut before = String::new();
+    tir::print_ir(&module, &context, &mut tir::IRFormatter::new(&mut before)).unwrap();
+
+    // Strip all successor-encoding attributes from cfg.br / cfg.cond_br / cfg.switch,
+    // keeping only `cases` on cfg.switch. Successor + SuccessorArgument remain live.
+    let cfg_ops: Vec<OpId> = super::fixtures::module_ops(&context, module.id())
+        .into_iter()
+        .flat_map(|op_id| context.get_op(op_id).regions())
+        .flat_map(|region| context.get_region(region).block_ids())
+        .flat_map(|block| context.get_block(block).op_ids())
+        .filter(|&id| context.get_op(id).dialect().as_str() == "cfg")
+        .collect();
+    {
+        let mut db = context.database_mut();
+        let mut program = super::eqsat::replace_rules::Program::load_local(&mut db, &[]).unwrap();
+        for id in cfg_ops {
+            program
+                .insert_strip_op((super::eqsat::replace_rules::OperationId::from_raw(
+                    id.number(),
+                ),))
+                .unwrap();
+        }
+        program.strip_non_cases_attrs().unwrap();
+        program.rebuild().unwrap();
+    }
+
+    let mut after = String::new();
+    tir::print_ir(&module, &context, &mut tir::IRFormatter::new(&mut after)).unwrap();
+    assert_eq!(after, before);
+    tir::check_types(&context).unwrap();
+}
+
+#[test]
+fn merge_modules_deduplicates_and_renames_types() {
+    let context = Context::with_default_dialects();
+    let into = fixtures::parse_in(
+        &context,
+        r#"module {
+            type.def !Pair = !struct<{a: !i32, b: !i32}>
+            type.def !B = !struct<{x: !i32}>
+            type.def !A = !struct<{p: !ptr.p<!B>}>
+            type.def !Node
+            type.def !Leaf = !struct<{v: !i8}>
+            %fn_f = func.func @f(%0: !ptr.p<!A>) -> !ptr.p<!A> {
+                func.return %0
+            }
+            module_end
+        }"#,
+    );
+    let from = fixtures::parse_in(
+        &context,
+        r#"module {
+            type.def !Pair = !struct<{a: !i32, b: !i32}>
+            type.def !B = !struct<{x: !i64}>
+            type.def !A = !struct<{p: !ptr.p<!B>}>
+            type.def !Node = !struct<{v: !i32}>
+            type.def !Leaf
+            %fn_g = func.func @g(%0: !ptr.p<!A>, %1: !ptr.p<!Pair>) -> !ptr.p<!A> {
+                %2 = freeze %0 : !ptr.p<!A>
+                func.return %2
+            }
+            %fn_h = func.func @h(%0: !ptr.p<!A>) -> !ptr.p<!A> {
+                -> %0
+            }
+            module_end
+        }"#,
+    );
+
+    tir::symbol_table::merge_modules(&context, into.id(), from.id()).unwrap();
+    let mut rendered = String::new();
+    tir::print_ir(&into, &context, &mut tir::IRFormatter::new(&mut rendered)).unwrap();
+
+    assert!(
+        rendered.contains("type.def !Pair = !struct<{a: !i32, b: !i32}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !B = !struct<{x: !i32}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !A = !struct<{p: !ptr.p<!B>}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !B.1 = !struct<{x: !i64}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !A.1 = !struct<{p: !ptr.p<!B.1>}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !Node = !struct<{v: !i32}>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("type.def !Leaf = !struct<{v: !i8}>"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.matches("type.def ").count(), 7, "{rendered}");
+    assert!(rendered.contains("func.func @f(%"), "{rendered}");
+    assert!(
+        rendered.contains(": !ptr.p<!A>) -> !ptr.p<!A>"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("func.func @g("), "{rendered}");
+    assert!(rendered.contains(": !ptr.p<!A.1>, %"), "{rendered}");
+    assert!(
+        rendered.contains(": !ptr.p<!Pair>) -> !ptr.p<!A.1>"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("func.func @h("), "{rendered}");
+    tir::check_types(&context).unwrap();
 }

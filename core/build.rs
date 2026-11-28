@@ -3,9 +3,11 @@ use tir_cdsl::OutputKind::{OpDef, Program};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tir_cdsl::compile([
         ("core::ir::*", Program("ir_program.rs")),
+        ("core::ir::signatures::*", Program("signature_sites.rs")),
+        ("core::passes::fixups::*", Program("fixups.rs")),
         #[cfg(feature = "interp")]
         ("core::interp::*", Program("interp.rs")),
-        ("core::std::ir::interfaces::*", OpDef("interfaces.rs")),
+        ("core::ir::interfaces::*", OpDef("interfaces.rs")),
         ("core::dialects::builtin::*", OpDef("builtin.rs")),
         ("core::dialects::fp::*", OpDef("fp.rs")),
         ("core::dialects::asm::*", OpDef("asm_ops.rs")),
@@ -19,13 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("core::dialects::vector::*", OpDef("vector_ops.rs")),
         ("core::eqsat::*", Program("eqsat.rs")),
         ("core::analysis::*", Program("analyses.rs")),
-        ("core::memory::*", Program("memory_analysis.rs")),
         ("core::passes::dce::*", Program("dce.rs")),
         ("core::passes::memopt::*", Program("memopt.rs")),
-        (
-            "core::passes::control_simplify::*",
-            Program("control_simplify.rs"),
-        ),
+        ("core::passes::destructure::*", Program("destructure.rs")),
         ("core::passes::restructure::*", Program("restructure.rs")),
     ])?;
     Ok(())

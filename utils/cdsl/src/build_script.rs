@@ -60,6 +60,15 @@ pub fn compile_package(root_rel: impl AsRef<Path>, out_rel: impl AsRef<Path>) ->
 pub fn compile<'a>(
     outputs: impl IntoIterator<Item = (&'a str, OutputKind<'a>)>,
 ) -> Result<(), Error> {
+    compile_with_packages(&[], outputs)
+}
+
+/// Batch compilation API with explicit external package root overrides
+/// (`(package_name, path_to_defs_lib_cdsl)`) for non-workspace downstream crates.
+pub fn compile_with_packages<'a>(
+    packages: &[(String, PathBuf)],
+    outputs: impl IntoIterator<Item = (&'a str, OutputKind<'a>)>,
+) -> Result<(), Error> {
     let outputs = outputs.into_iter().collect::<Vec<_>>();
     if outputs.is_empty() {
         return Ok(());
@@ -121,20 +130,20 @@ pub fn compile<'a>(
                 if let Some(d) = target_root.parent() {
                     println!("cargo:rerun-if-changed={}", d.display());
                 }
-                let mut checked = check_package(&target_root)?;
+                let mut checked = check_package_with(&target_root, packages)?;
                 let rust = checked.emit_for_mode(prefix_opt, crate::erase::EraseMode::Catalog)?;
                 (dest, rust.into_bytes())
             }
             OutputKind::Lean(dest) => {
                 if local_checked.is_none() {
-                    local_checked = Some(check_package(&root)?);
+                    local_checked = Some(check_package_with(&root, packages)?);
                 }
                 let lean = local_checked.as_ref().unwrap().emit_lean();
                 (dest, lean.into_bytes())
             }
             OutputKind::OpDef(dest) => {
                 if local_checked.is_none() {
-                    local_checked = Some(check_package(&root)?);
+                    local_checked = Some(check_package_with(&root, packages)?);
                 }
                 let rust = local_checked
                     .as_mut()
@@ -144,7 +153,7 @@ pub fn compile<'a>(
             }
             OutputKind::Program(dest) => {
                 if local_checked.is_none() {
-                    local_checked = Some(check_package(&root)?);
+                    local_checked = Some(check_package_with(&root, packages)?);
                 }
                 let rust = local_checked
                     .as_mut()
@@ -154,7 +163,7 @@ pub fn compile<'a>(
             }
             OutputKind::Rust(dest) => {
                 if local_checked.is_none() {
-                    local_checked = Some(check_package(&root)?);
+                    local_checked = Some(check_package_with(&root, packages)?);
                 }
                 let rust = local_checked
                     .as_mut()
@@ -206,7 +215,14 @@ pub fn compile<'a>(
 }
 
 fn check_package(root: &Path) -> Result<CheckedProgram, Error> {
-    let (interner, decls, inputs) = elaborate::elaborate_file(root)?;
+    check_package_with(root, &[])
+}
+
+fn check_package_with(
+    root: &Path,
+    packages: &[(String, PathBuf)],
+) -> Result<CheckedProgram, Error> {
+    let (interner, decls, inputs) = elaborate::elaborate_file_with_packages(root, packages)?;
     for input in inputs {
         println!("cargo:rerun-if-changed={}", input.display());
     }

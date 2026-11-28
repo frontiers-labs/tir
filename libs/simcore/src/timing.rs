@@ -7,9 +7,8 @@
 
 use std::collections::HashMap;
 
-use tir::analysis::defuse::execution_regs;
 use tir::backend::sched::{InstrSchedClass, MachineModel};
-use tir::backend::{ControlFlow, MachineInstruction};
+use tir::backend::{ControlFlow, MachineInstruction, execution_regs};
 use tir::{Context, OpId};
 
 use crate::MemAccess;

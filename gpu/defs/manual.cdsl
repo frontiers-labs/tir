@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{ArrayAttr, Cfg, DictAttr};
+use tir::ir::types::{ArrayAttr, Cfg, DictAttr};
 
 pub let module = op {
     dialect: "spirv",

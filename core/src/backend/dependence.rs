@@ -28,8 +28,7 @@
 
 use tir::{BlockHandle, Context, Error, OpHandle, OpId, Terminator, ValueId, utils::Rng};
 
-use crate::analysis::defuse::{PhysReg, execution_regs};
-use crate::backend::RegAssignment;
+use crate::backend::{PhysReg, RegAssignment, execution_regs};
 
 /// A register resource: the physical register file and the index in it. Two
 /// classes over one file at one index — `GPR`, `GPR32`, `GPR8` — name the same

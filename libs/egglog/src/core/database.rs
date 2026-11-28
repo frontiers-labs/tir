@@ -185,10 +185,12 @@ impl Database {
     /// If a sort has this name already.
     pub fn add_sort(&mut self, name: &str, kind: SortKind) -> SortId {
         let name = name.to_owned();
-        self.add_arcsort(match kind {
+        let id = self.add_arcsort(match kind {
             SortKind::Eq => Arc::new(EqSort { name }),
             kind => Arc::new(OpaqueSort { name, kind }),
-        })
+        });
+        crate::sort::register_generic(self, id);
+        id
     }
 
     // The sort `sort` describes, with its name.

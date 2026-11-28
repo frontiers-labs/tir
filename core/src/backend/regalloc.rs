@@ -1,4 +1,4 @@
-use crate::analysis::defuse::PhysReg;
+use crate::backend::PhysReg;
 use tir::{Context, OpId, Pass, PassError};
 
 /// Architectural metadata for one register class.

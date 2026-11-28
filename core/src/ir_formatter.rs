@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::BlockId;
 use crate::attributes::AttributeValue;
 use crate::utils::Rng;
+use crate::{BlockId, ValueId};
 
 pub struct IRFormatter<'a> {
     w: &'a mut dyn Write,
@@ -31,6 +31,11 @@ impl<'a> IRFormatter<'a> {
             shuffle: None,
             type_params: vec![],
         }
+    }
+
+    /// The number used to print a value's stable IR identity.
+    pub fn value_number(&self, value: ValueId) -> u32 {
+        value.number()
     }
 
     /// Print every unordered region in a random order its dependencies allow,

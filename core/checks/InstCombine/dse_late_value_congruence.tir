@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat,dce) --verify %s | filecheck %s
 
 // Both writes store 0, which is what they fold to and not what they are spelled

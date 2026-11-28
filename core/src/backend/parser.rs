@@ -10,8 +10,7 @@ use tir::{
 };
 
 use crate::backend::{
-    LiteralOpBuilder, MachineInstruction, SectionOpBuilder, SymbolEndOpBuilder, SymbolOpBuilder,
-    lex, lexer::Token,
+    LiteralOpBuilder, SectionOpBuilder, SymbolEndOpBuilder, SymbolOpBuilder, lex, lexer::Token,
 };
 
 pub type AsmInstructionParser =
@@ -119,7 +118,11 @@ impl AsmParser {
                         } else {
                             let block = context.create_block(vec![]);
                             region.add_block(block.id());
-                            block.set_attr("name", AttributeValue::Str(name.clone().into()));
+                            context.set_block_attr(
+                                block.id(),
+                                "name",
+                                AttributeValue::Str(name.clone().into()),
+                            );
                             labels.insert(name, block.id());
                             insertion = InsertionPoint::Block {
                                 block: block.id(),
@@ -217,45 +220,10 @@ impl AsmParser {
         }
 
         if !labels.is_empty() {
-            resolve_labels(context, &module.body(), &labels);
+            context.resolve_asm_labels(&labels);
         }
 
         Ok(module)
-    }
-}
-
-fn resolve_labels(context: &tir::Context, block: &BlockHandle, labels: &HashMap<String, BlockId>) {
-    for op_id in block.op_ids() {
-        let op = context.get_op(op_id);
-        if op
-            .clone()
-            .as_interface::<dyn MachineInstruction>()
-            .is_some()
-        {
-            let mut attrs = op.attributes().to_vec();
-            let imm = context.sym("imm");
-            let mut changed = false;
-            for attr in &mut attrs {
-                if Some(attr.name) != imm {
-                    continue;
-                }
-                if let AttributeValue::Str(symbol) = &attr.value
-                    && let Some(target) = labels.get(&**symbol)
-                {
-                    attr.value = AttributeValue::Block(*target);
-                    changed = true;
-                }
-            }
-            if changed {
-                context.set_op_attributes(op_id, attrs);
-            }
-        }
-        for region_id in op.regions() {
-            let region = context.get_region(region_id);
-            for child in region.iter(context.clone()) {
-                resolve_labels(context, &child, labels);
-            }
-        }
     }
 }
 
