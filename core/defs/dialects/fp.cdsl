@@ -1,5 +1,4 @@
 use std::core::*;
-use std::ir::Bits;
 
 pub enum Format {
     Binary16,

@@ -1,0 +1,69 @@
+use std::core::*;
+use tir::ir::types::{RegionId, ValueId};
+use tir::ir::{AttrOwner, Attribute, Def, Operand, Operation, Value, Yield};
+use tir::values::{Expr, Node};
+
+pub let ReplaceUse: Relation<(ValueId, ValueId)>;
+let RewriteOpnd: Relation<(OperationId, Int, ValueId, RegionId)>;
+let RewriteYield: Relation<(RegionId, Int, ValueId, RegionId)>;
+
+pub let replace_uses = || -> Schedule {
+    let find_opnd<op, sl, old, new, n, o, r, inv>: Rule((
+        ReplaceUse(old, new),
+        Operand(op, sl, Expr::At(old, n, o, r, inv))
+    ) -> RewriteOpnd(op, sl, new, r));
+    let find_yield<reg, sl, old, new, n, o, r, inv>: Rule((
+        ReplaceUse(old, new),
+        Yield(reg, sl, Expr::At(old, n, o, r, inv))
+    ) -> RewriteYield(reg, sl, new, r));
+    let del_opnd<op, sl, new, r>: Rule(RewriteOpnd(op, sl, new, r) -> delete(Operand(op, sl)));
+    let del_yield<reg, sl, new, r>: Rule(RewriteYield(reg, sl, new, r) -> delete(Yield(reg, sl)));
+    let put_opnd<op, sl, new, r>: Rule(
+        RewriteOpnd(op, sl, new, r)
+        -> Operand(op, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+    let put_yield<reg, sl, new, r>: Rule(
+        RewriteYield(reg, sl, new, r)
+        -> Yield(reg, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+
+    Schedule::Seq(List(
+        Schedule::Once(List(find_opnd, find_yield)),
+        Schedule::Once(List(del_opnd, del_yield)),
+        Schedule::Once(List(put_opnd, put_yield))
+    ))
+};
+
+pub let StripOp: Relation<OperationId>;
+
+pub let strip_non_cases_attrs = || -> Schedule {
+    let del<op, name, h>: Rule((
+        StripOp(op),
+        Attribute(AttrOwner::Op(op), name, h),
+        name != "cases"
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    Schedule::Once(List(del))
+};
+
+pub let EraseOp: Relation<OperationId>;
+
+pub let erase_ops = || -> Schedule {
+    let del_op<op, k, pl, pos, d, loc>: Rule((
+        EraseOp(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_opnd<op, sl, expr>: Rule((
+        EraseOp(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+    let del_attr<op, name, h>: Rule((
+        EraseOp(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_res<op, sl, spec>: Rule((
+        EraseOp(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+
+    Schedule::Once(List(del_op, del_opnd, del_attr, del_res))
+};

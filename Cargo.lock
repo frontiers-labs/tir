@@ -643,6 +643,7 @@ dependencies = [
  "tir-arm64",
  "tir-bench",
  "tir-cdsl",
+ "tir-egglog",
  "tir-riscv",
  "tir-symbolic",
  "tir-x86_64",

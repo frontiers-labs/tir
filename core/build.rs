@@ -6,7 +6,9 @@ use tir_cdsl::{
 fn main() -> Result<(), Error> {
     tir_cdsl::compile([
         ("core::ir::*", Program("ir_program.rs")),
-        ("core::std::ir::interfaces::*", OpDef("interfaces.rs")),
+        ("core::ir::signatures::*", Program("signature_sites.rs")),
+        ("core::passes::fixups::*", Program("fixups.rs")),
+        ("core::ir::interfaces::*", OpDef("interfaces.rs")),
         ("core::dialects::builtin::*", OpDef("builtin.rs")),
         ("core::dialects::fp::*", OpDef("fp.rs")),
         ("core::dialects::asm::*", OpDef("asm_ops.rs")),

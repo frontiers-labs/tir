@@ -4,10 +4,15 @@ use tir::builtin::ModuleOp;
 use tir::builtin::ops as b;
 use tir::{Context, InsertionPoint};
 
+#[allow(dead_code)]
+mod data_rules {
+    include!(concat!(env!("OUT_DIR"), "/data_program.rs"));
+}
+
 /// Lower frontend data definitions immediately ahead of the machine backend.
 /// String uses become addresses into `.rodata`; scalar globals become symbols
 /// in `.data`.
-pub fn lower_data(context: &Context, module: &ModuleOp) -> Result<(), tir::PassError> {
+pub fn lower_data(context: &Context, module: &ModuleOp) {
     use tir::attributes::AttributeValue;
     use tir::backend::{
         LiteralOpBuilder, SectionEndOpBuilder, SectionOpBuilder, SymbolEndOpBuilder,
@@ -56,7 +61,19 @@ pub fn lower_data(context: &Context, module: &ModuleOp) -> Result<(), tir::PassE
                 binding,
             )),
         }
-        context.erase_op(&tir::OperationRef::new(op))?;
+    }
+
+    if !globals.is_empty() || !read_only.is_empty() || !zero_globals.is_empty() {
+        let mut db = context.database_mut();
+        let mut program =
+            data_rules::Program::load_local(&mut db, &[]).expect("load data lowering");
+        program
+            .insert_lower_module_body((data_rules::BlockId::from_raw(module_body.id().number()),))
+            .expect("seed module body");
+        program
+            .erase_defined_globals()
+            .expect("erase defined globals");
+        program.rebuild().expect("rebuild after global erase");
     }
 
     emit_data_section(context, &module_body, ".data", globals);
@@ -91,7 +108,6 @@ pub fn lower_data(context: &Context, module: &ModuleOp) -> Result<(), tir::PassE
             .at(section.body().end())
             .build();
     }
-    Ok(())
 }
 
 fn emit_data_section(

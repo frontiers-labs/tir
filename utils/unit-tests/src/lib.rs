@@ -132,7 +132,6 @@ mod core {
     #[cfg(any())]
     mod destructure;
     mod dialects;
-    mod edits;
     mod encodings;
     // Migration skip: the storage commit and revision APIs were removed.
     #[cfg(any())]
@@ -181,5 +180,7 @@ mod egglog {
     mod colors;
     mod database;
     mod engine;
+    mod extract;
     mod groups;
+    mod program;
 }

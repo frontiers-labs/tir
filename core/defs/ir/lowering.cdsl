@@ -1,0 +1,531 @@
+use std::core::*;
+use ir::{Attribute, AttrOwner, Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, TypeTerm, Value, ValueSpec, Yield, integer_width};
+use ir::scope::graph_role;
+use ir::types::{AttrHandle, TypeId};
+use values::{Expr, FreshOp, FreshVal, Node, invocation, invocation_root};
+use std::bigint::{bigint, shl, sub};
+
+pub let integer_attribute: (AttrHandle, Int) -> BigInt;
+
+pub let Evidence: Relation<{
+    value: Expr, ty: TypeId, defined: Bool, wrapping: Bool,
+    layout_scoped: Bool, without_semantics: Bool,
+}>;
+let Scoped: Relation<OperationId>;
+let HasOpAttr: Relation<(OperationId, String)>;
+
+let op_has_attr<o, k, h>: Rule(Attribute(AttrOwner::Op(o), k, h) -> HasOpAttr(o, k));
+
+let requested<root>: Rule(invocation_root(true) == root -> Scoped(root));
+let graph_member<op, k, r, p, d, l, parent, slot, entry>: Rule((
+    Scoped(parent), Region(r, graph_role, OptOp::Some(parent), slot, entry),
+    Operation(op, k, Place::InGraph(r), p, d, l)
+) -> Scoped(op));
+let block_member<op, k, b, p, d, l, r, order, mode, parent, slot, entry>: Rule((
+    Scoped(parent), Region(r, mode, OptOp::Some(parent), slot, entry), Block(b, OptRegion::Some(r), order),
+    Operation(op, k, Place::InBlock(b), p, d, l)
+) -> Scoped(op));
+
+let result_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old, current,
+    t, producer, result, declared, pk, pp, ppos, pd, origin>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
+    invocation(true) == current, current != old,
+    Value(Def::Result(producer), result, ValueSpec::Of(v, t, declared)),
+    Operation(producer, pk, pp, ppos, pd, origin)
+) -> (
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), pair_second(origin), home, current))
+));
+
+let port_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old,
+    current, t, owner, result, declared>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
+    invocation(true) == current, current != old,
+    Value(Def::RegionPort(owner), result, ValueSpec::Of(v, t, declared))
+) -> (
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), vec_empty(), home, current))
+));
+
+let block_arg_use<op, kind, home, position, display, loc, slot, v, node, owners, site, old,
+    current, t, owner, result, declared>: Rule((
+    Scoped(op), Operation(op, kind, Place::InGraph(home), position, display, loc),
+    Operand(op, slot, Expr::At(v, node, owners, site, old)),
+    invocation(true) == current, current != old,
+    Value(Def::BlockArg(owner), result, ValueSpec::Of(v, t, declared))
+) -> (
+    delete(Operand(op, slot)),
+    Operand(op, slot, Expr::At(v, Node::Anchor(v), vec_empty(), home, current))
+));
+
+let yield_value<r, slot, v, body, stamps, site, prior, run, t, op, q, decl, k, pos, disp, loc,
+    owner, region_slot, entry, place>: Rule((
+    Scoped(owner), Region(r, graph_role, OptOp::Some(owner), region_slot, entry),
+    Yield(r, slot, Expr::At(v, body, stamps, site, prior)),
+    Value(Def::Result(op), q, ValueSpec::Of(v, t, decl)),
+    Operation(op, k, place, pos, disp, loc),
+    invocation(true) == run, prior != run
+) -> (
+    delete(Yield(r, slot)),
+    Yield(r, slot, Expr::At(v, Node::Anchor(v), pair_second(loc), r, run))
+));
+
+let guessed_type<v, node, owners, site, run, current, e, t, def, slot, declared>: Rule((
+    Expr::At(v, node, owners, site, run) == e, invocation(true) == current, run == current,
+    Value(def, slot, ValueSpec::Of(v, t, declared))
+) -> Evidence(e, t, false, false, false, false));
+
+pub let type_evidence: List<Rule> = List(guessed_type);
+
+pub let seed: List<Rule> = List(requested, graph_member, block_member, op_has_attr, result_use, port_use, block_arg_use, yield_value);
+
+let constant_field = match dialects::builtin::constant::<64> {
+    OpDef::Define(_, _, _, _, _, attrs, _, _, _, _, _, _, _, _, _, _) => match attrs {
+        List::Cons(port, _) => match port { Port::Port(name, _) => Atom::StrLit(name) },
+        _ => Atom::UnitLit,
+    },
+};
+
+let bind_rule = rec |rule: Rule, args: List<Atom>| -> Rule {
+    match args {
+        List::Nil => rule,
+        List::Cons(a, rest) => match rule {
+            Rule::Forall(f) => bind_rule(f(a), rest),
+            _ => rule,
+        },
+    }
+};
+
+let constructor = |rule: Rule, args: List<Atom>| -> Atom {
+    match bind_rule(rule, args) {
+        Rule::Clause(_, facts, _) => match facts {
+            List::Cons(row, _) => match row { Fact::Eq(expr, _) => expr, _ => Atom::UnitLit, },
+            _ => Atom::UnitLit,
+        },
+        _ => Atom::UnitLit,
+    }
+};
+
+let application = |kind: Atom, ty: Atom, operands: Atom| -> Atom {
+    let recipe<k, t, children, shape>: Rule(Node::Apply(k, t, children, vec_empty()) == shape -> ());
+    constructor(recipe, List(kind, ty, operands, Atom::UnitLit))
+};
+
+let candidate = |body: Atom, site: Atom, run: Atom| -> Atom {
+    let expr<payload, place, epoch, out>: Rule(
+        Expr::At(FreshVal(epoch, place, payload), payload,
+            vec_of(List(FreshOp(epoch, place, payload))), place, epoch) == out -> ()
+    );
+    constructor(expr, List(body, site, run, Atom::UnitLit))
+};
+
+let at = |value: Atom, node: Atom, owners: Atom, site: Atom, phase: Atom| -> Atom {
+    let shape<v, n, owners, s, p, out>: Rule(Expr::At(v, n, owners, s, p) == out -> ());
+    constructor(shape, List(value, node, owners, site, phase, Atom::UnitLit))
+};
+
+let integer = |ty: Atom, bits: Atom| -> Atom {
+    let shape<t, n, out>: Rule((
+        Node::Apply(dialects::builtin::constant.kind, t, vec_empty(), vec_of(List(n))) == out
+    ) -> ());
+    constructor(shape, List(ty, bits, Atom::UnitLit))
+};
+let facts_for = |rule: Rule, values: List<Atom>| -> List<Fact> {
+    match bind_rule(rule, values) {
+        Rule::Clause(_, facts, _) => facts,
+        _ => List(),
+    }
+};
+
+let type_of = |value: Atom, ty: Atom| -> List<Fact> {
+    let template<v, t>: Rule(Evidence(v, t, false, false, false, false) -> union(v, v));
+    facts_for(template, List(value, ty))
+};
+
+let mask = |ty: Atom, ones: Atom, next: Int| -> (List<Fact>, Int) {
+    let template<t, c, args, width, n>: Rule((
+        TypeTerm(t, c, args), integer_width(args) == width, sub(shl(bigint(1), width), bigint(1)) == n
+    ) -> TypeTerm(t, c, args));
+    (facts_for(template, List(ty, Atom::VarId(next), Atom::VarId(next + 1), Atom::VarId(next + 2), ones)), next + 3)
+};
+
+pub enum Matched {
+    Match(Atom, List<Fact>, Int),
+}
+
+let match_term = rec |term: Term, start: Int, wrapping: Bool, site: Atom, phase: Atom| -> Matched {
+    let value = Atom::VarId(start);
+    let ty = Atom::VarId(start + 1);
+    let args = Atom::VarId(start + 2);
+    let identity = Atom::VarId(start + 3);
+    let owners = Atom::VarId(start + 4);
+    match term {
+        Term::TVar(v) => Matched::Match(v, List(), start),
+        Term::TConst(_, n) => Matched::Match(value, List(Fact::Eq(at(identity, integer(ty, bigint(n)), owners, site, phase), value)), start + 5),
+        Term::TAllOnes => {
+            let found = mask(ty, args, start + 5);
+            Matched::Match(value, List::Cons(Fact::Eq(at(identity, integer(ty, args), owners, site, phase), value), found._0), found._1)
+        },
+        Term::TOp(op, children) => {
+            let indexed = map_indexed(0, |i: Int, x: Term| (i, x), children);
+            let start_rows = List(
+                Fact::Eq(at(identity, application(op_decl_atom(op), ty, args), owners, site, phase), value),
+                Fact::Eq(vec_length(args), int_lit(length(children))),
+            );
+            let scoped = if wrapping {
+                let template<v, t>: Rule(Evidence(v, t, false, true, false, false) -> union(v, v));
+                append(start_rows, facts_for(template, List(value, ty)))
+            } else { start_rows };
+            fold(Matched::Match(value, scoped, start + 5), |acc: Matched, indexed: (Int, Term)| {
+                match acc {
+                    Matched::Match(root, rows, next) => match match_term(indexed._1, next, wrapping, site, phase) {
+                        Matched::Match(child, more, end) =>
+                            Matched::Match(root, append(rows, List::Cons(Fact::Eq(vec_get(args, int_lit(indexed._0)), child), more)), end),
+                    },
+                }
+            }, indexed)
+        },
+    }
+};
+
+let wraps = rec |g: Guard| -> Bool {
+    match g {
+        Guard::And(a, b) => wraps(a) || wraps(b),
+        Guard::Wrapping => true,
+        _ => false,
+    }
+};
+
+let guards = rec |g: Guard, lhs: Atom, next: Int| -> (List<Fact>, Int) {
+    match g {
+        Guard::And(a, b) => {
+            let first = guards(a, lhs, next);
+            let second = guards(b, lhs, first._1);
+            (append(first._0, second._0), second._1)
+        },
+        Guard::Defined(x) => {
+            let template<v, t>: Rule(Evidence(v, t, true, false, false, false) -> union(v, v));
+            (facts_for(template, List(x, Atom::VarId(next))), next + 1)
+        },
+        Guard::LayoutScoped => {
+            let template<v, t>: Rule(Evidence(v, t, false, false, true, false) -> union(v, v));
+            (facts_for(template, List(lhs, Atom::VarId(next))), next + 1)
+        },
+        Guard::NoSemantics => {
+            let template<v, t>: Rule(Evidence(v, t, false, false, false, true) -> union(v, v));
+            (facts_for(template, List(lhs, Atom::VarId(next))), next + 1)
+        },
+        Guard::NotI1(x) => {
+            let t = Atom::VarId(next);
+            let ones = Atom::VarId(next + 1);
+            let found = mask(t, ones, next + 2);
+            (append(type_of(x, t), append(found._0, List(Fact::Neq(ones, bigint(1))))), found._1)
+        },
+        Guard::True => (List(), next),
+        Guard::Wrapping => (List(), next),
+        Guard::SameType => (List(), next),
+        _ => (List(Fact::Neq(int_lit(0), int_lit(0))), next),
+    }
+};
+
+let uses_mask = rec |term: Term| -> Bool {
+    match term {
+        Term::TAllOnes => true,
+        Term::TOp(_, children) => fold(false, |found: Bool, child: Term| found || uses_mask(child), children),
+        _ => false,
+    }
+};
+
+let admits_guard = rec |guard: Guard| -> Bool {
+    match guard {
+        Guard::And(a, b) => admits_guard(a) && admits_guard(b),
+        Guard::Fact(_) => false,
+        Guard::Not(_) => false,
+        _ => true,
+    }
+};
+
+let admits_rhs = rec |term: Term| -> Bool {
+    match term {
+        Term::TOp(op, children) => match op {
+            OpDef::Define(_, _, _, _, _, _, _, _, interfaces, _, _, _, _, _, _, _) => {
+                let checks = fold((false, false), |have: (Bool, Bool), iface: Interface| {
+                    match iface {
+                        Interface::SameOperandAndResultType => (true, have._1),
+                        Interface::Speculatable => (have._0, true),
+                        _ => have,
+                    }
+                }, interfaces);
+                checks._0 && checks._1 && fold(true, |ok: Bool, child: Term| ok && admits_rhs(child), children)
+            },
+        },
+        _ => true,
+    }
+};
+
+
+let Site: Type = { scope: Atom, phase: Atom };
+pub let literal_attribute: (Int, BigInt) -> AttrHandle;
+
+let actions = |rule: Rule, args: List<Atom>| -> List<Action> {
+    match bind_rule(rule, args) {
+        Rule::Clause(_, _, emitted) => emitted,
+        _ => List(),
+    }
+};
+
+let store_operation = |body: Atom, kind: Atom, ty: Atom, site: Site| -> List<Action> {
+    let define<body, kind, t, s, run>: Rule(() -> (
+        Operation(FreshOp(run, s, body), kind, Place::InGraph(s),
+            0 - 1, 0,
+            pair_of(int_lit(0 - 1), vec_of(List(FreshOp(run, s, body))))),
+        Value(Def::Result(FreshOp(run, s, body)), 0,
+            ValueSpec::Of(FreshVal(run, s, body), t, 0 - 1))
+    ));
+    actions(define, List(body, kind, ty, site.scope, site.phase))
+};
+
+let store_operand = |body: Atom, site: Site, index: Int, value: Atom| -> List<Action> {
+    let port<body, scope, phase, slot, v>: Rule(() ->
+        Operand(FreshOp(phase, scope, body), slot, v));
+    actions(port, List(body, site.scope, site.phase, int_lit(index), value))
+};
+
+let store_integer = |body: Atom, site: Site, width: Atom, bits: Atom| -> List<Action> {
+    let attr<body, scope, phase, w, n>: Rule(() ->
+        Attribute(AttrOwner::Op(FreshOp(phase, scope, body)),
+            constant_field, literal_attribute(w, n)));
+    actions(attr, List(body, site.scope, site.phase, width, bits))
+};
+
+let width_of = |ty: Atom, width: Atom, start: Int| -> List<Fact> {
+    let read<t, c, args, w>: Rule((TypeTerm(t, c, args), integer_width(args) == w) -> ());
+    facts_for(read, List(ty, Atom::VarId(start), Atom::VarId(start + 1), width))
+};
+
+let Emission: Type = (Atom, List<Fact>, List<Action>, Int);
+let Children: Type = (List<Atom>, List<Fact>, List<Action>, Int);
+
+let emit_literal = |ty: Atom, bits: Atom, site: Site, next: Int| -> Emission {
+    let body = integer(ty, bits);
+    let width = Atom::VarId(next);
+    let kind = op_decl_atom(dialects::builtin::constant::<64>);
+    (candidate(body, site.scope, site.phase), width_of(ty, width, next + 1),
+        append(store_operation(body, kind, ty, site), store_integer(body, site, width, bits)), next + 3)
+};
+
+let rhs = rec |term: Term, ty: Atom, ones: Atom, site: Site, next: Int| -> Emission {
+    match term {
+        Term::TVar(v) => (v, type_of(v, ty), List(), next),
+        Term::TConst(_, n) => emit_literal(ty, bigint(n), site, next),
+        Term::TAllOnes => emit_literal(ty, ones, site, next),
+        Term::TOp(op, children) => {
+            let empty: Children = (List(), List(), List(), next);
+            let built = fold(empty, |acc: Children, child: Term| {
+                let emitted = rhs(child, ty, ones, site, acc._3);
+                (append(acc._0, List(emitted._0)), append(acc._1, emitted._1),
+                    append(acc._2, emitted._2), emitted._3)
+            }, children);
+            let kind = op_decl_atom(op);
+            let body = application(kind, ty, vec_of(built._0));
+            let ports = flat_map(|port: (Int, Atom)| store_operand(body, site, port._0, port._1),
+                map_indexed(0, |i: Int, v: Atom| (i, v), built._0));
+            (candidate(body, site.scope, site.phase), built._1,
+                append(built._2, append(store_operation(body, kind, ty, site), ports)), built._3)
+        },
+    }
+};
+
+let lower_one = rec |name: String, index: Int, next: Int, rw: Rewrite| -> List<Rule> {
+    match rw {
+        Rewrite::Forall(f) => lower_one(name, index, next + 1, f(Term::TVar(Atom::VarId(next)))),
+        Rewrite::Equiv(left, guard, right) => if admits_guard(guard) && admits_rhs(right) {
+            let scope = Atom::VarId(next);
+            let phase = Atom::VarId(next + 1);
+            match match_term(left, next + 2, wraps(guard), scope, phase) {
+                Matched::Match(lhs, matches, end) => {
+                    let ty = Atom::VarId(end);
+                    let ones = Atom::VarId(end + 1);
+                    let required = guards(guard, lhs, end + 2);
+                    let width = if uses_mask(right) { mask(ty, ones, required._1) } else { (List(), required._1) };
+                    let output = rhs(right, ty, ones, { scope: scope, phase: phase }, width._1);
+                    let current<phase>: Rule(invocation(true) == phase -> ());
+                    let facts = append(matches, append(facts_for(current, List(phase)),
+                        append(type_of(lhs, ty), append(width._0, append(required._0, output._1)))));
+                    List(Rule::ClauseIdx(name, index, facts, append(output._2, List(Action::Union(lhs, output._0)))))
+                },
+            }
+        } else { List() },
+        _ => List(),
+    }
+};
+
+let invalid_catalog: List<Rule>;
+
+pub let lower = |rules: List<Rewrite>| -> List<Rule> {
+    let equation: Rule(() -> ());
+    match equation {
+        Rule::Clause(name, _, _) => {
+            let lowered = flat_map(|x: List<Rule>| x, map_indexed(0, |index: Int, rule: Rewrite| lower_one(name, index, 0, rule), rules));
+            if length(lowered) == length(rules) { lowered } else { invalid_catalog }
+        },
+        _ => invalid_catalog,
+    }
+};
+let op_operands = |op: OpDef| -> List<Port> {
+    match op { OpDef::Define(_, _, _, ops, _, _, _, _, _, _, _, _, _, _, _, _) => ops }
+};
+
+let op_attrs = |op: OpDef| -> List<Port> {
+    match op { OpDef::Define(_, _, _, _, _, attrs, _, _, _, _, _, _, _, _, _, _) => attrs }
+};
+
+extract rust op_operands => "@ct";
+extract rust op_attrs    => "@ct";
+
+let source_ops = rec |term: Term| -> List<(OpDef, Option<Int>)> {
+    match term {
+        Term::TConst(op, _) => List((op, Option::None)),
+        Term::TOp(op, children) => List::Cons(
+            (op, Option::Some(length(children))),
+            flat_map(source_ops, children)
+        ),
+        _ => List(),
+    }
+};
+
+let source_rewrite = rec |rewrite: Rewrite| -> List<(OpDef, Option<Int>)> {
+    match rewrite {
+        Rewrite::Forall(f) => source_rewrite(f(Term::TVar(Atom::UnitLit))),
+        Rewrite::Equiv(left, _, right) => append(source_ops(left), source_ops(right)),
+        _ => List(),
+    }
+};
+
+let same_kind = |left: (OpDef, Option<Int>), right: (OpDef, Option<Int>)| -> Bool {
+    match left._0 {
+        OpDef::Define(d, n, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => match right._0 {
+            OpDef::Define(e, m, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => d == e && n == m,
+        },
+    }
+};
+
+let missing = |op: Atom, field: Atom| -> List<Fact> {
+    let check<o, k>: Rule(!HasOpAttr(o, k) -> ());
+    facts_for(check, List(op, field))
+};
+
+let atom_name = |port: Port| -> Atom {
+    match port { Port::Port(name, _) => Atom::StrLit(name), }
+};
+
+let slots = rec |arity: Int, slot: Int| -> List<Int> {
+    if slot < arity { List::Cons(slot, slots(arity, slot + 1)) } else { List() }
+};
+
+
+let projected = |original: Atom, v: Atom, support: Atom, ty: Atom, body: Atom, home: Atom, run: Atom,
+    defined: Bool, wrapping: Bool| -> List<Action> {
+    let join<root, v, support, t, n, h, run, d, w>: Rule(() -> (
+        union(root, Expr::At(v, n, support, h, run)),
+        delete(Expr::At(v, Node::Anchor(v), support, h, run)),
+        Evidence(root, t, false, w, false, false),
+        Evidence(root, t, d, false, false, false),
+        Evidence(root, t, false, false, false, true)
+    ));
+    actions(join, List(original, v, support, ty, body, home, run, bool_lit(defined), bool_lit(wrapping)))
+};
+
+let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
+    let v = Atom::VarId(0);
+    let t = Atom::VarId(1);
+    let op = Atom::VarId(2);
+    let kind = op_decl_atom(source._0);
+    let home = Atom::VarId(3);
+    let run = Atom::VarId(4);
+    let expr = Atom::VarId(5);
+    let support = Atom::VarId(27);
+    let possible<v, t, op, k, site, run, e, pos, disp, loc, q, place, support>: Rule((
+        Value(Def::Result(op), 0, ValueSpec::Of(v, t, q)),
+        Operation(op, k, place, pos, disp, loc),
+        invocation(true) == run,
+        pair_second(loc) == support,
+        Expr::At(v, Node::Anchor(v), support, site, run) == e
+    ) -> ());
+    let common = facts_for(possible, List(v, t, op, kind, home, run, expr,
+        Atom::VarId(6), Atom::VarId(7), Atom::VarId(8), Atom::VarId(9), Atom::VarId(25), support));
+    let field_names = map(atom_name, op_attrs(source._0));
+    let plan: Rule(() -> ());
+    match plan {
+        Rule::Clause(name, _, _) => match source._1 {
+            Option::None => {
+                let handle = Atom::VarId(10);
+                let bits = Atom::VarId(11);
+                let width = Atom::VarId(12);
+                let payload<t, op, attr, handle, bits, width, c, args>: Rule((
+                    Attribute(AttrOwner::Op(op), attr, handle),
+                    TypeTerm(t, c, args), integer_width(args) == width, integer_attribute(handle, width) == bits
+                ) -> ());
+                let fields = facts_for(payload, List(t, op, constant_field, handle, bits, width,
+                    Atom::VarId(13), Atom::VarId(14)));
+                List(Rule::Clause(name, append(common, fields),
+                    projected(expr, v, support, t, integer(t, bits), home, run, true, false)))
+            },
+            Option::Some(arity) => {
+                let operand = |i: Int| -> List<Fact> {
+                    let slot<op, index, expr, v, n, support, site, epoch>: Rule((
+                        Operand(op, index, expr),
+                        Expr::At(v, n, support, site, epoch) == expr
+                    ) -> ());
+                    let first = 32 + 4 * i;
+                    facts_for(slot, List(op, int_lit(i), Atom::VarId(first), Atom::VarId(first + 1),
+                        Atom::VarId(first + 2), Atom::VarId(first + 3), home, run))
+                };
+                let end<op, n>: Rule(!Operand(op, n) -> ());
+                let scope<op, place, site>: Rule((
+                    Scoped(op), place == Place::InGraph(site)
+                ) -> ());
+                let inputs = slots(arity, 0);
+                let fields = flat_map(|field: Atom| missing(op, field), field_names);
+                let other = append(fields, facts_for(end, List(op, int_lit(arity))));
+                let here = facts_for(scope, List(op, Atom::VarId(25), home));
+                let args = vec_of(map(|i: Int| Atom::VarId(32 + 4 * i), inputs));
+                List(Rule::Clause(name, append(common, append(here, append(flat_map(operand, inputs), other))),
+                    projected(expr, v, support, t, application(kind, t, args), home, run, false, true)))
+            },
+        },
+        _ => List(),
+    }
+};
+
+let source_declarations = |catalog: List<Rewrite>| -> List<(OpDef, Option<Int>)> {
+    let none: List<(OpDef, Option<Int>)> = List();
+    let pointer = (dialects::ptr::ptradd::<Bits<64>, 64, Bits<64>>, Option::Some(2));
+    let computations = map(|op: OpDef| (op, Option::Some(length(op_operands(op)))), dialects::fp::all_ops);
+    fold(none, |found: List<(OpDef, Option<Int>)>, item: (OpDef, Option<Int>)| {
+        let duplicate = fold(false, |has: Bool, other: (OpDef, Option<Int>)| has || same_kind(item, other), found);
+        if duplicate || same_kind(item, pointer) { found } else { List::Cons(item, found) }
+    }, append(flat_map(source_rewrite, catalog), computations))
+};
+
+pub let project = |catalog: List<Rewrite>| -> List<Rule> {
+    let freeze<op, home, pos, display, loc, v, t, q, node, owners, site, phase, term, input,
+        argument, payload, support, arg_ty, arg_slot, decl,
+        function, body_slot, entry, place, fp, fd, fl>: Rule((
+        Operation(op, dialects::builtin::freeze.kind, Place::InGraph(home), pos, display, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, t, q)),
+        Operand(op, 0, input),
+        Expr::At(argument, payload, support, home, phase) == input,
+        Value(Def::RegionPort(home), arg_slot, ValueSpec::Of(argument, arg_ty, decl)),
+        Region(home, graph_role, OptOp::Some(function), body_slot, entry),
+        Operation(function, dialects::func::func.kind, place, fp, fd, fl),
+        Expr::At(v, node, owners, site, phase) == term, invocation(true) == phase
+    ) -> Evidence(term, t, true, false, false, false));
+    let congruence<x, y, n, px, py, site, phase, a, b>: Rule((
+        Expr::At(x, n, px, site, phase) == a, Expr::At(y, n, py, site, phase) == b,
+        invocation(true) == phase, a != b
+    ) -> union(a, b));
+    append(List(freeze, congruence), flat_map(project_one, source_declarations(catalog)))
+};

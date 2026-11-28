@@ -534,6 +534,7 @@ fn emit_assembly_template(
             };
         });
 
+        let info_ident = info_ident(&ctx.inst.name);
         out.instruction_parsers_impls.push(quote! {
             fn #parse_fn_ident<'src>(
                 context: &tir::Context,
@@ -543,6 +544,7 @@ fn emit_assembly_template(
                 asm_desc::parse_and_insert(
                     context,
                     &#ident,
+                    #info_ident.encode,
                     parser,
                     insertion,
                     |attributes| {

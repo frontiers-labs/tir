@@ -12,7 +12,7 @@ use tir::cfg::ops as cbops;
 use tir::fp::{self, BinaryOp};
 use tir::func::ops as func_ops;
 use tir::ptr::{PtrType, ops as pops};
-use tir::{Context, Operand, Operation, Symbol, TypeId, ValueId};
+use tir::{Context, Operand, Operation, TypeId, ValueId};
 
 use crate::ast::{self, BinOp, CastOp, Inst, Type};
 use crate::error::Error;
@@ -23,10 +23,18 @@ pub fn import(
     context: &Context,
     module: &ast::Module,
     data_layout: Option<&AttributeValue>,
+    target_env: Option<&AttributeValue>,
 ) -> Result<builtin::ModuleOp, Error> {
-    let m = bops::module(context, None).build();
+    let mut m = bops::module(context, None);
+    if let Some(spec) = data_layout {
+        m = m.attr(tir::LAYOUT_SPEC, spec.clone());
+    }
+    if let Some(env) = target_env {
+        m = m.attr(tir::TARGET_ENV, env.clone());
+    }
+    let m = m.build();
     let builder = m.body();
-    let mut callees = Callees::default();
+    let mut callees = Callees::new(builder.clone());
     let layout = Layout {
         named: module.named_types.iter().cloned().collect(),
         pointer_width: data_layout
@@ -34,12 +42,6 @@ pub fn import(
             .and_then(|layout| layout.pointer_size())
             .unwrap_or(64),
     };
-    if let Some(spec) = data_layout {
-        context.set_op_attributes(
-            m.id(),
-            vec![context.named_attribute(tir::LAYOUT_SPEC, spec.clone())],
-        );
-    }
     let globals = lower_globals(context, module, &builder, &layout)?;
     let mut function_types: HashMap<_, _> = module
         .functions
@@ -69,73 +71,74 @@ pub fn import(
             ),
         )
     }));
+    let mut prepared = Vec::with_capacity(module.functions.len());
     for func in &module.functions {
-        let function = lower_function(
+        let region = context.create_region();
+        let ret_ty = lower_type(context, &func.ret)?;
+        let mut parameters = Vec::with_capacity(func.params.len());
+        let mut entry_args = Vec::with_capacity(func.params.len());
+        for param in &func.params {
+            let ty = lower_type(context, &param.ty)?;
+            parameters.push(ty);
+            entry_args.push(context.create_value(ty, None));
+        }
+        let op = func_ops::func(
+            context,
+            func.name.as_str(),
+            ret_ty,
+            FnType::new(context, &parameters, ret_ty),
+            Some(region.id()),
+        )
+        .at(builder.end())
+        .build();
+        callees.define(&func.name, op.fn_value());
+        prepared.push((func, region, entry_args));
+    }
+    for (func, region, entry_args) in prepared {
+        lower_function(
             context,
             func,
+            region,
+            entry_args,
             &mut callees,
             &globals,
             &layout,
             &function_types,
         )?;
-        context.insert(builder.end(), function.id());
     }
-    let bindings = callees.bind(context, &m, &builder);
     bops::module_end(context).at(builder.end()).build();
-    for (&old, &new) in &bindings {
-        context.replace_value_uses(old, new);
-    }
     Ok(m)
 }
 
-/// The λ values calls name before their definitions are in the module. LLVM has
-/// no overloads, so a name identifies a function outright.
-#[derive(Default)]
+/// The λ values calls name. Definitions are pre-registered before function
+/// bodies lower; external declarations are emitted at the end of the module on
+/// first call.
 struct Callees {
-    placeholders: Vec<(String, ValueId)>,
+    module_body: BlockHandle,
     by_name: HashMap<String, ValueId>,
 }
 
 impl Callees {
-    fn value(&mut self, context: &Context, name: &str, args: &[TypeId], ret: TypeId) -> ValueId {
-        if let Some(value) = self.by_name.get(name) {
-            return *value;
+    fn new(module_body: BlockHandle) -> Self {
+        Self {
+            module_body,
+            by_name: HashMap::new(),
         }
-        let value = context
-            .create_value(FnType::new(context, args, ret), None)
-            .id();
-        self.by_name.insert(name.to_string(), value);
-        self.placeholders.push((name.to_string(), value));
-        value
     }
 
-    fn bind(
-        self,
-        context: &Context,
-        module: &builtin::ModuleOp,
-        body: &BlockHandle,
-    ) -> HashMap<ValueId, ValueId> {
-        let mut defined = HashMap::new();
-        for op in module.body().iter(context.clone()) {
-            if let Some(func) = op.as_op::<tir::func::FuncOp>() {
-                defined.insert(func.symbol_name(), func.fn_value());
-            }
+    fn define(&mut self, name: &str, value: ValueId) {
+        self.by_name.insert(name.to_string(), value);
+    }
+
+    fn value(&mut self, context: &Context, name: &str, args: &[TypeId], ret: TypeId) -> ValueId {
+        if let Some(&value) = self.by_name.get(name) {
+            return value;
         }
-        self.placeholders
-            .into_iter()
-            .map(|(name, placeholder)| {
-                if let Some(value) = defined.get(&name) {
-                    return (placeholder, *value);
-                }
-                let signature = FnType::view(context, context.get_value(placeholder).ty())
-                    .expect("a callee placeholder has a function type");
-                let declaration =
-                    tir::func::declare_op(context, &name, signature.ret(), &signature.params());
-                let value = declaration.fn_value();
-                context.insert(body.end(), declaration.id());
-                (placeholder, value)
-            })
-            .collect()
+        let declaration = tir::func::declare_op(context, name, ret, args);
+        let value = declaration.fn_value();
+        context.insert(self.module_body.end(), declaration.id());
+        self.by_name.insert(name.to_string(), value);
+        value
     }
 }
 
@@ -303,45 +306,24 @@ fn struct_layout(fields: &[Type], layout: &Layout) -> Result<(u64, u64), Error> 
     Ok((size.div_ceil(max_align) * max_align, max_align))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_function(
     context: &Context,
     func: &ast::Function,
+    region: tir::RegionHandle,
+    mut entry_args: Vec<tir::Value>,
     callees: &mut Callees,
     globals: &HashMap<String, ValueId>,
     layout: &Layout,
     function_types: &HashMap<String, (Vec<Type>, Type, bool)>,
-) -> Result<tir::func::FuncOp, Error> {
-    // The function's rows share chunks with no other function's.
-
-    let region = context.create_region();
+) -> Result<(), Error> {
     let mut values: HashMap<String, ValueId> = HashMap::new();
-
-    // Parameters become entry-block arguments.
-    let mut entry_args = Vec::new();
-    for param in &func.params {
-        let value = context.create_value(lower_type(context, &param.ty)?, None);
+    for (param, value) in func.params.iter().zip(&entry_args) {
         values.insert(param.name.clone(), value.id());
-        entry_args.push(value);
-    }
-    for block in &func.blocks {
-        for inst in &block.insts {
-            if let Inst::Phi { ty, incoming, .. } = inst {
-                for (operand, _) in incoming {
-                    if let ast::Operand::Ref(name) = operand {
-                        let Some(name) = (!values.contains_key(name)).then_some(name) else {
-                            continue;
-                        };
-                        values.insert(
-                            name.clone(),
-                            context.create_value(lower_type(context, ty)?, None).id(),
-                        );
-                    }
-                }
-            }
-        }
     }
 
-    // Pre-create every block so branches can resolve targets by label.
+    // Pre-create every block and phi result so branches and phis can resolve
+    // targets and phi values without back-patching.
     let mut blocks: Vec<BlockHandle> = Vec::new();
     let mut by_label: HashMap<String, BlockHandle> = HashMap::new();
     for (i, block) in func.blocks.iter().enumerate() {
@@ -353,9 +335,7 @@ fn lower_function(
         for inst in &block.insts {
             if let Inst::Phi { result, ty, .. } = inst {
                 let value = context.create_value(lower_type(context, ty)?, None);
-                if let Some(old) = values.insert(result.clone(), value.id()) {
-                    context.replace_value_uses(old, value.id());
-                }
+                values.insert(result.clone(), value.id());
                 args.push(value);
             }
         }
@@ -366,21 +346,6 @@ fn lower_function(
         }
         blocks.push(created);
     }
-
-    let ret_ty = lower_type(context, &func.ret)?;
-    let parameters: Vec<_> = func
-        .params
-        .iter()
-        .map(|param| lower_type(context, &param.ty))
-        .collect::<Result<_, _>>()?;
-    let op = func_ops::func(
-        context,
-        func.name.as_str(),
-        ret_ty,
-        FnType::new(context, &parameters, ret_ty),
-        Some(region.id()),
-    )
-    .build();
 
     let phis: HashMap<_, _> = func
         .blocks
@@ -405,8 +370,11 @@ fn lower_function(
         .max()
         .map_or(0, |value| value + 1)
         .to_string();
-    for (index, (block, created)) in func.blocks.iter().zip(blocks.iter()).enumerate() {
-        let builder = created.clone();
+    // Visit blocks in RPO so dominating definitions populate `values` before
+    // any dominated use or predecessor phi edge reads them.
+    for index in rpo_order(&func.blocks) {
+        let block = &func.blocks[index];
+        let builder = blocks[index].clone();
         let current_label = block.label.clone().unwrap_or_else(|| {
             if index == 0 {
                 implicit_entry_label.clone()
@@ -415,8 +383,6 @@ fn lower_function(
             }
         });
         for inst in &block.insts {
-            let result_name = inst_result_name(inst);
-            let old_result = result_name.and_then(|name| values.get(name).copied());
             lower_inst(
                 context,
                 inst,
@@ -431,16 +397,67 @@ fn lower_function(
                 &phis,
                 &definitions,
             )?;
-            if let Some((old, new)) = old_result
-                .zip(result_name.and_then(|name| values.get(name).copied()))
-                .filter(|(old, new)| old != new)
-            {
-                context.replace_value_uses(old, new);
-            }
         }
     }
 
-    Ok(op)
+    Ok(())
+}
+
+fn rpo_order(blocks: &[ast::Block]) -> Vec<usize> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let label_to_index: HashMap<&str, usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.label.as_deref().map(|label| (label, i)))
+        .collect();
+    let mut visited = vec![false; blocks.len()];
+    let mut postorder = Vec::with_capacity(blocks.len());
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((idx, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(idx);
+            continue;
+        }
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        stack.push((idx, true));
+        if let Some(term) = blocks[idx].insts.last() {
+            let mut push = |label: &str| {
+                if let Some(&target) = label_to_index.get(label)
+                    && !visited[target]
+                {
+                    stack.push((target, false));
+                }
+            };
+            match term {
+                Inst::Br { dest } => push(dest),
+                Inst::CondBr {
+                    if_true, if_false, ..
+                } => {
+                    push(if_false);
+                    push(if_true);
+                }
+                Inst::Switch { default, cases, .. } => {
+                    for (_, target) in cases.iter().rev() {
+                        push(target);
+                    }
+                    push(default);
+                }
+                _ => {}
+            }
+        }
+    }
+    postorder.reverse();
+    for (idx, seen) in visited.into_iter().enumerate() {
+        if !seen {
+            postorder.push(idx);
+        }
+    }
+    postorder
 }
 
 fn inst_result_name(inst: &Inst) -> Option<&str> {

@@ -1,9 +1,9 @@
 use std::core::*;
-use std::ir::{Bits, Cfg, El, Function, Ptr};
+use ir::types::{Cfg, El, Function, Ptr, Tuple, UInt};
 use std::bits;
 use std::option;
 
-pub use std::ir::interfaces::*;
+pub use ir::interfaces::*;
 
 pub enum StateResource {
     Memory,
@@ -70,28 +70,28 @@ pub let divsi<w: Nat> = op {
     rust_name: "DivSIOp",
     signature: (lhs: Bits<w>, rhs: Bits<w>) -> (result: Bits<w>),
     exec: |lhs, rhs| bits::sdiv(lhs, rhs),
-    interfaces: (SameOperandAndResultType, IntegerArithmetic),
+    interfaces: (SameOperandAndResultType, IntegerArithmetic, OpCost(16)),
 };
 
 pub let divui<w: Nat> = op {
     rust_name: "DivUIOp",
     signature: (lhs: Bits<w>, rhs: Bits<w>) -> (result: Bits<w>),
     exec: |lhs, rhs| bits::udiv(lhs, rhs),
-    interfaces: (SameOperandAndResultType, IntegerArithmetic),
+    interfaces: (SameOperandAndResultType, IntegerArithmetic, OpCost(16)),
 };
 
 pub let remsi<w: Nat> = op {
     rust_name: "RemSIOp",
     signature: (lhs: Bits<w>, rhs: Bits<w>) -> (result: Bits<w>),
     exec: |lhs, rhs| bits::srem(lhs, rhs),
-    interfaces: (SameOperandAndResultType, IntegerArithmetic),
+    interfaces: (SameOperandAndResultType, IntegerArithmetic, OpCost(16)),
 };
 
 pub let remui<w: Nat> = op {
     rust_name: "RemUIOp",
     signature: (lhs: Bits<w>, rhs: Bits<w>) -> (result: Bits<w>),
     exec: |lhs, rhs| bits::urem(lhs, rhs),
-    interfaces: (SameOperandAndResultType, IntegerArithmetic),
+    interfaces: (SameOperandAndResultType, IntegerArithmetic, OpCost(16)),
 };
 
 pub let andi<w: Nat> = op {
@@ -163,12 +163,7 @@ pub let trunci<In: Nat, Out: Nat> = op {
 pub let bitcast<w: Nat> = op {
     signature: (input: Bits<w>) -> (result: Bits<w>),
     exec: |input| bits::bitcast(input),
-    interfaces: (
-        Speculatable,
-        Check(TypeConstraint::EqualWidth(
-            ConstraintPort::Input("input"), ConstraintPort::Output("result"), "bitcast width"
-        )),
-    ),
+    interfaces: (Speculatable,),
     widened: true,
 };
 
@@ -237,19 +232,15 @@ pub let ptr_to_fn<A, R, P> = op {
 };
 
 pub let make_tuple = op {
-    signature: (elements: ..Any) -> (result: std::ir::Tuple<Any>),
-    interfaces: (Speculatable, Check(TypeConstraint::TupleElements(
-        ConstraintPort::Input("elements"), ConstraintPort::Output("result"),
-    ))),
+    signature: (elements: ..Any) -> (result: Tuple<Any>),
+    interfaces: (Speculatable,),
     macro_def: true,
 };
 
 pub let tuple_get = op {
-    signature: (tuple: std::ir::Tuple<Any>) -> (result: Any),
-    attributes: { index: std::ir::UInt },
-    interfaces: (Speculatable, Check(TypeConstraint::TupleProjection(
-        ConstraintPort::Input("tuple"), "index", ConstraintPort::Output("result"),
-    ))),
+    signature: (tuple: Tuple<Any>) -> (result: Any),
+    attributes: { index: UInt },
+    interfaces: (Speculatable,),
     macro_def: true,
 };
 

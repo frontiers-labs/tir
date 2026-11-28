@@ -1,11 +1,9 @@
 use std::core::*;
-use std::ir::{AnyRegion, Function, State, TypeAttr};
+use ir::types::{AnyRegion, Function, TypeAttr};
 
 pub let call = op {
     signature: (callee: Function<Any, Any>, args: ..Any, state: ..State) -> (result: Any, out_state: ..State),
-    interfaces: (Apply, ResourceEffects, Check(TypeConstraint::FunctionCall(
-        ConstraintPort::Input("callee"), ConstraintPort::Input("args"), ConstraintPort::Output("result"),
-    ))),
+    interfaces: (Apply, ResourceEffects),
     custom_format: true,
     macro_def: true,
 };
@@ -22,15 +20,13 @@ pub let func = op {
     signature: () -> (result: Function<Any, Any>),
     attributes: { sym_name: String, ret_type: TypeAttr },
     regions: (body: AnyRegion),
-    interfaces: (Symbol, Callable, Check(TypeConstraint::FunctionDefinition(
-        ConstraintPort::Output("result"), "ret_type",
-    ))),
+    interfaces: (Symbol, Callable),
     custom_format: true,
     macro_def: true,
 };
 
 pub let r#return = op {
     signature: (value: Option<Any>, state: ..State) -> (),
-    interfaces: (Terminator, Check(TypeConstraint::FunctionReturn(ConstraintPort::Input("value")))),
+    interfaces: (Terminator,),
     macro_def: true,
 };

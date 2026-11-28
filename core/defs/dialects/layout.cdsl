@@ -1,5 +1,5 @@
 use std::core::*;
-use std::ir::{Bits, TypeAttr};
+use ir::types::TypeAttr;
 
 pub let sizeof<w: Nat> = op {
     rust_name: "SizeOfOp",
