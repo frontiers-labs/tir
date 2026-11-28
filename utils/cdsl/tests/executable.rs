@@ -79,7 +79,6 @@ use std::core::*;
 
 pub mod first {
     use std::core::*;
-    use std::ir::Bits;
     use std::bits;
 
     pub enum FirstTag { Alpha, Beta }
@@ -244,10 +243,6 @@ let prog: EgglogProgram = EgglogProgram::ProgramFull(
 
 #[test]
 fn cdslc_cli_emits_typed_egg_tegg_rust_and_lean() {
-    let cdslc = env::var_os("TIR_TEST_BIN_DIR").map_or_else(
-        || PathBuf::from(env!("CARGO_BIN_EXE_cdslc")),
-        |directory| PathBuf::from(directory).join(format!("cdslc{}", env::consts::EXE_SUFFIX)),
-    );
     let sources = Sources::new();
     let input = sources.write(
         "prog.cdsl",
@@ -286,7 +281,7 @@ pub let prog: EgglogProgram = EgglogProgram::ProgramFull(
         ("rust", "pub const"),
         ("lean", "def prog"),
     ] {
-        let out = Command::new(&cdslc)
+        let out = Command::new(env!("CARGO_BIN_EXE_cdslc"))
             .args([
                 "--input",
                 input.to_str().unwrap(),
@@ -310,7 +305,7 @@ pub let prog: EgglogProgram = EgglogProgram::ProgramFull(
     }
 
     let tegg_file = sources.0.join("prog.tegg");
-    let out = Command::new(&cdslc)
+    let out = Command::new(env!("CARGO_BIN_EXE_cdslc"))
         .args([
             "--input",
             input.to_str().unwrap(),
@@ -392,4 +387,205 @@ pub let to_int=|c:Color|->Int{match c{Color::Red=>1,Color::Green=>2,Color::Blue=
     let second = format_source(&first, FormatOptions::default()).unwrap();
     assert_eq!(first, second);
     compile_source(&second).unwrap();
+}
+
+#[test]
+fn cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication() {
+    if let Ok(batch) = env::var("CDSL_TEST_BUILD_BATCH") {
+        let core_lib = PathBuf::from(env::var("CDSL_TEST_CORE_PKG").unwrap());
+        let packages = vec![("core_pkg".to_owned(), core_lib)];
+        tir_cdsl::compile_with_packages(
+            &packages,
+            batch.lines().map(|line| {
+                let mut parts = line.split('\t');
+                let filter = parts.next().unwrap();
+                let dest = parts.next().unwrap();
+                (filter, RustProgram(dest))
+            }),
+        )
+        .unwrap();
+        return;
+    }
+
+    let core_sources = Sources::new();
+    let core_lib = core_sources.write(
+        "defs/lib.cdsl",
+        r#"
+pub mod ir;
+pub mod eqsat;
+"#,
+    );
+    core_sources.write(
+        "defs/ir.cdsl",
+        r#"
+use std::core::*;
+
+pub enum Op {
+    Node(OperationKind, Vec<Val>),
+}
+
+pub enum Val {
+    Res(Op, Int),
+}
+
+extract egglog Op => "Op" [ Node => "OpNode" ];
+extract egglog Val => "Val" [ Res => "Res" ];
+
+let lower_one = rec |prefix: String, idx: Int, rw: Rewrite, next: Int| -> Rule {
+    match rw {
+        Rewrite::Forall(f) =>
+            lower_one(prefix, idx, f(Term::TVar(Atom::VarId(next))), next + 1),
+        Rewrite::Equiv(lhs, _, rhs) => match lhs {
+            Term::TOp(op_def, ops) => match ops {
+                List::Cons(t0, tail0) => match tail0 {
+                    List::Cons(t1, _) => {
+                        let a = term_to_atom(t0);
+                        let b = term_to_atom(t1);
+                        let rv = term_to_atom(rhs);
+                        let op_v = Atom::VarId(next);
+                        let args_v = Atom::VarId(next + 1);
+                        let res_v = Atom::VarId(next + 2);
+                        Rule::ClauseIdx(
+                            prefix,
+                            idx,
+                            List(
+                                fact(Op::Node(op_decl_atom(op_def), args_v) == op_v),
+                                fact(vec_length(args_v) == int_lit(2)),
+                                fact(vec_get(args_v, int_lit(0)) == a),
+                                fact(vec_get(args_v, int_lit(1)) == b),
+                                fact(Val::Res(op_v, 0) == res_v),
+                            ),
+                            List(action(union(res_v, rv))),
+                        )
+                    },
+                    _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+                },
+                _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+            },
+            _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+        },
+        _ => Rule::ClauseIdx(prefix, idx, List(), List()),
+    }
+};
+
+pub let lower_rewrites = |prefix: String, rules: List<Rewrite>| -> List<Rule> {
+    map_indexed(0, |i: Int, rw: Rewrite| -> Rule { lower_one(prefix, i, rw, 0) }, rules)
+};
+
+extract egglog lower_rewrites => "@rewrite_lower";
+extract rust lower_one      => "@ct";
+extract rust lower_rewrites => "@ct";
+"#,
+    );
+    core_sources.write(
+        "defs/eqsat/mod.cdsl",
+        r#"
+use std::core::*;
+
+mod rewrites;
+
+pub use rewrites::core_rewrites;
+
+pub let run = |rules: List<Rewrite>, cost: CostModel| {
+    std::saturate(rules);
+    std::extract(cost)
+};
+"#,
+    );
+    core_sources.write(
+        "defs/eqsat/rewrites.cdsl",
+        r#"
+use std::core::*;
+use std::bits;
+
+pub let same_op<w: Nat> = op {
+    signature: (a: Bits<w>, b: Bits<w>) -> (res: Bits<w>),
+    exec: |a, b| bits::and(a, b),
+    interfaces: (Pure),
+};
+
+let idemp<x>: Rewrite(same_op(x, x) -> x);
+extract rust idemp => "@ct";
+
+pub let core_rewrites = || -> List<Rewrite> { List(idemp) };
+"#,
+    );
+
+    // Compile the core eqsat pass driver (`pub use` + `std::saturate` + `std::extract` + `CostModel`).
+    let core_built = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication",
+            "--nocapture",
+        ])
+        .env("CARGO_MANIFEST_DIR", &core_sources.0)
+        .env("CARGO_PKG_NAME", "core_pkg")
+        .env("OUT_DIR", core_sources.0.join("out"))
+        .env("CDSL_TEST_CORE_PKG", &core_lib)
+        .env("CDSL_TEST_BUILD_BATCH", "core_pkg::eqsat::*\teqsat.rs\n")
+        .output()
+        .unwrap();
+    assert!(
+        core_built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&core_built.stderr)
+    );
+    let eqsat_rs = fs::read_to_string(core_sources.0.join("out/eqsat.rs")).unwrap();
+    assert!(
+        eqsat_rs.contains("pub fn core_rewrites() -> ::tir_egglog::RuleCollection"),
+        "{eqsat_rs}"
+    );
+    assert!(
+        eqsat_rs.contains("pub fn run<__C: ::tir_egglog::extract::Cost"),
+        "{eqsat_rs}"
+    );
+    assert!(eqsat_rs.contains("Program::saturate_in"), "{eqsat_rs}");
+    assert!(eqsat_rs.contains("commit_extracted_in"), "{eqsat_rs}");
+    assert!(!eqsat_rs.contains("pub struct OperationId"), "{eqsat_rs}");
+
+    // Compile an external dialect crate that imports `core_pkg::ir::*` with ZERO duplicated tables.
+    let ext_sources = Sources::new();
+    ext_sources.write(
+        "defs/lib.cdsl",
+        r#"
+use std::core::*;
+use core_pkg::ir::*;
+use std::bits;
+
+pub let keep_left<w: Nat> = op {
+    signature: (a: Bits<w>, b: Bits<w>) -> (res: Bits<w>),
+    exec: |a, b| a,
+    interfaces: (Pure),
+};
+
+let keep_same<x>: Rewrite(keep_left(x, x) -> x);
+extract rust keep_same => "@ct";
+
+pub let ext_rewrites = || -> List<Rewrite> { List(keep_same) };
+"#,
+    );
+    let ext_built = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cross_package_eqsat_driver_and_pub_use_compile_without_schema_duplication",
+            "--nocapture",
+        ])
+        .env("CARGO_MANIFEST_DIR", &ext_sources.0)
+        .env("CARGO_PKG_NAME", "ext_pkg")
+        .env("OUT_DIR", ext_sources.0.join("out"))
+        .env("CDSL_TEST_CORE_PKG", &core_lib)
+        .env("CDSL_TEST_BUILD_BATCH", "ext_pkg::*\text_rules.rs\n")
+        .output()
+        .unwrap();
+    assert!(
+        ext_built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_built.stderr)
+    );
+    let ext_rs = fs::read_to_string(ext_sources.0.join("out/ext_rules.rs")).unwrap();
+    assert!(
+        ext_rs.contains("pub fn ext_rewrites() -> ::tir_egglog::RuleCollection"),
+        "{ext_rs}"
+    );
+    assert!(ext_rs.contains("@cdsl:decl:.keep_left"), "{ext_rs}");
 }

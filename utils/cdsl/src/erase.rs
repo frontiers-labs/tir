@@ -10,7 +10,7 @@
 //!      with compiled TEGG v15 bytecode and auto-linked `@cdsl:decl:*` ops.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -23,8 +23,8 @@ use crate::{
     error::Error,
     nbe,
     tegg::{
-        self, IrAction, IrAtom, IrExtern, IrFact, IrProgram, IrRule, IrRuleset, IrSchedule, IrSort,
-        IrTable, MergeKind, SortClass, TableKind,
+        self, ContainerKind, IrAction, IrAtom, IrExtern, IrFact, IrProgram, IrRule, IrRuleset,
+        IrSchedule, IrSort, IrTable, MergeKind, SortClass, TableKind,
     },
 };
 
@@ -212,12 +212,96 @@ pub enum MlCodec {
     Int,
     Bool,
     Str,
+    Unit,
     BigInt,
-    OpId,
-    ValueId,
-    ValueRef,
-    Kind,
-    Enum { rust_name: String, egg_sort: String },
+    NativeId,
+    NewtypeInt {
+        rust_name: String,
+        scoped: bool,
+        wide: bool,
+    },
+    NewtypeNative {
+        rust_name: String,
+    },
+    NewtypeEq {
+        rust_name: String,
+        egg_sort: String,
+        scoped: bool,
+    },
+    Enum {
+        qname: Sym,
+        rust_name: String,
+        egg_sort: String,
+    },
+    Container {
+        kind: ContainerKind,
+        egg_sort: String,
+        args: Vec<MlCodec>,
+        arg_sorts: Vec<String>,
+    },
+}
+
+impl MlCodec {
+    pub fn holds_eq(&self) -> bool {
+        match self {
+            Self::Enum { .. } | Self::NewtypeEq { .. } => true,
+            Self::Container { args, .. } => args.iter().any(Self::holds_eq),
+            _ => false,
+        }
+    }
+
+    pub fn needs_extraction(&self) -> bool {
+        match self {
+            Self::Enum { .. } => true,
+            Self::Container { args, .. } => args.iter().any(Self::needs_extraction),
+            _ => false,
+        }
+    }
+
+    pub fn has_container(&self) -> bool {
+        matches!(self, Self::Container { .. })
+    }
+
+    pub fn collect_enum_qnames(&self, out: &mut BTreeSet<Sym>) {
+        match self {
+            Self::Enum { qname, .. } => {
+                out.insert(*qname);
+            }
+            Self::Container { args, .. } => {
+                for a in args {
+                    a.collect_enum_qnames(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn collect_newtypes(
+        &self,
+        ints: &mut BTreeMap<String, bool>,
+        natives: &mut BTreeSet<String>,
+        eqs: &mut BTreeSet<String>,
+    ) {
+        match self {
+            Self::NewtypeInt {
+                rust_name, wide, ..
+            } => {
+                ints.entry(rust_name.clone()).or_insert(*wide);
+            }
+            Self::NewtypeNative { rust_name } => {
+                natives.insert(rust_name.clone());
+            }
+            Self::NewtypeEq { rust_name, .. } => {
+                eqs.insert(rust_name.clone());
+            }
+            Self::Container { args, .. } => {
+                for a in args {
+                    a.collect_newtypes(ints, natives, eqs);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +335,7 @@ pub struct MlTable {
     pub kind: TableKind,
     pub cols: Vec<MlCol>,
     pub merge: MergeKind,
+    pub unextractable: bool,
     pub exported: bool,
 }
 
@@ -327,6 +412,7 @@ pub struct MlDriverFn {
     pub qname: Sym,
     pub rust_name: String,
     pub body: MlExpr,
+    pub is_eqsat: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -484,6 +570,7 @@ fn decode_atom(sig: &Signature, t: &Term) -> Result<IrAtom, Error> {
         Term::Lit(Lit::Unit) => Ok(IrAtom::Unit),
         Term::Ctor(tname, cname, args) => match ctor_tag(sig, *tname, *cname) {
             Some("var") => Ok(IrAtom::Var(decode_str(sig, &args[0])?)),
+            Some("var_id") => Ok(IrAtom::Var(format!("__v{}", decode_int(sig, &args[0])?))),
             Some("int_lit") => Ok(IrAtom::Int(decode_int(sig, &args[0])?)),
             Some("bool_lit") => Ok(IrAtom::Bool(decode_bool(sig, &args[0])?)),
             Some("str_lit") => Ok(IrAtom::Str(decode_str(sig, &args[0])?)),
@@ -635,6 +722,26 @@ fn decode_rule(sig: &mut Signature, vidx: usize, t: &Term) -> Result<IrRule, Err
                     actions,
                 })
             }
+            Some("clause_idx") => {
+                let rname = format!(
+                    "{}_{}",
+                    decode_str(sig, &args[0])?,
+                    decode_int(sig, &args[1])?
+                );
+                let facts = decode_list(sig, &args[2])?
+                    .into_iter()
+                    .map(|f| decode_fact(sig, f))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let actions = decode_list(sig, &args[3])?
+                    .into_iter()
+                    .map(|a| decode_action(sig, a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(IrRule {
+                    name: rname,
+                    facts,
+                    actions,
+                })
+            }
             _ => Err(Error(format!(
                 "egglog decode: unknown rule ctor {}::{}",
                 sig.interner.resolve(*tname),
@@ -655,6 +762,23 @@ fn decode_schema_sort(sig: &Signature, t: &Term) -> Result<IrSort, Error> {
             let class = match ctor_tag(sig, *tname, *cname) {
                 Some("eq_sort") => SortClass::EqSort,
                 Some("container_sort") => SortClass::ContainerSort,
+                Some("vec_sort") => {
+                    SortClass::Container(ContainerKind::Vec, vec![decode_str(sig, &args[1])?])
+                }
+                Some("set_sort") => {
+                    SortClass::Container(ContainerKind::Set, vec![decode_str(sig, &args[1])?])
+                }
+                Some("multiset_sort") => {
+                    SortClass::Container(ContainerKind::MultiSet, vec![decode_str(sig, &args[1])?])
+                }
+                Some("map_sort") => SortClass::Container(
+                    ContainerKind::Map,
+                    vec![decode_str(sig, &args[1])?, decode_str(sig, &args[2])?],
+                ),
+                Some("pair_sort") => SortClass::Container(
+                    ContainerKind::Pair,
+                    vec![decode_str(sig, &args[1])?, decode_str(sig, &args[2])?],
+                ),
                 _ => SortClass::BaseSort,
             };
             Ok(IrSort { name, class })
@@ -715,6 +839,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                     cols,
                     keys: None,
                     merge: MergeKind::None,
+                    unextractable: false,
                 }),
                 Some("constructor") => Ok(IrTable {
                     name,
@@ -722,6 +847,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                     cols,
                     keys: None,
                     merge: MergeKind::Union,
+                    unextractable: false,
                 }),
                 Some("function") => {
                     let m_str = decode_str(sig, &args[2])?;
@@ -731,6 +857,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                         cols,
                         keys: None,
                         merge: decode_merge_str(&m_str),
+                        unextractable: false,
                     })
                 }
                 Some("function_k") => {
@@ -742,6 +869,7 @@ fn decode_schema_table(sig: &Signature, t: &Term) -> Result<IrTable, Error> {
                         cols,
                         keys: Some(keys),
                         merge: decode_merge_str(&m_str),
+                        unextractable: false,
                     })
                 }
                 _ => Err(Error(format!(
@@ -1522,7 +1650,7 @@ fn is_schedule_type(sig: &Signature, ty: &Rc<Value>) -> bool {
     }
 }
 
-fn is_rewrite_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
+pub(crate) fn is_rewrite_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
     if let Value::Ind(name, args) = ty.as_ref()
         && matches!(egg_tag(sig, *name), Some(("list", _)))
         && let Some(elem) = args.first()
@@ -1531,6 +1659,31 @@ fn is_rewrite_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
         return matches!(egg_tag(sig, *en), Some(("@rewrite", _)));
     }
     false
+}
+
+pub(crate) fn is_cost_model_type(sig: &Signature, ty: &Rc<Value>) -> bool {
+    matches!(ty.as_ref(), Value::Ind(name, _) if rust_tag(sig, *name) == Some("@cost_model"))
+}
+
+fn body_uses_eqsat_ops(sig: &Signature, t: &Term) -> bool {
+    match t {
+        Term::Global(g) => matches!(
+            rust_tag(sig, *g),
+            Some("@eqsat_saturate" | "@eqsat_extract")
+        ),
+        Term::Lam(_, _, b) | Term::Fix(_, _, b) => body_uses_eqsat_ops(sig, b),
+        Term::App(f, a) => body_uses_eqsat_ops(sig, f) || body_uses_eqsat_ops(sig, a),
+        Term::Let(_, _, rhs, body) => {
+            body_uses_eqsat_ops(sig, rhs) || body_uses_eqsat_ops(sig, body)
+        }
+        Term::Match(s, bs) => {
+            body_uses_eqsat_ops(sig, s) || bs.iter().any(|(_, b)| body_uses_eqsat_ops(sig, b))
+        }
+        Term::Ctor(_, _, xs) | Term::Prim(_, xs) => xs.iter().any(|x| body_uses_eqsat_ops(sig, x)),
+        Term::Rec(fs) => fs.iter().any(|(_, v)| body_uses_eqsat_ops(sig, v)),
+        Term::Proj(e, _) => body_uses_eqsat_ops(sig, e),
+        _ => false,
+    }
 }
 
 fn is_rule_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
@@ -2122,8 +2275,19 @@ fn rel_name_from_prefix(full: &str, prefix: Option<&str>) -> String {
 fn enum_rust_and_egg_name(full: &str, prefix: Option<&str>) -> (String, String) {
     let rel = rel_name_from_prefix(full, prefix);
     let rust = rel.replace("::", "_");
-    let egg = rel;
+    let egg = full.to_owned();
     (rust, egg)
+}
+
+fn parse_container_tag(tag: &str) -> Option<ContainerKind> {
+    match tag {
+        "@vec" => Some(ContainerKind::Vec),
+        "@set" => Some(ContainerKind::Set),
+        "@multiset" => Some(ContainerKind::MultiSet),
+        "@map" => Some(ContainerKind::Map),
+        "@pair" => Some(ContainerKind::Pair),
+        _ => None,
+    }
 }
 
 fn value_to_codec(
@@ -2132,7 +2296,7 @@ fn value_to_codec(
     prefix: Option<&str>,
 ) -> Result<(MlCodec, String), Error> {
     match ty {
-        Value::Ind(sym, _) => {
+        Value::Ind(sym, targs) => {
             if *sym == sig.sym_int {
                 return Ok((MlCodec::Int, "i64".to_owned()));
             }
@@ -2142,35 +2306,92 @@ fn value_to_codec(
             if *sym == sig.sym_str {
                 return Ok((MlCodec::Str, "String".to_owned()));
             }
-            let full = sig.interner.resolve(*sym);
-            let leaf = leaf_name(full);
-            match leaf {
-                "BigInt" => return Ok((MlCodec::BigInt, "BigInt".to_owned())),
-                "OperationId" => return Ok((MlCodec::OpId, "i64".to_owned())),
-                "ValueId" => return Ok((MlCodec::ValueId, "i64".to_owned())),
-                "ValueRef" | "IntegerRef" => return Ok((MlCodec::ValueRef, "i64".to_owned())),
-                "OperationKind" | "BinaryIntegerOperation" => {
-                    return Ok((MlCodec::Kind, "NativeIdentity".to_owned()));
-                }
-                "RegionId" | "BlockId" | "TypeId" | "AttrHandle" | "Nat" => {
-                    return Ok((MlCodec::Int, "i64".to_owned()));
-                }
-                _ => {}
+            if *sym == sig.sym_unit {
+                return Ok((MlCodec::Unit, "Unit".to_owned()));
             }
+            let full = sig.interner.resolve(*sym);
             if let Some((egg_s, _)) = egg_tag(sig, *sym) {
+                if let Some(kind) = parse_container_tag(egg_s) {
+                    if targs.len() != kind.arity() {
+                        return Err(Error(format!(
+                            "container `{full}` expects {} type argument(s), got {}",
+                            kind.arity(),
+                            targs.len()
+                        )));
+                    }
+                    let mut arg_codecs = Vec::with_capacity(targs.len());
+                    let mut arg_sorts = Vec::with_capacity(targs.len());
+                    for ta in targs {
+                        let (ac, asort) = value_to_codec(sig, ta, prefix)?;
+                        arg_codecs.push(ac);
+                        arg_sorts.push(asort);
+                    }
+                    let egg_sort = format!("{}_{}", kind.presort_name(), arg_sorts.join("_"));
+                    return Ok((
+                        MlCodec::Container {
+                            kind,
+                            egg_sort: egg_sort.clone(),
+                            args: arg_codecs,
+                            arg_sorts,
+                        },
+                        egg_sort,
+                    ));
+                }
+                let rtag = rust_tag(sig, *sym);
                 let codec = match egg_s {
-                    "i64" => MlCodec::Int,
+                    "i64" => match rtag {
+                        None | Some("i64") => MlCodec::Int,
+                        Some(s) if s.starts_with("@scoped:") => MlCodec::NewtypeInt {
+                            rust_name: s.strip_prefix("@scoped:").unwrap().to_owned(),
+                            scoped: true,
+                            wide: false,
+                        },
+                        Some(s) if s.starts_with("@i64:") => MlCodec::NewtypeInt {
+                            rust_name: s.strip_prefix("@i64:").unwrap().to_owned(),
+                            scoped: false,
+                            wide: true,
+                        },
+                        Some(s) => MlCodec::NewtypeInt {
+                            rust_name: s.to_owned(),
+                            scoped: false,
+                            wide: false,
+                        },
+                    },
                     "bool" => MlCodec::Bool,
                     "String" => MlCodec::Str,
+                    "Unit" => MlCodec::Unit,
                     "BigInt" => MlCodec::BigInt,
-                    "NativeIdentity" => MlCodec::Kind,
-                    _ => {
-                        let (rn, en) = enum_rust_and_egg_name(full, prefix);
-                        MlCodec::Enum {
-                            rust_name: rn,
-                            egg_sort: en,
+                    "NativeIdentity" => match rtag {
+                        None | Some("::tir_egglog::NativeIdentity") => MlCodec::NativeId,
+                        Some(s) => MlCodec::NewtypeNative {
+                            rust_name: s.to_owned(),
+                        },
+                    },
+                    other if other != "compile_time" && !other.starts_with('@') => {
+                        let is_enum = sig.inds.get(sym).is_some_and(|ind| !ind.ictors.is_empty());
+                        if is_enum {
+                            let rust_name = rtag.unwrap_or_else(|| leaf_name(full)).to_owned();
+                            MlCodec::Enum {
+                                qname: *sym,
+                                rust_name,
+                                egg_sort: other.to_owned(),
+                            }
+                        } else {
+                            let (rust_name, scoped) = match rtag {
+                                Some(s) if s.starts_with("@scoped:") => {
+                                    (s.strip_prefix("@scoped:").unwrap().to_owned(), true)
+                                }
+                                Some(s) => (s.to_owned(), false),
+                                None => (leaf_name(full).to_owned(), false),
+                            };
+                            MlCodec::NewtypeEq {
+                                rust_name,
+                                egg_sort: other.to_owned(),
+                                scoped,
+                            }
                         }
                     }
+                    _ => return Err(Error(format!("unsupported table column type `{full}`"))),
                 };
                 return Ok((codec, egg_s.to_owned()));
             }
@@ -2178,6 +2399,7 @@ fn value_to_codec(
                 let (rn, en) = enum_rust_and_egg_name(full, prefix);
                 return Ok((
                     MlCodec::Enum {
+                        qname: *sym,
                         rust_name: rn,
                         egg_sort: en.clone(),
                     },
@@ -2257,9 +2479,21 @@ fn is_merge_var(v: &Value, lvl: u32) -> bool {
     matches!(v, Value::Neutral(Neutral::Var(_, l)) if *l == lvl)
 }
 
+fn peel_neutral_global(mut n: &Neutral) -> Option<Sym> {
+    loop {
+        match n {
+            Neutral::Global(sym) => return Some(*sym),
+            Neutral::App(head, _) => n = head,
+            _ => return None,
+        }
+    }
+}
+
 fn decode_merge_fn(sig: &Signature, f: &Value) -> Result<MergeKind, Error> {
     match f {
-        Value::Neutral(Neutral::Global(sym)) => Ok(MergeKind::Prim(merge_prim_name(sig, *sym))),
+        Value::Neutral(n) if peel_neutral_global(n).is_some() => Ok(MergeKind::Prim(
+            merge_prim_name(sig, peel_neutral_global(n).unwrap()),
+        )),
         Value::Lam(p0, c0) => {
             let v0 = Rc::new(Value::Neutral(Neutral::Var(*p0, 0)));
             let step = nbe::apply_closure(&sig.values, &sig.interner, c0, v0)?;
@@ -2278,17 +2512,14 @@ fn decode_merge_fn(sig: &Signature, f: &Value) -> Result<MergeKind, Error> {
                         && matches!(
                             inner.as_ref(),
                             Neutral::App(head, a0)
-                                if is_merge_var(a0, 0)
-                                    && matches!(head.as_ref(), Neutral::Global(_))
+                                if is_merge_var(a0, 0) && peel_neutral_global(head).is_some()
                         ) =>
                 {
                     let Neutral::App(head, _) = inner.as_ref() else {
                         unreachable!();
                     };
-                    let Neutral::Global(sym) = head.as_ref() else {
-                        unreachable!();
-                    };
-                    Ok(MergeKind::Prim(merge_prim_name(sig, *sym)))
+                    let sym = peel_neutral_global(head).unwrap();
+                    Ok(MergeKind::Prim(merge_prim_name(sig, sym)))
                 }
                 Value::Neutral(Neutral::Prim(op, args))
                     if args.len() == 2
@@ -2365,6 +2596,7 @@ fn try_decode_table_axiom(
                 kind: TableKind::Relation,
                 cols,
                 merge: MergeKind::None,
+                unextractable: false,
                 exported,
             }))
         }
@@ -2384,6 +2616,26 @@ fn try_decode_table_axiom(
                 kind: TableKind::Function,
                 cols,
                 merge,
+                unextractable: false,
+                exported,
+            }))
+        }
+        Some("@fresh") if args.len() == 2 => {
+            let mut cols = decode_cols_from_value(sig, &args[0], prefix)?;
+            let (val_codec, val_sort) = value_to_codec(sig, &args[1], prefix)?;
+            cols.push(MlCol {
+                name: None,
+                codec: val_codec,
+                egg_sort: val_sort,
+            });
+            Ok(Some(MlTable {
+                qname: name,
+                rust_name,
+                engine_name,
+                kind: TableKind::Constructor,
+                cols,
+                merge: MergeKind::Union,
+                unextractable: true,
                 exported,
             }))
         }
@@ -2517,22 +2769,35 @@ fn build_eq_enum(
     if ind.isort != Sort::Type || !ind.iparams.is_empty() {
         return Ok(None);
     }
-    if sig.extracts.contains_key(&(ExtractTarget::Rust, ind.iname))
-        || sig
-            .extracts
-            .contains_key(&(ExtractTarget::Egglog, ind.iname))
-    {
-        return Ok(None);
-    }
     let full = sig.interner.resolve(ind.iname);
-    if full.starts_with("std::") {
+    if full.starts_with("std::") || rust_tag(sig, ind.iname) == Some("@ct") {
         return Ok(None);
     }
-    let (rust_name, egg_sort) = enum_rust_and_egg_name(full, prefix);
+    let (rust_name, egg_sort, explicit_ctors) = if let Some((tag, ctors)) = egg_tag(sig, ind.iname)
+    {
+        if tag == "compile_time" || tag.starts_with('@') {
+            return Ok(None);
+        }
+        let rname = rust_tag(sig, ind.iname)
+            .unwrap_or_else(|| leaf_name(full))
+            .to_owned();
+        (rname, tag.to_owned(), Some(ctors))
+    } else if sig.extracts.contains_key(&(ExtractTarget::Rust, ind.iname)) {
+        return Ok(None);
+    } else {
+        let (rn, en) = enum_rust_and_egg_name(full, prefix);
+        (rn, en, None)
+    };
     let mut variants = Vec::with_capacity(ind.ictors.len());
     for c in &ind.ictors {
         let cname = sig.interner.resolve(c.cname).to_owned();
-        let egg_ctor = format!("{egg_sort}::{cname}");
+        let egg_ctor = explicit_ctors
+            .and_then(|cs| {
+                cs.iter()
+                    .find(|(s, _)| *s == c.cname)
+                    .map(|(_, t)| t.clone())
+            })
+            .unwrap_or_else(|| format!("{egg_sort}::{cname}"));
         let mut fields = Vec::with_capacity(c.cparams.len());
         let mut egg_sorts = Vec::with_capacity(c.cparams.len());
         for (_, fty) in &c.cparams {
@@ -2556,6 +2821,97 @@ fn build_eq_enum(
     }))
 }
 
+fn rewrite_atom_ctor_aliases(a: &mut IrAtom, aliases: &HashMap<String, String>) {
+    if let IrAtom::Call(f, xs) = a {
+        if let Some(mapped) = aliases.get(f.as_str()) {
+            *f = mapped.clone();
+        }
+        for x in xs {
+            rewrite_atom_ctor_aliases(x, aliases);
+        }
+    }
+}
+
+fn rewrite_rule_ctor_aliases(r: &mut IrRule, aliases: &HashMap<String, String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    for f in &mut r.facts {
+        match f {
+            IrFact::Row(rel, xs) | IrFact::NotRow(rel, xs) => {
+                if let Some(mapped) = aliases.get(rel.as_str()) {
+                    *rel = mapped.clone();
+                }
+                for a in xs {
+                    rewrite_atom_ctor_aliases(a, aliases);
+                }
+            }
+            IrFact::Eq(a, b)
+            | IrFact::Neq(a, b)
+            | IrFact::Lt(a, b)
+            | IrFact::Le(a, b)
+            | IrFact::Gt(a, b)
+            | IrFact::Ge(a, b) => {
+                rewrite_atom_ctor_aliases(a, aliases);
+                rewrite_atom_ctor_aliases(b, aliases);
+            }
+        }
+    }
+    for act in &mut r.actions {
+        match act {
+            IrAction::Insert(rel, xs)
+            | IrAction::Delete(rel, xs)
+            | IrAction::Subsume(rel, xs)
+            | IrAction::Call(rel, xs) => {
+                if let Some(mapped) = aliases.get(rel.as_str()) {
+                    *rel = mapped.clone();
+                }
+                for a in xs {
+                    rewrite_atom_ctor_aliases(a, aliases);
+                }
+            }
+            IrAction::Union(a, b) => {
+                rewrite_atom_ctor_aliases(a, aliases);
+                rewrite_atom_ctor_aliases(b, aliases);
+            }
+            IrAction::Panic(_) => {}
+        }
+    }
+}
+
+fn find_rewrite_lower(sig: &Signature, module_prefix: Option<&str>) -> Result<Sym, Error> {
+    let mut best: Option<(u8, Sym)> = None;
+    for ((target, sym), spec) in &sig.extracts {
+        if *target != ExtractTarget::Egglog {
+            continue;
+        }
+        let is_lower = matches!(
+            spec,
+            ExtractSpec::Const(s) | ExtractSpec::Tag(s, _) if s == "@rewrite_lower"
+        );
+        if !is_lower {
+            continue;
+        }
+        let full = sig.interner.resolve(*sym);
+        let priority = if matches_module_prefix(full, module_prefix) {
+            3
+        } else if !full.starts_with("std::") {
+            2
+        } else {
+            1
+        };
+        if best.is_none_or(|(p, _)| priority > p) {
+            best = Some((priority, *sym));
+        }
+    }
+    best.map(|(_, s)| s).ok_or_else(|| {
+        Error(
+            "no rewrite lowering function annotated with `extract egglog <fn> => \"@rewrite_lower\"` is in scope"
+                .into(),
+        )
+    })
+}
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn build_program_bundle(
     sig: &mut Signature,
@@ -2577,6 +2933,9 @@ fn build_program_bundle(
             {
                 return true;
             }
+            if body_uses_eqsat_ops(sig, body) {
+                return true;
+            }
             if let Some(vty) = sig.types.get(name) {
                 let inner_ty = unwrap_unit_fn_ty(sig, vty);
                 return is_schedule_type(sig, &inner_ty)
@@ -2590,7 +2949,10 @@ fn build_program_bundle(
                 && sig
                     .types
                     .get(name)
-                    .is_some_and(|vty| matches!(vty.as_ref(), Value::Ind(tc, _) if matches!(egg_tag(sig, *tc), Some(("@relation" | "@table", _)))))
+                    .is_some_and(|vty| matches!(vty.as_ref(), Value::Ind(tc, _) if matches!(egg_tag(sig, *tc), Some(("@relation" | "@table" | "@fresh", _)))))
+        }
+        Decl::Reexport(alias, _) => {
+            matches_module_prefix(sig.interner.resolve(*alias), module_prefix)
         }
         _ => false,
     });
@@ -2604,18 +2966,17 @@ fn build_program_bundle(
     };
 
     // Index ALL tables, externs, enums, and op_defs across the entire program so
-    // transitive references from rules (e.g. `ir::Operation`, `analysis::cfg::*`,
-    // `dialects::builtin::IntegerPredicate`, `dialects::builtin::addi`) resolve cleanly!
+    // transitive references from rules resolve cleanly across modules and packages.
     let mut all_tables_by_engine: BTreeMap<String, MlTable> = BTreeMap::new();
     let mut all_externs_by_engine: BTreeMap<String, MlExtern> = BTreeMap::new();
-    let mut all_enums_by_sort: BTreeMap<String, MlEqEnum> = BTreeMap::new();
+    let mut all_enums: BTreeMap<Sym, MlEqEnum> = BTreeMap::new();
     let mut all_ops_by_symbol: BTreeMap<String, MlLinkedOp> = BTreeMap::new();
 
     for d in &decl_order {
         match d {
             Decl::Ind(ind) => {
                 if let Some(en) = build_eq_enum(sig, ind, module_prefix)? {
-                    all_enums_by_sort.insert(en.egg_sort.clone(), en);
+                    all_enums.insert(en.qname, en);
                 }
             }
             Decl::Axiom(name, _) => {
@@ -2628,7 +2989,6 @@ fn build_program_bundle(
                     try_decode_table_axiom(sig, *name, &vty, module_prefix, exported)?
                 {
                     let eng = tbl.engine_name.clone();
-                    // Prefer selected/exported table definition if two modules declare the same engine name.
                     if exported || !all_tables_by_engine.contains_key(&eng) {
                         all_tables_by_engine.insert(eng, tbl);
                     }
@@ -2672,6 +3032,58 @@ fn build_program_bundle(
         }
     }
 
+    // Build constructor engine-name reverse lookup and Rule-sugar alias table.
+    let mut ctor_engine_to_enum: HashMap<String, Sym> = HashMap::new();
+    let mut ctor_aliases: HashMap<String, String> = HashMap::new();
+    for (&qname, en) in &all_enums {
+        let selected = is_selected(sig.interner.resolve(qname));
+        let explicit = egg_tag(sig, qname).is_some();
+        let leaf_en = leaf_name(sig.interner.resolve(qname));
+        for v in &en.variants {
+            if selected || !ctor_engine_to_enum.contains_key(&v.egg_ctor) {
+                ctor_engine_to_enum.insert(v.egg_ctor.clone(), qname);
+            }
+            let short_pair = format!("{leaf_en}::{}", v.name);
+            if short_pair != v.egg_ctor
+                && (selected || explicit || !ctor_aliases.contains_key(&short_pair))
+            {
+                ctor_aliases.insert(short_pair, v.egg_ctor.clone());
+            }
+            let sort_pair = format!("{}::{}", en.egg_sort, v.name);
+            if sort_pair != v.egg_ctor
+                && (selected || explicit || !ctor_aliases.contains_key(&sort_pair))
+            {
+                ctor_aliases.insert(sort_pair, v.egg_ctor.clone());
+            }
+        }
+    }
+
+    // Handle `pub use` re-exports of tables, externs, and enums.
+    let mut reexported_enums: BTreeSet<Sym> = BTreeSet::new();
+    for d in &decl_order {
+        let Decl::Reexport(alias, target) = d else {
+            continue;
+        };
+        let alias_full = sig.interner.resolve(*alias).to_owned();
+        if !is_selected(&alias_full) {
+            continue;
+        }
+        if all_enums.contains_key(target) {
+            reexported_enums.insert(*target);
+            continue;
+        }
+        let target_leaf = leaf_name(sig.interner.resolve(*target)).to_owned();
+        if let Some(tbl) = all_tables_by_engine.get_mut(&target_leaf) {
+            tbl.exported = true;
+            continue;
+        }
+        if let Some(ext) = all_externs_by_engine.get_mut(&target_leaf) {
+            ext.exported = true;
+            let rel = rel_name_from_prefix(&alias_full, module_prefix);
+            ext.rust_name = to_snake(&rel);
+        }
+    }
+
     // Collect selected schedules, rule collections, memos, and CDSL pass driver functions.
     let mut schedules: Vec<MlScheduleDecl> = Vec::new();
     let mut collections: Vec<MlRuleCollection> = Vec::new();
@@ -2684,7 +3096,7 @@ fn build_program_bundle(
     let mut decls_used: BTreeSet<String> = BTreeSet::new();
     let mut memo_local_tables: BTreeSet<String> = BTreeSet::new();
 
-    // Seed with every table, enum, and extern declared directly in the selected module.
+    // Seed with every table and extern exported by the selected module.
     for (eng, tbl) in &all_tables_by_engine {
         if tbl.exported {
             tables_used.insert(eng.clone());
@@ -2697,42 +3109,58 @@ fn build_program_bundle(
     }
 
     if !catalog_only {
+        // Gather selected definitions (direct `Decl::Def` and `pub use` re-exports of defs).
+        let mut selected_defs: Vec<(Sym, String, Term)> = Vec::new();
         for d in &decl_order {
-            let Decl::Def(name, Some(_), body) = d else {
-                continue;
-            };
-            let full = sig.interner.resolve(*name).to_owned();
-            if !is_selected(&full) {
+            match d {
+                Decl::Def(name, Some(_), body) => {
+                    let full = sig.interner.resolve(*name).to_owned();
+                    if is_selected(&full) {
+                        let rel = rel_name_from_prefix(&full, module_prefix);
+                        selected_defs.push((*name, to_snake(&rel), body.clone()));
+                    }
+                }
+                Decl::Reexport(alias, target) => {
+                    let alias_full = sig.interner.resolve(*alias).to_owned();
+                    if is_selected(&alias_full)
+                        && let Some(body) = find_def_body(sig, *target)
+                    {
+                        let rel = rel_name_from_prefix(&alias_full, module_prefix);
+                        selected_defs.push((*target, to_snake(&rel), body));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (name, rust_name, body) in selected_defs {
+            if rust_tag(sig, name) == Some("@ct") {
                 continue;
             }
-            if rust_tag(sig, *name) == Some("@ct") {
-                continue;
-            }
-            let Some(vty) = sig.types.get(name).cloned() else {
+            let Some(vty) = sig.types.get(&name).cloned() else {
                 continue;
             };
             if is_erased_type(sig, 0, &vty) || is_op_def_result_type(sig, &vty) {
                 continue;
             }
 
-            let rel = rel_name_from_prefix(&full, module_prefix);
-            let rust_name = to_snake(&rel);
-
             // 1. Check `@memo` definition
-            if let Term::App(f, a) = body
+            if let Term::App(f, a) = &body
                 && let Term::Global(mfn) = f.as_ref()
                 && rust_tag(sig, *mfn) == Some("@memo")
             {
                 let memo = decode_program_memo(
                     sig,
-                    *name,
+                    name,
                     &rust_name,
                     a,
                     &vty,
                     module_prefix,
                     &all_tables_by_engine,
                     &all_externs_by_engine,
-                    &all_enums_by_sort,
+                    &all_enums,
+                    &ctor_engine_to_enum,
+                    &ctor_aliases,
                     &mut tables_used,
                     &mut calls_used,
                     &mut decls_used,
@@ -2743,14 +3171,15 @@ fn build_program_bundle(
             }
 
             // 2. Check `Schedule` or `() -> Schedule`
-            let (is_paramless, inner_ty, eval_body) = peel_unit_fn(sig, &vty, body);
+            let (is_paramless, inner_ty, eval_body) = peel_unit_fn(sig, &vty, &body);
             if is_schedule_type(sig, &inner_ty) {
                 let norm = nbe::normalize(&sig.values, &mut sig.interner, &eval_body)?;
-                let (rss, sched) = decode_schedule(sig, &rust_name, &norm)?;
+                let (mut rss, sched) = decode_schedule(sig, &rust_name, &norm)?;
                 let mut dummy_w = BTreeSet::new();
                 let mut dummy_r = BTreeSet::new();
-                for rs in &rss {
-                    for r in &rs.rules {
+                for rs in &mut rss {
+                    for r in &mut rs.rules {
+                        rewrite_rule_ctor_aliases(r, &ctor_aliases);
                         collect_refs_in_rule(
                             r,
                             &mut tables_used,
@@ -2763,7 +3192,7 @@ fn build_program_bundle(
                 }
                 all_rulesets.extend(rss);
                 schedules.push(MlScheduleDecl {
-                    qname: *name,
+                    qname: name,
                     rust_name,
                     schedule: sched,
                     is_paramless,
@@ -2771,12 +3200,9 @@ fn build_program_bundle(
                 continue;
             }
 
-            // 3. Check `List<Rewrite>` / `() -> List<Rewrite>` (auto-lower via `std::ir::rewrites::lower_tir_rewrites`)
+            // 3. Check `List<Rewrite>` / `() -> List<Rewrite>` (lowered via `@rewrite_lower`)
             if is_rewrite_list_type(sig, &inner_ty) {
-                let lower_sym = sig
-                    .interner
-                    .lookup("std::ir::rewrites::lower_tir_rewrites")
-                    .ok_or_else(|| Error("missing std::ir::rewrites::lower_tir_rewrites".into()))?;
+                let lower_sym = find_rewrite_lower(sig, module_prefix)?;
                 let call = Term::App(
                     Box::new(Term::App(
                         Box::new(Term::Global(lower_sym)),
@@ -2790,7 +3216,8 @@ fn build_program_bundle(
                 let mut dummy_w = BTreeSet::new();
                 let mut dummy_r = BTreeSet::new();
                 for rt in &rule_terms {
-                    let r = decode_rule(sig, 0, rt)?;
+                    let mut r = decode_rule(sig, 0, rt)?;
+                    rewrite_rule_ctor_aliases(&mut r, &ctor_aliases);
                     collect_refs_in_rule(
                         &r,
                         &mut tables_used,
@@ -2810,14 +3237,14 @@ fn build_program_bundle(
                     colored: false,
                 });
                 collections.push(MlRuleCollection {
-                    qname: *name,
+                    qname: name,
                     rust_name,
                     ruleset_name: rs_name,
                 });
                 continue;
             }
 
-            // 4. Check `List<Rule>` / `() -> List<Rule>` (if explicitly marked as collection or exported)
+            // 4. Check `List<Rule>` / `() -> List<Rule>`
             if is_rule_list_type(sig, &inner_ty) {
                 let norm = nbe::normalize(&sig.values, &mut sig.interner, &eval_body)?;
                 let rule_terms: Vec<Term> = decode_list(sig, &norm)?.into_iter().cloned().collect();
@@ -2825,7 +3252,8 @@ fn build_program_bundle(
                 let mut dummy_w = BTreeSet::new();
                 let mut dummy_r = BTreeSet::new();
                 for rt in &rule_terms {
-                    let r = decode_rule(sig, 0, rt)?;
+                    let mut r = decode_rule(sig, 0, rt)?;
+                    rewrite_rule_ctor_aliases(&mut r, &ctor_aliases);
                     collect_refs_in_rule(
                         &r,
                         &mut tables_used,
@@ -2845,29 +3273,32 @@ fn build_program_bundle(
                     colored: false,
                 });
                 collections.push(MlRuleCollection {
-                    qname: *name,
+                    qname: name,
                     rust_name,
                     ruleset_name: rs_name,
                 });
                 continue;
             }
 
-            // 5. Check CDSL runtime pass driver function (`pub let run_* = |session: Session, ...| { ... }`)
-            if matches!(vty.as_ref(), Value::Pi(_, _, _)) && !has_ct_type(sig, &vty) {
+            // 5. Check CDSL runtime pass driver function (eqsat or generic driver)
+            let is_eqsat = body_uses_eqsat_ops(sig, &body);
+            if matches!(vty.as_ref(), Value::Pi(_, _, _)) && (is_eqsat || !has_ct_type(sig, &vty)) {
                 let mut sink = DriverSink {
                     rulesets: &mut all_rulesets,
                     tables_used: &mut rule_tables_used,
                     calls_used: &mut calls_used,
                     decls_used: &mut decls_used,
+                    ctor_aliases: &ctor_aliases,
                     stage_counter: 0,
                 };
                 let mut ctx = Ctx::empty();
-                let em = erase_driver_check(sig, &mut ctx, &rust_name, body, &vty, &mut sink)?;
+                let em = erase_driver_check(sig, &mut ctx, &rust_name, &body, &vty, &mut sink)?;
                 if !matches!(em, MlExpr::Erased) {
                     fns.push(MlDriverFn {
-                        qname: *name,
+                        qname: name,
                         rust_name,
                         body: em,
+                        is_eqsat,
                     });
                 }
             }
@@ -2875,19 +3306,17 @@ fn build_program_bundle(
     }
     tables_used.extend(rule_tables_used.iter().cloned());
 
-    // Collect needed enums (selected module enums + any enum referenced in tables/externs/rules).
-    let mut enums_needed: BTreeSet<String> = BTreeSet::new();
-    for (sort, en) in &all_enums_by_sort {
-        let full = sig.interner.resolve(en.qname);
+    // Collect needed enums (selected/re-exported enums + any enum referenced in tables/externs/rules).
+    let mut enums_needed: BTreeSet<Sym> = reexported_enums;
+    for &qname in all_enums.keys() {
+        let full = sig.interner.resolve(qname);
         if is_selected(full) {
-            enums_needed.insert(sort.clone());
+            enums_needed.insert(qname);
         }
     }
-    for call in &calls_used {
-        if let Some((sort, _)) = call.rsplit_once("::")
-            && all_enums_by_sort.contains_key(sort)
-        {
-            enums_needed.insert(sort.to_owned());
+    for call in calls_used.iter().chain(&tables_used) {
+        if let Some(&en_qname) = ctor_engine_to_enum.get(call) {
+            enums_needed.insert(en_qname);
         }
     }
 
@@ -2897,9 +3326,7 @@ fn build_program_bundle(
     for (eng, tbl) in &all_tables_by_engine {
         if (tbl.exported || tables_used.contains(eng)) && !memo_local_tables.contains(eng) {
             for c in &tbl.cols {
-                if let MlCodec::Enum { egg_sort, .. } = &c.codec {
-                    enums_needed.insert(egg_sort.clone());
-                }
+                c.codec.collect_enum_qnames(&mut enums_needed);
             }
             if let MergeKind::Prim(p) = &tbl.merge {
                 calls_used.insert(p.clone());
@@ -2907,9 +3334,7 @@ fn build_program_bundle(
             tables.push(tbl.clone());
         } else if memo_local_tables.contains(eng) && rule_tables_used.contains(eng) {
             for c in &tbl.cols {
-                if let MlCodec::Enum { egg_sort, .. } = &c.codec {
-                    enums_needed.insert(egg_sort.clone());
-                }
+                c.codec.collect_enum_qnames(&mut enums_needed);
             }
             if let MergeKind::Prim(p) = &tbl.merge {
                 calls_used.insert(p.clone());
@@ -2918,18 +3343,30 @@ fn build_program_bundle(
         }
     }
 
-    // Transitively close enum field types
+    let externs: Vec<MlExtern> = all_externs_by_engine
+        .iter()
+        .filter(|(eng, ext)| ext.exported || calls_used.contains(*eng))
+        .map(|(_, ext)| ext.clone())
+        .collect();
+    for ext in &externs {
+        for (c, _) in &ext.inputs {
+            c.collect_enum_qnames(&mut enums_needed);
+        }
+        ext.output.0.collect_enum_qnames(&mut enums_needed);
+    }
+
+    // Transitively close enum field types (including inside container sorts like Vec<Val>).
     let mut changed = true;
     while changed {
         changed = false;
-        let snapshot: Vec<String> = enums_needed.iter().cloned().collect();
-        for s in snapshot {
-            if let Some(en) = all_enums_by_sort.get(&s) {
+        let snapshot: Vec<Sym> = enums_needed.iter().copied().collect();
+        for qname in snapshot {
+            if let Some(en) = all_enums.get(&qname) {
                 for v in &en.variants {
                     for fc in &v.fields {
-                        if let MlCodec::Enum { egg_sort, .. } = fc
-                            && enums_needed.insert(egg_sort.clone())
-                        {
+                        let before = enums_needed.len();
+                        fc.collect_enum_qnames(&mut enums_needed);
+                        if enums_needed.len() != before {
                             changed = true;
                         }
                     }
@@ -2940,23 +3377,12 @@ fn build_program_bundle(
 
     let enums: Vec<MlEqEnum> = enums_needed
         .iter()
-        .filter_map(|s| all_enums_by_sort.get(s).cloned())
+        .filter_map(|s| all_enums.get(s).cloned())
         .collect();
 
-    // Deduplicate rulesets by name (e.g. shared `RepeatNamed("eqsat::global", ...)`).
+    // Deduplicate rulesets by name.
     let mut seen_rs = BTreeSet::new();
     all_rulesets.retain(|rs| seen_rs.insert(rs.name.clone()));
-
-    let externs: Vec<MlExtern> = all_externs_by_engine
-        .iter()
-        .filter(|(eng, ext)| {
-            ext.exported
-                || calls_used.contains(*eng)
-                || (module_prefix == Some("ir")
-                    && sig.interner.resolve(ext.qname).starts_with("std::ir::"))
-        })
-        .map(|(_, ext)| ext.clone())
-        .collect();
 
     let linked_ops: Vec<MlLinkedOp> = decls_used
         .iter()
@@ -3022,6 +3448,7 @@ struct DriverSink<'a> {
     tables_used: &'a mut BTreeSet<String>,
     calls_used: &'a mut BTreeSet<String>,
     decls_used: &'a mut BTreeSet<String>,
+    ctor_aliases: &'a HashMap<String, String>,
     stage_counter: usize,
 }
 
@@ -3037,11 +3464,12 @@ impl DriverSink<'_> {
         let stage_name = format!("{hint}_s{}", self.stage_counter);
         let v = nbe::eval(&sig.values, &sig.interner, &ctx.env, t)?;
         let norm = nbe::quote(&sig.values, &mut sig.interner, 0, &v)?;
-        let (rss, sched) = decode_schedule(sig, &stage_name, &norm)?;
+        let (mut rss, sched) = decode_schedule(sig, &stage_name, &norm)?;
         let mut dummy_w = BTreeSet::new();
         let mut dummy_r = BTreeSet::new();
-        for rs in &rss {
-            for r in &rs.rules {
+        for rs in &mut rss {
+            for r in &mut rs.rules {
+                rewrite_rule_ctor_aliases(r, self.ctor_aliases);
                 collect_refs_in_rule(
                     r,
                     self.tables_used,
@@ -3330,6 +3758,36 @@ fn erase_driver_infer(
     }
 }
 
+fn collect_codec_sorts(c: &MlCodec, seen: &mut BTreeSet<String>, sorts: &mut Vec<IrSort>) {
+    match c {
+        MlCodec::NewtypeEq { egg_sort, .. } | MlCodec::Enum { egg_sort, .. } => {
+            if seen.insert(egg_sort.clone()) {
+                sorts.push(IrSort {
+                    name: egg_sort.clone(),
+                    class: SortClass::EqSort,
+                });
+            }
+        }
+        MlCodec::Container {
+            kind,
+            egg_sort,
+            args,
+            arg_sorts,
+        } => {
+            for a in args {
+                collect_codec_sorts(a, seen, sorts);
+            }
+            if seen.insert(egg_sort.clone()) {
+                sorts.push(IrSort {
+                    name: egg_sort.clone(),
+                    class: SortClass::Container(*kind, arg_sorts.clone()),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 fn build_ir_schema(
     enums: &[MlEqEnum],
     externs: &[MlExtern],
@@ -3349,10 +3807,29 @@ fn build_ir_schema(
     add_sort("i64", SortClass::BaseSort);
     add_sort("bool", SortClass::BaseSort);
     add_sort("String", SortClass::BaseSort);
+    add_sort("Unit", SortClass::BaseSort);
     add_sort("BigInt", SortClass::BaseSort);
     add_sort("NativeIdentity", SortClass::BaseSort);
     for en in enums {
         add_sort(&en.egg_sort, SortClass::EqSort);
+    }
+    for en in enums {
+        for v in &en.variants {
+            for fc in &v.fields {
+                collect_codec_sorts(fc, &mut seen_sorts, &mut sorts);
+            }
+        }
+    }
+    for tbl in tables {
+        for c in &tbl.cols {
+            collect_codec_sorts(&c.codec, &mut seen_sorts, &mut sorts);
+        }
+    }
+    for ext in externs {
+        for (c, _) in &ext.inputs {
+            collect_codec_sorts(c, &mut seen_sorts, &mut sorts);
+        }
+        collect_codec_sorts(&ext.output.0, &mut seen_sorts, &mut sorts);
     }
 
     let mut ir_externs = Vec::new();
@@ -3382,6 +3859,7 @@ fn build_ir_schema(
                 cols,
                 keys: None,
                 merge: MergeKind::Union,
+                unextractable: false,
             });
         }
     }
@@ -3392,6 +3870,7 @@ fn build_ir_schema(
             cols: tbl.cols.iter().map(|c| c.egg_sort.clone()).collect(),
             keys: None,
             merge: tbl.merge.clone(),
+            unextractable: tbl.unextractable,
         });
     }
     (sorts, ir_externs, ir_tables)
@@ -3418,6 +3897,27 @@ fn peel_unit_fn(sig: &Signature, vty: &Rc<Value>, body: &Term) -> (bool, Rc<Valu
     (false, vty.clone(), body.clone())
 }
 
+fn decode_memo_table_fields(
+    sig: &Signature,
+    fields: &[(Sym, Term)],
+    all_tables: &BTreeMap<String, MlTable>,
+    written_tables: &mut BTreeSet<String>,
+    local_tables_used: &mut BTreeSet<String>,
+) -> Result<Vec<(String, String, Vec<MlCodec>)>, Error> {
+    let mut out = Vec::with_capacity(fields.len());
+    for (fk, fv) in fields {
+        let tname = decode_str(sig, fv)?;
+        let codecs = all_tables
+            .get(&tname)
+            .map(|t| t.cols.iter().map(|c| c.codec.clone()).collect())
+            .unwrap_or_default();
+        written_tables.insert(tname.clone());
+        local_tables_used.insert(tname.clone());
+        out.push((sig.interner.resolve(*fk).to_owned(), tname, codecs));
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_program_memo(
     sig: &mut Signature,
@@ -3428,7 +3928,9 @@ fn decode_program_memo(
     module_prefix: Option<&str>,
     all_tables: &BTreeMap<String, MlTable>,
     all_externs: &BTreeMap<String, MlExtern>,
-    all_enums: &BTreeMap<String, MlEqEnum>,
+    all_enums: &BTreeMap<Sym, MlEqEnum>,
+    ctor_engine_to_enum: &HashMap<String, Sym>,
+    ctor_aliases: &HashMap<String, String>,
     outer_tables_used: &mut BTreeSet<String>,
     outer_calls_used: &mut BTreeSet<String>,
     outer_decls_used: &mut BTreeSet<String>,
@@ -3492,9 +3994,10 @@ fn decode_program_memo(
                 matches!(t, Term::Ctor(tn, _, _) if matches!(egg_tag(sig, *tn), Some(("schedule", _))))
             });
             if is_sched_0 {
-                let (rss, sched) = decode_schedule(sig, rust_name, t0.as_ref().unwrap())?;
-                for rs in &rss {
-                    for r in &rs.rules {
+                let (mut rss, sched) = decode_schedule(sig, rust_name, t0.as_ref().unwrap())?;
+                for rs in &mut rss {
+                    for r in &mut rs.rules {
+                        rewrite_rule_ctor_aliases(r, ctor_aliases);
                         collect_refs_in_rule(
                             r,
                             &mut local_tables_used,
@@ -3507,17 +4010,13 @@ fn decode_program_memo(
                 }
                 if let (Some(Term::Rec(ofs)), Some(_)) = (&t1, &t2) {
                     // `(sched, { tbl_field: "TableName", ... }, |qparams...| expr)` -> Query memo!
-                    let mut out_tbls = Vec::new();
-                    for (fk, fv) in ofs {
-                        let tname = decode_str(sig, fv)?;
-                        let codecs = all_tables
-                            .get(&tname)
-                            .map(|t| t.cols.iter().map(|c| c.codec.clone()).collect())
-                            .unwrap_or_default();
-                        written_tables.insert(tname.clone());
-                        local_tables_used.insert(tname.clone());
-                        out_tbls.push((sig.interner.resolve(*fk).to_owned(), tname, codecs));
-                    }
+                    let out_tbls = decode_memo_table_fields(
+                        sig,
+                        ofs,
+                        all_tables,
+                        &mut written_tables,
+                        &mut local_tables_used,
+                    )?;
                     // Extract the query closure from the UN-NORMALIZED AST (preserving parameter variables!)
                     let q_term = extract_tuple_elem(cur_term, 2).unwrap_or(cur_term);
                     let q_ty = extract_rec_ty_field(sig, &cur_ty, "_2");
@@ -3556,17 +4055,13 @@ fn decode_program_memo(
                     && ofs.iter().all(|(_, v)| matches!(v, Term::Lit(Lit::Str(_))))
                 {
                     // `(sched, { field: "TableName", ... })` -> Table-output memo!
-                    let mut outputs = Vec::new();
-                    for (fk, fv) in ofs {
-                        let tname = decode_str(sig, fv)?;
-                        let codecs = all_tables
-                            .get(&tname)
-                            .map(|t| t.cols.iter().map(|c| c.codec.clone()).collect())
-                            .unwrap_or_default();
-                        written_tables.insert(tname.clone());
-                        local_tables_used.insert(tname.clone());
-                        outputs.push((sig.interner.resolve(*fk).to_owned(), tname, codecs));
-                    }
+                    let outputs = decode_memo_table_fields(
+                        sig,
+                        ofs,
+                        all_tables,
+                        &mut written_tables,
+                        &mut local_tables_used,
+                    )?;
                     (rss, sched, MlMemoBody::Tables { outputs })
                 } else {
                     // `(sched, value_expr)` -> Scalar/Tuple value memo!
@@ -3651,22 +4146,36 @@ fn decode_program_memo(
         .iter()
         .filter_map(|t| all_tables.get(t).cloned())
         .collect();
-    let mut memo_enum_sorts = BTreeSet::new();
+    let mut memo_enum_qnames: BTreeSet<Sym> = BTreeSet::new();
     for t in &memo_tables {
         for c in &t.cols {
-            if let MlCodec::Enum { egg_sort, .. } = &c.codec {
-                memo_enum_sorts.insert(egg_sort.clone());
+            c.codec.collect_enum_qnames(&mut memo_enum_qnames);
+        }
+    }
+    for c in local_calls_used.iter().chain(&local_tables_used) {
+        if let Some(&q) = ctor_engine_to_enum.get(c) {
+            memo_enum_qnames.insert(q);
+        }
+    }
+    let mut mchanged = true;
+    while mchanged {
+        mchanged = false;
+        let snap: Vec<Sym> = memo_enum_qnames.iter().copied().collect();
+        for q in snap {
+            if let Some(en) = all_enums.get(&q) {
+                for v in &en.variants {
+                    for fc in &v.fields {
+                        let before = memo_enum_qnames.len();
+                        fc.collect_enum_qnames(&mut memo_enum_qnames);
+                        if memo_enum_qnames.len() != before {
+                            mchanged = true;
+                        }
+                    }
+                }
             }
         }
     }
-    for c in &local_calls_used {
-        if let Some((s, _)) = c.rsplit_once("::")
-            && all_enums.contains_key(s)
-        {
-            memo_enum_sorts.insert(s.to_owned());
-        }
-    }
-    let memo_enums: Vec<MlEqEnum> = memo_enum_sorts
+    let memo_enums: Vec<MlEqEnum> = memo_enum_qnames
         .iter()
         .filter_map(|s| all_enums.get(s).cloned())
         .collect();
@@ -3880,7 +4389,6 @@ fn erase_opdef_mode(sig: &mut Signature, module_prefix: Option<&str>) -> Result<
     let decl_order = sig.decl_order.clone();
     let mut decls_out = Vec::new();
 
-    // Check if the selected module IS `std::ir::interfaces` (`@tir_interfaces`)
     for d in &decl_order {
         if let Decl::Extract(ExtractTarget::Rust, sym, ExtractSpec::Const(tag)) = d
             && matches_module_prefix(sig.interner.resolve(*sym), module_prefix)

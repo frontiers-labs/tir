@@ -41,6 +41,7 @@ pub struct Signature {
     pub types: FxHashMap<Sym, Rc<Value>>,
     pub values: Globals,
     pub extracts: FxHashMap<(ExtractTarget, Sym), ExtractSpec>,
+    pub reexports: Vec<(Sym, Sym)>,
     pub decl_order: Vec<Decl>,
 }
 
@@ -81,6 +82,7 @@ impl Signature {
             types: FxHashMap::with_capacity_and_hasher(256, BuildHasherDefault::default()),
             values: FxHashMap::with_capacity_and_hasher(256, BuildHasherDefault::default()),
             extracts: FxHashMap::with_capacity_and_hasher(64, BuildHasherDefault::default()),
+            reexports: Vec::new(),
             decl_order: Vec::new(),
         }
     }
@@ -1073,6 +1075,16 @@ pub fn check_decl(sig: &mut Signature, d: Decl) -> Result<(), Error> {
             sig.extracts.insert((target, name), spec.clone());
             sig.decl_order.push(Decl::Extract(target, name, spec));
         }
+        Decl::Reexport(alias, target) => {
+            if let Some(ty) = sig.types.get(&target).cloned() {
+                sig.types.entry(alias).or_insert(ty);
+            }
+            if let Some(val) = sig.values.get(&target).cloned() {
+                sig.values.entry(alias).or_insert(val);
+            }
+            sig.reexports.push((alias, target));
+            sig.decl_order.push(Decl::Reexport(alias, target));
+        }
     }
     Ok(())
 }
@@ -1080,11 +1092,25 @@ pub fn check_decl(sig: &mut Signature, d: Decl) -> Result<(), Error> {
 pub fn check_program(interner: Interner, decls: Vec<Decl>) -> Result<Signature, Error> {
     let mut sig = Signature::new(interner);
     sig.decl_order.reserve(decls.len());
+    // Pre-register inductive and opaque type headers so mutually recursive
+    // inductive definitions (e.g. Op / Val / Reg / Blk) check in any order.
+    for d in &decls {
+        match d {
+            Decl::Ind(ind) => {
+                sig.inds.insert(ind.iname, Rc::new(ind.clone()));
+            }
+            Decl::Type(name, params, sort) => {
+                sig.opaque_types
+                    .insert(*name, Rc::new((params.clone(), *sort)));
+            }
+            _ => {}
+        }
+    }
     for d in decls {
         let label = match &d {
             Decl::Ind(i) => Some(i.iname),
             Decl::Type(n, _, _) | Decl::Axiom(n, _) | Decl::Def(n, _, _) => Some(*n),
-            Decl::Extract(_, _, _) => None,
+            Decl::Extract(_, _, _) | Decl::Reexport(_, _) => None,
         };
         if let Err(e) = check_decl(&mut sig, d) {
             if let Some(sym) = label {
