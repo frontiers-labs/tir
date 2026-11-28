@@ -9,7 +9,7 @@
 //! ZERO target codegen logic and ZERO hardcoded domain semantics.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     hash::BuildHasherDefault,
     path::{Path, PathBuf},
@@ -55,6 +55,7 @@ struct GlobalTypes {
     axioms: FxHashMap<Sym, String>,
     op_defs: FxHashMap<Sym, OpSugarMeta>,
     mod_exports: HashMap<String, Vec<(String, Sym)>>,
+    tir_interfaces_mods: HashSet<String>,
 }
 
 impl GlobalTypes {
@@ -68,6 +69,7 @@ impl GlobalTypes {
             axioms: FxHashMap::with_capacity_and_hasher(64, BuildHasherDefault::default()),
             op_defs: FxHashMap::with_capacity_and_hasher(64, BuildHasherDefault::default()),
             mod_exports: HashMap::with_capacity(32),
+            tir_interfaces_mods: HashSet::new(),
         }
     }
 }
@@ -163,6 +165,32 @@ impl<'a> ElabCtx<'a> {
     }
 
     #[inline]
+    fn resolve_path_string(&self, sc: &ModScope, segs: &[&str]) -> String {
+        let Some((&head, rest)) = segs.split_first() else {
+            return String::new();
+        };
+        let mut cur = if let Some(&qhead) = sc.imports.get(head) {
+            self.interner.resolve(qhead).to_owned()
+        } else {
+            head.to_owned()
+        };
+        for &r in rest {
+            if let Some(target) = self
+                .globals
+                .mod_exports
+                .get(&cur)
+                .and_then(|exps| exps.iter().find(|(k, _)| k == r).map(|(_, s)| *s))
+            {
+                cur = self.interner.resolve(target).to_owned();
+            } else {
+                cur.push_str("::");
+                cur.push_str(r);
+            }
+        }
+        cur
+    }
+
+    #[inline]
     fn resolve_sym(&mut self, sc: &ModScope, segs: &[&str]) -> Result<Sym, Error> {
         match segs {
             [] => Err(Error("empty path".into())),
@@ -181,18 +209,9 @@ impl<'a> ElabCtx<'a> {
                     _ => Ok(sc.qualify_intern(&mut self.interner, &mut self.scratch, x)),
                 }
             }
-            [head, rest @ ..] => {
-                self.scratch.clear();
-                if let Some(&qhead) = sc.imports.get(*head) {
-                    self.scratch.push_str(self.interner.resolve(qhead));
-                } else {
-                    self.scratch.push_str(head);
-                }
-                for r in rest {
-                    self.scratch.push_str("::");
-                    self.scratch.push_str(r);
-                }
-                Ok(self.interner.intern(&self.scratch))
+            [_, ..] => {
+                let resolved = self.resolve_path_string(sc, segs);
+                Ok(self.interner.intern(&resolved))
             }
         }
     }
@@ -224,19 +243,11 @@ impl<'a> ElabCtx<'a> {
                             .any(|(k, q)| k == name && !self.globals.axioms.contains_key(q))
                     })
             }
-            [head, rest @ ..] => {
-                let Some((leaf, mid)) = rest.split_last() else {
+            [_, ..] => {
+                let Some((leaf, parent_segs)) = segs.split_last() else {
                     return false;
                 };
-                let mut prefix = if let Some(&qh) = sc.imports.get(*head) {
-                    self.interner.resolve(qh).to_owned()
-                } else {
-                    (*head).to_owned()
-                };
-                for m in mid {
-                    prefix.push_str("::");
-                    prefix.push_str(m);
-                }
+                let prefix = self.resolve_path_string(sc, parent_segs);
                 self.globals.mod_exports.get(&prefix).is_some_and(|exps| {
                     exps.iter()
                         .any(|(k, q)| k == leaf && !self.globals.axioms.contains_key(q))
@@ -371,11 +382,20 @@ fn collect_external_mods(ast: &Ast<'_>, decls: &[DeclId], out: &mut Vec<String>)
     }
 }
 
-/// Elaborates a CDSL root file (recursively loading `mod foo;` files) into kernel declarations.
+/// Elaborates a CDSL root file (recursively loading `mod foo;` files and any
+/// referenced external workspace packages) into kernel declarations.
 pub fn elaborate_file(file: &Path) -> Result<(Interner, Vec<Decl>, BTreeSet<PathBuf>), Error> {
+    elaborate_file_with_packages(file, &[])
+}
+
+/// Elaborates a CDSL root file with explicit external package root overrides.
+pub fn elaborate_file_with_packages(
+    file: &Path,
+    packages: &[(String, PathBuf)],
+) -> Result<(Interner, Vec<Decl>, BTreeSet<PathBuf>), Error> {
     let mut inputs = BTreeSet::new();
     let tree = load_module_tree(file, &mut inputs)?;
-    let (interner, decls) = elaborate_tree(&tree)?;
+    let (interner, decls) = elaborate_tree(&tree, packages, &mut inputs)?;
     Ok((interner, decls, inputs))
 }
 
@@ -402,6 +422,7 @@ pub fn elaborate_ast<'src>(ast: &Ast<'src>) -> Result<(Interner, Vec<Decl>), Err
             std_parsed.ast.root_decls(),
             &std_parsed.children,
         )?;
+        register_pub_uses_fixpoint(&mut std_ctx, "std", &std_parsed);
         let std_scope = ModScope {
             prefix: "std".to_owned(),
             imports: FxHashMap::default(),
@@ -429,6 +450,12 @@ pub fn elaborate_ast<'src>(ast: &Ast<'src>) -> Result<(Interner, Vec<Decl>), Err
         scope.imports.insert("std".to_owned(), std_sym);
     }
     register_ast_types(&mut ctx, "", ast, ast.root_decls(), &empty_children)?;
+    let root_parsed_decls = ast.root_decls();
+    for _ in 0..4 {
+        if !register_pub_uses_in(&mut ctx, "", ast, root_parsed_decls, &empty_children) {
+            break;
+        }
+    }
     elab_ast_decls(
         &mut ctx,
         &scope,
@@ -440,17 +467,117 @@ pub fn elaborate_ast<'src>(ast: &Ast<'src>) -> Result<(Interner, Vec<Decl>), Err
     Ok((ctx.interner, out))
 }
 
-fn elaborate_tree(tree: &ModuleNode) -> Result<(Interner, Vec<Decl>), Error> {
+fn collect_external_use_roots(
+    ast: &Ast<'_>,
+    decls: &[DeclId],
+    children: &HashMap<String, ParsedNode<'_>>,
+    known: &HashSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut local_known = known.clone();
+    for &id in decls {
+        match ast.decl(id) {
+            SDecl::Mod { name, .. }
+            | SDecl::Enum { name, .. }
+            | SDecl::Type { name, .. }
+            | SDecl::Let { name, .. }
+            | SDecl::Rule { name, .. } => {
+                local_known.insert((*name).to_owned());
+            }
+            _ => {}
+        }
+    }
+    for &id in decls {
+        match ast.decl(id) {
+            SDecl::Use { path, .. } => {
+                if let Some(&first) = ast.ident_slice(path).first()
+                    && first != "std"
+                    && !local_known.contains(first)
+                {
+                    out.insert(first.to_owned());
+                }
+            }
+            SDecl::Mod { name, body, .. } => match body {
+                Some(slice) => collect_external_use_roots(
+                    ast,
+                    ast.decl_slice(slice),
+                    children,
+                    &local_known,
+                    out,
+                ),
+                None => {
+                    if let Some(child) = children.get(name) {
+                        collect_external_use_roots(
+                            &child.ast,
+                            child.ast.root_decls(),
+                            &child.children,
+                            &local_known,
+                            out,
+                        );
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn elaborate_tree(
+    tree: &ModuleNode,
+    packages: &[(String, PathBuf)],
+    inputs: &mut BTreeSet<PathBuf>,
+) -> Result<(Interner, Vec<Decl>), Error> {
     let parsed = parse_module_tree(tree)?;
-    let std_node = if parsed_tree_references_std(&parsed) && !has_root_mod_std(&parsed.ast) {
-        Some(crate::stdlib::embedded_std())
-    } else {
-        None
-    };
+
+    // Detect any external package roots imported via `use <pkg>::...;`.
+    let mut ext_roots = BTreeSet::new();
+    collect_external_use_roots(
+        &parsed.ast,
+        parsed.ast.root_decls(),
+        &parsed.children,
+        &HashSet::new(),
+        &mut ext_roots,
+    );
+    let mut loaded_ext: Vec<(String, ModuleNode)> = Vec::new();
+    if !ext_roots.is_empty() {
+        let mut cargo_meta: Option<crate::compiler_sources::CargoMetadata> = None;
+        for pkg in ext_roots {
+            let root_path = packages
+                .iter()
+                .find(|(name, _)| name == &pkg)
+                .map(|(_, p)| p.clone())
+                .or_else(|| {
+                    if cargo_meta.is_none() {
+                        cargo_meta = crate::compiler_sources::CargoMetadata::read(None).ok();
+                    }
+                    cargo_meta
+                        .as_ref()
+                        .and_then(|m| m.workspace_defs(&pkg, true).ok())
+                });
+            if let Some(root_path) = root_path
+                && root_path.is_file()
+            {
+                let node = load_module_tree(&root_path, inputs)?;
+                loaded_ext.push((pkg, node));
+            }
+        }
+    }
+    let parsed_ext: Vec<(String, ParsedNode<'_>)> = loaded_ext
+        .iter()
+        .map(|(pkg, node)| Ok((pkg.clone(), parse_module_tree(node)?)))
+        .collect::<Result<_, Error>>()?;
+
+    let needs_std = (parsed_tree_references_std(&parsed)
+        || parsed_ext
+            .iter()
+            .any(|(_, p)| parsed_tree_references_std(p)))
+        && !has_root_mod_std(&parsed.ast);
+    let std_node = needs_std.then(crate::stdlib::embedded_std);
     let std_parsed = match &std_node {
         Some(n) => Some(parse_module_tree(n)?),
         None => None,
     };
+
     let mut ctx = ElabCtx::new();
     let mut scope = ModScope::new();
     let mut out = Vec::with_capacity(parsed.ast.decls.len());
@@ -458,6 +585,7 @@ fn elaborate_tree(tree: &ModuleNode) -> Result<(Interner, Vec<Decl>), Error> {
         let std_sym = ctx.interner.intern("std");
         scope.imports.insert("std".to_owned(), std_sym);
         register_ast_types(&mut ctx, "std", &sp.ast, sp.ast.root_decls(), &sp.children)?;
+        register_pub_uses_fixpoint(&mut ctx, "std", sp);
         let std_scope = ModScope {
             prefix: "std".to_owned(),
             imports: FxHashMap::default(),
@@ -471,6 +599,33 @@ fn elaborate_tree(tree: &ModuleNode) -> Result<(Interner, Vec<Decl>), Error> {
             &mut out,
         )?;
     }
+    for (pkg, ext_p) in &parsed_ext {
+        let pkg_sym = ctx.interner.intern(pkg);
+        scope.imports.insert(pkg.clone(), pkg_sym);
+        register_ast_types(
+            &mut ctx,
+            pkg,
+            &ext_p.ast,
+            ext_p.ast.root_decls(),
+            &ext_p.children,
+        )?;
+        register_pub_uses_fixpoint(&mut ctx, pkg, ext_p);
+        let mut ext_scope = ModScope {
+            prefix: pkg.clone(),
+            imports: FxHashMap::default(),
+        };
+        if let Some(&std_sym) = scope.imports.get("std") {
+            ext_scope.imports.insert("std".to_owned(), std_sym);
+        }
+        elab_ast_decls(
+            &mut ctx,
+            &ext_scope,
+            &ext_p.ast,
+            ext_p.ast.root_decls(),
+            &ext_p.children,
+            &mut out,
+        )?;
+    }
     register_ast_types(
         &mut ctx,
         "",
@@ -478,6 +633,7 @@ fn elaborate_tree(tree: &ModuleNode) -> Result<(Interner, Vec<Decl>), Error> {
         parsed.ast.root_decls(),
         &parsed.children,
     )?;
+    register_pub_uses_fixpoint(&mut ctx, "", &parsed);
     elab_ast_decls(
         &mut ctx,
         &scope,
@@ -487,6 +643,165 @@ fn elaborate_tree(tree: &ModuleNode) -> Result<(Interner, Vec<Decl>), Error> {
         &mut out,
     )?;
     Ok((ctx.interner, out))
+}
+
+fn push_mod_export(exports: &mut Vec<(String, Sym)>, name: String, sym: Sym) -> bool {
+    if exports.iter().any(|(k, s)| k == &name && *s == sym) {
+        return false;
+    }
+    exports.push((name, sym));
+    true
+}
+
+fn resolve_prefix_path(ctx: &ElabCtx<'_>, prefix: &str, segs: &[&str]) -> String {
+    let Some((&head, rest)) = segs.split_first() else {
+        return String::new();
+    };
+    let find_in = |scope_prefix: &str| {
+        ctx.globals
+            .mod_exports
+            .get(scope_prefix)
+            .and_then(|exps| exps.iter().find(|(k, _)| k == head).map(|(_, s)| *s))
+            .map(|target| ctx.interner.resolve(target).to_owned())
+    };
+    let mut cur = if let Some(found) = find_in(prefix) {
+        found
+    } else if !prefix.is_empty()
+        && ctx
+            .globals
+            .mod_exports
+            .contains_key(&format!("{prefix}::{head}"))
+    {
+        format!("{prefix}::{head}")
+    } else if let Some((root, _)) = prefix.split_once("::")
+        && let Some(found) = find_in(root)
+    {
+        found
+    } else {
+        head.to_owned()
+    };
+    for &r in rest {
+        if let Some(target) = ctx
+            .globals
+            .mod_exports
+            .get(&cur)
+            .and_then(|exps| exps.iter().find(|(k, _)| k == r).map(|(_, s)| *s))
+        {
+            cur = ctx.interner.resolve(target).to_owned();
+        } else {
+            cur.push_str("::");
+            cur.push_str(r);
+        }
+    }
+    cur
+}
+
+fn register_pub_uses_in<'src>(
+    ctx: &mut ElabCtx<'src>,
+    prefix: &str,
+    ast: &Ast<'src>,
+    decls: &[DeclId],
+    children: &HashMap<String, ParsedNode<'src>>,
+) -> bool {
+    let mut changed = false;
+    let mut buf = String::new();
+    for &id in decls {
+        match ast.decl(id) {
+            SDecl::Mod { name, body, .. } => {
+                qualify_prefix(prefix, name, &mut buf);
+                let sub = buf.clone();
+                match body {
+                    Some(slice) => {
+                        changed |=
+                            register_pub_uses_in(ctx, &sub, ast, ast.decl_slice(slice), children);
+                    }
+                    None => {
+                        if let Some(child) = children.get(name) {
+                            changed |= register_pub_uses_in(
+                                ctx,
+                                &sub,
+                                &child.ast,
+                                child.ast.root_decls(),
+                                &child.children,
+                            );
+                        }
+                    }
+                }
+            }
+            SDecl::Use {
+                public: true,
+                path,
+                items,
+            } => {
+                let segs = ast.ident_slice(path);
+                let resolved_base = resolve_prefix_path(ctx, prefix, segs);
+                let mut added: Vec<(String, Sym)> = Vec::new();
+                match items {
+                    UseItems::Single => {
+                        if let Some(&short) = segs.last() {
+                            let sym = ctx.interner.intern(&resolved_base);
+                            added.push((short.to_owned(), sym));
+                        }
+                    }
+                    UseItems::Alias(alias) => {
+                        let sym = ctx.interner.intern(&resolved_base);
+                        added.push((alias.to_owned(), sym));
+                    }
+                    UseItems::Glob => {
+                        if let Some(exps) = ctx.globals.mod_exports.get(&resolved_base) {
+                            added.extend(exps.iter().cloned());
+                        }
+                    }
+                    UseItems::Group(group) => {
+                        for &item in ast.ident_slice(group) {
+                            let sym = if let Some(target) = ctx
+                                .globals
+                                .mod_exports
+                                .get(&resolved_base)
+                                .and_then(|exps| {
+                                    exps.iter().find(|(k, _)| k == item).map(|(_, s)| *s)
+                                }) {
+                                target
+                            } else {
+                                ctx.interner.intern(&format!("{resolved_base}::{item}"))
+                            };
+                            added.push((item.to_owned(), sym));
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    let entry = ctx
+                        .globals
+                        .mod_exports
+                        .entry(prefix.to_owned())
+                        .or_default();
+                    for (k, s) in added {
+                        changed |= push_mod_export(entry, k, s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn register_pub_uses_fixpoint<'src>(
+    ctx: &mut ElabCtx<'src>,
+    prefix: &str,
+    node: &ParsedNode<'src>,
+) {
+    for _ in 0..8 {
+        if !register_pub_uses_in(
+            ctx,
+            prefix,
+            &node.ast,
+            node.ast.root_decls(),
+            &node.children,
+        ) {
+            break;
+        }
+    }
 }
 
 fn register_ast_types<'src>(
@@ -586,6 +901,15 @@ fn register_ast_types<'src>(
                 let q = ctx.interner.intern(&buf);
                 exports.push(((*name).to_owned(), q));
             }
+            SDecl::Extract {
+                target: ExtractTarget::Rust,
+                rhs,
+                ..
+            } => {
+                if decode_string_inner(rhs).as_ref() == "@tir_interfaces" {
+                    ctx.globals.tir_interfaces_mods.insert(prefix.to_owned());
+                }
+            }
             SDecl::Use { .. } | SDecl::Extract { .. } => {}
         }
     }
@@ -633,35 +957,29 @@ fn elab_ast_decls<'src>(
                 items,
             } => {
                 let segs = ast.ident_slice(path);
-                let full = segs.join("::");
+                let resolved_base = ctx.resolve_path_string(&cur_sc, segs);
+                let mut reexported: Vec<(String, Sym)> = Vec::new();
                 match items {
                     UseItems::Single => {
                         if let Some(&short) = segs.last() {
-                            let sym = ctx.interner.intern(&full);
+                            let sym = ctx.interner.intern(&resolved_base);
                             cur_sc.imports.insert(short.to_owned(), sym);
+                            if public {
+                                reexported.push((short.to_owned(), sym));
+                            }
                         }
                     }
                     UseItems::Alias(alias) => {
-                        let sym = ctx.interner.intern(&full);
+                        let sym = ctx.interner.intern(&resolved_base);
                         cur_sc.imports.insert(alias.to_owned(), sym);
+                        if public {
+                            reexported.push((alias.to_owned(), sym));
+                        }
                     }
                     UseItems::Glob => {
-                        let resolved_mod = match segs {
-                            [head, rest @ ..] => {
-                                if let Some(&qhead) = cur_sc.imports.get(*head) {
-                                    let mut s = ctx.interner.resolve(qhead).to_owned();
-                                    for r in rest {
-                                        s.push_str("::");
-                                        s.push_str(r);
-                                    }
-                                    s
-                                } else {
-                                    full.clone()
-                                }
-                            }
-                            [] => full.clone(),
-                        };
-                        if public && resolved_mod == "std::ir::interfaces" {
+                        let is_iface_reexport =
+                            public && ctx.globals.tir_interfaces_mods.contains(&resolved_base);
+                        if is_iface_reexport {
                             let marker = cur_sc.qualify_intern(
                                 &mut ctx.interner,
                                 &mut ctx.scratch,
@@ -673,22 +991,40 @@ fn elab_ast_decls<'src>(
                                 ExtractSpec::Const("@reexport_interfaces".to_owned()),
                             ));
                         }
-                        if let Some(items) = ctx.globals.mod_exports.get(&resolved_mod) {
+                        if let Some(items) = ctx.globals.mod_exports.get(&resolved_base).cloned() {
                             for (short, sym) in items {
-                                cur_sc.imports.insert(short.clone(), *sym);
+                                cur_sc.imports.insert(short.clone(), sym);
+                                if public && !is_iface_reexport {
+                                    reexported.push((short, sym));
+                                }
                             }
                         }
                     }
                     UseItems::Group(group) => {
-                        let mut item_buf = String::with_capacity(full.len() + 24);
                         for &item in ast.ident_slice(group) {
-                            item_buf.clear();
-                            item_buf.push_str(&full);
-                            item_buf.push_str("::");
-                            item_buf.push_str(item);
-                            let sym = ctx.interner.intern(&item_buf);
+                            let sym = if let Some(target) = ctx
+                                .globals
+                                .mod_exports
+                                .get(&resolved_base)
+                                .and_then(|exps| {
+                                    exps.iter().find(|(k, _)| k == item).map(|(_, s)| *s)
+                                }) {
+                                target
+                            } else {
+                                ctx.interner.intern(&format!("{resolved_base}::{item}"))
+                            };
                             cur_sc.imports.insert(item.to_owned(), sym);
+                            if public {
+                                reexported.push((item.to_owned(), sym));
+                            }
                         }
+                    }
+                }
+                for (short, target_sym) in reexported {
+                    let alias_sym =
+                        cur_sc.qualify_intern(&mut ctx.interner, &mut ctx.scratch, &short);
+                    if alias_sym != target_sym {
+                        out.push(Decl::Reexport(alias_sym, target_sym));
                     }
                 }
             }
@@ -1503,6 +1839,13 @@ fn elab_atom<'src>(
                 && ty_args.is_empty()
             {
                 let segs = ast.ident_slice(path);
+                if segs == ["List"] {
+                    let mut items = Vec::with_capacity(args.len as usize);
+                    for &a in ast.expr_slice(args) {
+                        items.push(elab_atom(ctx, sc, ast, a)?);
+                    }
+                    return Ok(mk_list(ctx, sc, items));
+                }
                 if segs
                     .last()
                     .and_then(|s| s.as_bytes().first())
@@ -1511,7 +1854,15 @@ fn elab_atom<'src>(
                 {
                     if matches!(
                         segs.last().copied(),
-                        Some("arg" | "int_lit" | "bool_lit" | "str_lit" | "bigint" | "op_decl")
+                        Some(
+                            "arg"
+                                | "int_lit"
+                                | "bool_lit"
+                                | "str_lit"
+                                | "bigint"
+                                | "op_decl"
+                                | "op_decl_atom"
+                        )
                     ) {
                         return elab_expr(ctx, sc, ast, id);
                     }
@@ -1568,7 +1919,13 @@ fn elab_rel_name<'src>(
     match ast.expr(id) {
         SExpr::Path { path, ty_args } if ty_args.is_empty() => {
             let segs = ast.ident_slice(path);
-            let name: Rc<str> = Rc::from(*segs.last().unwrap_or(&""));
+            let name: Rc<str> = if let Ok(q) = ctx.resolve_sym(sc, segs)
+                && ctx.globals.ctor_owner.contains_key(&q)
+            {
+                Rc::from(segs.join("::"))
+            } else {
+                Rc::from(*segs.last().unwrap_or(&""))
+            };
             Ok(Term::Lit(Lit::Str(name)))
         }
         SExpr::Proj { obj, field } => {
@@ -1999,6 +2356,15 @@ fn elab_expr<'src>(
                         items.push(elab_expr(ctx, sc, ast, a)?);
                     }
                     return Ok(mk_list(ctx, sc, items));
+                }
+                if segs == ["fact"] && arg_ids.len() == 1 {
+                    return elab_fact(ctx, sc, ast, arg_ids[0]);
+                }
+                if segs == ["action"] && arg_ids.len() == 1 {
+                    return elab_action(ctx, sc, ast, arg_ids[0]);
+                }
+                if segs == ["atom"] && arg_ids.len() == 1 {
+                    return elab_atom(ctx, sc, ast, arg_ids[0]);
                 }
                 if let [x] = segs
                     && ctx.is_local(x)

@@ -32,7 +32,7 @@ pub use tir_cdsl_core::{kernel_core, tegg_core};
 
 use std::path::Path;
 
-pub use build_script::{OutputKind, compile, compile_package};
+pub use build_script::{OutputKind, compile, compile_package, compile_with_packages};
 pub use check::Signature;
 pub use erase::MlProgram;
 pub use error::Error;
@@ -168,6 +168,13 @@ impl CheckedProgram {
                     out.push_str(&format!(
                         "extract {}\n",
                         self.signature.interner.resolve(*n)
+                    ));
+                }
+                core::Decl::Reexport(alias, target) => {
+                    out.push_str(&format!(
+                        "reexport {} -> {}\n",
+                        self.signature.interner.resolve(*alias),
+                        self.signature.interner.resolve(*target)
                     ));
                 }
             }

@@ -100,6 +100,7 @@ fn as_ident<'src>(tok: Token<'src>) -> Option<&'src str> {
         Token::Prop => Some("Prop"),
         Token::Memo => Some("memo"),
         Token::Op => Some("op"),
+        Token::Extract => Some("extract"),
         _ => None,
     }
 }
@@ -1013,7 +1014,7 @@ where
                 let _ = self.inp.next();
                 Ok(self.ast().push_expr(Expr::Sort(Sort::Type)))
             }
-            Some(Token::Ident(_) | Token::RawIdent(_) | Token::Wildcard) => {
+            Some(Token::Ident(_) | Token::RawIdent(_) | Token::Wildcard | Token::Extract) => {
                 let path = self.parse_path()?;
                 let ty_args = if self.inp.peek() == Some(Token::PathSep) {
                     let saved = self.inp.save();
@@ -1600,6 +1601,7 @@ mod lossless {
             Token::Prop => (),
             Token::Memo => (),
             Token::Op => (),
+            Token::Extract => (),
         }
     }
 
