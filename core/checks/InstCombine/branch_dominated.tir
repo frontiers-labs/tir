@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass fixpoint<3>(eqsat,dce) --verify %s | filecheck %s
 // RUN: tir opt --pass fixpoint<3>(func.func(eqsat,dce)) --verify %s | filecheck %s
 

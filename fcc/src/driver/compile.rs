@@ -56,19 +56,24 @@ pub(super) fn lower_to_ir(
     let layout = target
         .layout_spec(context, machine.as_ref())
         .unwrap_or_else(|| fail(format!("target '{march}' declares no data layout")));
-    let typed = crate::sema::analyze_with_target(context, unit, options, target, layout.clone())
-        .unwrap_or_else(|diagnostics| {
-            for diagnostic in diagnostics {
-                diagnostic.eprint();
-            }
-            std::process::exit(1);
-        });
+    let typed = crate::sema::analyze_with_target(
+        context,
+        unit,
+        options,
+        target,
+        layout,
+        machine.target_env(),
+    )
+    .unwrap_or_else(|diagnostics| {
+        for diagnostic in diagnostics {
+            diagnostic.eprint();
+        }
+        std::process::exit(1);
+    });
     let module = crate::codegen::codegen(context, &typed).unwrap_or_else(|d| {
         d.eprint();
         std::process::exit(1);
     });
-    // The layout is in scope from here on, so pointer offsets take its width.
-    let module = describe_target(context, &module, machine.as_ref(), layout);
     // Restructuring accepts CFG form only, so no `cir` operation may survive
     // into it: loop ops become `scf.for` where the counted shape is provable
     // and blocks with branches otherwise. The conversion turns a raised
@@ -122,31 +127,6 @@ fn run_pass(
         eprintln!("fcc: error: {label} failed: {e}");
         std::process::exit(1);
     });
-}
-
-fn describe_target(
-    context: &tir::Context,
-    module: &tir::builtin::ModuleOp,
-    machine: &dyn tir::backend::TargetMachine,
-    layout: tir::attributes::AttributeValue,
-) -> tir::builtin::ModuleOp {
-    use tir::Operation;
-
-    let mut attributes = context.get_op(module.id()).attributes().to_vec();
-    let specs = [
-        (tir::LAYOUT_SPEC, Some(layout)),
-        (tir::TARGET_ENV, machine.target_env()),
-    ];
-    for (name, spec) in specs {
-        if let Some(spec) = spec {
-            attributes.push(context.named_attribute(name, spec));
-        }
-    }
-    context.set_op_attributes(module.id(), attributes);
-    context
-        .get_op(module.id())
-        .as_op::<tir::builtin::ModuleOp>()
-        .expect("the module keeps its identity")
 }
 
 pub(super) fn fcc_context() -> tir::Context {
@@ -208,10 +188,7 @@ pub(super) fn emit_machine_code(
         std::process::exit(1);
     });
 
-    crate::codegen::lower_data(&context, &module).unwrap_or_else(|e| {
-        eprintln!("fcc: error: data lowering failed: {e}");
-        std::process::exit(1);
-    });
+    crate::codegen::lower_data(&context, &module);
 
     let passes = passes_started.elapsed();
     let backend_started = std::time::Instant::now();

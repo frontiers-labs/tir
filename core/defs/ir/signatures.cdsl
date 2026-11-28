@@ -1,0 +1,60 @@
+use values::Expr;
+use std::core::*;
+use ir::types::TypeId;
+use ir::{Binding, Def, Operand, Operation, OptOp, Region, Value, ValueSpec};
+use ir::scope::entry_role;
+
+let InputCount: Table<OperationId, Int, Merge::Max>;
+let ResultCount: Table<OperationId, Int, Merge::Max>;
+let InputType: Relation<(OperationId, Int, TypeId)>;
+let ResultType: Relation<(OperationId, Int, TypeId)>;
+let Inputs: Relation<(OperationId, Int, Vec<TypeId>)>;
+let Results: Relation<(OperationId, Int, Vec<TypeId>)>;
+let InvalidEntry: Relation<OperationId>;
+let SignatureSite: Relation<(OperationId, OperationKind, Vec<TypeId>, Vec<TypeId>)>;
+
+pub let sites = memo || {
+    let seed<op, kind, place, pos, display, loc>: Rule(
+        Operation(op, kind, place, pos, display, loc)
+        -> (InputCount(op, 0), ResultCount(op, 0), Inputs(op, 0, vec_empty()), Results(op, 0, vec_empty()))
+    );
+    let input_count<op, slot, v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule(
+        Operand(op, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))
+        -> InputCount(op, slot + 1)
+    );
+    let result_count<v, t, op, slot, decl, kind, place, pos, display, loc>: Rule((
+        Value(Def::Result(op), slot, ValueSpec::Of(v, t, decl)),
+        Operation(op, kind, place, pos, display, loc)
+    ) -> ResultCount(op, slot + 1));
+    let input_type<op, slot, v, t, def, index, decl, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Operand(op, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Value(def, index, ValueSpec::Of(v, t, decl))
+    ) -> InputType(op, slot, t));
+    let result_type<v, t, owner, slot, decl, kind, place, pos, display, loc>: Rule((
+        Value(Def::Result(owner), slot, ValueSpec::Of(v, t, decl)),
+        Operation(owner, kind, place, pos, display, loc)
+    ) -> ResultType(owner, slot, t));
+    let next_input<op, slot, args, t>: Rule((
+        Inputs(op, slot, args), InputType(op, slot, t)
+    ) -> Inputs(op, slot + 1, vec_push(args, t)));
+    let next_result<op, slot, args, t>: Rule((
+        Results(op, slot, args), ResultType(op, slot, t)
+    ) -> Results(op, slot + 1, vec_push(args, t)));
+    let site<op, kind, place, pos, display, loc, n, m, inputs, results>: Rule((
+        Operation(op, kind, place, pos, display, loc),
+        InputCount(op, n), ResultCount(op, m), Inputs(op, n, inputs), Results(op, m, results)
+    ) -> SignatureSite(op, kind, inputs, results));
+    let entry<r, port, argument, mode, op, region_slot, entry_block, v, vty, def, slot, declared, p, pty, pdecl, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
+        Binding(r, entry_role, port, argument), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+        Operand(op, argument, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
+        Value(def, slot, ValueSpec::Of(v, vty, declared)),
+        Value(Def::RegionPort(r), port, ValueSpec::Of(p, pty, pdecl)), pty != vty
+    ) -> InvalidEntry(op));
+    (
+        Schedule::Seq(List(
+            Schedule::Saturate(List(seed, input_count, result_count, input_type, result_type, next_input, next_result)),
+            Schedule::Once(List(site, entry)),
+        )),
+        { operations: ir::scope::written_table(site), invalid_entry: ir::scope::written_table(entry) },
+    )
+};

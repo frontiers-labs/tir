@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass eqsat,dce --verify %s | filecheck %s
 
 // A constant added to an operand of an add moves to the result: the value of

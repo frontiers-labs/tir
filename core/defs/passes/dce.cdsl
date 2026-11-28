@@ -1,109 +1,400 @@
-// Declarative Dead Code Elimination pass.
-// Consumes cached `analysis::value_info` tables and sweeps undemanded pure operations,
-// unused stack allocations, and unused pure `scf.switch` operations.
+// Dead code elimination directly over the live IR tables.
+//
+// In CFG blocks, liveness starts at reachable blocks' terminators, structural
+// declarations, calls, and unthreaded or volatile side effects. In RVSDG graph
+// regions, liveness follows demand semantics from region yields and reachable
+// side effects.
 
 use std::core::*;
-use std::ir::{OperationId, ValueId, fp_dce_rules};
-use dialects::{fp, layout, ptr};
-
-pub let DceRemovable: Relation<(OperationId, ValueId)>;
-pub let DceRemovableNode: Relation<OperationId>;
-pub let DceDemand: Relation<ValueId>;
-pub let DceDead: Relation<OperationId>;
-
-let removable_rules: List<Rule> = {
-    let builtin_pure<node, k, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, k, pl, hm, pos, dp, lc), ValDropKind(k),
-            Value(res, ty, "result", node, 0, decl),
-            !ValPinnedOp(node), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let frozen_arg<node, res>: Rule(
-        (ValArgFreeze(node, res), !ValPinnedOp(node), !ValPinned(res))
-        -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let pure_sw<node, res, ty>: Rule(
-        ValPureSwitch(node, res, ty)
-        -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let pure_ptradd<node, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, ptr::ptradd.kind, pl, hm, pos, dp, lc),
-            Value(res, ty, "result", node, 0, decl),
-            !ValExtraResult(node), !ValPinnedOp(node), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let unused_alloca<node, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, ptr::alloca.kind, pl, hm, pos, dp, lc),
-            Value(res, ty, "result", node, 0, decl),
-            !ValExtraResult(node), !ValPinnedOp(node), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let layout_sizeof<node, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, layout::sizeof.kind, pl, hm, pos, dp, lc),
-            Value(res, ty, "result", node, 0, decl), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let layout_alignof<node, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, layout::alignof.kind, pl, hm, pos, dp, lc),
-            Value(res, ty, "result", node, 0, decl), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    let layout_offsetof<node, pl, hm, pos, dp, lc, res, ty, decl>: Rule(
-        (
-            ValLive(node), Operation(node, layout::offsetof.kind, pl, hm, pos, dp, lc),
-            Value(res, ty, "result", node, 0, decl), !ValPinned(res),
-        ) -> (DceRemovable(node, res), DceRemovableNode(node))
-    );
-    append(
-        fp_dce_rules(fp::all_ops),
-        List(builtin_pure, frozen_arg, pure_sw, pure_ptradd, unused_alloca, layout_sizeof, layout_alignof, layout_offsetof),
-    )
+use dialects::{builtin, cfg, fp, func, ptr, scf, state, vector};
+use ir::types::{BlockId, RegionId, TypeId};
+use ir::{
+    Arm, AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    Yield, bool_attribute, fp_exceptions_observable,
 };
+use values::Expr;
 
-let demand_rules: List<Rule> = {
-    let root_opnd<user, slot, val>: Rule(
-        (Operand(user, slot, val), !DceRemovableNode(user))
-        -> DceDemand(val)
-    );
-    let root_yield<region, mode, owner, rslot, entry, slot, val>: Rule(
-        (Region(region, mode, owner, rslot, entry), !DceRemovableNode(owner), Yield(region, slot, val))
-        -> DceDemand(val)
-    );
-    let prop_opnd<node, res, slot, val>: Rule(
-        (DceRemovable(node, res), DceDemand(res), Operand(node, slot, val))
-        -> DceDemand(val)
-    );
-    let prop_yield<node, res, region, mode, rslot, entry, slot, val>: Rule(
-        (
-            DceRemovable(node, res), DceDemand(res),
-            Region(region, mode, node, rslot, entry),
-            Yield(region, slot, val),
-        ) -> DceDemand(val)
-    );
-    List(root_opnd, root_yield, prop_opnd, prop_yield)
-};
+pub let DceRoot: Relation<OperationId>;
 
-let dead_rules: List<Rule> = {
-    let unused<node, res>: Rule(
-        (DceRemovable(node, res), !DceDemand(res))
-        -> DceDead(node)
-    );
-    List(unused)
-};
+let StateTypeId: Relation<TypeId>;
+let EliminableKind: Relation<OperationKind>;
+let MemWriteKind: Relation<OperationKind>;
+let GraphDemandKind: Relation<OperationKind>;
+let TerminatorKind: Relation<OperationKind>;
 
-extract rust removable_rules => "@ct";
-extract rust demand_rules    => "@ct";
-extract rust dead_rules      => "@ct";
+let ScopeOp: Relation<OperationId>;
+let ScopeRegion: Relation<RegionId>;
+let ScopeBlock: Relation<BlockId>;
 
-pub let run_dce = || -> Schedule {
-    Schedule::Seq(List(
-        Schedule::Once(removable_rules),
-        Schedule::Saturate(demand_rules),
-        Schedule::Once(dead_rules),
+let HasStateResult: Relation<OperationId>;
+let IsVolatile: Relation<OperationId>;
+let HasObsFp: Relation<OperationId>;
+let HasSuccessor: Relation<OperationId>;
+let SideEffect: Relation<OperationId>;
+
+let LiveOp: Relation<OperationId>;
+let LiveRegion: Relation<RegionId>;
+let LiveBlock: Relation<BlockId>;
+let ReachableGraph: Relation<RegionId>;
+
+let EraseOp: Relation<OperationId>;
+let EraseRegion: Relation<RegionId>;
+let EraseBlock: Relation<BlockId>;
+
+let phase_kinds = || -> Schedule {
+    let state_ty<c, decl, def, ty, args>: Rule((
+        TypeCtor(c, "builtin", "state", decl, def),
+        TypeTerm(ty, c, args)
+    ) -> StateTypeId(ty));
+
+    let e_const: Rule(() -> EliminableKind(builtin::constant.kind));
+    let e_addi: Rule(() -> EliminableKind(builtin::addi.kind));
+    let e_subi: Rule(() -> EliminableKind(builtin::subi.kind));
+    let e_muli: Rule(() -> EliminableKind(builtin::muli.kind));
+    let e_divsi: Rule(() -> EliminableKind(builtin::divsi.kind));
+    let e_divui: Rule(() -> EliminableKind(builtin::divui.kind));
+    let e_remsi: Rule(() -> EliminableKind(builtin::remsi.kind));
+    let e_remui: Rule(() -> EliminableKind(builtin::remui.kind));
+    let e_andi: Rule(() -> EliminableKind(builtin::andi.kind));
+    let e_ori: Rule(() -> EliminableKind(builtin::ori.kind));
+    let e_xori: Rule(() -> EliminableKind(builtin::xori.kind));
+    let e_shli: Rule(() -> EliminableKind(builtin::shli.kind));
+    let e_shrui: Rule(() -> EliminableKind(builtin::shrui.kind));
+    let e_shrsi: Rule(() -> EliminableKind(builtin::shrsi.kind));
+    let e_extsi: Rule(() -> EliminableKind(builtin::extsi.kind));
+    let e_extui: Rule(() -> EliminableKind(builtin::extui.kind));
+    let e_trunci: Rule(() -> EliminableKind(builtin::trunci.kind));
+    let e_bitcast: Rule(() -> EliminableKind(builtin::bitcast.kind));
+    let e_freeze: Rule(() -> EliminableKind(builtin::freeze.kind));
+    let e_refine: Rule(() -> EliminableKind(builtin::refine.kind));
+    let e_cmpi: Rule(() -> EliminableKind(builtin::cmpi.kind));
+    let e_f2p: Rule(() -> EliminableKind(builtin::fn_to_ptr.kind));
+    let e_p2f: Rule(() -> EliminableKind(builtin::ptr_to_fn.kind));
+    let e_mktup: Rule(() -> EliminableKind(builtin::make_tuple.kind));
+    let e_gettup: Rule(() -> EliminableKind(builtin::tuple_get.kind));
+
+    let e_fcap: Rule(() -> EliminableKind(fp::capture.kind));
+    let e_fmat: Rule(() -> EliminableKind(fp::materialize.kind));
+    let e_fadd: Rule(() -> EliminableKind(fp::add.kind));
+    let e_fsub: Rule(() -> EliminableKind(fp::sub.kind));
+    let e_fmul: Rule(() -> EliminableKind(fp::mul.kind));
+    let e_fdiv: Rule(() -> EliminableKind(fp::div.kind));
+    let e_fcmp: Rule(() -> EliminableKind(fp::cmp.kind));
+    let e_fsi: Rule(() -> EliminableKind(fp::from_si.kind));
+    let e_fui: Rule(() -> EliminableKind(fp::from_ui.kind));
+    let e_tsi: Rule(() -> EliminableKind(fp::to_si.kind));
+    let e_tui: Rule(() -> EliminableKind(fp::to_ui.kind));
+    let e_fconv: Rule(() -> EliminableKind(fp::convert.kind));
+
+    let e_alloca: Rule(() -> EliminableKind(ptr::alloca.kind));
+    let e_null: Rule(() -> EliminableKind(ptr::null.kind));
+    let e_pcmp: Rule(() -> EliminableKind(ptr::cmp.kind));
+    let e_ptradd: Rule(() -> EliminableKind(ptr::ptradd.kind));
+    let e_ptrdiff: Rule(() -> EliminableKind(ptr::ptrdiff.kind));
+    let e_disjoint: Rule(() -> EliminableKind(ptr::disjoint.kind));
+    let e_field: Rule(() -> EliminableKind(ptr::field.kind));
+    let e_load: Rule(() -> EliminableKind(ptr::load.kind));
+    let e_store: Rule(() -> EliminableKind(ptr::store.kind));
+    let e_memcpy: Rule(() -> EliminableKind(ptr::memcpy.kind));
+    let e_memset: Rule(() -> EliminableKind(ptr::memset.kind));
+    let e_copy: Rule(() -> EliminableKind(ptr::copy.kind));
+
+    let e_entry: Rule(() -> EliminableKind(state::entry_state.kind));
+    let e_join: Rule(() -> EliminableKind(state::join.kind));
+    let e_split: Rule(() -> EliminableKind(state::split.kind));
+
+    let e_vlen: Rule(() -> EliminableKind(vector::vector_len.kind));
+    let e_vadd: Rule(() -> EliminableKind(vector::add.kind));
+    let e_vsub: Rule(() -> EliminableKind(vector::sub.kind));
+    let e_vmul: Rule(() -> EliminableKind(vector::mul.kind));
+
+    let mw_store: Rule(() -> MemWriteKind(ptr::store.kind));
+    let mw_memcpy: Rule(() -> MemWriteKind(ptr::memcpy.kind));
+    let mw_memset: Rule(() -> MemWriteKind(ptr::memset.kind));
+    let mw_copy: Rule(() -> MemWriteKind(ptr::copy.kind));
+
+    let gd_switch: Rule(() -> GraphDemandKind(scf::r#switch.kind));
+    let gd_loop: Rule(() -> GraphDemandKind(scf::r#loop.kind));
+    let gd_for: Rule(() -> GraphDemandKind(scf::r#for.kind));
+
+    let t_ret: Rule(() -> TerminatorKind(func::r#return.kind));
+    let t_br: Rule(() -> TerminatorKind(cfg::br.kind));
+    let t_cbr: Rule(() -> TerminatorKind(cfg::cond_br.kind));
+    let t_sw: Rule(() -> TerminatorKind(cfg::r#switch.kind));
+    let t_yield: Rule(() -> TerminatorKind(scf::r#yield.kind));
+    let t_mend: Rule(() -> TerminatorKind(builtin::module_end.kind));
+
+    Schedule::Once(List(
+        state_ty,
+        e_const, e_addi, e_subi, e_muli, e_divsi, e_divui, e_remsi, e_remui,
+        e_andi, e_ori, e_xori, e_shli, e_shrui, e_shrsi, e_extsi, e_extui,
+        e_trunci, e_bitcast, e_freeze, e_refine, e_cmpi, e_f2p, e_p2f,
+        e_mktup, e_gettup,
+        e_fcap, e_fmat, e_fadd, e_fsub, e_fmul, e_fdiv, e_fcmp,
+        e_fsi, e_fui, e_tsi, e_tui, e_fconv,
+        e_alloca, e_null, e_pcmp, e_ptradd, e_ptrdiff, e_disjoint, e_field,
+        e_load, e_store, e_memcpy, e_memset, e_copy,
+        e_entry, e_join, e_split,
+        e_vlen, e_vadd, e_vsub, e_vmul,
+        mw_store, mw_memcpy, mw_memset, mw_copy,
+        gd_switch, gd_loop, gd_for,
+        t_ret, t_br, t_cbr, t_sw, t_yield, t_mend
     ))
 };
+
+let phase_scope = || -> Schedule {
+    let seed<op>: Rule(DceRoot(op) -> ScopeOp(op));
+    let reg<op, r, mode, sl, entry>: Rule((
+        ScopeOp(op),
+        Region(r, mode, OptOp::Some(op), sl, entry)
+    ) -> ScopeRegion(r));
+    let blk<r, b, pos>: Rule((
+        ScopeRegion(r),
+        Block(b, OptRegion::Some(r), pos)
+    ) -> ScopeBlock(b));
+    let graph_op<r, op, k, pos, d, loc>: Rule((
+        ScopeRegion(r),
+        Operation(op, k, Place::InGraph(r), pos, d, loc)
+    ) -> ScopeOp(op));
+    let blk_op<b, op, k, pos, d, loc>: Rule((
+        ScopeBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc)
+    ) -> ScopeOp(op));
+    Schedule::Saturate(List(seed, reg, blk, graph_op, blk_op))
+};
+
+let phase_props = || -> Schedule {
+    let st_res<op, sl, v, ty, decl>: Rule((
+        ScopeOp(op),
+        Value(Def::Result(op), sl, ValueSpec::Of(v, ty, decl)),
+        StateTypeId(ty)
+    ) -> HasStateResult(op));
+    let vol<op, h>: Rule((
+        ScopeOp(op),
+        Attribute(AttrOwner::Op(op), "volatile", h),
+        bool_attribute(h) == true
+    ) -> IsVolatile(op));
+    let obs_fp<op, h>: Rule((
+        ScopeOp(op),
+        Attribute(AttrOwner::Op(op), "semantics", h),
+        fp_exceptions_observable(h) == true
+    ) -> HasObsFp(op));
+    let has_succ<op, edge, dst>: Rule((
+        ScopeOp(op),
+        Successor(op, edge, dst)
+    ) -> HasSuccessor(op));
+    Schedule::Once(List(st_res, vol, obs_fp, has_succ))
+};
+
+let phase_effects = || -> Schedule {
+    let root<op>: Rule(DceRoot(op) -> SideEffect(op));
+    let non_elim_graph<op, k, r, pos, d, loc>: Rule((
+        ScopeOp(op),
+        Operation(op, k, Place::InGraph(r), pos, d, loc),
+        !EliminableKind(k),
+        !GraphDemandKind(k)
+    ) -> SideEffect(op));
+    let non_elim_blk<op, k, b, pos, d, loc>: Rule((
+        ScopeOp(op),
+        Operation(op, k, Place::InBlock(b), pos, d, loc),
+        !EliminableKind(k)
+    ) -> SideEffect(op));
+    let non_elim_root<op, k, pos, d, loc>: Rule((
+        ScopeOp(op),
+        Operation(op, k, Place::Root, pos, d, loc),
+        !EliminableKind(k)
+    ) -> SideEffect(op));
+    let vol<op>: Rule(IsVolatile(op) -> SideEffect(op));
+    let unthreaded_write<op, k, pl, pos, d, loc>: Rule((
+        ScopeOp(op),
+        Operation(op, k, pl, pos, d, loc),
+        MemWriteKind(k),
+        !HasStateResult(op)
+    ) -> SideEffect(op));
+    let unthreaded_fp<op>: Rule((HasObsFp(op), !HasStateResult(op)) -> SideEffect(op));
+    let succ<op>: Rule(HasSuccessor(op) -> SideEffect(op));
+    let term<op, k, pl, pos, d, loc>: Rule((
+        ScopeOp(op),
+        Operation(op, k, pl, pos, d, loc),
+        TerminatorKind(k)
+    ) -> SideEffect(op));
+    Schedule::Once(List(
+        root, non_elim_graph, non_elim_blk, non_elim_root,
+        vol, unthreaded_write, unthreaded_fp, succ, term
+    ))
+};
+
+let phase_liveness = || -> Schedule {
+    let seed<op>: Rule(DceRoot(op) -> LiveOp(op));
+    let live_graph<owner, r, sl, entry>: Rule((
+        LiveOp(owner),
+        Region(r, "graph", OptOp::Some(owner), sl, entry)
+    ) -> (LiveRegion(r), ReachableGraph(r)));
+    let live_cfg<owner, r, sl, entry>: Rule((
+        LiveOp(owner),
+        Region(r, "cfg", OptOp::Some(owner), sl, OptBlock::Some(entry))
+    ) -> (LiveRegion(r), LiveBlock(entry)));
+    let reach_sub_graph<r, op, k, pos, d, loc, sub, sl, entry>: Rule((
+        ReachableGraph(r),
+        Operation(op, k, Place::InGraph(r), pos, d, loc),
+        Region(sub, "graph", OptOp::Some(op), sl, entry)
+    ) -> ReachableGraph(sub));
+    let cfg_succ<b, term, k, pos, d, loc, edge, dst>: Rule((
+        LiveBlock(b),
+        Operation(term, k, Place::InBlock(b), pos, d, loc),
+        Successor(term, edge, dst)
+    ) -> LiveBlock(dst));
+    let eff_blk<b, op, k, pos, d, loc>: Rule((
+        LiveBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc),
+        SideEffect(op)
+    ) -> LiveOp(op));
+    let eff_graph<r, op, k, pos, d, loc>: Rule((
+        ReachableGraph(r),
+        Operation(op, k, Place::InGraph(r), pos, d, loc),
+        SideEffect(op)
+    ) -> LiveOp(op));
+    let up_graph<child, k, r, pos, d, loc, mode, owner, sl, entry>: Rule((
+        LiveOp(child),
+        Operation(child, k, Place::InGraph(r), pos, d, loc),
+        Region(r, mode, OptOp::Some(owner), sl, entry),
+        ScopeOp(owner)
+    ) -> LiveOp(owner));
+    let up_blk<child, k, b, pos, d, loc, r, bp, mode, owner, sl, entry>: Rule((
+        LiveOp(child),
+        Operation(child, k, Place::InBlock(b), pos, d, loc),
+        Block(b, OptRegion::Some(r), bp),
+        Region(r, mode, OptOp::Some(owner), sl, entry),
+        ScopeOp(owner)
+    ) -> LiveOp(owner));
+    let demand_opnd<user, sl, v, n, o, s, e, def, rsl, ty, decl>: Rule((
+        LiveOp(user),
+        Operand(user, sl, Expr::At(v, n, o, s, e)),
+        Value(Def::Result(def), rsl, ValueSpec::Of(v, ty, decl)),
+        ScopeOp(def)
+    ) -> LiveOp(def));
+    let demand_yield<r, sl, v, n, o, s, e, def, rsl, ty, decl>: Rule((
+        LiveRegion(r),
+        Yield(r, sl, Expr::At(v, n, o, s, e)),
+        Value(Def::Result(def), rsl, ValueSpec::Of(v, ty, decl)),
+        ScopeOp(def)
+    ) -> LiveOp(def));
+    Schedule::Saturate(List(
+        seed, live_graph, live_cfg, reach_sub_graph, cfg_succ,
+        eff_blk, eff_graph, up_graph, up_blk, demand_opnd, demand_yield
+    ))
+};
+
+let phase_mark_dead = || -> Schedule {
+    let dead_op<op>: Rule((ScopeOp(op), !LiveOp(op)) -> EraseOp(op));
+    let dead_reg<r, mode, owner, sl, entry>: Rule((
+        ScopeRegion(r),
+        Region(r, mode, OptOp::Some(owner), sl, entry),
+        !LiveOp(owner)
+    ) -> EraseRegion(r));
+    let dead_blk_reg<b, r, bp, mode, owner, sl, entry>: Rule((
+        ScopeBlock(b),
+        Block(b, OptRegion::Some(r), bp),
+        Region(r, mode, OptOp::Some(owner), sl, entry),
+        !LiveOp(owner)
+    ) -> EraseBlock(b));
+    let dead_blk_cfg<b, r, bp>: Rule((
+        ScopeBlock(b),
+        Block(b, OptRegion::Some(r), bp),
+        LiveRegion(r),
+        !LiveBlock(b)
+    ) -> EraseBlock(b));
+    Schedule::Once(List(dead_op, dead_reg, dead_blk_reg, dead_blk_cfg))
+};
+
+let phase_sweep = || -> Schedule {
+    let del_op<op, k, pl, pos, d, loc>: Rule((
+        EraseOp(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_opnd<op, sl, expr>: Rule((
+        EraseOp(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+    let del_attr<op, name, h>: Rule((
+        EraseOp(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_res<op, sl, spec>: Rule((
+        EraseOp(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+    let del_succ<op, edge, dst>: Rule((
+        EraseOp(op),
+        Successor(op, edge, dst)
+    ) -> delete(Successor(op, edge)));
+    let del_sarg<op, edge, psl, osl>: Rule((
+        EraseOp(op),
+        SuccessorArgument(op, edge, psl, osl)
+    ) -> delete(SuccessorArgument(op, edge, psl)));
+    let del_arm<op, def, key, arm>: Rule((
+        EraseOp(op),
+        Arm(op, def, key, arm)
+    ) -> delete(Arm(op, def, key)));
+    let del_ctrl<op, g, sel, th, b, pred, pol>: Rule((
+        EraseOp(op),
+        Control(op, g, sel, th, b, pred, pol)
+    ) -> delete(Control(op, g, sel, th, b, pred, pol)));
+
+    let del_reg<r, mode, owner, sl, entry>: Rule((
+        EraseRegion(r),
+        Region(r, mode, owner, sl, entry)
+    ) -> delete(Region(r, mode, owner, sl, entry)));
+    let del_port<r, sl, spec>: Rule((
+        EraseRegion(r),
+        Value(Def::RegionPort(r), sl, spec)
+    ) -> delete(Value(Def::RegionPort(r), sl)));
+    let del_yield<r, sl, expr>: Rule((
+        EraseRegion(r),
+        Yield(r, sl, expr)
+    ) -> delete(Yield(r, sl)));
+    let del_bind<r, role, from, to>: Rule((
+        EraseRegion(r),
+        Binding(r, role, from, to)
+    ) -> delete(Binding(r, role, from)));
+
+    let del_blk<b, r, bp>: Rule((
+        EraseBlock(b),
+        Block(b, r, bp)
+    ) -> delete(Block(b, r, bp)));
+    let del_barg<b, sl, spec>: Rule((
+        EraseBlock(b),
+        Value(Def::BlockArg(b), sl, spec)
+    ) -> delete(Value(Def::BlockArg(b), sl)));
+    let del_battr<b, name, h>: Rule((
+        EraseBlock(b),
+        Attribute(AttrOwner::Block(b), name, h)
+    ) -> delete(Attribute(AttrOwner::Block(b), name)));
+
+    Schedule::Once(List(
+        del_op, del_opnd, del_attr, del_res, del_succ, del_sarg, del_arm, del_ctrl,
+        del_reg, del_port, del_yield, del_bind,
+        del_blk, del_barg, del_battr
+    ))
+};
+
+pub let transform = || -> Schedule {
+    Schedule::Seq(List(
+        phase_kinds(),
+        phase_scope(),
+        phase_props(),
+        phase_effects(),
+        phase_liveness(),
+        phase_mark_dead(),
+        phase_sweep()
+    ))
+};
+
+extract rust phase_kinds => "@ct";
+extract rust phase_scope => "@ct";
+extract rust phase_props => "@ct";
+extract rust phase_effects => "@ct";
+extract rust phase_liveness => "@ct";
+extract rust phase_mark_dead => "@ct";
+extract rust phase_sweep => "@ct";

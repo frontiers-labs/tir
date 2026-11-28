@@ -273,7 +273,7 @@ fn print_pairs(
         if index > 0 {
             fmt.write(", ")?;
         }
-        fmt.write(format!("%{} = %{}", port.number(), init.number()))?;
+        fmt.write(format!("%{} = %{}", port.number(), fmt.value_number(*init)))?;
     }
     Ok(())
 }
@@ -332,7 +332,7 @@ pub fn print_gamma(
 ) -> Result<(), std::fmt::Error> {
     let context = op.context.clone();
     region_format::print_result_prefix(fmt, op)?;
-    fmt.write(format!("{name} %{}", predicate.number()))?;
+    fmt.write(format!("{name} %{}", fmt.value_number(predicate)))?;
     let inputs = slice(&op.operands(), &binding.operands);
     if !inputs.is_empty() {
         fmt.write(" args(")?;
@@ -438,26 +438,33 @@ pub fn parse_port_bindings(parser: &mut Parser, context: &Context) -> ParseResul
     Ok(bound)
 }
 
-/// Put a theta body's results in binding order. The text lists the values
-/// the body names, then its states; the binding wants the predicate, then
-/// what the next iteration carries, then what the loop leaves, each of those
-/// values then states as the ports are.
-pub fn order_theta_results(context: &Context, body: RegionId) {
-    let region = context.get_region(body);
-    let (values, states) = (region.value_results(), region.state_results());
-    let (value_ports, state_ports) = (
-        region.value_arguments().len(),
-        region.state_arguments().len(),
-    );
+// Put a theta body's results in binding order. The text lists the values
+// the body names, then its states; the binding wants the predicate, then
+// what the next iteration carries, then what the loop leaves, each of those
+// values then states as the ports are.
+fn order_theta_results(
+    context: &Context,
+    ports: &[crate::Value],
+    results: Vec<ValueId>,
+) -> Vec<ValueId> {
+    let (values, states): (Vec<_>, Vec<_>) = results
+        .iter()
+        .copied()
+        .partition(|&value| !context.is_state_type(context.get_value(value).ty()));
+    let value_ports = ports
+        .iter()
+        .filter(|port| !context.is_state_type(port.ty()))
+        .count();
+    let state_ports = ports.len() - value_ports;
     if values.len() != 1 + 2 * value_ports || states.len() != 2 * state_ports {
-        return;
+        return results;
     }
-    let mut results = vec![values[0]];
-    results.extend(&values[1..1 + value_ports]);
-    results.extend(&states[..state_ports]);
-    results.extend(&values[1 + value_ports..]);
-    results.extend(&states[state_ports..]);
-    context.set_region_results(body, results);
+    let mut ordered = vec![values[0]];
+    ordered.extend(&values[1..1 + value_ports]);
+    ordered.extend(&states[..state_ports]);
+    ordered.extend(&values[1 + value_ports..]);
+    ordered.extend(&states[state_ports..]);
+    ordered
 }
 
 /// Parse the generic theta syntax after its mnemonic.
@@ -465,9 +472,10 @@ pub fn parse_theta(parser: &mut Parser, context: &Context) -> ParseResult<Parsed
     let bound = parse_port_bindings(parser, context)?;
     let result_types = bound.ports.iter().map(crate::Value::ty).collect();
     let body = parser
-        .parse_region_with_entry_args(context, bound.ports)?
+        .parse_region_with_transform(context, bound.ports, |ports, _, results| {
+            Ok(order_theta_results(context, ports, results))
+        })?
         .id();
-    order_theta_results(context, body);
     Ok(ParsedTheta {
         inits: bound.inits,
         body,

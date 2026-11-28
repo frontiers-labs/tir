@@ -18,7 +18,9 @@ pub use containers::{
     MapSort, MultiSetContainer, MultiSetKind, MultiSetSort, PairContainer, PairKind, PairSort,
     SetContainer, SetKind, SetSort, VecContainer, VecKind, VecSort,
 };
-pub(crate) use containers::{FN_PREFIX, register_functions};
+pub(crate) use containers::{
+    ContainerSpec, FN_PREFIX, container_spec, rebuilt, register_container_spec, register_functions,
+};
 
 use crate::ast::{Expr, Literal, Span};
 use crate::prelude::BaseSort;

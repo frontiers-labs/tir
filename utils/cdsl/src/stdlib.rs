@@ -17,29 +17,6 @@ fn leaf(source: &str, label: &str) -> ModuleNode {
 
 // Builds the embedded `std` module tree from `utils/cdsl/stdlib/`.
 pub(crate) fn embedded_std() -> ModuleNode {
-    let mut ir_children = HashMap::new();
-    ir_children.insert(
-        "interfaces".to_owned(),
-        leaf(
-            include_str!("../stdlib/std/ir/interfaces.cdsl"),
-            "<std>/ir/interfaces.cdsl",
-        ),
-    );
-    ir_children.insert(
-        "rewrites".to_owned(),
-        leaf(
-            include_str!("../stdlib/std/ir/rewrites.cdsl"),
-            "<std>/ir/rewrites.cdsl",
-        ),
-    );
-    ir_children.insert(
-        "integers".to_owned(),
-        leaf(
-            include_str!("../stdlib/std/ir/integers.cdsl"),
-            "<std>/ir/integers.cdsl",
-        ),
-    );
-
     let mut std_children = HashMap::new();
     std_children.insert(
         "core".to_owned(),
@@ -66,14 +43,6 @@ pub(crate) fn embedded_std() -> ModuleNode {
             include_str!("../stdlib/std/option.cdsl"),
             "<std>/option.cdsl",
         ),
-    );
-    std_children.insert(
-        "ir".to_owned(),
-        ModuleNode::File {
-            source: include_str!("../stdlib/std/ir/mod.cdsl").to_owned(),
-            label: "<std>/ir/mod.cdsl".to_owned(),
-            children: ir_children,
-        },
     );
 
     ModuleNode::File {

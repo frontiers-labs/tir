@@ -103,3 +103,26 @@ fn emits_whole_struct_copy() {
 
     assert!(ir.contains("ptr.copy"), "{ir}");
 }
+
+#[test]
+fn lowers_defined_globals_and_keeps_externals() {
+    let (context, module) = super::support::lower(
+        r#"extern int ext;
+int init = 7;
+int zero;
+const char *msg = "hi";
+int read(void) { return ext + init + zero + msg[0]; }"#,
+    );
+    context.register_dialect::<tir::backend::AsmDialect>();
+    fcc::codegen::lower_data(&context, &module);
+    let ir = print_ir(&module);
+    assert!(ir.contains("global external @ext"), "{ir}");
+    assert!(!ir.contains("global @init"), "{ir}");
+    assert!(!ir.contains("global @zero"), "{ir}");
+    assert!(!ir.contains("global @msg"), "{ir}");
+    assert!(!ir.contains("global @.L.str0"), "{ir}");
+    assert!(ir.contains(".data"), "{ir}");
+    assert!(ir.contains(".rodata"), "{ir}");
+    assert!(ir.contains(".bss"), "{ir}");
+    assert!(ir.contains("asciz"), "{ir}");
+}

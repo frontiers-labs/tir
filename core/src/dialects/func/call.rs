@@ -89,7 +89,7 @@ impl CallOp {
         if !is_unit || !published.is_empty() {
             fmt.write(" = ")?;
         }
-        fmt.write(format!("func.call %{}", self.callee().number()))?;
+        fmt.write(format!("func.call %{}", fmt.value_number(self.callee())))?;
 
         let args = self.args();
         fmt.write("(")?;
@@ -97,7 +97,7 @@ impl CallOp {
             if i > 0 {
                 fmt.write(", ")?;
             }
-            fmt.write(format!("%{}", arg.number()))?;
+            fmt.write(format!("%{}", fmt.value_number(*arg)))?;
         }
         if !args.is_empty() {
             fmt.write(" : ")?;

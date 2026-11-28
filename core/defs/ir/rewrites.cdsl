@@ -1,0 +1,40 @@
+// Pure-CDSL v3 High-Level Rewrite Guard & Term Combinators.
+//
+// Strictly typed with zero string literals and zero hardcoded table schemas.
+// Actual lowering from `Rewrite` to target IR `Rule`s is supplied by the IR
+// module via `extract egglog <fn> => "@rewrite_lower";`.
+
+use std::core::*;
+
+pub let all_ones: Term = Term::TAllOnes;
+
+pub let defined = |x: Term| -> Guard {
+    Guard::Defined(term_to_atom(x))
+};
+
+pub let wrapping: Guard = Guard::Wrapping;
+pub let same_type: Guard = Guard::SameType;
+pub let layout_scoped: Guard = Guard::LayoutScoped;
+
+pub let not_i1 = |x: Term| -> Guard {
+    Guard::NotI1(term_to_atom(x))
+};
+
+pub let no_semantics: Guard = Guard::NoSemantics;
+
+extract rust all_ones      => "@ct";
+extract rust defined       => "@ct";
+extract rust wrapping      => "@ct";
+extract rust same_type     => "@ct";
+extract rust layout_scoped => "@ct";
+extract rust not_i1        => "@ct";
+extract rust no_semantics  => "@ct";
+
+let unsupported_attribute: Guard = Guard::Fact(Fact::Neq(int_lit(0), int_lit(0)));
+pub let no_attr = |name: String| -> Guard {
+    let semantics: Rule(() -> ());
+    match semantics {
+        Rule::Clause(field, _, _) => if field == name { Guard::NoSemantics } else { unsupported_attribute },
+        _ => unsupported_attribute,
+    }
+};
