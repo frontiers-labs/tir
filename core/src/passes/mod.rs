@@ -1,7 +1,6 @@
 //! Transformation passes over generic TIR interfaces.
 
 pub mod affine;
-pub(crate) mod common;
 pub mod control_simplify;
 pub mod dce;
 pub mod destructure;

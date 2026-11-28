@@ -21,20 +21,26 @@ pub struct Layouts {
     context: Context,
     module: ModuleOp,
     defined: HashSet<String>,
-    spec: AttributeValue,
     // A `DataLayout` reads the module's definitions once, so a new definition
     // drops it.
     layout: RefCell<Option<DataLayout>>,
 }
 
 impl Layouts {
-    pub(super) fn new(context: &Context, spec: AttributeValue) -> Self {
-        let module = b::module(context, None).build();
+    pub(super) fn new(
+        context: &Context,
+        spec: AttributeValue,
+        target_env: Option<AttributeValue>,
+    ) -> Self {
+        let mut module = b::module(context, None).attr(tir::LAYOUT_SPEC, spec);
+        if let Some(env) = target_env {
+            module = module.attr(tir::TARGET_ENV, env);
+        }
+        let module = module.build();
         Self {
             context: context.clone(),
             module,
             defined: HashSet::new(),
-            spec,
             layout: RefCell::new(None),
         }
     }
@@ -96,7 +102,7 @@ impl Layouts {
     fn with_layout<T>(&self, query: impl FnOnce(&DataLayout) -> T) -> T {
         let mut layout = self.layout.borrow_mut();
         let layout = layout.get_or_insert_with(|| {
-            DataLayout::for_op_with_default(&self.context, self.module.id(), Some(&self.spec))
+            DataLayout::for_op(&self.context, self.module.id())
                 .expect("the target's spec is a layout")
         });
         query(layout)

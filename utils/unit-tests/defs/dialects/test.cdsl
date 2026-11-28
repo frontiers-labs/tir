@@ -1,5 +1,4 @@
 use std::core::*;
-use std::ir::Bits;
 use std::bits;
 
 pub let keep_left = op {

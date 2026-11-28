@@ -1,8 +1,7 @@
 // Unit-test EqSat rules, rewrite collection, and memoized scalar/query tests.
 
 use std::core::*;
-use std::ir::{OperationId, OperationKind, ValueId};
-use dialects::test::keep_left;
+use tir::ir::types::ValueId;
 
 // Link live IR and EqSat tables by engine name (dev-dependency test crate).
 pub enum Expr {
@@ -18,7 +17,6 @@ let Operation: Relation<{
     display: Int,
     location: Int,
 }>;
-let Operand: Table<(OperationId, Int), ValueId, Merge::Unique>;
 let Value: Relation<(ValueId, Int, String, Int, Int, Int)>;
 let TypeTerm: Relation<(Int, Int, Int)>;
 let TypeCtor: Relation<(Int, String, String, Int, Int)>;
@@ -30,11 +28,6 @@ let EqSatReplace: Relation<(OperationId, ValueId, ValueId)>;
 let EqSatErase: Relation<(OperationId,)>;
 let EqSatDefinition: Relation<(OperationId, ValueId, Expr)>;
 pub let eqsat_attr_int: Int -> BigInt;
-
-let same<x>: Rewrite(keep_left(x, x) -> x);
-extract rust same => "@ct";
-
-pub let keep_left_rewrites = || -> List<Rewrite> { List(same) };
 
 pub enum ProbeTerm {
     Original,

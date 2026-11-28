@@ -1,0 +1,63 @@
+use std::core::*;
+
+pub type ValueId;
+pub type RegionId;
+pub type BlockId;
+pub type TypeId;
+pub type AttrHandle;
+
+extract rust ValueId       => "ValueId";
+extract rust RegionId      => "RegionId";
+extract rust BlockId       => "BlockId";
+extract rust TypeId        => "i64";
+extract rust AttrHandle    => "i64";
+
+extract egglog ValueId       => "ValueId";
+extract egglog RegionId      => "RegionId";
+extract egglog BlockId       => "BlockId";
+extract egglog TypeId        => "i64";
+extract egglog AttrHandle    => "i64";
+
+pub type El<T>;
+pub type Ptr<T>;
+pub type Float<F>;
+pub type Vector<N: Nat, T>;
+pub type Tuple<Ts>;
+pub type Array<T, N: Nat>;
+pub type Function<Ins, Outs>;
+pub type Index;
+pub type UnitTy;
+pub type NamedType;
+pub type Aggregate;
+
+pub type Cfg;
+pub type Nodes;
+pub type Graph;
+pub type AnyRegion;
+pub type Region<K>;
+pub type Block;
+pub type VaList;
+pub type IndexOrInt;
+pub type Counter<C: IndexOrInt>;
+
+pub type ExclusiveResource<R>;
+pub type EffectSet;
+pub type Symbol;
+pub type Ty;
+pub type UInt;
+pub type Flag;
+pub type Str;
+pub type DataType;
+pub type TypeAttr;
+pub type BytesAttr;
+pub type IntArray;
+pub type StrArray;
+pub type IntTuple;
+pub type NamedAttr;
+pub type DictAttr;
+pub type ArrayAttr;
+
+pub type IntegerPred;
+pub type FloatPred;
+pub type PointerPred;
+pub type Predicate<V>;

@@ -1,0 +1,44 @@
+use std::core::*;
+use tir::dialects::builtin;
+use tir::ir::types::BlockId;
+use tir::ir::{AttrOwner, Attribute, Def, Operand, Operation, Place, Value, bool_attribute};
+
+pub let LowerModuleBody: Relation<BlockId>;
+let ExternalGlobal: Relation<OperationId>;
+let EraseGlobal: Relation<OperationId>;
+
+pub let erase_defined_globals = || -> Schedule {
+    let mark_ext<blk, op, pos, d, loc, h>: Rule((
+        LowerModuleBody(blk),
+        Operation(op, builtin::global.kind, Place::InBlock(blk), pos, d, loc),
+        Attribute(AttrOwner::Op(op), "external", h),
+        bool_attribute(h) == true
+    ) -> ExternalGlobal(op));
+    let mark_erase<blk, op, pos, d, loc>: Rule((
+        LowerModuleBody(blk),
+        Operation(op, builtin::global.kind, Place::InBlock(blk), pos, d, loc),
+        !ExternalGlobal(op)
+    ) -> EraseGlobal(op));
+    let del_op<op, k, pl, pos, d, loc>: Rule((
+        EraseGlobal(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_attr<op, name, h>: Rule((
+        EraseGlobal(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_res<op, sl, spec>: Rule((
+        EraseGlobal(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+    let del_opnd<op, sl, expr>: Rule((
+        EraseGlobal(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+
+    Schedule::Seq(List(
+        Schedule::Once(List(mark_ext)),
+        Schedule::Once(List(mark_erase)),
+        Schedule::Once(List(del_op, del_attr, del_res, del_opnd))
+    ))
+};

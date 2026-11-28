@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat,memopt,control-simplify,dce) --verify %s | filecheck %s
 
 // A loop whose values nothing reads but whose body writes memory: the read

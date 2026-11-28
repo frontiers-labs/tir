@@ -201,6 +201,7 @@ pub enum Decl {
     Def(Sym, Option<Term>, Term),
     Axiom(Sym, Term),
     Extract(ExtractTarget, Sym, ExtractSpec),
+    Reexport(Sym, Sym),
 }
 
 /// Persistent linked environment for O(1) extension in NbE.

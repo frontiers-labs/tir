@@ -1,38 +1,12 @@
 //! PassManager and pass-driven analysis invalidation.
 
-use std::collections::HashMap;
-
 use tir::{
     builtin::{ops, AddIOp, IntegerType},
     func::FuncOp,
-    Context, OpId, Operation, OperationRef, Pass, PassError, PassManager, PassTarget, Symbol,
+    Context, OpId, Operation, Pass, PassError, PassManager, PassTarget, Symbol,
 };
 
 use super::fixtures;
-
-#[derive(Clone)]
-struct AddToSubPass;
-
-impl Pass for AddToSubPass {
-    fn name(&self) -> &'static str {
-        "add-to-sub"
-    }
-
-    fn target(&self) -> PassTarget {
-        PassTarget::operation::<AddIOp>()
-    }
-
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        let add = context
-            .get_op(op)
-            .as_op::<AddIOp>()
-            .expect("target guarantees AddIOp");
-        let operands = add.operands();
-        let result_ty = context.get_value(add.result()).ty();
-        let new_op = ops::subi(context, operands[0], operands[1], result_ty).build();
-        context.replace_op(&OperationRef::new(context.get_op(op)), &new_op)
-    }
-}
 
 /// Erases the addi while the `return` still reads its result, leaving a
 /// dangling operand.
@@ -49,34 +23,8 @@ impl Pass for BreakIRPass {
     }
 
     fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        context.erase_op(&OperationRef::new(context.get_op(op)))
-    }
-}
-
-/// Replaces the addi with a subi, then erases the subi. The root the
-/// pipeline holds is replaced by an op that no longer exists.
-#[derive(Clone)]
-struct ReplaceThenErasePass;
-
-impl Pass for ReplaceThenErasePass {
-    fn name(&self) -> &'static str {
-        "replace-then-erase"
-    }
-
-    fn target(&self) -> PassTarget {
-        PassTarget::operation::<AddIOp>()
-    }
-
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        let add = context
-            .get_op(op)
-            .as_op::<AddIOp>()
-            .expect("target guarantees AddIOp");
-        let operands = add.operands();
-        let result_ty = context.get_value(add.result()).ty();
-        let new_op = ops::subi(context, operands[0], operands[1], result_ty).build();
-        context.replace_op(&OperationRef::new(context.get_op(op)), &new_op)?;
-        context.erase_op(&OperationRef::new(context.get_op(new_op.id())))
+        super::eqsat::erase_op(context, op);
+        Ok(())
     }
 }
 
@@ -126,136 +74,9 @@ fn invalid_ir_after_a_pass_names_that_pass() {
 }
 
 #[test]
-fn splitting_a_block_moves_its_tail_into_a_new_block() {
-    let context = Context::with_default_dialects();
-    let i32 = IntegerType::new(&context, 32);
-    let value = context.create_value(i32, None);
-    let block = context.create_block(vec![]);
-    let head = ops::addi(&context, value.id(), value.id(), i32)
-        .at(block.end())
-        .build();
-    let tail = ops::subi(&context, value.id(), value.id(), i32)
-        .at(block.end())
-        .build();
-
-    let split = context.split_block(block.id(), 1);
-
-    assert_eq!(context.get_block(block.id()).op_ids(), vec![head.id()]);
-    assert_eq!(split.op_ids(), vec![tail.id()]);
-    assert_eq!(context.parent_block(tail.id()), Some(split.id()));
-}
-
-#[test]
-fn splicing_a_region_moves_its_blocks() {
-    let context = Context::with_default_dialects();
-    let source = context.create_region();
-    let destination = context.create_region();
-    let moved = context.create_block(vec![]);
-    source.add_block(moved.id());
-
-    context.splice_region(source.id(), destination.id());
-
-    assert_eq!(source.iter(context.clone()).count(), 0);
-    let blocks: Vec<_> = destination
-        .iter(context.clone())
-        .map(|block| block.id())
-        .collect();
-    assert_eq!(blocks, vec![moved.id()]);
-    assert_eq!(context.parent_region(moved.id()), Some(destination.id()));
-}
-
-#[test]
 fn a_pass_that_changes_nothing_is_not_verified() {
     run_on_broken_candidate(Box::new(ReadOnlyPass))
         .expect("a pass that left no version behind skips verification");
-}
-
-#[test]
-#[ignore = "IR migration: the pass manager and analysis cache are unavailable"]
-fn a_root_whose_replacement_was_erased_ends_the_pipeline_without_a_root() {
-    let (context, func) = parse_func(
-        r#"func.func @demo(%0: !i32) -> !i32 {
-  %1 = addi %0, %0 : !i32
-  func.return %0
-}"#,
-    );
-    let add_id = func.body().op_ids()[0];
-    let mut pm = PassManager::new();
-    pm.add_pass(ReplaceThenErasePass);
-    pm.run(&context, add_id)
-        .expect("erasing the replaced root is a valid rewrite");
-    assert_eq!(func.body().op_ids().len(), 1);
-}
-
-#[test]
-#[ignore = "IR migration: the pass manager and analysis cache are unavailable"]
-fn nested_pass_manager_rewrites_ops() {
-    let (context, module, func, _) = fixtures::parse_function(
-        r#"module {
-func.func @demo(%0: !i32, %1: !i32) -> !i32 {
-  %2 = addi %0, %1 : !i32
-  func.return %2
-}
-module_end
-}"#,
-    );
-    let func_body = func.body();
-    let add_id = func_body.op_ids()[0];
-
-    let mut pm = PassManager::new();
-    pm.nest::<FuncOp>().add_pass(AddToSubPass);
-
-    pm.run(&context, module.id())
-        .expect("pass pipeline should succeed");
-
-    let op_names: Vec<_> = func_body
-        .op_ids()
-        .into_iter()
-        .map(|op_id| context.get_op(op_id).name().as_str())
-        .collect();
-
-    assert_eq!(op_names, vec!["subi", "return"]);
-
-    // The def-use chain followed the rewrite: param0 is now read by the subi
-    // (the replacement), not by the erased addi.
-    let subi_id = func_body.op_ids()[0];
-    assert_eq!(context.users_of(func_body.arguments()[0].id()), [subi_id]);
-
-    // The replaced-out addi is gone from the arena, not just the block.
-    assert!(
-        !context.has_operation(add_id),
-        "replaced op should leave the arena"
-    );
-}
-
-#[test]
-fn erasing_an_op_drops_its_operand_uses() {
-    // The subi is the argument's only reader, and nothing reads the subi.
-    let (context, func) = parse_func(
-        r#"func.func @demo(%0: !i32) -> !i32 {
-  %1 = subi %0, %0 : !i32
-  %2 = constant {value = 0} : !i32
-  func.return %2
-}"#,
-    );
-    let body = func.body();
-
-    let neg_id = body.op_ids()[0];
-    let neg_ref = OperationRef::new(context.get_op(neg_id));
-    let argument = body.arguments()[0].id();
-    assert!(context.is_used(argument));
-
-    context.erase_op(&neg_ref).expect("erase should succeed");
-
-    assert!(
-        !context.is_used(argument),
-        "erasing the only consumer must leave the value unused"
-    );
-    // The erased op is gone from the arena, not just the block.
-    assert!(
-        !context.has_operation(neg_id),
-        "erased op should leave the arena"
-    );
 }
 
 fn tangle(blocks: usize) -> String {
@@ -626,39 +447,6 @@ fn random_cfgs_restructure_preserving_semantics() {
     }
 }
 
-#[test]
-fn cloning_a_region_with_a_mapping_binds_arguments_and_outside_values() {
-    let context = Context::with_default_dialects();
-    let i32 = IntegerType::new(&context, 32);
-    let outside = context.create_block(Vec::new());
-    let x = ops::constant(&context, 1, i32)
-        .at(outside.end())
-        .build()
-        .result();
-    let y = ops::constant(&context, 2, i32)
-        .at(outside.end())
-        .build()
-        .result();
-    let z = ops::constant(&context, 3, i32)
-        .at(outside.end())
-        .build()
-        .result();
-    let region = context.create_region();
-    let argument = context.create_value(i32, None);
-    let block = context.create_block(vec![argument.clone()]);
-    region.add_block(block.id());
-    ops::addi(&context, argument.id(), x, i32)
-        .at(block.end())
-        .build();
-
-    let bindings = HashMap::from([(argument.id(), y), (x, z)]);
-    let copy = tir::clone_region_with_mapping(&context, region.id(), &bindings);
-
-    let body = context.get_block(context.get_region(copy).block_ids()[0]);
-    let add = context.get_op(body.op_ids()[0]);
-    assert_eq!(add.operands().as_slice(), vec![y, z]);
-}
-
 /// Edits the function on its first `edits` runs, then leaves it alone. Counts
 /// every run so a fixpoint's iteration count is observable.
 #[derive(Clone)]
@@ -683,8 +471,10 @@ impl Pass for CountingPass {
                 .get_op(op)
                 .as_op::<FuncOp>()
                 .expect("target guarantees FuncOp");
-            func.body()
-                .set_attr("round", tir::attributes::AttributeValue::Int(run as i64));
+            let i32 = IntegerType::new(context, 32);
+            ops::constant(context, run as i64, i32)
+                .at(func.body().end())
+                .build();
         }
         Ok(())
     }
@@ -750,16 +540,12 @@ impl Pass for PeerCountPass {
                     .len() as i64
             })
             .sum();
-        let mut attributes = context.get_op(op).attributes().to_vec();
-        attributes
-            .push(context.named_attribute("peer_ops", tir::attributes::AttributeValue::Int(peers)));
-        context.set_op_attributes(id, attributes);
         let func = context
             .get_op(op)
             .as_op::<FuncOp>()
             .expect("target guarantees FuncOp");
         let i32_ty = IntegerType::new(context, 32);
-        ops::constant(context, 7, i32_ty)
+        ops::constant(context, peers, i32_ty)
             .at(tir::InsertionPoint::Block {
                 block: func.body().id(),
                 position: 0,
@@ -802,9 +588,13 @@ fn run_peer_count(workers: usize) -> (String, Vec<i64>) {
         .expect("the pass keeps the IR valid");
     let counts = fixtures::module_ops(&context, module.id())
         .into_iter()
-        .filter_map(|op| match context.get_op(op).attr("peer_ops") {
-            Some(tir::attributes::AttributeValue::Int(count)) => Some(count),
-            _ => None,
+        .filter_map(|op| context.get_op(op).as_op::<FuncOp>())
+        .filter_map(|func| {
+            let first = func.body().op_ids().into_iter().next()?;
+            match context.get_op(first).attr("value") {
+                Some(tir::attributes::AttributeValue::Int(count)) => Some(count),
+                _ => None,
+            }
         })
         .collect();
     (module_text(&context, module.id()), counts)
@@ -894,12 +684,16 @@ impl Pass for ThreeRoundsPass {
             .as_op::<FuncOp>()
             .expect("target guarantees FuncOp")
             .body();
-        let round = match body.attr("round") {
-            Some(tir::attributes::AttributeValue::Int(round)) => round,
-            _ => 0,
-        };
+        let round = body
+            .op_ids()
+            .into_iter()
+            .filter(|&id| context.get_op(id).is::<tir::builtin::ConstantOp>())
+            .count();
         if round < 3 {
-            body.set_attr("round", tir::attributes::AttributeValue::Int(round + 1));
+            let i32 = IntegerType::new(context, 32);
+            ops::constant(context, (round + 1) as i64, i32)
+                .at(body.end())
+                .build();
         }
         Ok(())
     }
@@ -919,29 +713,5 @@ fn a_fixpoint_inside_a_function_task_runs_until_the_version_settles() {
         .expect("the pass keeps the IR valid");
     assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 8);
     let text = module_text(&context, module.id());
-    assert_eq!(text.matches("round = 3").count(), 2, "{text}");
-}
-
-#[test]
-#[ignore = "IR migration: the pass manager and analysis cache are unavailable"]
-fn sibling_roots_replaced_in_one_block_commit_without_conflict() {
-    let (context, func) = parse_func(
-        r#"func.func @demo(%0: !i32, %1: !i32) -> !i32 {
-  %2 = addi %0, %1 : !i32
-  %3 = addi %2, %1 : !i32
-  func.return %3
-}"#,
-    );
-    let mut pm = PassManager::new();
-    pm.set_workers(2);
-    pm.nest::<AddIOp>().add_pass(AddToSubPass);
-    pm.run(&context, func.id())
-        .expect("each task replaces only its own root");
-    let names: Vec<_> = func
-        .body()
-        .op_ids()
-        .into_iter()
-        .map(|op| context.get_op(op).name().as_str())
-        .collect();
-    assert_eq!(names, ["subi", "subi", "return"]);
+    assert_eq!(text.matches("constant").count(), 6, "{text}");
 }

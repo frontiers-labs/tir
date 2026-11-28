@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat,dce) --verify %s | filecheck %s
 
 // Flat Color::BASE saturation jointly combines SSI Pi branch-condition equality

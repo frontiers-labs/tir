@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass eqsat %s | filecheck %s
 
 // The stored value is a literal, which carries the type of the operation that

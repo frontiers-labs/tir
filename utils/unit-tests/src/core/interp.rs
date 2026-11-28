@@ -436,7 +436,7 @@ fn direct_call_checks_the_callee_precondition() {
         let caller = super::fixtures::module_ops(&ctx, module.id())
             .into_iter()
             .filter_map(|id| ctx.get_op(id).as_op::<FuncOp>())
-            .last()
+            .next_back()
             .unwrap();
         tir::interp::build(&caller).unwrap()
     };

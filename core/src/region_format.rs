@@ -137,7 +137,7 @@ pub fn print_value_list(
         if index > 0 {
             fmt.write(", ")?;
         }
-        fmt.write(format!("%{}", value.number()))?;
+        fmt.write(format!("%{}", fmt.value_number(*value)))?;
     }
     Ok(())
 }

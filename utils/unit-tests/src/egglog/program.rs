@@ -1629,3 +1629,135 @@ fn extra_rules_match_the_same_rows_in_each_selected_round() {
     let result = db.rows(output).next().unwrap();
     assert_eq!(db.base_value::<i64>(result[0]), 1);
 }
+
+#[test]
+fn container_sorts_auto_declare_on_load_and_reject_mismatches() {
+    use tir_egglog::sort::{SetKind, VecContainer, VecKind};
+
+    let mut offline = Database::new();
+    let int = offline.sort("i64").unwrap();
+    let val = offline.add_sort("Val", SortKind::Eq);
+    let val_vec = offline
+        .add_container_sort::<VecKind>("ValVec", &[val])
+        .unwrap();
+    let vec_set = offline
+        .add_container_sort::<SetKind>("ValVecSet", &[val_vec])
+        .unwrap();
+    offline.add_constructor("Num", &[int], val);
+    offline.add_relation("Seed", &[val, val]);
+    offline.add_relation("Out", &[vec_set, val]);
+    let mut rules = Rules::new();
+    let v_ab = exprs::call("vec-of", vec![exprs::var("a"), exprs::var("b")]);
+    let s_v = exprs::call("set-of", vec![exprs::var("v")]);
+    let v_get1 = exprs::call("vec-get", vec![exprs::var("v"), exprs::int(1)]);
+    rules
+        .rule(
+            &offline,
+            "",
+            facts![(Seed a b) (!= a b)],
+            actions![
+                (let v (unquote v_ab))
+                (Out (unquote s_v) (unquote v_get1))
+            ],
+        )
+        .unwrap();
+    let bytes = rules.compile(&offline).unwrap().to_bytes();
+
+    // Fresh database has neither `Val` nor container sorts pre-registered.
+    let mut fresh = Database::new();
+    let mut program = Program::from_bytes(&bytes, &mut fresh).unwrap();
+    let val = fresh.sort("Val").unwrap();
+    let seed = fresh.table("Seed").unwrap();
+    let out = fresh.table("Out").unwrap();
+    let v1 = fresh.fresh(val);
+    let v2 = fresh.fresh(val);
+    fresh.insert(seed, &[v1, v2]).unwrap();
+    program.run(&mut fresh, &Schedule::run(""), &[]).unwrap();
+    assert_eq!(fresh.rows(out).count(), 1);
+    let row: Vec<Value> = fresh.rows(out).next().unwrap().values().collect();
+    assert_eq!(row[1], v2);
+    let set = fresh
+        .container_value::<tir_egglog::sort::SetContainer>(row[0])
+        .unwrap();
+    let vec_id = set.data[0];
+    let vec_val = fresh.container_value::<VecContainer>(vec_id).unwrap();
+    assert_eq!(vec_val.data, [v1, v2]);
+
+    // Mismatched container element sort or kind is rejected.
+    let mut wrong_elem = Database::new();
+    let i = wrong_elem.sort("i64").unwrap();
+    wrong_elem
+        .add_container_sort::<VecKind>("ValVec", &[i])
+        .unwrap();
+    assert_eq!(
+        Program::from_bytes(&bytes, &mut wrong_elem).err(),
+        Some(LoadError::SortMismatch {
+            name: "ValVec".into()
+        })
+    );
+
+    let mut wrong_kind = Database::new();
+    let v = wrong_kind.add_sort("Val", SortKind::Eq);
+    wrong_kind
+        .add_container_sort::<SetKind>("ValVec", &[v])
+        .unwrap();
+    assert_eq!(
+        Program::from_bytes(&bytes, &mut wrong_kind).err(),
+        Some(LoadError::SortMismatch {
+            name: "ValVec".into()
+        })
+    );
+}
+
+#[test]
+fn saturate_in_reaches_joint_fixpoint_across_multiple_programs() {
+    let mut db = Database::new();
+    let int = db.sort("i64").unwrap();
+    let step = db.add_relation("Step", &[int]);
+    let mut core_rules = Rules::new();
+    core_rules
+        .rule(&db, "core", facts![(Step 0)], actions![(Step 1)])
+        .unwrap();
+    core_rules
+        .rule(&db, "core", facts![(Step 2)], actions![(Step 3)])
+        .unwrap();
+    let mut ext_rules = Rules::new();
+    ext_rules
+        .rule(&db, "ext", facts![(Step 1)], actions![(Step 2)])
+        .unwrap();
+
+    let mut core_prog = core_rules.compile(&db).unwrap();
+    let mut ext_prog = ext_rules.compile(&db).unwrap();
+    let zero = db.base(0_i64);
+    db.insert(step, &[zero]).unwrap();
+
+    // Limit = 1 only fires 0 -> 1 in color1.
+    let c1 = db.color(&[]);
+    Program::saturate_in_limit(
+        &mut db,
+        c1,
+        &mut [(&mut core_prog, "core"), (&mut ext_prog, "ext")],
+        &[],
+        Some(1),
+    )
+    .unwrap();
+    let mut got1: Vec<i64> = db.rows_in(c1, step).map(|r| db.base_value(r[0])).collect();
+    got1.sort_unstable();
+    assert_eq!(got1, [0, 1]);
+    db.drop_color(c1);
+
+    // Unbounded saturate_in reaches full joint fixpoint 0 -> 1 -> 2 -> 3 without touching base.
+    let c2 = db.color(&[]);
+    Program::saturate_in(
+        &mut db,
+        c2,
+        &mut [(&mut core_prog, "core"), (&mut ext_prog, "ext")],
+        &[],
+    )
+    .unwrap();
+    let mut got2: Vec<i64> = db.rows_in(c2, step).map(|r| db.base_value(r[0])).collect();
+    got2.sort_unstable();
+    assert_eq!(got2, [0, 1, 2, 3]);
+    assert_eq!(db.rows(step).count(), 1, "base stays untouched");
+    db.drop_color(c2);
+}

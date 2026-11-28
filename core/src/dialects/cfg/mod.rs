@@ -22,29 +22,45 @@ __cdsl_cfg_BranchOp!();
 
 impl Terminator for BranchOp {
     fn successors(&self) -> Vec<BlockId> {
-        vec![self.dest()]
+        vec![self.target()]
     }
 }
 
 impl BranchTerminator for BranchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if !edges.is_empty() {
+            return edges;
+        }
         vec![(self.dest(), (0..self.operands().len()).collect())]
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
-        vec![(self.dest(), self.dest_args())]
+        vec![(self.target(), self.dest_args())]
     }
 }
 
 impl BranchOp {
+    fn target(&self) -> BlockId {
+        self.0
+            .context
+            .op_successors(self.0.id)
+            .first()
+            .map_or_else(|| self.dest(), |(dest, _)| *dest)
+    }
+
     /// The values forwarded to the destination block's arguments.
     pub fn dest_args(&self) -> Vec<ValueId> {
-        self.operands().to_vec()
+        let operands = self.operands();
+        if let Some((_, slots)) = self.0.context.op_successors(self.0.id).into_iter().next() {
+            return slots.into_iter().map(|slot| operands[slot]).collect();
+        }
+        operands.to_vec()
     }
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         fmt.write("cfg.br ")?;
-        print_successor(fmt, &context, self.dest(), &self.dest_args())?;
+        print_successor(fmt, &context, self.target(), &self.dest_args())?;
         fmt.write("\n")
     }
 
@@ -65,35 +81,45 @@ __cdsl_cfg_CondBranchOp!();
 
 impl Terminator for CondBranchOp {
     fn successors(&self) -> Vec<BlockId> {
-        vec![self.true_dest(), self.false_dest()]
+        self.edges().into_iter().map(|(dest, _)| dest).collect()
     }
 }
 
 impl BranchTerminator for CondBranchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        vec![
-            (self.true_dest(), self.args_range(1).collect()),
-            (self.false_dest(), self.args_range(2).collect()),
-        ]
+        self.edges()
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
-        vec![
-            (self.true_dest(), self.true_args()),
-            (self.false_dest(), self.false_args()),
-        ]
+        let operands = self.operands();
+        self.edges()
+            .into_iter()
+            .map(|(dest, slots)| (dest, slots.into_iter().map(|slot| operands[slot]).collect()))
+            .collect()
     }
 }
 
 impl BranchGuard for CondBranchOp {
     fn guarded_successors(&self) -> Vec<(BlockId, ValueId, bool)> {
+        let edges = self.edges();
         vec![
-            (self.true_dest(), self.condition(), true),
-            (self.false_dest(), self.condition(), false),
+            (edges[0].0, self.condition(), true),
+            (edges[1].0, self.condition(), false),
         ]
     }
 }
 
 impl CondBranchOp {
+    fn edges(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if edges.len() == 2 {
+            return edges;
+        }
+        vec![
+            (self.true_dest(), self.args_range(1).collect()),
+            (self.false_dest(), self.args_range(2).collect()),
+        ]
+    }
+
     pub fn condition(&self) -> ValueId {
         self.operands()[0]
     }
@@ -101,13 +127,23 @@ impl CondBranchOp {
     /// The values forwarded to the true successor's block arguments, the
     /// states among them last.
     pub fn true_args(&self) -> Vec<ValueId> {
-        self.operands()[self.args_range(1)].to_vec()
+        let operands = self.operands();
+        self.edges()[0]
+            .1
+            .iter()
+            .map(|&slot| operands[slot])
+            .collect()
     }
 
     /// The values forwarded to the false successor's block arguments, the
     /// states among them last.
     pub fn false_args(&self) -> Vec<ValueId> {
-        self.operands()[self.args_range(2)].to_vec()
+        let operands = self.operands();
+        self.edges()[1]
+            .1
+            .iter()
+            .map(|&slot| operands[slot])
+            .collect()
     }
 
     // Operand layout is [condition, true_args.., false_args..], one declared
@@ -118,10 +154,14 @@ impl CondBranchOp {
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
-        fmt.write(format!("cfg.cond_br %{}, ", self.condition().number()))?;
-        print_successor(fmt, &context, self.true_dest(), &self.true_args())?;
+        let edges = self.successor_operands();
+        fmt.write(format!(
+            "cfg.cond_br %{}, ",
+            fmt.value_number(self.condition())
+        ))?;
+        print_successor(fmt, &context, edges[0].0, &edges[0].1)?;
         fmt.write(", ")?;
-        print_successor(fmt, &context, self.false_dest(), &self.false_args())?;
+        print_successor(fmt, &context, edges[1].0, &edges[1].1)?;
         fmt.write("\n")
     }
 
@@ -202,7 +242,11 @@ impl SwitchOp {
         }
     }
 
-    fn edges(&self) -> Vec<Successor> {
+    fn edge_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
+        let edges = self.0.context.op_successors(self.0.id);
+        if !edges.is_empty() {
+            return edges;
+        }
         let dests = match self.attr(DESTS) {
             Some(AttributeValue::Array(items)) => items
                 .iter()
@@ -213,24 +257,32 @@ impl SwitchOp {
                 .collect(),
             _ => Vec::new(),
         };
-        let operands = self.operands();
         let mut start = 1;
+        let len = self.operands().len();
         dests
             .into_iter()
             .zip(self.unsigned(ARG_COUNTS))
             .map(|(dest, count)| {
-                let end = (start + count as usize).min(operands.len());
-                let args = operands[start.min(end)..end].to_vec();
+                let end = (start + count as usize).min(len);
+                let slots = (start.min(end)..end).collect();
                 start = end;
-                (dest, args)
+                (dest, slots)
             })
+            .collect()
+    }
+
+    fn edges(&self) -> Vec<Successor> {
+        let operands = self.operands();
+        self.edge_slots()
+            .into_iter()
+            .map(|(dest, slots)| (dest, slots.into_iter().map(|slot| operands[slot]).collect()))
             .collect()
     }
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         let selector = self.selector();
-        fmt.write(format!("cfg.switch %{} : ", selector.number()))?;
+        fmt.write(format!("cfg.switch %{} : ", fmt.value_number(selector)))?;
         context.print_type(context.get_value(selector).ty(), fmt)?;
         fmt.write(", [\n")?;
         fmt.push();
@@ -298,16 +350,7 @@ impl Terminator for SwitchOp {
 
 impl BranchTerminator for SwitchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        let mut start = 1;
-        self.edges()
-            .into_iter()
-            .map(|(dest, args)| {
-                let end = start + args.len();
-                let slots = (start..end).collect();
-                start = end;
-                (dest, slots)
-            })
-            .collect()
+        self.edge_slots()
     }
     fn successor_operands(&self) -> Vec<(BlockId, Vec<ValueId>)> {
         self.edges()
@@ -320,7 +363,7 @@ impl CaseGuard for SwitchOp {
     }
 
     fn cases(&self) -> Vec<u64> {
-        self.unsigned(CASES)
+        tir::binding::gamma_cases(&self.0, self.edge_slots().len())
     }
 }
 
