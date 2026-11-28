@@ -115,12 +115,24 @@ impl BigInt {
         }
     }
 
-    fn to_i64(&self) -> Option<i64> {
+    /// Convert to a signed machine integer if it fits.
+    pub fn to_i64(&self) -> Option<i64> {
         (self.0.width() <= 64).then(|| self.0.to_i64())
+    }
+
+    /// Convert to an unsigned machine integer if it fits.
+    pub fn to_u64(&self) -> Option<u64> {
+        (!self.is_negative() && self.0.width() <= 65).then(|| self.0.to_u64())
     }
 
     fn to_f64(&self) -> f64 {
         self.to_string().parse().expect("a decimal integer")
+    }
+}
+
+impl From<u64> for BigInt {
+    fn from(value: u64) -> Self {
+        Self::minimal(APInt::from_u64(value).zero_extend(65))
     }
 }
 

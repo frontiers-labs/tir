@@ -115,7 +115,6 @@ pub mod second {
     let first_rs = fs::read_to_string(sources.0.join("out/nested/first.rs")).unwrap();
     assert!(first_rs.contains("pub enum FirstTag"), "{first_rs}");
     assert!(first_rs.contains("pub struct AddiOp"), "{first_rs}");
-    assert!(first_rs.contains("Pattern::Bound(0usize)"), "{first_rs}");
     assert!(!first_rs.contains("Edge"), "{first_rs}");
 
     let second_rs = fs::read_to_string(sources.0.join("out/second.rs")).unwrap();

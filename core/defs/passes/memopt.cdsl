@@ -90,9 +90,9 @@ let UsedAllocVal: Relation<ValueId>;
 let DeadAllocOp: Relation<OperationId>;
 
 let phase_setup = || -> Schedule {
-    let state_ty<c, decl, def, ty, args>: Rule((
-        TypeCtor(c, "builtin", "state", decl, def),
-        TypeTerm(ty, c, args)
+    let state_ty<c, decl, def, ty, args, type_kind>: Rule((
+        TypeCtor(c, "builtin", "state", decl, def, type_kind),
+        TypeTerm(c, args, ty)
     ) -> StateTypeId(ty));
     let s_load: Rule(() -> DirectSlot(ptr::load.kind, 0));
     let s_store: Rule(() -> DirectSlot(ptr::store.kind, 1));

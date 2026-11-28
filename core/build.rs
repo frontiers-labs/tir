@@ -1,9 +1,9 @@
-use tir_cdsl::OutputKind::{OpDef, Program};
+use tir_cdsl::OutputKind::{OpDef, Program, Query};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tir_cdsl::compile([
         ("core::ir::*", Program("ir_program.rs")),
-        ("core::ir::signatures::*", Program("signature_sites.rs")),
+        ("core::ir::signatures::*", Query("signature_sites.rs")),
         ("core::passes::fixups::*", Program("fixups.rs")),
         #[cfg(feature = "interp")]
         ("core::interp::*", Program("interp.rs")),

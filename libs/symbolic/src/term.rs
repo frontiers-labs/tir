@@ -8,7 +8,7 @@ mod ir_catalog {
 }
 
 use std::{cell::RefCell, fmt, rc::Rc};
-use tables::{Arguments, Declaration, DefaultArg, Tables, load, replace, store};
+use tables::{Declaration, Tables, load, replace, store};
 use tir_egglog::{Database, EGraph};
 
 use std::sync::{
@@ -403,7 +403,7 @@ impl Terms {
             let mut decl = load::<Declaration>(db, row[3]);
             if decl.info.params != ctor.params && !decl.additional.contains(&ctor.params) {
                 decl.additional.push(ctor.params);
-                let old = std::array::from_fn::<_, 5, _>(|i| row[i]);
+                let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
                 replace(db, self.tables.ctor, old, 3, store(db, decl));
             }
             return id;
@@ -412,7 +412,13 @@ impl Terms {
         let decl = Declaration {
             info: ctor,
             additional: Vec::new(),
+            variadic_tail: false,
         };
+        let default_slot = match ctor.params.last() {
+            Some((_, Param::Opt(_) | Param::Optional(_))) => ctor.params.len() as i64 - 1,
+            _ => -1,
+        };
+        let no_default = self.tables.encode_default(db, default_slot, None);
         db.insert(
             self.tables.ctor,
             &[
@@ -420,7 +426,8 @@ impl Terms {
                 name[0],
                 name[1],
                 store(db, decl),
-                store(db, DefaultArg(None)),
+                no_default,
+                db.base(ctor.kind as i64),
             ],
         )
         .expect("type constructor");
@@ -448,6 +455,27 @@ impl Terms {
         let engine = self.engine.borrow();
         let db = engine.database();
         load::<Declaration>(db, self.ctor_row(db, ctor)[3]).info
+    }
+
+    /// Mark a constructor as the open tail of a function parameter list.
+    pub fn mark_variadic_tail(&self, ctor: CtorId) {
+        let mut engine = self.engine.borrow_mut();
+        let db = engine.database_mut();
+        let row = self.ctor_row(db, ctor);
+        let mut declaration = load::<Declaration>(db, row[3]);
+        if !declaration.variadic_tail {
+            declaration.variadic_tail = true;
+            let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
+            replace(db, self.tables.ctor, old, 3, store(db, declaration));
+        }
+    }
+
+    /// Whether this type denotes an open function parameter tail.
+    pub fn is_variadic_tail(&self, ty: TypeId) -> bool {
+        let engine = self.engine.borrow();
+        let db = engine.database();
+        let ctor = CtorId(db.base_value::<i64>(self.term_row(db, ty)[0]) as u32);
+        load::<Declaration>(db, self.ctor_row(db, ctor)[3]).variadic_tail
     }
 
     /// Every constructor registered so far, in registration order.
@@ -540,7 +568,7 @@ impl Terms {
             return self.try_intern(ctor, args);
         }
         self.check(ctor, &args)?;
-        Ok(self.intern_application(ctor, args))
+        Ok(self.intern_application(ctor, &args))
     }
 
     /// Intern a partial constructor used only as a type pattern.
@@ -548,24 +576,21 @@ impl Terms {
         if args.len() > self.ctor_info(ctor).params.len() {
             return Err("type pattern has too many arguments".into());
         }
-        Ok(self.intern_application(ctor, args.into_boxed_slice()))
+        Ok(self.intern_application(ctor, &args))
     }
 
-    fn intern_application(&self, ctor: CtorId, args: Box<[TypeArg]>) -> TypeId {
+    fn intern_application(&self, ctor: CtorId, args: &[TypeArg]) -> TypeId {
         let mut engine = self.engine.borrow_mut();
         let db = engine.database_mut();
-        let arguments = store(db, Arguments(args.into()));
+        let arguments = self.tables.encode_args(db, args);
         let constructor = db.base(i64::from(ctor.0));
-        if let Some(row) = db
-            .listed(self.tables.application, &[arguments, constructor])
-            .next()
-        {
-            return TypeId(db.base_value::<i64>(row[0]) as u32);
+        if let Some(id) = db.lookup(self.tables.term, &[constructor, arguments]) {
+            return TypeId(db.base_value::<i64>(id) as u32);
         }
         let id = db.row_count(self.tables.term) as u32;
         db.insert(
             self.tables.term,
-            &[db.base(i64::from(id)), constructor, arguments],
+            &[constructor, arguments, db.base(i64::from(id))],
         )
         .expect("type application");
         TypeId(id)
@@ -577,7 +602,8 @@ impl Terms {
         let mut engine = self.engine.borrow_mut();
         let db = engine.database_mut();
         let row = self.ctor_row(db, ctor);
-        if let Some(previous) = load::<DefaultArg>(db, row[4]).0 {
+        let (slot, previous) = self.tables.default(db, row[4]);
+        if let Some(previous) = previous {
             if previous == value {
                 return Ok(());
             }
@@ -588,14 +614,9 @@ impl Terms {
                 self.display_arg(&previous)
             ));
         }
-        let old = std::array::from_fn::<_, 5, _>(|i| row[i]);
-        replace(
-            db,
-            self.tables.ctor,
-            old,
-            4,
-            store(db, DefaultArg(Some(value))),
-        );
+        let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
+        let default = self.tables.encode_default(db, slot, Some(&value));
+        replace(db, self.tables.ctor, old, 4, default);
         Ok(())
     }
 
@@ -604,13 +625,8 @@ impl Terms {
         let engine = self.engine.borrow();
         let db = engine.database();
         let row = self.ctor_row(db, ctor);
-        let info = load::<Declaration>(db, row[3]).info;
-        let full = args.len() == info.params.len()
-            && matches!(
-                info.params.last(),
-                Some((_, Param::Opt(_) | Param::Optional(_)))
-            );
-        (full && load::<DefaultArg>(db, row[4]).0.as_ref() == Some(last)).then(|| rest.into())
+        let (slot, default) = self.tables.default(db, row[4]);
+        (slot == rest.len() as i64 && default.as_ref() == Some(last)).then(|| rest.into())
     }
 
     fn check(&self, ctor: CtorId, args: &[TypeArg]) -> Result<(), String> {
@@ -796,7 +812,7 @@ impl Terms {
     pub fn ctor(&self, id: TypeId) -> CtorId {
         let engine = self.engine.borrow();
         let db = engine.database();
-        CtorId(db.base_value::<i64>(self.term_row(db, id)[1]) as u32)
+        CtorId(db.base_value::<i64>(self.term_row(db, id)[0]) as u32)
     }
 
     pub fn kind(&self, id: TypeId) -> Kind {
@@ -808,7 +824,9 @@ impl Terms {
             let db = engine.database();
             return Kind::from_number(db.base_value(self.name_row(db, name)[3]));
         }
-        self.ctor_info(ctor).kind
+        let engine = self.engine.borrow();
+        let db = engine.database();
+        Kind::from_number(db.base_value(self.ctor_row(db, ctor)[5]))
     }
 
     /// Record the kind of the most recent definition of `name`.
@@ -820,9 +838,20 @@ impl Terms {
         replace(db, self.tables.symbol, old, 3, db.base(kind as i64));
     }
 
-    fn term_row<'a>(&self, db: &'a Database, id: TypeId) -> tir_egglog::Row<'a> {
+    /// Whether this ID has an application and a registered constructor.
+    pub fn has_type(&self, id: TypeId) -> bool {
+        let engine = self.engine.borrow();
+        let db = engine.database();
+        self.find_term(db, id)
+            .is_some_and(|row| db.listed_nth(self.tables.ctor_id, &[row[0]], 0).is_some())
+    }
+
+    fn find_term<'a>(&self, db: &'a Database, id: TypeId) -> Option<tir_egglog::Row<'a>> {
         db.listed_nth(self.tables.term_id, &[db.base(i64::from(id.0))], 0)
-            .expect("interned type")
+    }
+
+    fn term_row<'a>(&self, db: &'a Database, id: TypeId) -> tir_egglog::Row<'a> {
+        self.find_term(db, id).expect("interned type")
     }
 
     pub fn term(&self, id: TypeId) -> TypeTerm {
@@ -830,8 +859,8 @@ impl Terms {
         let db = engine.database();
         let row = self.term_row(db, id);
         TypeTerm {
-            ctor: CtorId(db.base_value::<i64>(row[1]) as u32),
-            args: load::<Arguments>(db, row[2]).0,
+            ctor: CtorId(db.base_value::<i64>(row[0]) as u32),
+            args: self.tables.decode_args(db, row[1]).collect(),
         }
     }
 
@@ -842,7 +871,9 @@ impl Terms {
 
     /// Argument `index` of `id`, read without cloning the others.
     pub fn arg(&self, id: TypeId, index: usize) -> Option<TypeArg> {
-        self.term(id).args.get(index).cloned()
+        let engine = self.engine.borrow();
+        let db = engine.database();
+        self.tables.decode_arg(db, self.term_row(db, id)[1], index)
     }
 
     /// Argument `index` of `id` when it is a constant [`TypeArg::Nat`].
@@ -956,35 +987,14 @@ fn has_encoding(shape: &Param, domain: &str, accepts: &mut impl FnMut(&Param) ->
     }
 }
 
-/// Read a single natural argument from a checked integer type's argument row.
-pub fn integer_width(p: &tir_egglog::PrimCtx, encoded: i64) -> Option<i64> {
-    let raw = u32::try_from(encoded).ok()?;
-    let args = p.base_value::<tables::Arguments>(tir_egglog::Value::new(raw));
-    match args.0.as_ref() {
-        [TypeArg::Nat(width)] if *width > 0 => i64::try_from(*width).ok(),
-        _ => None,
-    }
+/// Convert a positive natural width to the index range the bitvector rules use.
+pub fn integer_width(_: &tir_egglog::PrimCtx, n: tir_egglog::sort::BigInt) -> Option<i64> {
+    n.to_i64().filter(|&width| width > 0)
 }
 
-/// Read a type or symbol argument selected by an operation match.
-pub fn type_argument(p: &tir_egglog::PrimCtx, encoded: i64, index: i64) -> Option<i64> {
-    let raw = u32::try_from(encoded).ok()?;
-    let args = p.base_value::<Arguments>(tir_egglog::Value::new(raw));
-    match args.0.get(usize::try_from(index).ok()?)? {
-        TypeArg::Type(ty) => Some(i64::from(ty.number())),
-        TypeArg::Sym(name) => Some(i64::from(name.number())),
-        _ => None,
-    }
-}
-
-/// Read the CDSL IEEE format index from a checked float type's argument row.
-pub fn fp_format(p: &tir_egglog::PrimCtx, encoded: i64) -> Option<i64> {
-    let raw = u32::try_from(encoded).ok()?;
-    let args = p.base_value::<Arguments>(tir_egglog::Value::new(raw));
-    match args.0.as_ref() {
-        [TypeArg::Nat(5), TypeArg::Nat(10)] => Some(16),
-        [TypeArg::Nat(8), TypeArg::Nat(23)] => Some(32),
-        [TypeArg::Nat(11), TypeArg::Nat(52)] => Some(64),
-        _ => None,
-    }
+/// Read the variadic-tail capability of a type constructor declaration.
+pub fn ctor_variadic_tail(context: &tir_egglog::PrimCtx<'_>, declaration: i64) -> Option<bool> {
+    let handle = tir_egglog::Value::new(u32::try_from(declaration).ok()?);
+    let declaration = context.base_values().try_read::<Declaration>(handle)?;
+    Some(declaration.variadic_tail)
 }

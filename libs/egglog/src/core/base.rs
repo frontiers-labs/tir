@@ -224,23 +224,32 @@ impl BaseValues {
             .cloned()
     }
 
+    /// Read the value of a cell that may have come from an untrusted ID.
+    pub fn try_read<P: BaseValue>(&self, value: Value) -> Option<P> {
+        if TypeId::of::<P>() == TypeId::of::<super::NativeIdentity>() {
+            return self.native(value);
+        }
+        if P::MAY_UNBOX
+            && let Some(value) = P::try_unbox(value)
+        {
+            return Some(value);
+        }
+        let offset = if P::MAY_UNBOX { TOP_BIT } else { 0 };
+        let index = value.raw().checked_sub(offset)? as usize;
+        let types = self.types.lock().expect("an intern lock");
+        types
+            .get(&TypeId::of::<P>())?
+            .as_any()
+            .downcast_ref::<InternTable<P>>()?
+            .values
+            .get(index)
+            .cloned()
+    }
+
     /// The `P` that `value` stands for; `value` must come from
     /// [`BaseValues::get`] with a `P`.
     pub fn unwrap<P: BaseValue>(&self, value: Value) -> P {
-        if TypeId::of::<P>() == TypeId::of::<super::NativeIdentity>() {
-            return self.native(value).expect("a native declaration cell");
-        }
-        if P::MAY_UNBOX
-            && let Some(p) = P::try_unbox(value)
-        {
-            return p;
-        }
-        let offset = if P::MAY_UNBOX { TOP_BIT } else { 0 };
-        let types = self.types.lock().expect("an intern lock");
-        let table = types[&TypeId::of::<P>()]
-            .as_any()
-            .downcast_ref::<InternTable<P>>()
-            .expect("one table per type");
-        table.values[(value.raw() - offset) as usize].clone()
+        self.try_read(value)
+            .expect("an interned cell of the requested sort")
     }
 }

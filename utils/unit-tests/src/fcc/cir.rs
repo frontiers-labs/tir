@@ -25,7 +25,6 @@ fn roundtrip(module: &str) -> String {
 }
 
 #[test]
-#[ignore = "IR migration: CDSL verifier checks signatures only"]
 fn variadic_call_checks_only_the_fixed_prefix() {
     for (case, params, args, verifies) in [
         (

@@ -1,60 +1,402 @@
-use values::Expr;
 use std::core::*;
-use ir::types::TypeId;
-use ir::{Binding, Def, Operand, Operation, OptOp, Region, Value, ValueSpec};
-use ir::scope::entry_role;
+use std::bigint::{bigint, bigint_of};
+use std::int::less;
+use ir::{AttrOwner, Attribute, Def, Operand, Operation, Successor, SuccessorArgument, Symbol, TypeArgument, TypeCtor, TypeTerm, Value, ValueSpec};
+use ir::contextual::{CallContract, EqualWidthContract, InputType, ResultType, Slot};
+use ir::types::{AttrHandle, TypeId, ieee_formats};
+use ir::scope::written_table;
 
-let InputCount: Table<OperationId, Int, Merge::Max>;
-let ResultCount: Table<OperationId, Int, Merge::Max>;
-let InputType: Relation<(OperationId, Int, TypeId)>;
-let ResultType: Relation<(OperationId, Int, TypeId)>;
-let Inputs: Relation<(OperationId, Int, Vec<TypeId>)>;
-let Results: Relation<(OperationId, Int, Vec<TypeId>)>;
-let InvalidEntry: Relation<OperationId>;
-let SignatureSite: Relation<(OperationId, OperationKind, Vec<TypeId>, Vec<TypeId>)>;
+pub let signature_segments_length: AttrHandle -> Int;
+pub let signature_segment_size: (AttrHandle, Int) -> Int;
+pub let signature_attribute_matches: (AttrHandle, String, String) -> Bool;
 
-pub let sites = memo || {
-    let seed<op, kind, place, pos, display, loc>: Rule(
-        Operation(op, kind, place, pos, display, loc)
-        -> (InputCount(op, 0), ResultCount(op, 0), Inputs(op, 0, vec_empty()), Results(op, 0, vec_empty()))
+let TypingLayout: Relation<(OperationKind, Int, Int, Int, Int, Int)>;
+let TypingPort: Relation<(OperationKind, Int, Int, Int, Int, Int)>;
+let TypingPattern: Relation<(Int, Int, Int, Int, Int, Int, String, String)>;
+let TypingAttribute: Relation<(OperationKind, String, String, String)>;
+
+let NamedConstructor: Relation<Int>;
+let KnownType: Relation<TypeId>;
+let CheckedKind: Relation<(TypeId, Int)>;
+let ContractKnown: Relation<OperationKind>;
+let SegmentAttribute: Relation<OperationId>;
+let ResolvedPort: Relation<(OperationId, Int, Int)>;
+let Count: Table<(OperationId, Int), Int, Merge::Max>;
+let StateStart: Table<(OperationId, Int), Int, Merge::Min>;
+let EdgeCount: Table<OperationId, Int, Merge::Max>;
+let EdgeSize: Table<(OperationId, Int), Int, Merge::Max>;
+let PortType: Relation<(OperationId, Int, Int, TypeId)>;
+let RawPort: Relation<(OperationId, Int, Int)>;
+let Cursor: Relation<(OperationId, OperationKind, Int, Int, Int, Int, Int)>;
+let Segment: Relation<(OperationId, OperationKind, Int, Int, Int, Int)>;
+let LaidOut: Relation<(OperationId, Int)>;
+let Needed: Relation<(OperationId, Int, Int, Int)>;
+let TypeVisits: Relation<(Int, TypeId)>;
+let TypePassed: Relation<(Int, TypeId)>;
+let Visits: Relation<(Int, TypeArgument)>;
+let Passed: Relation<(Int, TypeArgument)>;
+let Checked: Relation<(OperationId, Int, Int)>;
+let Descendant: Relation<(Int, TypeId, Int, TypeArgument)>;
+let TypeSubstitution: Relation<(OperationId, Int, Int, Int, Int, TypeId)>;
+let Substitution: Relation<(OperationId, Int, Int, Int, Int, TypeArgument)>;
+let AttributePresent: Relation<(OperationId, String)>;
+let AttributeValid: Relation<(OperationId, String)>;
+let LiteralIndex: Relation<(OperationId, Int, Int, Int)>;
+let SignatureDiagnostic: Relation<(OperationId, Int, Int, String, TypeId, TypeId)>;
+
+let project: List<Rule> = {
+    let known<k, dir, n, fixed, variadics, state>: Rule(
+        TypingLayout(k, dir, n, fixed, variadics, state) -> ContractKnown(k)
     );
-    let input_count<op, slot, v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule(
-        Operand(op, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0))
-        -> InputCount(op, slot + 1)
+    let named<ctor, decl, default, kind>: Rule(
+        TypeCtor(ctor, "type", "named", decl, default, kind) -> NamedConstructor(ctor)
     );
-    let result_count<v, t, op, slot, decl, kind, place, pos, display, loc>: Rule((
-        Value(Def::Result(op), slot, ValueSpec::Of(v, t, decl)),
-        Operation(op, kind, place, pos, display, loc)
-    ) -> ResultCount(op, slot + 1));
-    let input_type<op, slot, v, t, def, index, decl, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
-        Operand(op, slot, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
-        Value(def, index, ValueSpec::Of(v, t, decl))
-    ) -> InputType(op, slot, t));
-    let result_type<v, t, owner, slot, decl, kind, place, pos, display, loc>: Rule((
-        Value(Def::Result(owner), slot, ValueSpec::Of(v, t, decl)),
-        Operation(owner, kind, place, pos, display, loc)
-    ) -> ResultType(owner, slot, t));
-    let next_input<op, slot, args, t>: Rule((
-        Inputs(op, slot, args), InputType(op, slot, t)
-    ) -> Inputs(op, slot + 1, vec_push(args, t)));
-    let next_result<op, slot, args, t>: Rule((
-        Results(op, slot, args), ResultType(op, slot, t)
-    ) -> Results(op, slot + 1, vec_push(args, t)));
-    let site<op, kind, place, pos, display, loc, n, m, inputs, results>: Rule((
-        Operation(op, kind, place, pos, display, loc),
-        InputCount(op, n), ResultCount(op, m), Inputs(op, n, inputs), Results(op, m, results)
-    ) -> SignatureSite(op, kind, inputs, results));
-    let entry<r, port, argument, mode, op, region_slot, entry_block, v, vty, def, slot, declared, p, pty, pdecl, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0>: Rule((
-        Binding(r, entry_role, port, argument), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
-        Operand(op, argument, Expr::At(v, pointer_node_0, pointer_owners_0, pointer_site_0, pointer_epoch_0)),
-        Value(def, slot, ValueSpec::Of(v, vty, declared)),
-        Value(Def::RegionPort(r), port, ValueSpec::Of(p, pty, pdecl)), pty != vty
-    ) -> InvalidEntry(op));
+    let live<op, kind, home, pos, display, loc>: Rule(
+        Operation(op, kind, home, pos, display, loc) -> (Count(op, 0, 0), Count(op, 1, 0), EdgeCount(op, 0))
+    );
+    let input_row<op, slot, value, kind, place, pos, display, loc>: Rule((
+        Operand(op, slot, value), Operation(op, kind, place, pos, display, loc)
+    ) -> (Count(op, 0, slot + 1), RawPort(op, 0, slot)));
+    let output_row<op, slot, value, kind, place, pos, display, loc>: Rule((
+        Value(Def::Result(op), slot, value), Operation(op, kind, place, pos, display, loc)
+    ) -> (Count(op, 1, slot + 1), RawPort(op, 1, slot)));
+    let input_type<op, slot, ty>: Rule(InputType(op, slot, ty) -> (PortType(op, 0, slot, ty), ResolvedPort(op, 0, slot)));
+    let output_type<op, slot, ty>: Rule(ResultType(op, slot, ty) -> (PortType(op, 1, slot, ty), ResolvedPort(op, 1, slot)));
+    let edge<op, edge, dest>: Rule(Successor(op, edge, dest) -> (EdgeCount(op, edge + 1), EdgeSize(op, edge, 0)));
+    let edge_arg<op, edge, slot, operand>: Rule(SuccessorArgument(op, edge, slot, operand) -> EdgeSize(op, edge, slot + 1));
+    let ghost<op, side, slot, ty, key, args, dialect, name, decl, def>: Rule((
+        PortType(op, side, slot, ty), TypeTerm(key, args, ty), TypeCtor(key, dialect, name, decl, def, 1)
+    ) -> StateStart(op, side, slot));
+    let segments<op, attr>: Rule(Attribute(AttrOwner::Op(op), "operand_segment_sizes", attr) -> SegmentAttribute(op));
+    List(known, named, live, segments, input_row, output_row, input_type, output_type, edge, edge_arg, ghost)
+};
+
+let group_start: List<Rule> = {
+    let end<op, side, count>: Rule(Count(op, side, count) -> StateStart(op, side, count));
+    let segmented<op, k, h, pos, d, loc, fields, fixed, var, state, count, attr>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 0, fields, fixed, var, state), Count(op, 0, count),
+        var > 0, Attribute(AttrOwner::Op(op), "operand_segment_sizes", attr),
+        signature_segments_length(attr) == fields
+    ) -> Cursor(op, k, 0, 0, 0, count, attr));
+    // A signature with no variadic inputs consumes the present prefix in declaration order.
+    let fixed_inputs<op, k, h, pos, d, loc, fields, fixed, state, count>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 0, fields, fixed, 0, state), Count(op, 0, count)
+    ) -> Cursor(op, k, 0, 0, 0, count, -3));
+    let single_variadic<op, k, h, pos, d, loc, fields, fixed, state, count>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 0, fields, fixed, 1, state), Count(op, 0, count),
+        !SegmentAttribute(op)
+    ) -> Cursor(op, k, 0, 0, 0, count, -1));
+    let branches<op, k, h, pos, d, loc, fields, fixed, var, edges, count>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 0, fields, fixed, var, -1), Count(op, 0, count),
+        !SegmentAttribute(op), var > 1,
+        EdgeCount(op, edges), fields == edges + 1, fixed == 1
+    ) -> Cursor(op, k, 0, 0, 0, count, -2));
+    let stateful<op, k, h, pos, d, loc, fields, fixed, var, state, count>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 0, fields, fixed, var, state), Count(op, 0, count),
+        !SegmentAttribute(op), var > 1, state >= 0
+    ) -> Cursor(op, k, 0, 0, 0, count, -1));
+    let results<op, k, h, pos, d, loc, fields, fixed, var, state, count>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, 1, fields, fixed, var, state), Count(op, 1, count)
+    ) -> Cursor(op, k, 1, 0, 0, count, -1));
+    List(end, segmented, fixed_inputs, single_variadic, branches, stateful, results)
+};
+
+let groups: List<Rule> = {
+    let fixed<op, k, direction, field, start, total, mode, tail, root>: Rule((
+        Cursor(op, k, direction, field, start, total, mode), TypingPort(k, direction, field, 0, tail, root),
+        mode < 0, start < total
+    ) -> Segment(op, k, direction, field, start, start + 1));
+    let fixed_optional_some<op, k, field, start, total, tail, root>: Rule((
+        Cursor(op, k, 0, field, start, total, -3), TypingPort(k, 0, field, 1, tail, root),
+        start < total
+    ) -> Segment(op, k, 0, field, start, start + 1));
+    let fixed_optional_none<op, k, field, total, tail, root>: Rule((
+        Cursor(op, k, 0, field, total, total, -3), TypingPort(k, 0, field, 1, tail, root)
+    ) -> Segment(op, k, 0, field, total, total));
+    let optional_some<op, k, dir, field, start, total, tail, root>: Rule((
+        Cursor(op, k, dir, field, start, total, -1), TypingPort(k, dir, field, 1, tail, root),
+        start + tail < total
+    ) -> Segment(op, k, dir, field, start, start + 1));
+    let optional_none<op, k, dir, field, start, total, tail, root>: Rule((
+        Cursor(op, k, dir, field, start, total, -1), TypingPort(k, dir, field, 1, tail, root),
+        start + tail == total
+    ) -> Segment(op, k, dir, field, start, start));
+    let greedy<op, k, dir, field, start, total, tail, root, arity, fields, fixed, var, state>: Rule((
+        Cursor(op, k, dir, field, start, total, -1), TypingPort(k, dir, field, arity, tail, root), arity >= 2,
+        TypingLayout(k, dir, fields, fixed, var, state), var == 1, start + tail <= total
+    ) -> Segment(op, k, dir, field, start, total - tail));
+    let data_prefix<op, k, dir, field, start, total, tail, root, fields, fixed, var, state, boundary>: Rule((
+        Cursor(op, k, dir, field, start, total, -1), TypingPort(k, dir, field, 2, tail, root),
+        TypingLayout(k, dir, fields, fixed, var, state), var == 2, state == field + 1,
+        StateStart(op, dir, boundary), start <= boundary
+    ) -> Segment(op, k, dir, field, start, boundary));
+    let state_suffix<op, k, dir, field, start, total, root, fields, fixed, var, state, boundary>: Rule((
+        Cursor(op, k, dir, field, start, total, -1), TypingPort(k, dir, field, 3, 0, root),
+        TypingLayout(k, dir, fields, fixed, var, state), var == 2, state == field,
+        StateStart(op, dir, boundary), start == boundary
+    ) -> Segment(op, k, dir, field, start, total));
+    let edges<op, k, field, start, total, arity, tail, root, size>: Rule((
+        Cursor(op, k, 0, field, start, total, -2), TypingPort(k, 0, field, arity, tail, root),
+        arity >= 2, field > 0, EdgeSize(op, field - 1, size), start + size <= total
+    ) -> Segment(op, k, 0, field, start, start + size));
+    let explicit_fixed<op, k, field, start, total, attr, tail, root>: Rule((
+        Cursor(op, k, 0, field, start, total, attr), attr >= 0,
+        TypingPort(k, 0, field, 0, tail, root), signature_segment_size(attr, field) == 1, start < total
+    ) -> Segment(op, k, 0, field, start, start + 1));
+    let explicit_optional<op, k, field, start, total, attr, tail, root, size>: Rule((
+        Cursor(op, k, 0, field, start, total, attr), attr >= 0,
+        TypingPort(k, 0, field, 1, tail, root), signature_segment_size(attr, field) == size,
+        size <= 1, start + size <= total
+    ) -> Segment(op, k, 0, field, start, start + size));
+    let explicit_many<op, k, field, start, total, attr, tail, root, arity, size>: Rule((
+        Cursor(op, k, 0, field, start, total, attr), attr >= 0,
+        TypingPort(k, 0, field, arity, tail, root), arity >= 2,
+        signature_segment_size(attr, field) == size, start + size <= total
+    ) -> Segment(op, k, 0, field, start, start + size));
+    let step<op, k, dir, field, start, total, mode, end>: Rule((
+        Cursor(op, k, dir, field, start, total, mode), Segment(op, k, dir, field, start, end)
+    ) -> Cursor(op, k, dir, field + 1, end, total, mode));
+    let finish<op, k, dir, field, total, mode, fixed, var, state>: Rule((
+        Cursor(op, k, dir, field, total, total, mode), TypingLayout(k, dir, field, fixed, var, state)
+    ) -> LaidOut(op, dir));
+    let slots<op, k, dir, field, start, end, slot, arity, tail, root>: Rule((
+        Segment(op, k, dir, field, start, end), LaidOut(op, dir), RawPort(op, dir, slot),
+        start <= slot, slot < end, TypingPort(k, dir, field, arity, tail, root)
+    ) -> (Slot(op, dir, slot, field, slot - start), Needed(op, dir, slot, root)));
+    List(fixed, fixed_optional_some, fixed_optional_none, optional_some, optional_none,
+        greedy, data_prefix, state_suffix, edges, explicit_fixed,
+        explicit_optional, explicit_many, step, finish, slots)
+};
+
+let matches: List<Rule> = {
+    let root<op, dir, slot, node, ty, ctor, args, d, n, decl, default, kind>: Rule((
+        Needed(op, dir, slot, node), PortType(op, dir, slot, ty), TypeTerm(ctor, args, ty),
+        TypeCtor(ctor, d, n, decl, default, kind)
+    ) -> (TypeVisits(node, ty), Checked(op, dir, slot)));
+    let descend<id, ty, ctor, args, parent, index, test, a, b, d, n, child>: Rule((
+        TypeVisits(parent, ty), TypingPattern(id, parent, index, test, a, b, d, n),
+        TypeTerm(ctor, args, ty), vec_get(args, index) == child
+    ) -> (Visits(id, child), Descendant(parent, ty, id, child)));
+    let default_child<id, ty, ctor, args, parent, index, test, a, b, d, n, child, decl, default, kind, cd, cn>: Rule((
+        TypeVisits(parent, ty), TypingPattern(id, parent, index, test, a, b, d, n),
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, cd, cn, decl, default, kind),
+        vec_length(args) == index, pair_first(default) == index,
+        vec_get(pair_second(default), int_lit(0)) == child
+    ) -> (Visits(id, child), Descendant(parent, ty, id, child)));
+    let type_child<id, ty>: Rule(Visits(id, TypeArgument::Child(ty)) -> TypeVisits(id, ty));
+    let child_checked<id, ty>: Rule((
+        Visits(id, TypeArgument::Child(ty)), TypePassed(id, ty)
+    ) -> Passed(id, TypeArgument::Child(ty)));
+    let ctor_kind<id, ty, ctor, args, dialect, name, decl, def, kind>: Rule((
+        TypeVisits(id, ty), TypeTerm(ctor, args, ty), TypeCtor(ctor, dialect, name, decl, def, kind),
+        !NamedConstructor(ctor)
+    ) -> CheckedKind(ty, kind));
+    let named_kind<id, ty, ctor, args, entity, symbol, name, kind>: Rule((
+        TypeVisits(id, ty), TypeTerm(ctor, args, ty), NamedConstructor(ctor),
+        vec_get(args, int_lit(0)) == TypeArgument::Symbol(entity), Symbol(symbol, name, entity, kind)
+    ) -> CheckedKind(ty, kind));
+    let known_type<ty, kind>: Rule(CheckedKind(ty, kind) -> KnownType(ty));
+    let any_type<id, parent, index, a, b, d, n, ty, kind>: Rule((
+        TypingPattern(id, parent, index, 0, a, b, d, n), TypeVisits(id, ty), CheckedKind(ty, kind)
+    ) -> TypePassed(id, ty));
+    let any<id, parent, index, a, b, d, n, arg>: Rule((
+        TypingPattern(id, parent, index, 0, a, b, d, n), Visits(id, arg)
+    ) -> Passed(id, arg));
+    let apply<id, parent, index, min, max, d, n, ty, ctor, args, decl, def, kind>: Rule((
+        TypingPattern(id, parent, index, 2, min, max, d, n), TypeVisits(id, ty),
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, d, n, decl, def, kind),
+        vec_length(args) == max
+    ) -> TypePassed(id, ty));
+    let apply_default<id, parent, index, min, max, d, n, ty, ctor, args, decl, def, kind, len, child>: Rule((
+        TypingPattern(id, parent, index, 2, min, max, d, n), TypeVisits(id, ty),
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, d, n, decl, def, kind),
+        vec_length(args) == len, len + 1 == max, pair_first(def) == len,
+        vec_get(pair_second(def), int_lit(0)) == child
+    ) -> TypePassed(id, ty));
+    let apply_absent<id, parent, index, min, max, d, n, ty, ctor, args, decl, def, kind, len>: Rule((
+        TypingPattern(id, parent, index, 2, min, max, d, n), TypeVisits(id, ty),
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, d, n, decl, def, kind),
+        vec_length(args) == len, min <= len, len + 1 == max, pair_first(def) == len,
+        vec_length(pair_second(def)) == 0
+    ) -> TypePassed(id, ty));
+    let literal<id, parent, index, number, b, d, n, actual>: Rule((
+        TypingPattern(id, parent, index, 3, number, b, d, n), Visits(id, TypeArgument::Nat(actual)),
+        bigint_of(number) == actual
+    ) -> Passed(id, TypeArgument::Nat(actual)));
+    let data<id, parent, index, binder, d, n, ty>: Rule((
+        TypingPattern(id, parent, index, 1, binder, 0, d, n), TypeVisits(id, ty), CheckedKind(ty, 0)
+    ) -> TypePassed(id, ty));
+    let nat<id, parent, index, binder, d, n, value>: Rule((
+        TypingPattern(id, parent, index, 1, binder, 1, d, n), Visits(id, TypeArgument::Nat(value))
+    ) -> Passed(id, TypeArgument::Nat(value)));
+    let symbolic_nat<id, parent, index, binder, d, n, ty>: Rule((
+        TypingPattern(id, parent, index, 1, binder, 1, d, n), TypeVisits(id, ty), CheckedKind(ty, 2)
+    ) -> TypePassed(id, ty));
+    let symbol<id, parent, index, binder, d, n, value, spelling, entity, kind>: Rule((
+        TypingPattern(id, parent, index, 1, binder, 2, d, n), Visits(id, TypeArgument::Symbol(value)),
+        Symbol(entity, spelling, value, kind)
+    ) -> Passed(id, TypeArgument::Symbol(value)));
+    let ieee = |format: (Int, Int, Int)| -> Rule {
+        let float<id, parent, index, binder, d, n, ty, ctor, args, decl, default, kind>: Rule((
+            TypingPattern(id, parent, index, 1, binder, 3, d, n), TypeVisits(id, ty),
+            TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "f", decl, default, kind),
+            vec_get(args, int_lit(0)) == TypeArgument::Nat(bigint(format._0)),
+            vec_get(args, int_lit(1)) == TypeArgument::Nat(bigint(format._1)), vec_length(args) == 2
+        ) -> TypePassed(id, ty));
+        float
+    };
+    let index_or_int = |name: String| {
+        let counter<id, parent, index, binder, d, n, ty, ctor, args, decl, def, kind>: Rule((
+            TypingPattern(id, parent, index, 1, binder, 4, d, n), TypeVisits(id, ty),
+            TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", str_lit(name), decl, def, kind)
+        ) -> TypePassed(id, ty));
+        counter
+    };
+    let list<id, parent, index, binder, d, n, parts>: Rule((
+        TypingPattern(id, parent, index, 1, binder, 5, d, n), Visits(id, TypeArgument::List(parts))
+    ) -> Passed(id, TypeArgument::List(parts)));
+    let carrier<id, parent, index, a, b, d, n, ty>: Rule((
+        TypingPattern(id, parent, index, 4, a, b, d, n), TypeVisits(id, ty)
+    ) -> TypePassed(id, ty));
+    append(List(root, descend, default_child, type_child, child_checked, ctor_kind, named_kind, known_type, any_type, any, apply, apply_default, apply_absent, literal, data, nat, symbolic_nat, symbol,
+        index_or_int("i"), index_or_int("index"), list, carrier), map(ieee, ieee_formats))
+};
+
+let MalformedPort: Relation<(OperationId, Int, Int)>;
+let ObservedType: Relation<(OperationId, Int, Int, Int, TypeId)>;
+let Observed: Relation<(OperationId, Int, Int, Int, TypeArgument)>;
+
+let observations: List<Rule> = {
+    let root<op, dir, slot, id, ty>: Rule((
+        Needed(op, dir, slot, id), PortType(op, dir, slot, ty), Checked(op, dir, slot)
+    ) -> ObservedType(op, dir, slot, id, ty));
+    let child<op, dir, slot, parent, enclosing, id, arg>: Rule((
+        ObservedType(op, dir, slot, parent, enclosing), Descendant(parent, enclosing, id, arg)
+    ) -> Observed(op, dir, slot, id, arg));
+    let child_type<op, dir, slot, id, ty>: Rule(
+        Observed(op, dir, slot, id, TypeArgument::Child(ty)) -> ObservedType(op, dir, slot, id, ty)
+    );
+    let malformed_nested<op, dir, slot, id, ty>: Rule((
+        ObservedType(op, dir, slot, id, ty), !KnownType(ty)
+    ) -> MalformedPort(op, dir, slot));
+    let type_bind<op, dir, slot, id, ty, p, pos, binder, kind, d, n>: Rule((
+        ObservedType(op, dir, slot, id, ty), TypePassed(id, ty), TypingPattern(id, p, pos, 1, binder, kind, d, n)
+    ) -> TypeSubstitution(op, binder, dir, slot, id, ty));
+    let bind<op, dir, slot, id, arg, p, pos, binder, kind, d, n>: Rule((
+        Observed(op, dir, slot, id, arg), Passed(id, arg), TypingPattern(id, p, pos, 1, binder, kind, d, n)
+    ) -> Substitution(op, binder, dir, slot, id, arg));
+    let present<op, kind, home, pos, display, loc, name, ty, vocab, attr>: Rule((
+        Operation(op, kind, home, pos, display, loc), TypingAttribute(kind, name, ty, vocab),
+        Attribute(AttrOwner::Op(op), name, attr)
+    ) -> AttributePresent(op, name));
+    let valid<op, kind, home, pos, display, loc, name, ty, vocab, attr>: Rule((
+        Operation(op, kind, home, pos, display, loc), TypingAttribute(kind, name, ty, vocab),
+        Attribute(AttrOwner::Op(op), name, attr), signature_attribute_matches(attr, ty, vocab) == true
+    ) -> AttributeValid(op, name));
+    // A natural index can be a literal or an application of a natural type constructor.
+    let literal_index<op, binder, dir, slot, id, value, number, position, dialect, name>: Rule((
+        Substitution(op, binder, dir, slot, id, TypeArgument::Nat(number)),
+        TypingPattern(id, value, position, 1, binder, 1, dialect, name)
+    ) -> LiteralIndex(op, binder, dir, slot));
+    List(root, child, child_type, malformed_nested, type_bind, bind, present, valid, literal_index)
+};
+
+let signature_diagnostics = {
+    let missing<op, k, h, pos, d, loc>: Rule((
+        Operation(op, k, h, pos, d, loc), !ContractKnown(k)
+    ) -> SignatureDiagnostic(op, -1, -1, "missing contract", -1, -1));
+    let layout<op, k, h, pos, d, loc, dir, fields, fixed, var, state>: Rule((
+        Operation(op, k, h, pos, d, loc), TypingLayout(k, dir, fields, fixed, var, state), !LaidOut(op, dir)
+    ) -> SignatureDiagnostic(op, dir, -1, "port layout", -1, -1));
+    let gap<op, k, dir, field, start, total, mode, tail, root>: Rule((
+        Cursor(op, k, dir, field, start, total, mode), TypingPort(k, dir, field, 0, tail, root), start == total
+    ) -> SignatureDiagnostic(op, dir, start, "missing required port", -1, -1));
+    let missing_type<op, dir, slot>: Rule((
+        RawPort(op, dir, slot), !ResolvedPort(op, dir, slot)
+    ) -> SignatureDiagnostic(op, dir, slot, "unresolved port", -1, -1));
+    let negative_slot<op, dir, slot>: Rule((
+        RawPort(op, dir, slot), slot < 0
+    ) -> SignatureDiagnostic(op, dir, slot, "negative port index", -1, -1));
+    let missing_row<op, dir, next, slot>: Rule((
+        RawPort(op, dir, next), next > 0, slot == next - 1, !RawPort(op, dir, slot)
+    ) -> SignatureDiagnostic(op, dir, slot, "missing port row", -1, -1));
+    let unknown_type<op, dir, slot, node>: Rule((
+        Needed(op, dir, slot, node), !Checked(op, dir, slot)
+    ) -> SignatureDiagnostic(op, dir, slot, "unknown type term", -1, -1));
+    let malformed<op, dir, slot>: Rule(
+        MalformedPort(op, dir, slot) -> SignatureDiagnostic(op, dir, slot, "unknown nested type term", -1, -1)
+    );
+    let incompatible<op, dir, slot, id, arg, actual>: Rule((
+        Observed(op, dir, slot, id, arg), !Passed(id, arg), !MalformedPort(op, dir, slot), PortType(op, dir, slot, actual)
+    ) -> SignatureDiagnostic(op, dir, slot, "signature", -1, actual));
+    let incompatible_type<op, dir, slot, id, ty, actual>: Rule((
+        ObservedType(op, dir, slot, id, ty), !TypePassed(id, ty), !MalformedPort(op, dir, slot), PortType(op, dir, slot, actual)
+    ) -> SignatureDiagnostic(op, dir, slot, "signature", -1, actual));
+    let unequal_side<op, binder, dir, slot, id, other, earlier, eid, a, b, previous, actual>: Rule((
+        Substitution(op, binder, dir, slot, id, a), Substitution(op, binder, other, earlier, eid, b),
+        a != b, less(other, dir) == true, PortType(op, dir, slot, actual), PortType(op, other, earlier, previous)
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", previous, actual));
+    let unequal_slot<op, binder, dir, slot, id, earlier, eid, a, b, previous, actual>: Rule((
+        Substitution(op, binder, dir, slot, id, a), Substitution(op, binder, dir, earlier, eid, b),
+        a != b, less(earlier, slot) == true, PortType(op, dir, slot, actual), PortType(op, dir, earlier, previous)
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", previous, actual));
+    let unequal_index<op, binder, dir, slot, id, eid, a, b, actual>: Rule((
+        Substitution(op, binder, dir, slot, id, a), Substitution(op, binder, dir, slot, eid, b),
+        a != b, less(eid, id) == true, PortType(op, dir, slot, actual)
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", -1, actual));
+    let unequal_type_side<op, binder, dir, slot, id, other, earlier, eid, a, b>: Rule((
+        TypeSubstitution(op, binder, dir, slot, id, a), TypeSubstitution(op, binder, other, earlier, eid, b),
+        a != b, less(other, dir) == true
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", b, a));
+    let unequal_type_slot<op, binder, dir, slot, id, earlier, eid, a, b>: Rule((
+        TypeSubstitution(op, binder, dir, slot, id, a), TypeSubstitution(op, binder, dir, earlier, eid, b),
+        a != b, less(earlier, slot) == true
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", b, a));
+    let unequal_type_index<op, binder, dir, slot, id, eid, a, b>: Rule((
+        TypeSubstitution(op, binder, dir, slot, id, a), TypeSubstitution(op, binder, dir, slot, eid, b),
+        a != b, less(eid, id) == true
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", b, a));
+    let symbolic_index<op, binder, dir, slot, id, ty, parent, position, dialect, name, operand_dir, operand_slot>: Rule((
+        TypeSubstitution(op, binder, dir, slot, id, ty),
+        TypingPattern(id, parent, position, 1, binder, 1, dialect, name),
+        LiteralIndex(op, binder, operand_dir, operand_slot)
+    ) -> SignatureDiagnostic(op, dir, slot, "substitution", -1, ty));
+    let missing_attr<op, kind, h, pos, d, loc, name, ty, vocab>: Rule((
+        Operation(op, kind, h, pos, d, loc), TypingAttribute(kind, name, ty, vocab),
+        !AttributePresent(op, name), signature_required_attribute(ty) == true, ty != "Block"
+    ) -> SignatureDiagnostic(op, -2, -1, name, -1, -1));
+    let missing_block<op, kind, h, pos, d, loc, name, vocab>: Rule((
+        Operation(op, kind, h, pos, d, loc), TypingAttribute(kind, name, "Block", vocab),
+        !AttributePresent(op, name), EdgeCount(op, 0)
+    ) -> SignatureDiagnostic(op, -2, -1, name, -1, -1));
+    let bad_attribute<op, name>: Rule((
+        AttributePresent(op, name), !AttributeValid(op, name)
+    ) -> SignatureDiagnostic(op, -2, -1, name, -1, -1));
+    {
+        rules: List(missing, layout, gap, missing_type, negative_slot, missing_row, unknown_type, malformed, incompatible, incompatible_type, unequal_side, unequal_slot, unequal_index, unequal_type_side, unequal_type_slot, unequal_type_index, symbolic_index, missing_attr, missing_block, bad_attribute),
+        output: written_table(missing),
+    }
+};
+
+pub let signature_required_attribute: String -> Bool;
+
+pub let check = memo || {
     (
         Schedule::Seq(List(
-            Schedule::Saturate(List(seed, input_count, result_count, input_type, result_type, next_input, next_result)),
-            Schedule::Once(List(site, entry)),
+            Schedule::Saturate(append(project, ir::contextual::rules)),
+            Schedule::Once(append(group_start, ir::contextual::select_layout)),
+            Schedule::Saturate(groups),
+            Schedule::Saturate(matches),
+            Schedule::Saturate(append(observations, ir::contextual::complete)),
+            Schedule::Once(append(signature_diagnostics.rules, ir::contextual::diagnose)),
         )),
-        { operations: ir::scope::written_table(site), invalid_entry: ir::scope::written_table(entry) },
+        { signatures: signature_diagnostics.output, contextual: ir::contextual::diagnostics },
     )
 };
+
+extract rust project => "@ct";
+extract rust group_start => "@ct";
+extract rust groups => "@ct";
+extract rust matches => "@ct";
+extract rust observations => "@ct";
+extract rust signature_diagnostics => "@ct";

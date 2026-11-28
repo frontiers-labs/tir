@@ -1,0 +1,10 @@
+// RUN: not tir opt %s 2>&1 | filecheck %s
+
+module {
+  %fn_bad = func.func @bad(%0: !i64) -> !i32 {
+    func.return %0
+  }
+  module_end
+}
+
+// CHECK: function return mismatch

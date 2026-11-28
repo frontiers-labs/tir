@@ -146,7 +146,7 @@ let demand = || -> Schedule {
         home != r
     )
         -> Need(d, v));
-    let state_ty<t, c, a, k, decl, def>: Rule((TypeTerm(t, c, a), TypeCtor(c, k, "state", decl, def))
+    let state_ty<t, c, a, k, decl, def, type_kind>: Rule((TypeTerm(c, a, t), TypeCtor(c, k, "state", decl, def, type_kind))
         -> StateTy(t));
     let cfg_block<f, r, e, b, layout>: Rule((FunctionBody(f, r, "cfg", e), Block(b, OptRegion::Some(r), layout))
         -> Owned(f, Label::Cfg(b)));
@@ -607,9 +607,9 @@ let LoadMetadata: Relation<String>;
 pub let BadLoadAttr: Relation<(OperationId, String)>;
 let SpecialLoad: Relation<OperationId>;
 let memory_attrs = || -> Schedule {
-    let integer<t, c, args, decl, def>: Rule((
-        TypeTerm(t, c, args),
-        TypeCtor(c, "builtin", "i", decl, def)
+    let integer<t, c, args, decl, def, type_kind>: Rule((
+        TypeTerm(c, args, t),
+        TypeCtor(c, "builtin", "i", decl, def, type_kind)
     )
         -> IntegerType(t));
     let segments: Rule(() -> LoadMetadata("operand_segment_sizes"));

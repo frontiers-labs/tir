@@ -2843,6 +2843,15 @@ fn elab_op_sugar<'src>(
         }
     };
     let flags_ty = ctx.resolve_single(sc, "OpFlags");
+    let typing_t = if let Some(&(_, value)) = field_map.iter().find(|&&(key, _)| key == "typing") {
+        elab_expr(ctx, sc, ast, value)?
+    } else {
+        Term::Ctor(
+            ctx.resolve_single(sc, "Typing"),
+            ctx.interner.intern("None"),
+            Vec::new(),
+        )
+    };
     let flags_t = Term::Ctor(
         flags_ty,
         ctx.interner.intern("Flags"),
@@ -2852,6 +2861,7 @@ fn elab_op_sugar<'src>(
             flag_field(ctx, "widened")?,
             flag_field(ctx, "format")?,
             flag_field(ctx, "machine")?,
+            typing_t,
         ],
     );
 

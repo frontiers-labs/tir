@@ -106,3 +106,9 @@ pub let all_ops: List<OpDef> = List(
 );
 
 extract rust all_ops => "@ct";
+
+extract egglog Computation => "fp.computation";
+extract egglog Float => "@identity";
+extract egglog Format => "@format";
+extract egglog Rounding => "@symbol";
+extract egglog Contraction => "@symbol";

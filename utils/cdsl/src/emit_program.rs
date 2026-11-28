@@ -1222,7 +1222,7 @@ fn emit_memo_expr(
 }
 
 #[allow(clippy::cognitive_complexity)]
-fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
+fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, isolated: bool) {
     let fname = &memo.rust_name;
     let fname_in = format!("{fname}_in");
     let pascal = pascal_from_snake(fname);
@@ -1400,6 +1400,11 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
         MlMemoBody::Value { ret_ty, .. } => emit_ml_val_ty(ret_ty),
     };
 
+    if isolated {
+        emit_isolated_query(memo, &ret_ty, &res_struct, &sched_fn, out);
+        return;
+    }
+
     // Emit both `pub fn <fname>(db, ...)` and `pub fn <fname>_in(db, color, ...)`
     let mut param_sig = String::new();
     let mut param_fwd = String::new();
@@ -1572,6 +1577,50 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String) {
     out.push_str("}\n\n");
 }
 
+fn emit_isolated_query(
+    memo: &MlProgramMemo,
+    ret_ty: &str,
+    result_struct: &str,
+    schedule: &str,
+    out: &mut String,
+) {
+    let MlMemoBody::Tables { outputs } = &memo.body else {
+        return;
+    };
+    let name = &memo.rust_name;
+    let frame = format!("__{}_FRAME", name.to_ascii_uppercase());
+    let _ = write!(out, "static {frame}: &[u8] = ");
+    emit_byte_literal(&memo.bytes, out);
+    out.push_str(";\n");
+    let locals: Vec<_> = memo.locals.iter().map(|name| format!("{name:?}")).collect();
+    let _ = writeln!(
+        out,
+        "pub fn {name}_input_tables(db: &mut ::tir_egglog::Database) -> DecodeResult<Vec<(String, ::tir_egglog::LocalTable)>> {{\n\
+         \x20   let (_, tables) = ::tir_egglog::Program::from_static_local({frame}, db, &[])?;\n\
+         \x20   Ok(tables)\n\
+         }}\n\
+         pub fn {name}(db: &mut ::tir_egglog::Database, inputs: &[(&str, &::tir_egglog::LocalTable)]) -> DecodeResult<{ret_ty}> {{\n\
+         \x20   let names = [{}];\n\
+         \x20   let (mut program, tables) = ::tir_egglog::Program::from_static_with_tables({frame}, db, &names, inputs)?;\n\
+         \x20   let color = ::tir_egglog::Color::BASE;\n\
+         \x20   program.run_in(db, color, &{schedule}(), &[])?;",
+        locals.join(", ")
+    );
+    if outputs.is_empty() {
+        out.push_str("    Ok(())\n");
+    } else {
+        let _ = writeln!(out, "    Ok({result_struct} {{ color,");
+        for (field, table, _) in outputs {
+            let field = escape_rust_ident(&to_snake(field));
+            if let Some(index) = memo.locals.iter().position(|name| name == table) {
+                let _ = writeln!(out, "        {field}: tables[{index}].clone(),");
+            }
+        }
+        out.push_str("    })\n");
+    }
+    out.push_str("}\n\n");
+}
+
 fn emit_schedule_items(s: &MlScheduleDecl, top_out: &mut String, methods_out: &mut String) {
     let sname = &s.rust_name;
     let sched_fn = format!("schedule_{sname}");
@@ -1620,7 +1669,22 @@ pub fn emit_program_module(
     else {
         return String::new();
     };
-    emit_bundle(sig, bundle, catalog_only)
+    emit_bundle(sig, bundle, catalog_only, false)
+}
+
+pub(crate) fn emit_query_module(sig: &Signature, ml: &MlProgram) -> Result<String, crate::Error> {
+    let Some(MlDecl::ProgramBundle(bundle)) = ml.decls.first() else {
+        return Err(crate::Error("expected a query program".to_owned()));
+    };
+    for query in &bundle.memos {
+        if !query.params.is_empty() || !matches!(query.body, MlMemoBody::Tables { .. }) {
+            return Err(crate::Error(format!(
+                "isolated query {} must return tables and accept table inputs",
+                query.rust_name
+            )));
+        }
+    }
+    Ok(emit_bundle(sig, bundle, false, true))
 }
 
 fn lookup_rust_tag(sig: &Signature, qname: Sym) -> Option<&str> {
@@ -1836,7 +1900,7 @@ fn emit_eqsat_driver_fn(
     );
 }
 
-fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> String {
+fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolated: bool) -> String {
     let mut out = String::with_capacity(8192);
     emit_prelude(b, &mut out);
 
@@ -1936,7 +2000,7 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool) -> Stri
     // 9. Memos
     if !catalog_only {
         for memo in &b.memos {
-            emit_program_memo(sig, memo, &mut out);
+            emit_program_memo(sig, memo, &mut out, isolated);
         }
         // 9b. CDSL pass driver functions
         for f in &b.fns {
