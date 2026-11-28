@@ -24,7 +24,40 @@ pub fn parse_ir<T: Operation>(context: &Context, src: &str) -> Result<T, (Span, 
 
     parse_attribute_aliases(&mut parser, context)?;
     let op = parse_single_op(&mut parser, context)?;
-    bind_forward_references(&mut parser, context)?;
+    finish_parse(&mut parser, context)?;
+    let any: Box<dyn Any> = op.into_any();
+    let op = any
+        .downcast::<T>()
+        .map(|t| *t)
+        .map_err(|_| (Span(0), Error::ExpectedOperation(T::dialect(), T::name())))?;
+
+    Ok(op)
+}
+
+/// Parse a `builtin.module`, merging the fallback layout spec returned by
+/// `resolve_default` with any `layout.spec` declared on the module before the
+/// module op is created.
+pub fn parse_module_with_layout<F>(
+    context: &Context,
+    src: &str,
+    resolve_default: F,
+) -> Result<crate::builtin::ModuleOp, (Span, Error)>
+where
+    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<AttributeValue>, String>,
+{
+    let mut parser = TextParser::new(src);
+    parse_attribute_aliases(&mut parser, context)?;
+    parser.skip_trivia();
+    let origin = context.set_origin(Some(parser.span()));
+    let module = parse_module_op(&mut parser, context, resolve_default);
+    context.set_origin(origin);
+    let module = module?;
+    finish_parse(&mut parser, context)?;
+    Ok(module)
+}
+
+fn finish_parse(parser: &mut TextParser<'_>, context: &Context) -> ParseResult<()> {
+    bind_forward_references(parser, context)?;
     // Core types such as `!array` are declared for every module.
     if let Some(core) = context.core_type_names() {
         parser
@@ -37,13 +70,94 @@ pub fn parse_ir<T: Operation>(context: &Context, src: &str) -> Result<T, (Span, 
             Error::VerificationError(format!("type `!{name}` has no type.def in this module")),
         ));
     }
-    let any: Box<dyn Any> = op.into_any();
-    let op = any
-        .downcast::<T>()
-        .map(|t| *t)
-        .map_err(|_| (Span(0), Error::ExpectedOperation(T::dialect(), T::name())))?;
+    Ok(())
+}
 
-    Ok(op)
+fn parse_module_op<F>(
+    parser: &mut TextParser<'_>,
+    context: &Context,
+    resolve_default: F,
+) -> ParseResult<crate::builtin::ModuleOp>
+where
+    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<AttributeValue>, String>,
+{
+    let Some(first) = parser.parse_ident() else {
+        return Err((parser.span(), Error::ExpectedOpName));
+    };
+    let (dialect, name) = if parser.parse_token(".") {
+        let Some(op_name) = parser.parse_ident() else {
+            return Err((parser.span(), Error::ExpectedOpName));
+        };
+        (first, op_name)
+    } else {
+        ("builtin", first)
+    };
+    if dialect != "builtin" || name != "module" {
+        return Err((parser.span(), Error::ExpectedOperation("builtin", "module")));
+    }
+    parser.skip_trivia();
+
+    let mark = parser.pos();
+    let mut parsed_attributes = Vec::new();
+    if parser.parse_token("{") && !parser.parse_token("}") {
+        let complete = loop {
+            let Some(attr_name) = parser.parse_attribute_name() else {
+                break false;
+            };
+            if !parser.parse_token("=") {
+                break false;
+            }
+            let Some(value) = parser.parse_attribute_value(context)? else {
+                break false;
+            };
+            parsed_attributes.push(context.named_attribute(&attr_name, value));
+            if parser.parse_token("}") {
+                break true;
+            }
+            if !parser.parse_token(",") {
+                break false;
+            }
+        };
+        if !complete {
+            parser.set_pos(mark);
+            parsed_attributes.clear();
+        }
+    }
+
+    let env_sym = context.sym(crate::TARGET_ENV);
+    let target_env = env_sym.and_then(|sym| {
+        parsed_attributes
+            .iter()
+            .find(|attr| attr.name == sym)
+            .and_then(|attr| crate::TargetEnv::from_value(&attr.value))
+    });
+    let default_layout = resolve_default(target_env.as_ref())
+        .map_err(|error| (parser.span(), Error::VerificationError(error)))?;
+    if let Some(AttributeValue::LayoutSpec(default_spec)) = default_layout {
+        let layout_sym = context.intern(crate::LAYOUT_SPEC);
+        let mut merged = (*default_spec).clone();
+        if let Some(existing) = parsed_attributes
+            .iter_mut()
+            .find(|attr| attr.name == layout_sym)
+        {
+            if let AttributeValue::LayoutSpec(declared) = &existing.value {
+                merged.merge(declared);
+            }
+            existing.value = AttributeValue::LayoutSpec(std::sync::Arc::new(merged));
+        } else {
+            parsed_attributes.push(NamedAttribute::new(
+                layout_sym,
+                AttributeValue::LayoutSpec(std::sync::Arc::new(merged)),
+            ));
+        }
+    }
+
+    let mut builder =
+        crate::builtin::ModuleOpBuilder::new(context).body(parser.parse_region(context)?.id());
+    for attribute in parsed_attributes {
+        builder = builder.attr_sym(attribute.name, attribute.value);
+    }
+    Ok(builder.build())
 }
 
 /// Parse a single operation from `src`, returning it detached from any block.
@@ -66,9 +180,7 @@ fn bind_forward_references(parser: &mut TextParser<'_>, context: &Context) -> Pa
     if bindings.is_empty() {
         return Ok(());
     }
-    for (old, new) in bindings {
-        context.replace_value_uses(old, new);
-    }
+    context.bind_forward_values(&bindings);
     Ok(())
 }
 
@@ -132,7 +244,6 @@ fn parse_located_op<'src>(
             .map_err(|e| (parser.span(), e))?;
 
         let op = op_parser(parser, context)?;
-        coerce_predicates(parser, context, dialect, name, op.id())?;
         // A name past what the op's own parser produced binds a state the text
         // says it leaves, at whatever count the text names.
         let unit = crate::builtin::UnitType::new(context);
@@ -219,45 +330,6 @@ fn parse_result_prefix(parser: &mut TextParser<'_>) -> ParseResult<Vec<String>> 
     Ok(result_names)
 }
 
-fn coerce_predicates(
-    parser: &TextParser<'_>,
-    context: &Context,
-    dialect: &str,
-    name: &str,
-    op: crate::OpId,
-) -> Result<(), (Span, Error)> {
-    let Some(schema) = crate::OP_SCHEMAS
-        .iter()
-        .find(|schema| schema.dialect == dialect && schema.name == name)
-    else {
-        return Ok(());
-    };
-    if !schema.attributes.iter().any(|attr| attr.ty == "Predicate") {
-        return Ok(());
-    }
-
-    let mut attributes = context.get_op(op).attributes();
-    for attr in schema.attributes.iter().filter(|a| a.ty == "Predicate") {
-        let Some(sym) = context.sym(attr.name) else {
-            continue;
-        };
-        for stored in attributes.iter_mut().filter(|stored| stored.name == sym) {
-            let crate::attributes::AttributeValue::Str(text) = &stored.value else {
-                continue;
-            };
-            let predicate = crate::attributes::Predicate::parse(text).ok_or_else(|| {
-                (
-                    parser.span(),
-                    Error::InvalidPredicate(format!("{dialect}.{name}"), text.to_string()),
-                )
-            })?;
-            stored.value = crate::attributes::AttributeValue::Predicate(predicate);
-        }
-    }
-    context.set_op_attributes(op, attributes);
-    Ok(())
-}
-
 impl<'src> TextParser<'src> {
     pub fn parse_region(&mut self, context: &Context) -> Result<RegionHandle, (Span, Error)> {
         self.parse_region_with_entry_args(context, vec![])
@@ -275,6 +347,15 @@ impl<'src> TextParser<'src> {
         &mut self,
         context: &Context,
         entry_args: Vec<Value>,
+    ) -> Result<RegionHandle, (Span, Error)> {
+        self.parse_region_with_transform(context, entry_args, |_, _, results| Ok(results))
+    }
+
+    pub(crate) fn parse_region_with_transform(
+        &mut self,
+        context: &Context,
+        entry_args: Vec<Value>,
+        transform: impl FnOnce(&[Value], &mut Vec<OpId>, Vec<ValueId>) -> Result<Vec<ValueId>, Error>,
     ) -> Result<RegionHandle, (Span, Error)> {
         if !self.parse_token("{") {
             return Err((self.span(), Error::ExpectedToken("{")));
@@ -307,7 +388,9 @@ impl<'src> TextParser<'src> {
             ));
         }
         match results {
-            Some((ops, results)) => {
+            Some((mut ops, results)) => {
+                let results = transform(&state.arguments, &mut ops, results)
+                    .map_err(|error| (self.span(), error))?;
                 context.set_region_nodes(region.id(), state.arguments, ops, results);
             }
             None => {
@@ -366,7 +449,7 @@ impl<'src> TextParser<'src> {
                 }
                 let block = self.block_at_label(context, region, &label, block_args)?;
                 for attr in attrs {
-                    block.set_attr(&context.resolve(attr.name), attr.value);
+                    context.set_block_attr(block.id(), &context.resolve(attr.name), attr.value);
                 }
                 current = Some(block);
                 continue;

@@ -61,10 +61,6 @@ impl RegionHandle {
         self.context().add_block_to_region(self.id, id);
     }
 
-    pub fn remove_block(&self, id: BlockId) -> bool {
-        self.context().remove_block_from_region(self.id, id)
-    }
-
     pub fn block_ids(&self) -> Vec<BlockId> {
         self.context().region_blocks(self.id)
     }
@@ -142,16 +138,6 @@ impl RegionHandle {
     pub fn iter(&self, context: Context) -> ContextIterator<BlockId> {
         ContextIterator::new(context, self.block_ids())
     }
-}
-
-pub(crate) fn defining_region(context: &Context, value: ValueId) -> Option<RegionId> {
-    if let Some(region) = context.region_of_port(value) {
-        return Some(region);
-    }
-    if let Some(block) = context.block_of_argument(value) {
-        return context.parent_region(block);
-    }
-    context.region_of_op(context.get_value(value).defining_op()?)
 }
 
 pub(crate) fn topological_order(

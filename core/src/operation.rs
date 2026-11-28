@@ -569,8 +569,8 @@ pub(crate) fn operand_fields(
         return Ok((0..operands).collect());
     }
 
-    // Variadic ops recover their operand grouping from the segment sizes
-    // recorded at build time.
+    // Variadic ops recover their operand grouping from operand_segment_sizes
+    // when present, or directly from unambiguous signatures and Successor rows.
     let segment_sizes: Vec<usize> = match instance.attr("operand_segment_sizes") {
         Some(crate::attributes::AttributeValue::Array(items)) => items
             .iter()
@@ -580,11 +580,7 @@ pub(crate) fn operand_fields(
                 _ => 0usize,
             })
             .collect(),
-        _ => {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} missing operand_segment_sizes attribute"
-            )));
-        }
+        _ => infer_operand_segments(instance, op_name, fields, operands)?,
     };
 
     if segment_sizes.len() != fields.len() {
@@ -615,6 +611,35 @@ pub(crate) fn operand_fields(
         filled.extend(std::iter::repeat_n(idx, size));
     }
     Ok(filled)
+}
+
+fn infer_operand_segments(
+    instance: &OpHandle,
+    op_name: &str,
+    fields: &[crate::FieldSchema],
+    operands: usize,
+) -> Result<Vec<usize>, crate::Error> {
+    let variadics = fields.iter().filter(|f| f.variadic).count();
+    let optionals = fields.iter().filter(|f| f.ty.starts_with('?')).count();
+    if variadics == 1 && optionals == 0 {
+        let fixed = fields.len() - 1;
+        if operands >= fixed {
+            return Ok(fields
+                .iter()
+                .map(|f| if f.variadic { operands - fixed } else { 1 })
+                .collect());
+        }
+    }
+    let edges = instance.context.op_successors(instance.id);
+    if !edges.is_empty() && fields.len() == edges.len() + 1 && !fields[0].variadic {
+        let mut sizes = Vec::with_capacity(fields.len());
+        sizes.push(1);
+        sizes.extend(edges.iter().map(|(_, slots)| slots.len()));
+        return Ok(sizes);
+    }
+    Err(crate::Error::VerificationError(format!(
+        "{op_name} missing operand_segment_sizes attribute"
+    )))
 }
 
 pub(crate) fn result_fields(

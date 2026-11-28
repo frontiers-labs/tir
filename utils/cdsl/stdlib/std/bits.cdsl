@@ -1,7 +1,6 @@
 // Bit-vector denotational primitives (for `op { exec: ..., poison: ... }` and Lean 4 proofs).
 
-use std::core::Nat;
-use std::ir::Bits;
+use std::core::{Bits, Nat};
 
 pub let from_int<w: Nat>: Int -> Bits<w>;
 pub let from_bool: Bool -> Bits<1>;

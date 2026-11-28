@@ -185,10 +185,12 @@ impl Database {
     /// If a sort has this name already.
     pub fn add_sort(&mut self, name: &str, kind: SortKind) -> SortId {
         let name = name.to_owned();
-        self.add_arcsort(match kind {
+        let id = self.add_arcsort(match kind {
             SortKind::Eq => Arc::new(EqSort { name }),
             kind => Arc::new(OpaqueSort { name, kind }),
-        })
+        });
+        crate::sort::register_generic(self, id);
+        id
     }
 
     // The sort `sort` describes, with its name.
@@ -583,16 +585,6 @@ impl Database {
     /// Number of live rows, including subsumed rows.
     pub fn row_count(&self, table: TableId) -> usize {
         self.tables[table.index()].live_len()
-    }
-
-    /// A count that grows with every write to the first `tables` named tables, so
-    /// equal counts mean none of them changed in between.
-    pub fn writes_to_first(&self, tables: usize) -> u64 {
-        self.schema()
-            .tables()
-            .take(tables)
-            .map(|(id, _)| self.table_version(id))
-            .sum()
     }
 
     /// The timestamp writes get now. Each rebuild starts a new one.

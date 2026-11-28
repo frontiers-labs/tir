@@ -1,8 +1,8 @@
 use tir::{
     builtin::{ops, ModuleOp},
     func::FuncOp,
-    passes::{eqsat::add_zero_rewrites, EqSatPass},
-    AnalysisManager, Context, OpId, Operation, OperationRef, Pass, PassError, PassManager, Symbol,
+    passes::EqSatPass,
+    Context, OpId, Operation, Pass, PassError, PassManager, Symbol,
 };
 
 use super::fixtures::{module_ops, parse_in};
@@ -14,7 +14,12 @@ mod test_ops {
 
 #[allow(dead_code)]
 mod rules {
-    include!(concat!(env!("OUT_DIR"), "/eqsat_rules.rs"));
+    include!(concat!(env!("OUT_DIR"), "/eqsat_test_program.rs"));
+}
+
+#[allow(dead_code)]
+pub(super) mod replace_rules {
+    include!(concat!(env!("OUT_DIR"), "/replace_test_program.rs"));
 }
 
 use test_ops::{DeferredAddOp, DeferredXOrOp, KeepLeftOp};
@@ -27,6 +32,29 @@ tir::dialect! {
     }
 }
 
+fn replace_uses(context: &Context, old: tir::ValueId, new: tir::ValueId) {
+    let mut db = context.database_mut();
+    let mut program = replace_rules::Program::load_local(&mut db, &[]).unwrap();
+    program
+        .insert_replace_use((
+            replace_rules::ValueId::from_raw(old.number()),
+            replace_rules::ValueId::from_raw(new.number()),
+        ))
+        .unwrap();
+    program.replace_uses().unwrap();
+    program.rebuild().unwrap();
+}
+
+pub(super) fn erase_op(context: &Context, op: OpId) {
+    let mut db = context.database_mut();
+    let mut program = replace_rules::Program::load_local(&mut db, &[]).unwrap();
+    program
+        .insert_erase_op((replace_rules::OperationId::from_raw(op.number()),))
+        .unwrap();
+    program.erase_ops().unwrap();
+    program.rebuild().unwrap();
+}
+
 struct LowerTestArithmetic;
 
 impl Pass for LowerTestArithmetic {
@@ -34,8 +62,14 @@ impl Pass for LowerTestArithmetic {
         "lower-test-arithmetic"
     }
 
-    fn run(&mut self, root: OpId, context: &Context, _: &AnalysisManager) -> Result<(), PassError> {
+    fn run(
+        &mut self,
+        root: OpId,
+        context: &Context,
+        _analyses: &tir::AnalysisManager,
+    ) -> Result<(), PassError> {
         let function = context.get_op(root).as_op::<FuncOp>().unwrap();
+        let region = function.body_region().id();
         for id in function.body_region().op_ids() {
             let op = context.get_op(id);
             let is_add = op.is::<DeferredAddOp>();
@@ -43,13 +77,20 @@ impl Pass for LowerTestArithmetic {
                 continue;
             }
             let operands = op.operands();
-            let ty = context.get_value(op.results()[0]).ty();
+            let old_result = op.results()[0];
+            let ty = context.get_value(old_result).ty();
             let replacement: Box<dyn Operation> = if is_add {
                 Box::new(ops::addi(context, operands[0], operands[1], ty).build())
             } else {
                 Box::new(ops::xori(context, operands[0], operands[1], ty).build())
             };
-            context.replace_op(&OperationRef::new(op), replacement.as_ref())?;
+            context.insert(tir::InsertionPoint::Region(region), replacement.id());
+            replace_uses(
+                context,
+                old_result,
+                context.get_op(replacement.id()).results()[0],
+            );
+            erase_op(context, id);
         }
         Ok(())
     }
@@ -66,7 +107,7 @@ fn fixture() -> (Context, ModuleOp) {
                 %from_extra = test.keep_left %x, %x : !i8
                 %from_builtin = xori %x, %x : !i8
                 %result = addi %from_extra, %from_builtin : !i8
-                func.return %result
+                -> %result
             }
             func.func @late(%arg: !i8) -> !i8 {
                 %x = freeze %arg : !i8
@@ -74,7 +115,7 @@ fn fixture() -> (Context, ModuleOp) {
                 %from_exclusive = test.deferred_add %x, %zero : !i8
                 %from_builtin = test.deferred_xor %x, %x : !i8
                 %result = addi %from_exclusive, %from_builtin : !i8
-                func.return %result
+                -> %result
             }
             module_end
         }"#,
@@ -82,50 +123,179 @@ fn fixture() -> (Context, ModuleOp) {
     (context, module)
 }
 
-fn count<T: Operation>(context: &Context, module: &ModuleOp, function: &str) -> usize {
-    let func = module_ops(context, module.id())
+fn function(context: &Context, module: &ModuleOp, name: &str) -> FuncOp {
+    module_ops(context, module.id())
         .into_iter()
         .filter_map(|id| context.get_op(id).as_op::<FuncOp>())
-        .find(|op| op.symbol_name() == function)
-        .unwrap();
-    func.body_region()
-        .op_ids()
-        .into_iter()
-        .filter(|&id| context.get_op(id).is::<T>())
-        .count()
+        .find(|op| op.symbol_name() == name)
+        .unwrap()
+}
+
+fn returned_value(context: &Context, op: &FuncOp) -> tir::ValueId {
+    context.get_region(op.body_region().id()).results()[0]
 }
 
 #[test]
-fn lowering_separates_additive_and_exclusive_rewrite_collections() {
+fn printing_after_eqsat_uses_the_live_return_operand() {
     let (context, module) = fixture();
-    let mut baseline = PassManager::new();
-    baseline
-        .nest::<FuncOp>()
-        .add_pass(EqSatPass::new())
-        .add_pass(LowerTestArithmetic);
-    baseline.run(&context, module.id()).unwrap();
-    assert_eq!(count::<KeepLeftOp>(&context, &module, "early"), 1);
-    assert_eq!(count::<ops::AddIOp>(&context, &module, "late"), 2);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 1);
-
-    let (context, module) = fixture();
+    let early = function(&context, &module, stringify!(early));
     let mut pipeline = PassManager::new();
-    pipeline
-        .nest::<FuncOp>()
-        .add_pass(EqSatPass::with_extra_rules([rules::keep_left_rewrites()]))
-        .add_pass(LowerTestArithmetic)
-        .add_pass(EqSatPass::with_ruleset(add_zero_rewrites()));
+    pipeline.nest::<FuncOp>().add_pass(EqSatPass::new());
     pipeline.run(&context, module.id()).unwrap();
-    tir::check_types(&context).unwrap();
-    assert_eq!(count::<KeepLeftOp>(&context, &module, "early"), 0);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "early"), 0);
-    assert_eq!(count::<ops::AddIOp>(&context, &module, "late"), 1);
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 1);
 
-    let mut defaults = PassManager::new();
-    defaults.nest::<FuncOp>().add_pass(EqSatPass::new());
-    defaults.run(&context, module.id()).unwrap();
-    assert_eq!(count::<ops::XOrIOp>(&context, &module, "late"), 0);
+    let live_operand = returned_value(&context, &early);
+    let mut printed = String::new();
+    tir::print_ir(&early, &context, &mut tir::IRFormatter::new(&mut printed)).unwrap();
+    let printed_operand = printed.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != stringify!(->) {
+            return None;
+        }
+        fields.next()?.strip_prefix('%')?.parse::<u32>().ok()
+    });
+    assert_eq!(printed_operand, Some(live_operand.number()));
+}
+
+#[test]
+fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
+    let (context, module) = fixture();
+    let early = function(&context, &module, stringify!(early));
+    let late = function(&context, &module, stringify!(late));
+    let opaque = early
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<KeepLeftOp>())
+        .unwrap()
+        .result();
+
+    let mut baseline = PassManager::new();
+    baseline.nest::<FuncOp>().add_pass(EqSatPass::new());
+    baseline.run(&context, module.id()).unwrap();
+    assert_eq!(returned_value(&context, &early), opaque);
+    let producer = context
+        .get_value(returned_value(&context, &late))
+        .defining_op()
+        .unwrap();
+    assert!(context.get_op(producer).is::<ops::AddIOp>());
+
+    let (context, module) = fixture();
+    let late = function(&context, &module, stringify!(late));
+    let defined = late
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::FreezeOp>())
+        .unwrap()
+        .result();
+    let mut lowered = PassManager::new();
+    lowered
+        .nest::<FuncOp>()
+        .add_pass(LowerTestArithmetic)
+        .add_pass(EqSatPass::new());
+    lowered.run(&context, module.id()).unwrap();
+    assert_eq!(returned_value(&context, &late), defined);
+    tir::check_types(&context).unwrap();
+}
+
+fn operand_fixture() -> (Context, ModuleOp) {
+    let context = Context::with_default_dialects();
+    let input = include_str!(concat!(stringify!(eqsat_operands), stringify!(.tir)));
+    let module = parse_in(&context, input);
+    (context, module)
+}
+
+#[test]
+fn saturation_reads_edits_to_extracted_operations() {
+    let (context, module) = operand_fixture();
+    let factor = function(&context, &module, stringify!(factor));
+    let args = factor.body_region().ports();
+    let zero = factor
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::ConstantOp>())
+        .unwrap()
+        .result();
+    let mut pass = EqSatPass::new();
+    let analyses = tir::AnalysisManager::new();
+    pass.run(factor.id(), &context, &analyses).unwrap();
+    let tables_after_first = {
+        let db = context.database();
+        db.schema()
+            .tables()
+            .filter(|(_, table)| db.table(table.name()).is_ok())
+            .count()
+    };
+
+    let multiply = || {
+        let value = returned_value(&context, &factor);
+        let id = context.get_value(value).defining_op().unwrap();
+        context.get_op(id).as_op::<ops::MulIOp>().unwrap()
+    };
+    let product = multiply();
+    let sum = context
+        .get_value(product.operands()[0])
+        .defining_op()
+        .unwrap();
+    let addition = context.get_op(sum).as_op::<ops::AddIOp>().unwrap();
+    assert_eq!(
+        addition.operands().as_slice(),
+        &[args[0].id(), args[1].id()]
+    );
+    assert_eq!(product.operands()[1], args[2].id());
+
+    replace_uses(&context, args[1].id(), zero);
+    pass.run(factor.id(), &context, &analyses).unwrap();
+    assert_eq!(
+        multiply().operands().as_slice(),
+        &[args[0].id(), args[2].id()]
+    );
+    tir::check_types(&context).unwrap();
+    let db = context.database();
+    assert_eq!(
+        db.schema()
+            .tables()
+            .filter(|(_, table)| db.table(table.name()).is_ok())
+            .count(),
+        tables_after_first
+    );
+}
+
+#[test]
+fn nested_extraction_preserves_uses_outside_the_pass_scope() {
+    let (context, module) = operand_fixture();
+    let capture = function(&context, &module, stringify!(capture));
+    let high = returned_value(&context, &capture);
+    let low = capture
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::ConstantOp>())
+        .unwrap()
+        .result();
+    let loop_op = capture
+        .body_region()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<tir::scf::ForOp>())
+        .unwrap();
+    let mut pass = EqSatPass::new();
+    let analyses = tir::AnalysisManager::new();
+    pass.run(loop_op.id(), &context, &analyses).unwrap();
+    let addition = loop_op
+        .regions()
+        .next()
+        .unwrap()
+        .op_ids()
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<ops::AddIOp>())
+        .unwrap();
+    replace_uses(&context, addition.operands()[1], low);
+    pass.run(loop_op.id(), &context, &analyses).unwrap();
+    assert_eq!(returned_value(&context, &capture), high);
+    assert!(context.has_value(high));
+    tir::check_types(&context).unwrap();
 }
 
 fn assert_scoped_scalars(db: &mut tir_egglog::Database) {
@@ -149,15 +319,16 @@ fn assert_scoped_scalars(db: &mut tir_egglog::Database) {
 fn scoped_values_and_queries_use_their_captured_inputs() {
     use tir_egglog::Color;
 
-    let context = Context::new();
-    let mut engine = context.egraph();
+    let mut engine = tir_egglog::EGraph::default();
     let db = engine.database_mut();
     rules::install_schema(db).unwrap();
     assert_scoped_scalars(db);
 
     rules::bind_eqsat_attr_int(db, |_, _| None).unwrap();
-    for term in ["ProbeTerm::Original", "ProbeTerm::Input"] {
-        let constructor = db.table(term).unwrap();
+    for constructor in [
+        rules::table_probe_term_original(db).unwrap(),
+        rules::table_probe_term_input(db).unwrap(),
+    ] {
         db.entry(constructor, &[]).unwrap();
     }
     let mut program = rules::Program::load(db).unwrap();

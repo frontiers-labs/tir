@@ -6,8 +6,6 @@
 //! wide as the pointer, the width the data layout gives `p`, so a constant added
 //! to an offset moves to the address unchanged and no width change is implicit.
 
-mod intrinsics;
-
 use tir_symbolic::term::{no_carrier, valid};
 
 use crate::ty::{Ctor, Kind, Param, Terms, TypeArg, TypeCtor, TypeSpelling};
@@ -184,9 +182,9 @@ __cdsl_ptr_StoreOp!();
 
 // Copy exactly `size` bytes between non-overlapping ranges. A zero-sized copy
 // accesses neither pointer. This operation has no volatile or atomic semantics.
-__cdsl_ptr_MemcpyOp!(crate::Intrinsic);
+__cdsl_ptr_MemcpyOp!();
 
-__cdsl_ptr_MemsetOp!(crate::Intrinsic);
+__cdsl_ptr_MemsetOp!();
 
 // The address of field `field` of the `ty` that `base` points at: a field by
 // name, never a byte offset, which the layout in scope gives.

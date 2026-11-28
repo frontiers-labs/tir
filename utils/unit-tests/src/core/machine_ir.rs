@@ -85,23 +85,47 @@ fn def_use_reads_ports_and_leaves_physical_registers_out() {
     assert_eq!(execution.phys_defs, vec![(r(), 7)]);
 }
 
+fn function_with_assignment(
+    build: impl FnOnce(&Context, AddTestOpBuilder) -> AddTestOpBuilder,
+    assign: impl FnOnce(&tir::OpHandle) -> RegAssignment,
+) -> Function {
+    let context = Context::with_default_dialects();
+    AddTestOp::register_interfaces(&context);
+    let add = build(&context, AddTestOpBuilder::new(&context)).build();
+    let handle = add.handle().clone();
+    let assignment = assign(&handle);
+    let block = context.create_block(vec![]);
+    context.insert(block.end(), add.id());
+    let region = context.create_region();
+    region.add_block(block.id());
+    let symbol = SymbolOpBuilder::new(&context)
+        .body(region.id())
+        .attr("name", AttributeValue::Str("f".into()))
+        .attr(ASSIGNMENT_ATTR, assignment.to_attribute())
+        .build();
+    Function {
+        context,
+        symbol,
+        add: handle,
+    }
+}
+
 #[test]
 fn cross_view_assignment_is_rejected() {
-    let f = function(|context, builder| {
-        let source = value_of(context, r());
-        builder
-            .rs(source)
-            .result_type(RegClassType::new(context, r()))
-    });
-    let mut assignment = RegAssignment::default();
-    assignment.insert(f.add.operands()[0], (r_high(), 0));
-    assignment.insert(f.add.results()[0], (r(), 0));
-    let mut attributes = f.symbol.attributes();
-    attributes.push(
-        f.context
-            .named_attribute(ASSIGNMENT_ATTR, assignment.to_attribute()),
+    let f = function_with_assignment(
+        |context, builder| {
+            let source = value_of(context, r());
+            builder
+                .rs(source)
+                .result_type(RegClassType::new(context, r()))
+        },
+        |add| {
+            let mut assignment = RegAssignment::default();
+            assignment.insert(add.operands()[0], (r_high(), 0));
+            assignment.insert(add.results()[0], (r(), 0));
+            assignment
+        },
     );
-    f.context.set_op_attributes(f.symbol.id(), attributes);
     let error = verify_machine_ir(&f.context, f.symbol.id()).expect_err("cross-view operand");
     assert!(
         format!("{error:?}").contains("different register view"),
@@ -154,32 +178,29 @@ fn a_result_without_a_port_is_rejected() {
 
 #[test]
 fn assignment_missing_a_value_is_rejected() {
-    let f = function(|context, builder| {
+    let build = |context: &Context, builder: AddTestOpBuilder| {
         let source = value_of(context, r());
         builder
             .rs(source)
             .result_type(RegClassType::new(context, r()))
-    });
-    let mut assignment = RegAssignment::default();
-    for value in f.add.results().iter().chain(f.add.operands().iter()) {
-        assignment.insert(*value, (r(), 0));
-    }
-    let attrs = |context: &Context, map: &RegAssignment| {
-        let mut attrs = f.symbol.attributes();
-        attrs.retain(|attr| context.resolve(attr.name) != ASSIGNMENT_ATTR);
-        attrs.push(context.named_attribute(ASSIGNMENT_ATTR, map.to_attribute()));
-        attrs
     };
-    f.context
-        .set_op_attributes(f.symbol.id(), attrs(&f.context, &assignment));
-    verify_machine_ir(&f.context, f.symbol.id()).expect("a total assignment verifies");
+    let total = function_with_assignment(build, |add| {
+        let mut assignment = RegAssignment::default();
+        for value in add.results().iter().chain(add.operands().iter()) {
+            assignment.insert(*value, (r(), 0));
+        }
+        assignment
+    });
+    verify_machine_ir(&total.context, total.symbol.id()).expect("a total assignment verifies");
 
     // Drop the source's entry: the instruction still names it.
-    let mut partial = RegAssignment::default();
-    partial.insert(f.add.results()[0], (r(), 0));
-    f.context
-        .set_op_attributes(f.symbol.id(), attrs(&f.context, &partial));
-    let error = verify_machine_ir(&f.context, f.symbol.id()).expect_err("partial assignment");
+    let partial = function_with_assignment(build, |add| {
+        let mut assignment = RegAssignment::default();
+        assignment.insert(add.results()[0], (r(), 0));
+        assignment
+    });
+    let error =
+        verify_machine_ir(&partial.context, partial.symbol.id()).expect_err("partial assignment");
     assert!(
         format!("{error:?}").contains("no register in the assignment"),
         "{error:?}",
@@ -188,20 +209,15 @@ fn assignment_missing_a_value_is_rejected() {
 
 #[test]
 fn cross_view_pin_is_rejected() {
+    let mut pins = std::collections::BTreeMap::new();
+    pins.insert("rs".to_string(), phys_attr((r_high(), 0)));
     let f = function(|context, builder| {
         let source = value_of(context, r());
         builder
             .rs(source)
             .result_type(RegClassType::new(context, r()))
+            .attr(PINS_ATTR, AttributeValue::Dict(Box::new(pins)))
     });
-    let mut pins = std::collections::BTreeMap::new();
-    pins.insert("rs".to_string(), phys_attr((r_high(), 0)));
-    let mut attrs = f.add.attributes();
-    attrs.push(
-        f.context
-            .named_attribute(PINS_ATTR, AttributeValue::Dict(Box::new(pins))),
-    );
-    f.context.set_op_attributes(f.add.id, attrs);
 
     let error = verify_machine_ir(&f.context, f.symbol.id()).expect_err("cross-view pin");
     assert!(

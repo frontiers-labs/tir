@@ -1,0 +1,20 @@
+module {
+  func.func @factor(%left: !i32, %right: !i32, %scale: !i32) -> !i32 {
+    %zero = constant {value = 0} : !i32
+    %l = muli %left, %scale : !i32
+    %r = muli %right, %scale : !i32
+    %sum = addi %l, %r : !i32
+    -> %sum
+  }
+  func.func @capture(%lb: !i64, %ub: !i64, %step: !i64, %seed: !i32) -> !i32 {
+    %low = constant {value = 0} : !i32
+    %high = constant {value = 0} : !i32
+    %one = constant {value = 1} : !i32
+    %counter, %result = scf.for %i = %lb to %ub step %step (%port = %seed) {
+      %addition = addi %port, %one : !i32
+      -> %high
+    }
+    -> %high
+  }
+  module_end
+}

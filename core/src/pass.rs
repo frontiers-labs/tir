@@ -1,8 +1,6 @@
-use crate::BlockHandle;
-
 use linkme::distributed_slice;
 
-use crate::{Context, OpHandle, OpId, Operation, RegionKind, analysis::AnalysisManager};
+use crate::{Context, OpId, Operation, RegionKind, analysis::AnalysisManager};
 
 /// A pass made available to the pipeline parser by name.
 ///
@@ -210,7 +208,6 @@ impl PipelineParser<'_> {
 
 #[derive(Debug)]
 pub enum PassError {
-    MissingBlock(&'static str),
     /// The pass walks one body kind and the operation holds the other.
     RegionKind {
         pass: &'static str,
@@ -218,7 +215,6 @@ pub enum PassError {
         expected: RegionKind,
     },
     InvalidRuleSet(String),
-    RewriteFailed(OpId),
     InvalidIR {
         pass: &'static str,
         error: crate::Error,
@@ -228,9 +224,6 @@ pub enum PassError {
 impl std::fmt::Display for PassError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PassError::MissingBlock(name) => {
-                write!(f, "operation '{name}' does not have a parent block")
-            }
             PassError::RegionKind { pass, op, expected } => {
                 let (wanted, held) = if *expected == RegionKind::Nodes {
                     ("an unordered", "an ordered")
@@ -243,7 +236,6 @@ impl std::fmt::Display for PassError {
                 )
             }
             PassError::InvalidRuleSet(message) => write!(f, "invalid rule set: {message}"),
-            PassError::RewriteFailed(op) => write!(f, "failed to rewrite op {op:?}"),
             PassError::InvalidIR { pass, error } => {
                 write!(f, "pass '{pass}' produced invalid IR: {error:?}")
             }
@@ -286,38 +278,6 @@ impl PassTarget {
     }
 }
 
-#[derive(Clone)]
-pub struct OperationRef {
-    op: OpHandle,
-}
-
-impl OperationRef {
-    pub fn new(op: OpHandle) -> Self {
-        Self { op }
-    }
-
-    pub fn op(&self) -> &OpHandle {
-        &self.op
-    }
-
-    pub fn name(&self) -> crate::OperationName {
-        self.op.name()
-    }
-
-    /// Returns whether the referenced operation has type `T`.
-    pub fn is<T: Operation>(&self) -> bool {
-        self.op.is::<T>()
-    }
-
-    pub fn as_op<T: Operation>(&self) -> Option<T> {
-        self.op.clone().as_op::<T>()
-    }
-
-    pub fn as_interface<I: ?Sized + 'static>(&self) -> Option<Box<I>> {
-        self.op.clone().as_interface::<I>()
-    }
-}
-
 pub trait Pass: Send {
     fn name(&self) -> &'static str;
     fn target(&self) -> PassTarget {
@@ -325,150 +285,13 @@ pub trait Pass: Send {
     }
 
     /// Run on `op`, selecting relevant operation IDs through egglog queries on
-    /// [`Context::egraph`] rather than traversing the operation graph.
+    /// the IR database rather than traversing the operation graph.
     fn run(
         &mut self,
         op: OpId,
         context: &Context,
         analyses: &AnalysisManager,
     ) -> Result<(), PassError>;
-}
-
-impl Context {
-    fn block_of(&self, target: &OperationRef) -> Result<BlockHandle, PassError> {
-        self.parent_block(target.op.id)
-            .map(|block| self.get_block(block))
-            .ok_or(PassError::MissingBlock(target.name().as_str()))
-    }
-
-    /// Move everything `block` holds from `at` onward into a fresh block, which
-    /// is returned detached: the caller decides where in a region it belongs.
-    pub fn split_block(&self, block: crate::BlockId, at: usize) -> BlockHandle {
-        let source = self.get_block(block);
-        let tail = source.op_ids().split_off(at);
-        let split = self.create_block(vec![]);
-        for op in tail {
-            source.remove_op(op);
-            self.insert(split.end(), op);
-        }
-        split
-    }
-
-    /// Move every block of `source` to the end of `destination`, emptying
-    /// `source`.
-    pub fn splice_region(&self, source: crate::RegionId, destination: crate::RegionId) {
-        let source = self.get_region(source);
-        let destination = self.get_region(destination);
-        for block in source
-            .iter(self.clone())
-            .map(|block| block.id())
-            .collect::<Vec<_>>()
-        {
-            source.remove_block(block);
-            destination.add_block(block);
-        }
-    }
-
-    /// Detach `block` from the region holding it. The caller has already erased
-    /// the operations it held; nothing may name it as a successor.
-    pub fn erase_block(&self, block: crate::BlockId) -> bool {
-        match self.parent_region(block) {
-            Some(region) => self.get_region(region).remove_block(block),
-            None => false,
-        }
-    }
-
-    pub fn replace_op(
-        &self,
-        target: &OperationRef,
-        new_op: &dyn Operation,
-    ) -> Result<(), PassError> {
-        let replaced = match self.parent_nodes_region(target.op.id) {
-            Some(region) => {
-                self.remove_from_region(region, target.op.id);
-                self.insert(crate::InsertionPoint::Region(region), new_op.id());
-                true
-            }
-            None => self.block_of(target)?.replace_op(target.op.id, new_op.id()),
-        };
-        if replaced {
-            // Rewrite SSA uses of the old results to the new op's results when the
-            // shapes line up, so consumers don't dangle on the erased op's values.
-            let new_results = self.get_op(new_op.id()).results().to_vec();
-            if new_results.len() == target.op.results().len() {
-                for (old, new) in target.op.results().iter().zip(new_results.iter()) {
-                    self.replace_value_uses(*old, *new);
-                }
-            }
-            // Drop the old op and what it owns so nothing lingers as a phantom,
-            // except the values the replacement adopted as its own results.
-            self.remove_operation_except(target.op.id, &new_results);
-            Ok(())
-        } else {
-            Err(PassError::RewriteFailed(target.op.id))
-        }
-    }
-
-    /// Erase `op` but keep the values it defined: a rewrite that hands them to
-    /// another definition (selection replacing a covered op, call lowering, an
-    /// allocator erasing a copy it granted one register at both ends) leaves
-    /// the ops naming them intact.
-    pub fn erase_op_keeping_results(&self, target: &OperationRef) -> Result<(), PassError> {
-        let results = target.op.results().to_vec();
-        if let Some(region) = self.parent_nodes_region(target.op.id) {
-            self.remove_from_region(region, target.op.id);
-            self.remove_operation_except(target.op.id, &results);
-            return Ok(());
-        }
-        let block = self.block_of(target)?;
-        if block.remove_op(target.op.id) {
-            self.remove_operation_except(target.op.id, &results);
-            Ok(())
-        } else {
-            Err(PassError::RewriteFailed(target.op.id))
-        }
-    }
-
-    /// [`Context::replace_op`] keeping the values `target` defined. A function
-    /// becoming an `asm.symbol` loses the SSA result that named it, but the
-    /// calls in every other function of the module still name it: they resolve
-    /// it by symbol name, and the value only has to stay readable until they do.
-    pub fn replace_op_keeping_results(
-        &self,
-        target: &OperationRef,
-        new_op: &dyn Operation,
-    ) -> Result<(), PassError> {
-        let replaced = match self.parent_nodes_region(target.op.id) {
-            Some(region) => {
-                self.remove_from_region(region, target.op.id);
-                self.insert(crate::InsertionPoint::Region(region), new_op.id());
-                true
-            }
-            None => self.block_of(target)?.replace_op(target.op.id, new_op.id()),
-        };
-        if replaced {
-            let results = target.op.results().to_vec();
-            self.remove_operation_except(target.op.id, &results);
-            Ok(())
-        } else {
-            Err(PassError::RewriteFailed(target.op.id))
-        }
-    }
-
-    pub fn erase_op(&self, target: &OperationRef) -> Result<(), PassError> {
-        if let Some(region) = self.parent_nodes_region(target.op.id) {
-            self.remove_from_region(region, target.op.id);
-            self.remove_operation(target.op.id);
-            return Ok(());
-        }
-        let block = self.block_of(target)?;
-        if block.remove_op(target.op.id) {
-            self.remove_operation(target.op.id);
-            Ok(())
-        } else {
-            Err(PassError::RewriteFailed(target.op.id))
-        }
-    }
 }
 
 enum PipelineStep {
@@ -575,15 +398,10 @@ impl PassManager {
                     }
                 }
                 PipelineStep::Repeat(cap, pipeline) => {
-                    let version = || {
-                        let engine = context.egraph();
-                        let db = engine.database();
-                        (db.table_count(), db.writes_to_first(db.table_count()))
-                    };
                     for _ in 0..*cap {
-                        let previous = version();
+                        let previous = context.ir_revision();
                         pipeline.run_on_op_id(context, root, analyses)?;
-                        if version() == previous || !context.has_operation(root) {
+                        if context.ir_revision() == previous || !context.has_operation(root) {
                             break;
                         }
                     }

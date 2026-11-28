@@ -34,7 +34,9 @@ utils:
                   stopBy: { matches: past-comments }
   generated-arguments:
     all:
-      - regex: '^[({\[]\s*(concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,\s*"/[^"\\]*"\s*,?\s*\)|env!\s*\(\s*"OUT_DIR"\s*\))\s*,?\s*[)}\]]$'
+      - any:
+          - regex: '^[({\[]\s*(concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,\s*"/[^"\\]*"\s*,?\s*\)|env!\s*\(\s*"OUT_DIR"\s*\))\s*,?\s*[)}\]]$'
+          - regex: '^[({\[]\s*concat!\s*\(\s*env!\s*\(\s*stringify!\s*\(\s*OUT_DIR\s*\)\s*\)\s*,\s*stringify!\s*\(\s*/\s*\)\s*,\s*stringify!\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*,\s*stringify!\s*\(\s*\.rs\s*\)\s*,?\s*\)\s*,?\s*[)}\]]$'
       - not: { regex: '\.\.' }
 rule:
   any:

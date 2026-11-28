@@ -109,23 +109,6 @@ pub fn reg_class_type_parser(
     }
 }
 
-/// A fresh value of `class`: the type a machine instruction reads it through.
-pub fn fresh_reg(context: &Context, class: RegClassId) -> ValueId {
-    context
-        .create_value(RegClassType::new(context, class), None)
-        .id()
-}
-
-/// Give a value with no register class the class a machine instruction first
-/// reads it through. Selection retypes the mid-end values it binds — a
-/// constant or stack allocation a target pass materializes later, a call
-/// argument — so every value a machine instruction names is a register.
-pub fn retype_untyped(context: &Context, value: ValueId, class: RegClassId) {
-    if value_class(context, value).is_none() {
-        context.retype_value(value, RegClassType::new(context, class));
-    }
-}
-
 /// The register class `value` holds, or `None` if it is not a register — or no
 /// longer exists, which printing a stale reference must survive.
 pub fn value_class(context: &Context, value: ValueId) -> Option<RegClassId> {
@@ -177,19 +160,6 @@ pub fn slot_pin(op: &OpHandle, name: &str) -> Option<PhysReg> {
         AttributeValue::Register(RegisterAttr::Physical { class, index }) => Some((*class, *index)),
         _ => None,
     }
-}
-
-/// Require `op`'s slot `name` to hold `register`.
-pub fn pin_slot(context: &Context, op: &OpHandle, name: &str, register: PhysReg) {
-    let mut pins = match op.attr(PINS_ATTR) {
-        Some(AttributeValue::Dict(pins)) => *pins,
-        _ => std::collections::BTreeMap::new(),
-    };
-    pins.insert(name.to_string(), phys_attr(register));
-    let mut attributes = op.attributes().to_vec();
-    attributes.retain(|attribute| context.resolve(attribute.name) != PINS_ATTR);
-    attributes.push(context.named_attribute(PINS_ATTR, AttributeValue::Dict(Box::new(pins))));
-    context.set_op_attributes(op.id, attributes);
 }
 
 impl RegAssignment {

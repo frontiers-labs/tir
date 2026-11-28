@@ -82,11 +82,6 @@ impl BlockHandle {
         self.context().block_attr(self.id, name)
     }
 
-    /// Set (or replace) a named attribute on this block.
-    pub fn set_attr(&self, name: &str, value: AttributeValue) {
-        self.context().set_block_attr(self.id, name, value);
-    }
-
     pub fn len(&self) -> usize {
         self.op_ids().len()
     }
@@ -105,22 +100,6 @@ impl BlockHandle {
             block: self.id,
             position: self.len(),
         }
-    }
-
-    pub fn replace_op(&self, old: OpId, new: OpId) -> bool {
-        self.context().replace_op_in_block(self.id, old, new)
-    }
-
-    /// Choose another order for the operations the block already holds; `ops`
-    /// must be a permutation of [`op_ids`](Self::op_ids). Order inside a machine
-    /// block is a linearization of its dependence graph, and this is how one is
-    /// installed.
-    pub fn set_ops(&self, ops: Vec<OpId>) {
-        self.context().set_block_ops(self.id, ops);
-    }
-
-    pub fn remove_op(&self, id: OpId) -> bool {
-        self.context().remove_op_from_block(self.id, id)
     }
 
     pub fn iter(&self, context: Context) -> ContextIterator<OpId> {

@@ -49,7 +49,7 @@ pub use exec_state::{
     IntoValues, PureState, RawValues, Read, ReadState, Write, WriteState,
 };
 use extract::DefaultCost;
-pub use extract::Extractor;
+pub use extract::{ExtractRoot, Extractor};
 use prelude::BaseSort;
 pub use report::{IterationReport, ReportLevel, RuleReport, RuleSetReport, RunReport};
 pub use rules::{Mode, RuleCollection, Rules, TableFootprint};

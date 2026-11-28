@@ -38,9 +38,8 @@ pub use target_boilerplate::{apply_mattr, normalize_name};
 pub use linkme;
 
 pub use registers::{
-    ASSIGNMENT_ATTR, PINS_ATTR, RegAssignment, RegClassType, assigned_register, fresh_reg,
-    phys_attr, pin_slot, reg_class_type_parser, register_attr, retype_untyped, slot_pin,
-    type_class, value_class,
+    ASSIGNMENT_ATTR, PINS_ATTR, RegAssignment, RegClassType, assigned_register, phys_attr,
+    reg_class_type_parser, register_attr, slot_pin, type_class, value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;
@@ -644,38 +643,6 @@ pub fn parse_machine_op<T: tir::Operation>(
             tir::NewOpParts { attributes },
         ),
     )))
-}
-
-/// Hand `new` the state ports `old` carried, so a lowering that replaces one
-/// instruction with another keeps it on the chain.
-///
-/// The ports are grown onto `new` whatever its own opcode says about memory: a
-/// call's effect is the callee's, and no per-opcode record can state it —
-/// `bl` and `jal` write a link register and touch no memory of their own, yet
-/// the call they finalize observes and leaves every object the outside can
-/// reach. Called before `new` is inserted, because an opcode's builder cannot
-/// know the chain.
-pub fn forward_state(context: &tir::Context, old: &tir::OpHandle, new: &dyn tir::Operation) {
-    for observed in old.state_operands() {
-        context.append_operand(new.id(), observed);
-    }
-    for published in old.state_results() {
-        context.adopt_result(new.id(), published);
-    }
-}
-
-/// Put `op` on the chain `observed` names and hand back the state it leaves
-/// behind. Machine instructions built by a target's own opcode builders —
-/// spill code, the stores that place a call's stack arguments — know nothing
-/// of the memory they land in, so the ports are grown onto the instruction
-/// here.
-pub fn put_on_chain(
-    context: &tir::Context,
-    op: &dyn tir::Operation,
-    observed: tir::ValueId,
-) -> tir::ValueId {
-    context.append_operand(op.id(), observed);
-    context.append_result(op.id(), context.get_value(observed).ty())
 }
 
 /// Whether the operation exists only to name a memory state: the root of a

@@ -4,16 +4,8 @@ use tir::{
     analysis::DefUse,
     builtin::{ops, IntegerType, UnitType},
     func::ops as func_ops,
-    Analysis, AnalysisManager, Context, OpId, Operation,
+    AnalysisManager, Context, Operation,
 };
-
-pub(crate) struct Simple;
-
-impl Analysis for Simple {
-    fn build(_: &AnalysisManager, _: &Context, _: OpId) -> Self {
-        Simple
-    }
-}
 
 #[test]
 fn chains_over_ssa_ops() {

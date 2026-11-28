@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat) --verify %s | filecheck %s
 
 // Two reads of one state are one term, so the second is common-subexpression

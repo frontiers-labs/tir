@@ -192,10 +192,6 @@ class Block:
         if not lib.tir_block_insert_op(self._ctx._p, self.id, index, op.id):
             raise TirError(_last_error())
 
-    def remove(self, op):
-        if not lib.tir_block_remove_op(self._ctx._p, self.id, op.id):
-            raise TirError(_last_error())
-
 
 class Context:
     def __init__(self):

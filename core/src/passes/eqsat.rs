@@ -1,78 +1,18 @@
-mod publish;
-mod session;
+use crate::{Context, OpId, Pass, PassError};
+use tir_egglog::{ExtractRoot, extract::DEFAULT_COST_MODEL};
 
-#[allow(dead_code)] // The generator emits readers for every CDSL export.
+#[allow(dead_code)]
 pub(crate) mod generated {
     include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
 }
 
-pub use generated::{add_zero_rewrites, builtin_rewrites};
-
-impl From<generated::OperationId> for OpId {
-    fn from(id: generated::OperationId) -> Self {
-        Self::from_number(id.raw())
-    }
-}
-
-impl From<OpId> for generated::OperationId {
-    fn from(id: OpId) -> Self {
-        Self::from_raw(id.number())
-    }
-}
-
-impl From<generated::ValueId> for ValueId {
-    fn from(id: generated::ValueId) -> Self {
-        Self::from_number(id.raw())
-    }
-}
-
-impl<T> From<generated::ValueRef<T>> for ValueId {
-    fn from(reference: generated::ValueRef<T>) -> Self {
-        Self::from_number(reference.raw())
-    }
-}
-
-use tir_egglog::RuleCollection;
-
-use crate::{AnalysisManager, Context, OpId, Pass, PassError, ValueId};
-
-/// Saturate equalities in a private snapshot of the current IR.
-///
-/// The pass driver itself lives in CDSL (`core/defs/eqsat/mod.cdsl`); Rust is
-/// a thin wrapper constructing a `Session` and invoking the generated driver.
-pub struct EqSatPass {
-    rules: Rules,
-}
-
-enum Rules {
-    Builtin(Vec<RuleCollection>),
-    Custom(RuleCollection),
-}
+/// Saturate the checked CDSL equations and extract into live IR.
+#[derive(Default)]
+pub struct EqSatPass;
 
 impl EqSatPass {
-    /// Run the built-in EqSat rules.
     pub fn new() -> Self {
-        Self::with_extra_rules([])
-    }
-
-    /// Run a custom rule collection. An empty collection performs no rewrites.
-    pub fn with_ruleset(rules: RuleCollection) -> Self {
-        Self {
-            rules: Rules::Custom(rules),
-        }
-    }
-
-    /// Run the built-in rules together with custom rule collections.
-    pub fn with_extra_rules(rules: impl IntoIterator<Item = RuleCollection>) -> Self {
-        Self {
-            rules: Rules::Builtin(rules.into_iter().collect()),
-        }
-    }
-}
-
-impl Default for EqSatPass {
-    fn default() -> Self {
-        Self::new()
+        Self
     }
 }
 
@@ -85,19 +25,36 @@ impl Pass for EqSatPass {
 
     fn run(
         &mut self,
-        root_id: OpId,
+        root: OpId,
         context: &Context,
-        _: &AnalysisManager,
+        _analyses: &crate::analysis::AnalysisManager,
     ) -> Result<(), PassError> {
-        let mut session = session::Session::new(context)?;
-        match &self.rules {
-            Rules::Builtin(extras) => {
-                generated::run_builtin_eqsat(&mut session, root_id.into(), extras);
-            }
-            Rules::Custom(rules) => {
-                generated::run_custom_eqsat(&mut session, root_id.into(), rules);
-            }
-        }
-        session.finish()
+        let mut engine = context.egraph();
+        let db = engine.database_mut();
+        let invalid = |error: tir_egglog::Error| PassError::InvalidRuleSet(error.to_string());
+        let operands = db.table(stringify!(Operand)).map_err(invalid)?;
+        let operations = db.table(stringify!(Operation)).map_err(invalid)?;
+        let attributes = db.table(stringify!(Attribute)).map_err(invalid)?;
+        let values = db.table(stringify!(Value)).map_err(invalid)?;
+        let yields = db.table(stringify!(Yield)).map_err(invalid)?;
+        let mut roots: Vec<_> = db
+            .rows(operands)
+            .map(|row| ExtractRoot::Key(operands, row.values().take(2).collect()))
+            .collect();
+        roots.push(ExtractRoot::Table(yields));
+        let _scope = context.begin_eqsat(root);
+        generated::run(
+            db,
+            &roots,
+            &[operations, values, operands, attributes],
+            &[
+                generated::seed(),
+                generated::project(),
+                generated::type_evidence(),
+                generated::builtin_rewrites(),
+            ],
+            DEFAULT_COST_MODEL,
+        )
+        .map_err(invalid)
     }
 }

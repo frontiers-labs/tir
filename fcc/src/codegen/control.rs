@@ -165,6 +165,14 @@ impl FnCodegen<'_> {
         block
     }
 
+    pub(super) fn new_block_with_arg(&mut self, ty: tir::TypeId) -> (tir::BlockHandle, ValueId) {
+        let value = self.context.create_value(ty, None);
+        let id = value.id();
+        let block = self.context.create_block(vec![value]);
+        self.context.get_region(self.region).add_block(block.id());
+        (block, id)
+    }
+
     pub(super) fn enter_block(&mut self, block: tir::BlockHandle) {
         self.builder = block;
         self.terminated = false;

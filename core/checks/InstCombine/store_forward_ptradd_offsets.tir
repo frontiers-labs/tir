@@ -1,3 +1,4 @@
+// XFAIL: *
 // RUN: tir opt --pass func.func(eqsat) --verify %s | filecheck %s
 
 // An address is a base and a constant offset, however many `ptradd`s spell

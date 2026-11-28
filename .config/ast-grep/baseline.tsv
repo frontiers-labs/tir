@@ -10,12 +10,10 @@ pass-private-collection	core/src/backend/exec/footprint.rs	seen: &mut HashSet<No
 pass-private-collection	core/src/backend/exec/footprint.rs	tir_symbolic::sem::copy_subgraph(&mut copy, graph, root, &mut HashMap::new());
 pass-private-collection	core/src/backend/parser.rs	disabled_mnemonics: std::collections::HashSet<String>,
 pass-private-collection	core/src/backend/parser.rs	disabled_mnemonics: std::collections::HashSet<String>,
-pass-private-collection	core/src/backend/parser.rs	fn resolve_labels(context: &tir::Context, block: &BlockHandle, labels: &HashMap<String, BlockId>) {
 pass-private-collection	core/src/backend/parser.rs	instruction_parsers: HashMap<String, Vec<AsmInstructionParser>>,
 pass-private-collection	core/src/backend/parser.rs	let mut labels: HashMap<String, BlockId> = HashMap::new();
 pass-private-collection	core/src/backend/parser.rs	let mut labels: HashMap<String, BlockId> = HashMap::new();
 pass-private-collection	core/src/backend/parser.rs	pub fn new(instruction_parsers: HashMap<String, Vec<AsmInstructionParser>>) -> Self {
-pass-private-collection	core/src/backend/registers.rs	_ => std::collections::BTreeMap::new(),
 pass-private-collection	core/src/backend/registers.rs	pub struct RegAssignment(HashMap<ValueId, PhysReg>);
 pass-private-collection	core/src/backend/verify.rs	let mut seen = HashSet::new();
 pass-private-collection	core/src/backend/verify.rs	let record = |value: ValueId, seen: &mut HashSet<ValueId>, values: &mut Vec<ValueId>| {
