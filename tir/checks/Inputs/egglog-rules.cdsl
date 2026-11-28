@@ -1,19 +1,21 @@
 use std::core::*;
-use std::ir::OperationId;
 
-pub let Operation: Relation<(OperationId, String, String, Int, Int, Int, Int)>;
-pub let Attribute: Table<(String, OperationId, String), Int, Merge::Unique>;
+pub enum Place { Root }
+pub enum AttrOwner { Op(OperationId) }
+
+pub let Operation: Relation<(OperationId, String, Place, Int, Int, Pair<Int, Vec<OperationId>>)>;
+pub let Attribute: Table<(AttrOwner, String), Int, Merge::Unique>;
 pub let Marker: Relation<Int>;
 
 let seed: Rule(
     () -> (Marker(1))
 );
 
-let write<id, kind, parent, position, order, location>: Rule(
-    (Operation(id, kind, "root", parent, position, order, location)) ->
+let write<id, kind, position, order, location>: Rule(
+    (Operation(id, kind, Place::Root, position, order, location)) ->
     (
-        Attribute("operation", id, "probe", 1),
-        Attribute("operation", id, "probe", 2),
+        Attribute(AttrOwner::Op(id), "probe", 1),
+        Attribute(AttrOwner::Op(id), "probe", 2),
     )
 );
 
