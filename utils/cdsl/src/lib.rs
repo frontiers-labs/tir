@@ -16,6 +16,7 @@ pub mod emit_lean;
 pub mod emit_opdef;
 pub mod emit_program;
 pub mod emit_rust;
+mod emit_typing;
 pub mod erase;
 mod error;
 pub mod format;
@@ -97,7 +98,7 @@ impl CheckedProgram {
                 emit_rust::emit_program_in_module(&self.signature, &ml, module_prefix)
             }
             erase::EraseMode::OpDef => {
-                emit_opdef::emit_opdef_module(&self.signature, &ml, module_prefix)
+                emit_opdef::emit_opdef_module(&self.signature, &ml, module_prefix)?
             }
             erase::EraseMode::Program => {
                 emit_program::emit_program_module(&self.signature, &ml, module_prefix, false)

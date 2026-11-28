@@ -14,6 +14,8 @@ pub enum OutputKind<'a> {
     OpDef(&'a str),
     /// Rust API and embedded TEGG bytecode for the selected program.
     Program(&'a str),
+    /// An uncached relational query with anonymous table inputs.
+    Query(&'a str),
     /// Rust interface for a catalog owned by a workspace package.
     Catalog(&'a str),
     /// Unified CDSL v3 Rust output (ops + analyses + passes + bytecode).
@@ -149,6 +151,17 @@ pub fn compile_with_packages<'a>(
                     .as_mut()
                     .unwrap()
                     .emit_for_mode(prefix_opt, crate::erase::EraseMode::OpDef)?;
+                (dest, rust.into_bytes())
+            }
+            OutputKind::Query(dest) => {
+                if local_checked.is_none() {
+                    local_checked = Some(check_package_with(&root, packages)?);
+                }
+                let checked = local_checked
+                    .as_mut()
+                    .ok_or_else(|| Error("missing checked query package".into()))?;
+                let ml = checked.erase_for_mode(prefix_opt, crate::erase::EraseMode::Program)?;
+                let rust = crate::emit_program::emit_query_module(&checked.signature, &ml)?;
                 (dest, rust.into_bytes())
             }
             OutputKind::Program(dest) => {

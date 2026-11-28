@@ -1,6 +1,6 @@
-//! Secondary keys for relations of base values.
+//! Secondary keys over stable columns of tables.
 
-use super::{Color, Database, Error, Table, TableId, TableKind, Value};
+use super::{Color, Database, Error, Merge, Table, TableId, TableKind, Value};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct UniqueKey {
@@ -132,9 +132,10 @@ impl Database {
         Ok(())
     }
 
-    /// Require that the selected columns identify a single row of this base
-    /// relation. The first column selects a kept index. Rows whose key has
-    /// the specified absent value in its designated column are exempt.
+    /// Require that the selected base-valued columns identify a single row.
+    /// Function outputs must use an equality merge so existing rows cannot
+    /// change their secondary key. The first column selects a kept index.
+    /// Rows with the specified absent value in its designated column are exempt.
     pub fn add_unique_key(
         &mut self,
         table: TableId,
@@ -143,9 +144,11 @@ impl Database {
     ) -> Result<(), Error> {
         let id = table;
         let table = &mut self.tables[id.index()];
-        if table.schema.kind != TableKind::Relation || !table.schema.ids.is_empty() {
+        let stable_rows =
+            table.schema.kind == TableKind::Relation || table.schema.merge == Some(Merge::AssertEq);
+        if !stable_rows || columns.iter().any(|col| table.schema.ids.contains(col)) {
             return Err(Error::Unsupported(
-                "secondary keys require a relation of base values".into(),
+                "secondary keys require base-valued columns on tables with stable rows".into(),
             ));
         }
         if columns.is_empty()

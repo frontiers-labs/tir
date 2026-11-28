@@ -349,3 +349,53 @@ fn scoped_values_and_queries_use_their_captured_inputs() {
     let (retained,) = held.rows(db).unwrap().next().unwrap().unwrap();
     assert!(matches!(retained, rules::ProbeTerm::Original));
 }
+
+#[test]
+fn typechecking_observes_replaced_call_arguments_in_the_same_context() {
+    let (context, module, _, body) = super::fixtures::parse_function(
+        r#"module {
+            %callee = func.declare @callee(!i32) -> !i32
+            %caller = func.func @caller(%x: !i32, %wrong: !i64) -> !i32 {
+                %result = func.call %callee(%x : !i32) -> !i32
+                func.return %result
+            }
+            module_end
+        }"#,
+    );
+    let region = context.get_region(body);
+    let block = region.iter(context.clone()).next().expect("entry block");
+    let call = block
+        .op_ids()
+        .into_iter()
+        .find_map(|op| context.get_op(op).as_op::<tir::func::CallOp>())
+        .expect("call");
+    let args = block.arguments();
+    let (valid, invalid) = (&args[0], &args[1]);
+    let printed = || {
+        let mut text = String::new();
+        tir::print_ir(&module, &context, &mut tir::IRFormatter::new(&mut text)).unwrap();
+        text
+    };
+
+    let before = printed();
+    tir::check_types(&context).expect("original call matches");
+    assert_eq!(printed(), before);
+
+    replace_uses(&context, valid.id(), invalid.id());
+    let invalid_ir = printed();
+    let Err(tir::TypeCheckError::IllTyped { first, rest }) = tir::check_types(&context) else {
+        panic!("the replacement changes the argument type");
+    };
+    assert!(std::iter::once(first).chain(rest).any(|diagnostic| {
+        diagnostic.operation == call.id()
+            && diagnostic.site == tir::ObligationSite::Operand(tir::OperandIndex(1))
+            && diagnostic.detail() == "call argument"
+            && diagnostic.expected == Some(valid.ty())
+            && diagnostic.actual == Some(invalid.ty())
+    }));
+    assert_eq!(printed(), invalid_ir);
+
+    replace_uses(&context, invalid.id(), valid.id());
+    tir::check_types(&context).expect("repaired call matches again");
+    assert_eq!(printed(), before);
+}

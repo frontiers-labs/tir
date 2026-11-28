@@ -1,6 +1,4 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
-// RUN: not tir opt --verify %s
+// RUN: not tir opt %s 2>&1 | filecheck %s
 
 // A call's arguments must be exactly what the callee's `!fn` type takes.
 
@@ -14,3 +12,5 @@ module {
   }
   module_end
 }
+
+// CHECK: call argument mismatch

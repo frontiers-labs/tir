@@ -4,6 +4,7 @@
 // the live IR tables directly without Out* staging copies or Rust materialization walks.
 
 use std::core::*;
+use std::bigint::bigint;
 use std::int::less;
 use analysis::cfg::{
     ArmBlock, BlockLiveIn, BlockVarWrite, BranchOutput, BranchReadsMem, CfgEdge, CfgReachable,
@@ -13,13 +14,12 @@ use analysis::cfg::{
     RegionChain, ScopeHeader, ScopeId, SeseBranch, TailLoop, TopHammock, UnthreadedMemOp,
     ValueDefBlock, VarId,
 };
-use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId, ieee_formats};
 use ir::{
     Arm, AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
-    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
-    Yield, bit_attribute, case_at, fp_format, inc_last_segment, int_attribute, int_to_string,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    Yield, bit_attribute, case_at, inc_last_segment, int_attribute, int_to_string,
     integer_width, predicate_attribute, segments_1, segments_2, segments_4, type_attribute,
-    type_argument,
 };
 use values::{Expr, Node};
 
@@ -111,8 +111,8 @@ let StateType: Relation<TypeId>;
 let UnitType: Relation<TypeId>;
 let PtrType: Relation<TypeId>;
 let FloatTypeWidth: Relation<(TypeId, Int)>;
-let TupleType: Relation<(TypeId, Int)>;
-let TupleElem: Relation<(Int, Int, TypeId)>;
+let TupleType: Relation<(TypeId, Vec<TypeArgument>)>;
+let TupleElem: Relation<(Vec<TypeArgument>, Int, TypeId)>;
 let OwnerRetType: Relation<(OperationId, TypeId)>;
 let HasOwnerRetType: Relation<OperationId>;
 
@@ -316,29 +316,40 @@ let SwitchInCount: Relation<(Sw, Int)>;
 // ── Phase 1: Types, target regions, terminators, loops, branches ─────────────
 
 let phase_types = || -> Schedule {
-    let int_w<ty, ctor, args, decl, def>: Rule((
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "builtin", "i", decl, def)
-    ) -> IntTypeByWidth(integer_width(args), ty));
+    let int_w<ty, ctor, args, decl, def, type_kind, n>: Rule((
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "i", decl, def, type_kind),
+        vec_length(args) == 1, vec_get(args, int_lit(0)) == TypeArgument::Nat(n)
+    ) -> IntTypeByWidth(integer_width(n), ty));
     let i1<ty>: Rule(IntTypeByWidth(1, ty) -> I1Type(ty));
     let i32<ty>: Rule(IntTypeByWidth(32, ty) -> I32Type(ty));
-    let state<ty, ctor, args, decl, def>: Rule((
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "builtin", "state", decl, def), ty == 0
+    let state<ty, ctor, args, decl, def, type_kind>: Rule((
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "state", decl, def, type_kind), ty == 0
     ) -> StateType(ty));
-    let unit<ty, ctor, args, decl, def>: Rule((
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "builtin", "unit", decl, def)
+    let unit<ty, ctor, args, decl, def, type_kind>: Rule((
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "unit", decl, def, type_kind)
     ) -> UnitType(ty));
-    let ptr_ty<ty, ctor, args, decl, def>: Rule((
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "ptr", "p", decl, def)
+    let ptr_ty<ty, ctor, args, decl, def, type_kind>: Rule((
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "ptr", "p", decl, def, type_kind)
     ) -> PtrType(ty));
-    let fp_ty<ty, ctor, args>: Rule((
-        TypeTerm(ty, ctor, args)
-    ) -> FloatTypeWidth(ty, fp_format(args)));
-    let tuple_ty<ty, ctor, args, decl, def>: Rule((
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "builtin", "tuple", decl, def)
-    ) -> TupleType(ty, args));
-    let tuple_e0<ty, args>: Rule(TupleType(ty, args) -> TupleElem(args, 0, type_argument(args, 0)));
-    let tuple_next<args, i, elem>: Rule(TupleElem(args, i, elem) -> TupleElem(args, i + 1, type_argument(args, i + 1)));
-    Schedule::Saturate(List(int_w, i1, i32, state, unit, ptr_ty, fp_ty, tuple_ty, tuple_e0, tuple_next))
+    let ieee = |format: (Int, Int, Int)| -> Rule {
+        let fp_ty<ty, ctor, args>: Rule((
+            TypeTerm(ctor, args, ty), vec_length(args) == 2,
+            vec_get(args, int_lit(0)) == TypeArgument::Nat(bigint(format._0)),
+            vec_get(args, int_lit(1)) == TypeArgument::Nat(bigint(format._1))
+        ) -> FloatTypeWidth(ty, int_lit(format._2)));
+        fp_ty
+    };
+    let tuple_ty<ty, ctor, args, elements, decl, def, type_kind>: Rule((
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "tuple", decl, def, type_kind),
+        vec_get(args, int_lit(0)) == TypeArgument::List(elements)
+    ) -> TupleType(ty, elements));
+    let tuple_e0<ty, args, elem>: Rule((
+        TupleType(ty, args), vec_get(args, int_lit(0)) == TypeArgument::Child(elem)
+    ) -> TupleElem(args, 0, elem));
+    let tuple_next<args, i, elem, next>: Rule((
+        TupleElem(args, i, elem), vec_get(args, i + 1) == TypeArgument::Child(next)
+    ) -> TupleElem(args, i + 1, next));
+    Schedule::Saturate(append(List(int_w, i1, i32, state, unit, ptr_ty, tuple_ty, tuple_e0, tuple_next), map(ieee, ieee_formats)))
 };
 
 let phase_targets = || -> Schedule {
@@ -393,9 +404,9 @@ let phase_targets = || -> Schedule {
     let loop_node_irred<r, o, e, s, rep>: Rule((
         TargetRegion(r, o, e), IrredLoop(r, s, rep)
     ) -> IsLoopDagNode(r, s, rep));
-    let const_bit<v, ty, ctor, args, node, p, pos, d, loc, attr, decl>: Rule((
+    let const_bit<v, ty, node, p, pos, d, loc, attr, decl>: Rule((
         Value(Def::Result(node), 0, ValueSpec::Of(v, ty, decl)),
-        TypeTerm(ty, ctor, args), integer_width(args) == 1,
+        IntTypeByWidth(1, ty),
         Operation(node, dialects::builtin::constant.kind, p, pos, d, loc),
         Attribute(AttrOwner::Op(node), "value", attr)
     ) -> OrigConstBit(v, bit_attribute(attr)));
@@ -1848,13 +1859,13 @@ let phase_emit_ops = || -> Schedule {
         Attribute(AttrOwner::Op(RestrOp(OpKey::SynthOp(v))), "value", int_attribute(w, lit)),
         Value(Def::Result(RestrOp(OpKey::SynthOp(v))), 0, ValueSpec::Of(rv, ty, ty))
     ));
-    let synth_zero_int<v, reg, ty, ctor, args, d, df, reg_id, rv>: Rule((
+    let synth_zero_int<v, reg, ty, width, reg_id, rv>: Rule((
         NeedVal(v), v == Val::Zero(reg, ty), RegId(reg, reg_id),
-        TypeTerm(ty, ctor, args), TypeCtor(ctor, "builtin", "i", d, df), ValId(v, rv)
+        IntTypeByWidth(width, ty), ValId(v, rv)
     ) -> (
         Operation(RestrOp(OpKey::SynthOp(v)), dialects::builtin::constant.kind, Place::InGraph(reg_id),
             0, -100, pair_of(int_lit(-1), vec_empty())),
-        Attribute(AttrOwner::Op(RestrOp(OpKey::SynthOp(v))), "value", int_attribute(integer_width(args), 0)),
+        Attribute(AttrOwner::Op(RestrOp(OpKey::SynthOp(v))), "value", int_attribute(width, 0)),
         Value(Def::Result(RestrOp(OpKey::SynthOp(v))), 0, ValueSpec::Of(rv, ty, ty))
     ));
     let synth_zero_ptr<v, reg, ty, reg_id, rv>: Rule((

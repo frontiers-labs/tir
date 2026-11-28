@@ -1,5 +1,5 @@
 use std::core::*;
-use ir::{Attribute, AttrOwner, Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, TypeTerm, Value, ValueSpec, Yield, integer_width};
+use ir::{Attribute, AttrOwner, Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, TypeArgument, TypeTerm, Value, ValueSpec, Yield, integer_width};
 use ir::scope::graph_role;
 use ir::types::{AttrHandle, TypeId};
 use values::{Expr, FreshOp, FreshVal, Node, invocation, invocation_root};
@@ -145,10 +145,12 @@ let type_of = |value: Atom, ty: Atom| -> List<Fact> {
 };
 
 let mask = |ty: Atom, ones: Atom, next: Int| -> (List<Fact>, Int) {
-    let template<t, c, args, width, n>: Rule((
-        TypeTerm(t, c, args), integer_width(args) == width, sub(shl(bigint(1), width), bigint(1)) == n
-    ) -> TypeTerm(t, c, args));
-    (facts_for(template, List(ty, Atom::VarId(next), Atom::VarId(next + 1), Atom::VarId(next + 2), ones)), next + 3)
+    let template<t, c, args, width, n, size>: Rule((
+        TypeTerm(c, args, t), vec_length(args) == 1, vec_get(args, int_lit(0)) == TypeArgument::Nat(size),
+        integer_width(size) == width, sub(shl(bigint(1), width), bigint(1)) == n
+    ) -> TypeTerm(c, args, t));
+    (facts_for(template, List(ty, Atom::VarId(next), Atom::VarId(next + 1), Atom::VarId(next + 2),
+        ones, Atom::VarId(next + 3))), next + 4)
 };
 
 pub enum Matched {
@@ -301,8 +303,11 @@ let store_integer = |body: Atom, site: Site, width: Atom, bits: Atom| -> List<Ac
 };
 
 let width_of = |ty: Atom, width: Atom, start: Int| -> List<Fact> {
-    let read<t, c, args, w>: Rule((TypeTerm(t, c, args), integer_width(args) == w) -> ());
-    facts_for(read, List(ty, Atom::VarId(start), Atom::VarId(start + 1), width))
+    let read<t, c, args, w, size>: Rule((
+        TypeTerm(c, args, t), vec_length(args) == 1,
+        vec_get(args, int_lit(0)) == TypeArgument::Nat(size), integer_width(size) == w
+    ) -> ());
+    facts_for(read, List(ty, Atom::VarId(start), Atom::VarId(start + 1), width, Atom::VarId(start + 2)))
 };
 
 let Emission: Type = (Atom, List<Fact>, List<Action>, Int);
@@ -313,7 +318,7 @@ let emit_literal = |ty: Atom, bits: Atom, site: Site, next: Int| -> Emission {
     let width = Atom::VarId(next);
     let kind = op_decl_atom(dialects::builtin::constant::<64>);
     (candidate(body, site.scope, site.phase), width_of(ty, width, next + 1),
-        append(store_operation(body, kind, ty, site), store_integer(body, site, width, bits)), next + 3)
+        append(store_operation(body, kind, ty, site), store_integer(body, site, width, bits)), next + 4)
 };
 
 let rhs = rec |term: Term, ty: Atom, ones: Atom, site: Site, next: Int| -> Emission {
@@ -464,12 +469,12 @@ let project_one = |source: (OpDef, Option<Int>)| -> List<Rule> {
                 let handle = Atom::VarId(10);
                 let bits = Atom::VarId(11);
                 let width = Atom::VarId(12);
-                let payload<t, op, attr, handle, bits, width, c, args>: Rule((
+                let payload<t, op, attr, handle, bits, width>: Rule((
                     Attribute(AttrOwner::Op(op), attr, handle),
-                    TypeTerm(t, c, args), integer_width(args) == width, integer_attribute(handle, width) == bits
+                    integer_attribute(handle, width) == bits
                 ) -> ());
-                let fields = facts_for(payload, List(t, op, constant_field, handle, bits, width,
-                    Atom::VarId(13), Atom::VarId(14)));
+                let fields = append(width_of(t, width, 13),
+                    facts_for(payload, List(t, op, constant_field, handle, bits, width)));
                 List(Rule::Clause(name, append(common, fields),
                     projected(expr, v, support, t, integer(t, bits), home, run, true, false)))
             },

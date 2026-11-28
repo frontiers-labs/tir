@@ -1,6 +1,4 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
-// RUN: not tir opt --verify %s
+// RUN: not tir opt %s 2>&1 | filecheck %s
 
 // A value-producing scf.ordered_for must carry an init operand whose type matches the
 // result type; an i1 init for an i32 result fails verification.
@@ -15,3 +13,5 @@ module {
   }
   module_end
 }
+
+// CHECK: ordered loop yield mismatch

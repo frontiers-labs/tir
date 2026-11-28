@@ -1,5 +1,3 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
 // RUN: not tir opt %s 2>&1 | filecheck %s
 
 // The first arm decides the result types; every other arm must agree.
@@ -17,4 +15,4 @@ module {
   module_end
 }
 
-// CHECK: failed typechecking: region exit
+// CHECK: region exit mismatch

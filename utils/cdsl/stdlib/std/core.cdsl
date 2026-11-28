@@ -16,6 +16,7 @@ pub type Map<K, V>;
 pub type Pair<A, B>;
 
 pub type Bits<W: Nat>;
+pub type BitCarrier<W: Nat>;
 pub type BackendReg;
 pub type Register;
 pub type State;
@@ -371,8 +372,14 @@ pub enum ImmSpec {
     Imm(String, String, Int, Int, Bool, Bool, Bool),
 }
 
+pub enum Typing {
+    None,
+    Apply(String, String, String),
+    EqualWidth(String, String),
+}
+
 pub enum OpFlags {
-    Flags(Bool, Bool, Bool, Bool, Bool),
+    Flags(Bool, Bool, Bool, Bool, Bool, Typing),
 }
 
 pub enum OpDef {
@@ -626,3 +633,9 @@ extract rust pair_second      => "@ct";
 extract rust multiset_of      => "@ct";
 extract rust multiset_insert  => "@ct";
 extract rust multiset_length  => "@ct";
+
+extract egglog Bits => "builtin.i";
+extract egglog BackendReg => "backend.reg";
+extract egglog State => "builtin.state";
+extract egglog Any => "@any";
+extract egglog BitCarrier => "@carrier";
