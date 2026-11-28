@@ -1,0 +1,12 @@
+// RUN: not tir opt %s 2>&1 | filecheck %s
+
+module {
+  %fn_fwd = func.func @fwd(%0: !i32) -> !i64 {
+    cfg.br ^done(%0 : !i32)
+  ^done(%1: !i64):
+    func.return %1
+  }
+  module_end
+}
+
+// CHECK: branch argument mismatch
