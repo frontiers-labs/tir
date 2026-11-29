@@ -1,5 +1,3 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
 // RUN: not tir opt %s 2>&1 | filecheck %s
 
 // A carried chain needs a continue and an exit result, like a carried value.
@@ -16,4 +14,4 @@ module {
   module_end
 }
 
-// CHECK: failed typechecking: theta shape
+// CHECK: theta shape mismatch

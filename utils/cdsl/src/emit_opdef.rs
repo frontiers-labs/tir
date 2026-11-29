@@ -1,8 +1,7 @@
 //! Direct Rust printer for typed `MlOpDef` declarations (`OutputKind::OpDef`).
 //!
-//! Emits TIR `OpSchema` (in `tir::OP_SCHEMAS`), `tir::schema::Signature`
-//! (with exact de Bruijn `Bound(i)` indices derived directly from the kernel's
-//! dependent types), `OpHandle` structs, `Operation`, `NativeDeclaration`,
+//! Emits TIR `OpSchema` (in `tir::OP_SCHEMAS`), compiled typing contracts,
+//! `OpHandle` structs, `Operation`, `NativeDeclaration`,
 //! `ImplementsOpInterface`, builders, constructors, generic parser/printer,
 //! `Theta`/`Gamma`/`CountedLoop`, and immediate validators — with ZERO string
 //! templates in `.cdsl` files!
@@ -10,8 +9,10 @@
 use std::fmt::Write;
 
 use crate::{
+    Error,
     check::Signature,
     core::{Lit, Sym, Term},
+    emit_typing,
     erase::{
         MlAttr, MlBind, MlCounted, MlDecl, MlImm, MlInterface, MlOpDef, MlParamKind, MlPort,
         MlProgram, MlRegion, PortArity,
@@ -181,157 +182,6 @@ fn format_attr_ty_str(sig: &Signature, attr: &MlAttr) -> (&'static str, &'static
     }
 }
 
-fn emit_pattern(
-    sig: &Signature,
-    t: &Term,
-    tparams: &[(String, MlParamKind)],
-    widened: bool,
-    out: &mut String,
-) {
-    if widened {
-        out.push_str("tir::schema::Pattern::Wildcard");
-        return;
-    }
-    match t {
-        Term::Var(x) => {
-            let name = sig.interner.resolve(*x);
-            if let Some(idx) = tparams.iter().position(|(pn, _)| pn == name) {
-                let _ = write!(out, "tir::schema::Pattern::Bound({idx}usize)");
-            } else {
-                out.push_str("tir::schema::Pattern::Wildcard");
-            }
-        }
-        Term::Lit(Lit::Int(n)) => {
-            let _ = write!(out, "tir::schema::Pattern::Nat({n}u64)");
-        }
-        Term::Ind(sym, args) => {
-            let nm = leaf_name(sig, *sym);
-            match (nm, args.as_slice()) {
-                ("Any", []) => out.push_str("tir::schema::Pattern::Wildcard"),
-                ("State", []) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"state\", &[tir::schema::Pattern::Wildcard])");
-                }
-                ("Index", []) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"index\", &[])");
-                }
-                ("UnitTy", []) | ("Unit", []) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"unit\", &[])");
-                }
-                ("BackendReg", []) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"backend\", \"reg\", &[tir::schema::Pattern::Wildcard, tir::schema::Pattern::Wildcard])");
-                }
-                ("VaList", []) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"cir\", \"va_list\", &[])");
-                }
-                ("El", [inner])
-                | ("Counter", [inner])
-                | ("Option", [inner])
-                | ("Optional", [inner])
-                | ("Variadic", [inner]) => emit_pattern(sig, inner, tparams, false, out),
-                ("Bits", [w]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"i\", &[");
-                    emit_pattern(sig, w, tparams, false, out);
-                    out.push_str("])");
-                }
-                ("Ptr", [_]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"ptr\", \"p\", &[tir::schema::Pattern::Wildcard])");
-                }
-                ("Float", [f]) => emit_pattern(sig, f, tparams, false, out),
-                ("Computation", [f, r, c]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"fp\", \"computation\", &[");
-                    emit_pattern(sig, f, tparams, false, out);
-                    out.push_str(", ");
-                    emit_pattern(sig, r, tparams, false, out);
-                    out.push_str(", ");
-                    emit_pattern(sig, c, tparams, false, out);
-                    out.push_str("])");
-                }
-                ("Vector", [elem, n]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"vector\", \"v\", &[");
-                    emit_pattern(sig, elem, tparams, false, out);
-                    out.push_str(", ");
-                    emit_pattern(sig, n, tparams, false, out);
-                    out.push_str("])");
-                }
-                ("Tuple", [_]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"tuple\", &[tir::schema::Pattern::Wildcard])");
-                }
-                ("Function", [_, _]) => {
-                    out.push_str("tir::schema::Pattern::Constructor(\"builtin\", \"fn\", &[tir::schema::Pattern::Wildcard, tir::schema::Pattern::Wildcard])");
-                }
-                _ => out.push_str("tir::schema::Pattern::Wildcard"),
-            }
-        }
-        _ => out.push_str("tir::schema::Pattern::Wildcard"),
-    }
-}
-
-fn emit_signature_const(sig: &Signature, op: &MlOpDef, out: &mut String) {
-    out.push_str("&tir::schema::Signature { binders: &[");
-    if !op.widened {
-        for (i, (_, pk)) in op.tparams.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            match pk {
-                MlParamKind::Nat => out.push_str("tir::schema::BinderKind::Nat"),
-                MlParamKind::Data => out.push_str("tir::schema::BinderKind::Data"),
-                MlParamKind::Sym => out.push_str("tir::schema::BinderKind::Sym"),
-                MlParamKind::FloatFormat => {
-                    out.push_str("tir::schema::BinderKind::Shapes(&[\
-                        tir::schema::Pattern::Constructor(\"builtin\", \"f\", &[tir::schema::Pattern::Nat(5u64), tir::schema::Pattern::Nat(10u64)]), \
-                        tir::schema::Pattern::Constructor(\"builtin\", \"f\", &[tir::schema::Pattern::Nat(8u64), tir::schema::Pattern::Nat(23u64)]), \
-                        tir::schema::Pattern::Constructor(\"builtin\", \"f\", &[tir::schema::Pattern::Nat(11u64), tir::schema::Pattern::Nat(52u64)])\
-                    ])");
-                }
-                MlParamKind::IndexOrInt => {
-                    out.push_str("tir::schema::BinderKind::Shapes(&[\
-                        tir::schema::Pattern::Constructor(\"builtin\", \"index\", &[]), \
-                        tir::schema::Pattern::Constructor(\"builtin\", \"i\", &[tir::schema::Pattern::Wildcard])\
-                    ])");
-                }
-            }
-        }
-    }
-    out.push_str("], inputs: &[");
-    for (i, p) in op.operands.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        if p.is_state {
-            out.push_str("tir::schema::Port::Many(tir::schema::Pattern::Constructor(\"builtin\", \"state\", &[tir::schema::Pattern::Wildcard]))");
-            continue;
-        }
-        let kind = match p.arity {
-            PortArity::Fixed => "Fixed",
-            PortArity::Optional => "Optional",
-            PortArity::Variadic => "Many",
-        };
-        let _ = write!(out, "tir::schema::Port::{kind}(");
-        emit_pattern(sig, &p.ty, &op.tparams, op.widened, out);
-        out.push(')');
-    }
-    out.push_str("], outputs: &[");
-    for (i, p) in op.results.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        if p.is_state {
-            out.push_str("tir::schema::Port::Many(tir::schema::Pattern::Constructor(\"builtin\", \"state\", &[tir::schema::Pattern::Wildcard]))");
-            continue;
-        }
-        let kind = match p.arity {
-            PortArity::Fixed => "Fixed",
-            PortArity::Optional => "Optional",
-            PortArity::Variadic => "Many",
-        };
-        let _ = write!(out, "tir::schema::Port::{kind}(");
-        emit_pattern(sig, &p.ty, &op.tparams, op.widened, out);
-        out.push(')');
-    }
-    out.push_str("] }");
-}
-
 fn format_scheme_str(sig: &Signature, op: &MlOpDef) -> String {
     let mut s = String::new();
     if !op.widened && !op.tparams.is_empty() {
@@ -356,6 +206,9 @@ fn format_scheme_str(sig: &Signature, op: &MlOpDef) -> String {
                 }
                 MlParamKind::IndexOrInt => {
                     let _ = write!(s, "{up}: index | int<_>");
+                }
+                MlParamKind::Unsupported => {
+                    s.push_str(&up);
                 }
             }
         }
@@ -493,7 +346,12 @@ fn interface_trait_info(iface: &MlInterface) -> Option<(&'static str, &'static s
 }
 
 #[allow(clippy::cognitive_complexity)]
-fn emit_op_body(sig: &Signature, op: &MlOpDef, in_macro: bool, out: &mut String) {
+fn emit_op_body(
+    sig: &Signature,
+    op: &MlOpDef,
+    in_macro: bool,
+    out: &mut String,
+) -> Result<(), Error> {
     let rname = &op.op_rust_name;
     let bname = format!("{rname}Builder");
     let safe_op_name = op.op_name.replace(['.', '-'], "_");
@@ -623,8 +481,8 @@ fn emit_op_body(sig: &Signature, op: &MlOpDef, in_macro: bool, out: &mut String)
     let _ = writeln!(out, ",\n    binding_inputs: {binding_inputs},");
     let _ = writeln!(out, "    counted_groups: {counted_groups},");
     let _ = writeln!(out, "    scheme: {scheme:?},");
-    out.push_str("    signature: ");
-    emit_signature_const(sig, op, out);
+    out.push_str("    typing: ");
+    emit_typing::emit(sig, op, out)?;
     out.push_str(",\n    assembly: ");
     if op.machine {
         out.push_str("Some(tir::schema::OpLayout { operands: &[], results: &[], attributes: ");
@@ -888,6 +746,7 @@ fn emit_op_body(sig: &Signature, op: &MlOpDef, in_macro: bool, out: &mut String)
 
     // 6. Builder + constructor function
     emit_builder_and_ctor(sig, op, &bname, &fn_ident, out);
+    Ok(())
 }
 
 fn emit_imm_check(imm: &MlImm, spelled: &str, out: &mut String) {
@@ -1744,7 +1603,11 @@ pub trait Theta {\n    fn predicate_slot(&self) -> usize;\n    fn body(&self) ->
     );
 }
 
-pub fn emit_opdef_module(sig: &Signature, ml: &MlProgram, strip_prefix: Option<&str>) -> String {
+pub fn emit_opdef_module(
+    sig: &Signature,
+    ml: &MlProgram,
+    strip_prefix: Option<&str>,
+) -> Result<String, Error> {
     let mut out = String::with_capacity(ml.decls.len() * 512 + 256);
     for decl in &ml.decls {
         match decl {
@@ -1783,7 +1646,7 @@ pub fn emit_opdef_module(sig: &Signature, ml: &MlProgram, strip_prefix: Option<&
                         "macro_rules! __cdsl_{}_{} {{\n    ($($host:path),* $(,)?) => {{",
                         op.op_dialect, op.op_rust_name
                     );
-                    emit_op_body(sig, op, true, &mut out);
+                    emit_op_body(sig, op, true, &mut out)?;
                     out.push_str("    };\n}\n\n");
                 } else {
                     let mod_name = format!("__cdsl_{}", op.op_name);
@@ -1792,7 +1655,7 @@ pub fn emit_opdef_module(sig: &Signature, ml: &MlProgram, strip_prefix: Option<&
                         out,
                         "mod {mod_name} {{\n#[allow(unused_imports)]\nuse super::*;\n#[allow(unused_imports)]\nuse ::tir;"
                     );
-                    emit_op_body(sig, op, false, &mut out);
+                    emit_op_body(sig, op, false, &mut out)?;
                     out.push_str("}\n");
                     let _ = writeln!(
                         out,
@@ -1804,5 +1667,5 @@ pub fn emit_opdef_module(sig: &Signature, ml: &MlProgram, strip_prefix: Option<&
             _ => {}
         }
     }
-    out
+    Ok(out)
 }

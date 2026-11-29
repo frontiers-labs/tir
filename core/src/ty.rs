@@ -78,7 +78,6 @@ impl Ctor {
 pub struct Spellings {
     terms: Rc<Terms>,
     printers: HashMap<CtorId, TypePrinter>,
-    variadic_tails: Vec<CtorId>,
     parsers: HashMap<&'static str, HashMap<&'static str, TypeParser>>,
 }
 
@@ -93,7 +92,6 @@ impl Spellings {
         Self {
             terms,
             printers: HashMap::new(),
-            variadic_tails: Vec::new(),
             parsers: HashMap::new(),
         }
     }
@@ -105,8 +103,8 @@ impl Spellings {
 
     pub(crate) fn register(&mut self, dialect: &'static str, spelling: &TypeSpelling) {
         self.printers.insert(spelling.ctor, spelling.print);
-        if spelling.variadic_tail && !self.variadic_tails.contains(&spelling.ctor) {
-            self.variadic_tails.push(spelling.ctor);
+        if spelling.variadic_tail {
+            self.terms.mark_variadic_tail(spelling.ctor);
         }
         for key in spelling.keys {
             self.register_parser(dialect, key, spelling.parse);
@@ -134,7 +132,7 @@ impl Spellings {
     }
 
     pub(crate) fn is_variadic_tail(&self, ty: TypeId) -> bool {
-        self.variadic_tails.contains(&self.terms.ctor(ty))
+        self.terms.is_variadic_tail(ty)
     }
 
     /// `ty` as the IR spells it, `!` first.

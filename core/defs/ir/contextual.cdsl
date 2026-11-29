@@ -1,0 +1,548 @@
+use std::core::*;
+use std::int::less;
+use std::bigint::{bigint, bigint_of, add};
+use ir::types::{BlockId, RegionId, TypeId, ValueId};
+use dialects::{func, scf};
+use ir::{
+    AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp, OptRegion, Place, Region,
+    Successor, SuccessorArgument, TypeArgument, TypeCtor, TypeTerm, Value, ValueSpec, Yield,
+    ctor_variadic_tail, layout_index_option, layout_opaque_pointer_width, type_attribute,
+};
+use values::Expr;
+
+pub let CallContract: Relation<(OperationKind, Int, Int, Int)>;
+pub let EqualWidthContract: Relation<(OperationKind, Int, Int)>;
+pub let Slot: Relation<(OperationId, Int, Int, Int, Int)>;
+let ValueType: Relation<(ValueId, TypeId)>;
+pub let InputType: Relation<(OperationId, Int, TypeId)>;
+pub let ResultType: Relation<(OperationId, Int, TypeId)>;
+let YieldType: Relation<(RegionId, Int, TypeId)>;
+let BlockArgument: Relation<(BlockId, Int, TypeId)>;
+let RegionPort: Relation<(RegionId, Int, TypeId)>;
+let BranchArgument: Relation<(OperationId, Int, Int)>;
+let BranchPrefix: Relation<(OperationId, Int, Int)>;
+let BranchTypes: Relation<(OperationId, Int, Int, Int, TypeId, TypeId)>;
+let HasBranchTypes: Relation<(OperationId, Int, Int)>;
+let WellTypedBranchArgument: Relation<(OperationId, Int, Int)>;
+let BoundPort: Relation<(RegionId, Int)>;
+let WellTypedBinding: Relation<(RegionId, String, Int, Int)>;
+let LiveEdge: Relation<(OperationId, Int)>;
+let ActualYield: Relation<(RegionId, Int)>;
+let BadYieldShape: Relation<(OperationId, String, Int)>;
+let HasBadYieldShape: Relation<RegionId>;
+let ExpectedYield: Relation<(RegionId, Int)>;
+let StructuredRegion: Relation<(OperationId, RegionId, String)>;
+let ThetaPredicate: Relation<(OperationId, RegionId, Int)>;
+let WellTypedThetaPredicate: Relation<OperationId>;
+let InvalidContext: Relation<(OperationId, String, Int, TypeId, TypeId)>;
+
+let value_type<def, slot, v, t, decl>: Rule(
+    Value(def, slot, ValueSpec::Of(v, t, decl)) -> ValueType(v, t)
+);
+let input_type<op, slot, v, t, node, owners, site, epoch>: Rule((
+    Operand(op, slot, Expr::At(v, node, owners, site, epoch)), ValueType(v, t)
+) -> InputType(op, slot, t));
+let result_type<op, slot, v, t, decl>: Rule(
+    Value(Def::Result(op), slot, ValueSpec::Of(v, t, decl)) -> ResultType(op, slot, t)
+);
+let yield_type<r, slot, v, t, node, owners, site, epoch>: Rule((
+    Yield(r, slot, Expr::At(v, node, owners, site, epoch)), ValueType(v, t)
+) -> YieldType(r, slot, t));
+let block_argument<b, slot, v, t, decl>: Rule(
+    Value(Def::BlockArg(b), slot, ValueSpec::Of(v, t, decl)) -> BlockArgument(b, slot, t)
+);
+let region_port<r, slot, v, t, decl>: Rule(
+    Value(Def::RegionPort(r), slot, ValueSpec::Of(v, t, decl)) -> RegionPort(r, slot, t)
+);
+
+let expected_branch_arg<op, edge, b, p, t>: Rule((
+    Successor(op, edge, b), BlockArgument(b, p, t)
+) -> BranchArgument(op, edge, p));
+let actual_branch_arg<op, edge, p, slot>: Rule(
+    SuccessorArgument(op, edge, p, slot) -> BranchArgument(op, edge, p)
+);
+let branch_types<op, edge, p, b, home, pos, slot, expected, actual>: Rule((
+    Successor(op, edge, b), Block(b, home, pos), BlockArgument(b, p, expected),
+    SuccessorArgument(op, edge, p, slot), InputType(op, slot, actual)
+) -> (BranchTypes(op, edge, p, slot, expected, actual), HasBranchTypes(op, edge, p)));
+let branch_arg<op, edge, p, slot, t>: Rule(
+    BranchTypes(op, edge, p, slot, t, t) -> WellTypedBranchArgument(op, edge, p)
+);
+let branch_start<op, edge, b>: Rule(Successor(op, edge, b) -> BranchPrefix(op, edge, 0));
+let branch_advance<op, edge, p>: Rule((
+    BranchPrefix(op, edge, p), BranchArgument(op, edge, p)
+) -> BranchPrefix(op, edge, p + 1));
+let bad_branch_arg<op, edge, p, kind, place, pos, display, loc>: Rule((
+    Operation(op, kind, place, pos, display, loc),
+    BranchArgument(op, edge, p), !HasBranchTypes(op, edge, p)
+) -> InvalidContext(op, "branch argument shape", p, -1, -1));
+
+let mismatched_branch_arg<op, edge, p, slot, expected, actual>: Rule((
+    BranchTypes(op, edge, p, slot, expected, actual), !WellTypedBranchArgument(op, edge, p)
+) -> InvalidContext(op, "branch argument", slot, expected, actual));
+
+let branch_gap<op, edge, p, kind, place, pos, display, loc>: Rule((
+    Operation(op, kind, place, pos, display, loc),
+    BranchArgument(op, edge, p), !BranchPrefix(op, edge, p)
+) -> InvalidContext(op, "branch argument", p, -1, -1));
+
+let bound_port<r, p, slot>: Rule(Binding(r, "entry", p, slot) -> BoundPort(r, p));
+let missing_entry<op, r, role, p, t>: Rule((
+    StructuredRegion(op, r, role), RegionPort(r, p, t), !BoundPort(r, p)
+) -> InvalidContext(op, "entry", p, t, -1));
+let entry<r, mode, op, region_slot, entry_block, p, slot, t>: Rule((
+    Binding(r, "entry", p, slot), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+    RegionPort(r, p, t), InputType(op, slot, t)
+) -> WellTypedBinding(r, "entry", p, slot));
+let exit<r, mode, op, region_slot, entry_block, p, slot, t>: Rule((
+    Binding(r, "exit", p, slot), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+    ResultType(op, p, t), YieldType(r, slot, t)
+) -> WellTypedBinding(r, "exit", p, slot));
+let feedback<r, p, slot, t>: Rule((
+    Binding(r, "feedback", p, slot), RegionPort(r, p, t), YieldType(r, slot, t)
+) -> WellTypedBinding(r, "feedback", p, slot));
+let bad_entry<r, p, slot, mode, op, region_slot, entry_block>: Rule((
+    Binding(r, "entry", p, slot), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+    !WellTypedBinding(r, "entry", p, slot)
+) -> InvalidContext(op, "entry", p, -1, -1));
+let bad_exit<r, p, slot, mode, op, region_slot, entry_block>: Rule((
+    Binding(r, "exit", p, slot), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+    ActualYield(r, slot), !HasBadYieldShape(r), !WellTypedBinding(r, "exit", p, slot)
+) -> InvalidContext(op, "region exit", p, -1, -1));
+let bad_feedback<r, p, slot, mode, op, region_slot, entry_block>: Rule((
+    Binding(r, "feedback", p, slot), Region(r, mode, OptOp::Some(op), region_slot, entry_block),
+    ActualYield(r, slot), !HasBadYieldShape(r), !WellTypedBinding(r, "feedback", p, slot)
+) -> InvalidContext(op, "region feedback", p, -1, -1));
+
+let live_edge<op, edge, b, home, pos>: Rule((
+    Successor(op, edge, b), Block(b, home, pos)
+) -> LiveEdge(op, edge));
+let bad_successor<op, edge, b, kind, place, pos, display, loc>: Rule((
+    Operation(op, kind, place, pos, display, loc), Successor(op, edge, b), !LiveEdge(op, edge)
+) -> InvalidContext(op, "branch destination", edge, -1, -1));
+
+let actual_yield<r, p, v, node, owners, site, epoch>: Rule(
+    Yield(r, p, Expr::At(v, node, owners, site, epoch)) -> ActualYield(r, p)
+);
+let exit_yield<r, p, slot>: Rule(Binding(r, "exit", p, slot) -> ExpectedYield(r, slot));
+let feedback_yield<r, p, slot>: Rule(Binding(r, "feedback", p, slot) -> ExpectedYield(r, slot));
+let theta<op, conditional, selector, r, p, polarity>: Rule(
+    Control(op, conditional, selector, true, OptRegion::Some(r), p, polarity)
+    -> (ThetaPredicate(op, r, p), ExpectedYield(r, p), StructuredRegion(op, r, "theta shape"))
+);
+let gamma<op, selector, feedback, body, pred, polarity, r, mode, slot, block>: Rule((
+    Control(op, true, selector, feedback, body, pred, polarity),
+    Region(r, mode, OptOp::Some(op), slot, block)
+) -> StructuredRegion(op, r, "gamma arm arity"));
+let predicate_type<op, r, p, t, c, decl, defaults, kind, args>: Rule((
+    ThetaPredicate(op, r, p), YieldType(r, p, t),
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "i", decl, defaults, kind),
+    vec_get(args, int_lit(0)) == TypeArgument::Nat(bigint(1))
+) -> WellTypedThetaPredicate(op));
+let bad_predicate<op, r, p>: Rule((
+    ThetaPredicate(op, r, p), !WellTypedThetaPredicate(op)
+) -> InvalidContext(op, "theta shape", p, -1, -1));
+let missing_yield<op, r, role, p>: Rule((
+    StructuredRegion(op, r, role), ExpectedYield(r, p), !ActualYield(r, p)
+) -> (BadYieldShape(op, role, p), HasBadYieldShape(r)));
+let extra_yield<op, r, role, p>: Rule((
+    StructuredRegion(op, r, role), ActualYield(r, p), !ExpectedYield(r, p)
+) -> (BadYieldShape(op, role, p), HasBadYieldShape(r)));
+let invalid_yield_shape<op, role, p>: Rule(
+    BadYieldShape(op, role, p) -> InvalidContext(op, role, p, -1, -1)
+);
+let invalid_region_mode<op, r, role, mode, slot, block>: Rule((
+    StructuredRegion(op, r, role), Region(r, mode, OptOp::Some(op), slot, block), mode != "graph"
+) -> InvalidContext(op, "region shape", slot, -1, -1));
+
+let Call: Relation<(OperationId, Int, Int, Int)>;
+let FunctionType: Relation<(TypeId, Vec<TypeArgument>, TypeId)>;
+let HasCallType: Relation<OperationId>;
+let CallType: Relation<(OperationId, Int, Vec<TypeArgument>, Int, TypeId)>;
+let ParameterScan: Relation<(OperationId, Int, Vec<TypeArgument>)>;
+let CallParameter: Relation<(OperationId, Int, TypeId)>;
+let VariadicCall: Relation<(OperationId, Int)>;
+let ArgumentSlot: Relation<(OperationId, Int, Int)>;
+let SuppliedCallArgument: Relation<(OperationId, Int)>;
+let HasCallParameter: Relation<(OperationId, Int)>;
+let WellTypedCallArgument: Relation<(OperationId, Int)>;
+let WellTypedCallResult: Relation<OperationId>;
+let StateType: Relation<TypeId>;
+let VariadicTypeConstructor: Relation<Int>;
+let VarArgsType: Relation<TypeId>;
+
+let state_type<t, c, args, decl, defaults, kind>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "state", decl, defaults, kind)
+) -> StateType(t));
+let variadic_type_constructor<c, dialect, name, decl, defaults, kind>: Rule((
+    TypeCtor(c, dialect, name, decl, defaults, kind), ctor_variadic_tail(decl) == true
+) -> VariadicTypeConstructor(c));
+let varargs_type<t, c, args>: Rule((
+    TypeTerm(c, args, t), VariadicTypeConstructor(c)
+) -> VarArgsType(t));
+let function_type<t, c, decl, defaults, kind, args, ins, out>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "fn", decl, defaults, kind),
+    vec_get(args, int_lit(0)) == TypeArgument::List(ins),
+    vec_get(args, int_lit(1)) == TypeArgument::Child(out)
+) -> FunctionType(t, ins, out));
+let call<op, k, place, pos, display, loc, c, a, r>: Rule((
+    CallContract(k, c, a, r), Operation(op, k, place, pos, display, loc)
+) -> Call(op, c, a, r));
+let call_type<op, c, a, r, slot, t, ins, out>: Rule((
+    Call(op, c, a, r), Slot(op, 0, slot, c, 0), InputType(op, slot, t),
+    FunctionType(t, ins, out)
+) -> (CallType(op, a, ins, r, out), HasCallType(op), ParameterScan(op, 0, ins)));
+let parameter<op, p, ins, t>: Rule((
+    ParameterScan(op, p, ins), vec_get(ins, p) == TypeArgument::Child(t)
+) -> (CallParameter(op, p, t), HasCallParameter(op, p), ParameterScan(op, p + 1, ins)));
+let variadic_call<op, p, ins, t>: Rule((
+    ParameterScan(op, p, ins), vec_get(ins, p) == TypeArgument::Child(t),
+    VarArgsType(t), vec_length(ins) == p + 1
+) -> VariadicCall(op, p));
+let actual_call_arg<op, c, a, r, slot, p>: Rule((
+    Call(op, c, a, r), Slot(op, 0, slot, a, p)
+) -> (ArgumentSlot(op, p, slot), SuppliedCallArgument(op, p)));
+let fixed_call_arg<op, p, slot, t>: Rule((
+    CallParameter(op, p, t), ArgumentSlot(op, p, slot), InputType(op, slot, t)
+) -> WellTypedCallArgument(op, p));
+let variadic_call_arg<op, start, p, slot, t>: Rule((
+    VariadicCall(op, start), ArgumentSlot(op, p, slot), InputType(op, slot, t),
+    less(p, start) == false, !StateType(t)
+) -> WellTypedCallArgument(op, p));
+let call_result<op, a, ins, r, out, slot>: Rule((
+    CallType(op, a, ins, r, out), Slot(op, 1, slot, r, 0), ResultType(op, slot, out)
+) -> WellTypedCallResult(op));
+let bad_callee<op, c, a, r, slot, actual>: Rule((
+    Call(op, c, a, r), Slot(op, 0, slot, c, 0), InputType(op, slot, actual), !HasCallType(op)
+) -> InvalidContext(op, "call callee", slot, -1, actual));
+let bad_call_arg<op, p, slot, actual, expected>: Rule((
+    ArgumentSlot(op, p, slot), InputType(op, slot, actual), CallParameter(op, p, expected),
+    !WellTypedCallArgument(op, p)
+) -> InvalidContext(op, "call argument", slot, expected, actual));
+let unexpected_call_arg<op, p, slot, actual>: Rule((
+    ArgumentSlot(op, p, slot), InputType(op, slot, actual), !HasCallParameter(op, p),
+    !WellTypedCallArgument(op, p)
+) -> InvalidContext(op, "call argument", slot, -1, actual));
+let missing_call_arg<op, p, expected>: Rule((
+    CallParameter(op, p, expected), !VariadicCall(op, p), !SuppliedCallArgument(op, p)
+) -> InvalidContext(op, "missing call argument", p, expected, -1));
+let bad_call_result<op, a, ins, r, expected, slot, actual>: Rule((
+    CallType(op, a, ins, r, expected), Slot(op, 1, slot, r, 0), ResultType(op, slot, actual),
+    !WellTypedCallResult(op)
+) -> InvalidContext(op, "call result", slot, expected, actual));
+
+let Bitcast: Relation<(OperationId, Int, Int)>;
+let BitcastOperand: Relation<(OperationId, Int, TypeId)>;
+let BitcastResult: Relation<(OperationId, Int, TypeId)>;
+let ScalarWidth: Relation<(TypeId, BigInt)>;
+let BitcastWidth: Relation<(OperationId, TypeId, BigInt)>;
+let WellTypedBitcast: Relation<OperationId>;
+
+let bitcast<op, k, place, pos, display, loc, i, r>: Rule((
+    EqualWidthContract(k, i, r), Operation(op, k, place, pos, display, loc)
+) -> Bitcast(op, i, r));
+let integer_width<t, c, decl, defaults, kind, args, width>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "i", decl, defaults, kind),
+    vec_get(args, int_lit(0)) == TypeArgument::Nat(width)
+) -> ScalarWidth(t, width));
+let float_width<t, c, decl, defaults, kind, args, exponent, mantissa>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "f", decl, defaults, kind),
+    vec_get(args, int_lit(0)) == TypeArgument::Nat(exponent),
+    vec_get(args, int_lit(1)) == TypeArgument::Nat(mantissa)
+) -> ScalarWidth(t, add(add(exponent, mantissa), bigint(1))));
+let bitcast_operand<op, i, r, slot, t>: Rule((
+    Bitcast(op, i, r), Slot(op, 0, slot, i, 0), InputType(op, slot, t)
+) -> BitcastOperand(op, slot, t));
+let bitcast_result<op, i, r, slot, t>: Rule((
+    Bitcast(op, i, r), Slot(op, 1, slot, r, 0), ResultType(op, slot, t)
+) -> BitcastResult(op, slot, t));
+let bitcast_input_width<op, slot, t, width>: Rule((
+    BitcastOperand(op, slot, t), ScalarWidth(t, width)
+) -> BitcastWidth(op, t, width));
+let bitcast_result_width<op, slot, t, width>: Rule((
+    BitcastResult(op, slot, t), ScalarWidth(t, width)
+) -> BitcastWidth(op, t, width));
+let bitcast_width<op, islot, rslot, a, b, width>: Rule((
+    BitcastOperand(op, islot, a), BitcastResult(op, rslot, b),
+    BitcastWidth(op, a, width), BitcastWidth(op, b, width)
+) -> WellTypedBitcast(op));
+let IndexType: Relation<TypeId>;
+let LayoutScope: Table<(OperationId, OperationId), Int, Merge::Min>;
+let LayoutIndex: Relation<(OperationId, Int, Int)>;
+let LayoutPointer: Relation<(OperationId, Int, Int)>;
+let NearestIndex: Table<OperationId, Int, Merge::Min>;
+let NearestPointer: Table<OperationId, Int, Merge::Min>;
+let ScopedIndex: Relation<(OperationId, Int)>;
+let HasIndexOption: Relation<OperationId>;
+let IndexWidth: Relation<(OperationId, Int)>;
+
+let index_type<t, c, args, decl, defaults, kind>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "index", decl, defaults, kind), vec_length(args) == 0
+) -> IndexType(t));
+let same_index_width<op, input, result, t>: Rule((
+    BitcastOperand(op, input, t), BitcastResult(op, result, t), IndexType(t)
+) -> WellTypedBitcast(op));
+let input_layout_scope<op, i, r, slot, ty>: Rule((
+    Bitcast(op, i, r), InputType(op, slot, ty), IndexType(ty)
+) -> LayoutScope(op, op, 0));
+let result_layout_scope<op, i, r, slot, ty>: Rule((
+    Bitcast(op, i, r), ResultType(op, slot, ty), IndexType(ty)
+) -> LayoutScope(op, op, 0));
+let graph_layout_scope<op, scope, distance, k, r, p, d, l, mode, parent, slot, entry>: Rule((
+    LayoutScope(op, scope, distance), Operation(scope, k, Place::InGraph(r), p, d, l),
+    Region(r, mode, OptOp::Some(parent), slot, entry)
+) -> LayoutScope(op, parent, distance + 1));
+let block_layout_scope<op, scope, distance, k, b, p, d, l, r, bpos, mode, parent, slot, entry>: Rule((
+    LayoutScope(op, scope, distance), Operation(scope, k, Place::InBlock(b), p, d, l),
+    Block(b, OptRegion::Some(r), bpos), Region(r, mode, OptOp::Some(parent), slot, entry)
+) -> LayoutScope(op, parent, distance + 1));
+let layout_index<op, scope, distance, h, width>: Rule((
+    LayoutScope(op, scope, distance), Attribute(AttrOwner::Op(scope), "layout.spec", h),
+    layout_index_option(h) == width
+) -> (LayoutIndex(op, distance, width), NearestIndex(op, distance)));
+let layout_pointer<op, scope, distance, h, width>: Rule((
+    LayoutScope(op, scope, distance), Attribute(AttrOwner::Op(scope), "layout.spec", h),
+    layout_opaque_pointer_width(h) == width
+) -> (LayoutPointer(op, distance, width), NearestPointer(op, distance)));
+let scoped_index<op, distance, width>: Rule((
+    NearestIndex(op, distance), LayoutIndex(op, distance, width), width != -1
+) -> (ScopedIndex(op, width), HasIndexOption(op)));
+let index_option<op, width>: Rule(ScopedIndex(op, width) -> IndexWidth(op, width));
+let pointer_fallback<op, distance, width>: Rule((
+    NearestPointer(op, distance), LayoutPointer(op, distance, width), width != -1,
+    !HasIndexOption(op)
+) -> IndexWidth(op, width));
+let index_input_width<op, slot, t, width>: Rule((
+    BitcastOperand(op, slot, t), IndexType(t), IndexWidth(op, width)
+) -> BitcastWidth(op, t, bigint_of(width)));
+let index_result_width<op, slot, t, width>: Rule((
+    BitcastResult(op, slot, t), IndexType(t), IndexWidth(op, width)
+) -> BitcastWidth(op, t, bigint_of(width)));
+
+let bad_bitcast<op, input, result, input_slot, result_slot>: Rule((
+    BitcastOperand(op, input_slot, input), BitcastResult(op, result_slot, result),
+    !WellTypedBitcast(op)
+) -> InvalidContext(op, "bitcast width", result_slot, input, result));
+
+let FunctionBody: Relation<(OperationId, RegionId, TypeId)>;
+let HasFunctionBody: Relation<OperationId>;
+let FunctionRegion: Relation<RegionId>;
+let FunctionDeclaration: Relation<OperationId>;
+let FunctionSignature: Relation<(OperationId, Vec<TypeArgument>, TypeId)>;
+let BodyPort: Relation<(OperationId, Int, TypeId)>;
+let BodyExtent: Table<OperationId, Int, Merge::Max>;
+let BodyScan: Relation<(OperationId, Vec<TypeArgument>, Int, Int)>;
+let FunctionPortTypes: Relation<(OperationId, Int, TypeId, TypeId)>;
+let HasFunctionPortType: Relation<(OperationId, Int)>;
+let FunctionParametersMatch: Relation<OperationId>;
+let ReturnInRegion: Relation<(OperationId, RegionId)>;
+let CfgReturn: Relation<(OperationId, TypeId)>;
+let ReturnValue: Relation<(OperationId, Int, TypeId)>;
+let HasReturnValue: Relation<OperationId>;
+
+let function_declaration<op, place, pos, display, loc>: Rule(
+    Operation(op, func::func.kind, place, pos, display, loc) -> FunctionDeclaration(op)
+);
+let function_body<op, r, mode, block, h, out>: Rule((
+    FunctionDeclaration(op), Region(r, mode, OptOp::Some(op), 0, block),
+    Attribute(AttrOwner::Op(op), "ret_type", h), type_attribute(h) == out
+) -> (FunctionBody(op, r, out), FunctionRegion(r), HasFunctionBody(op), BodyExtent(op, 0)));
+let function_signature<op, t, ins, out>: Rule((
+    FunctionDeclaration(op), ResultType(op, 0, t), FunctionType(t, ins, out)
+) -> FunctionSignature(op, ins, out));
+let graph_function_port<op, r, out, p, t>: Rule((
+    FunctionBody(op, r, out), RegionPort(r, p, t)
+) -> BodyPort(op, p, t));
+let cfg_function_port<op, r, out, b, pos, p, t>: Rule((
+    FunctionBody(op, r, out), Region(r, "cfg", OptOp::Some(op), 0, OptBlock::Some(b)),
+    Block(b, OptRegion::Some(r), pos), BlockArgument(b, p, t)
+) -> BodyPort(op, p, t));
+let body_extent<op, p, t>: Rule(BodyPort(op, p, t) -> BodyExtent(op, p + 1));
+let return_in_region<r, b, bpos, ret, pos, display, loc>: Rule((
+    Block(b, OptRegion::Some(r), bpos),
+    Operation(ret, func::r#return.kind, Place::InBlock(b), pos, display, loc)
+) -> ReturnInRegion(ret, r));
+let return_in_parent_block<ret, r, mode, owner, slot, entry, k, b, pos, d, loc, outer, bpos>: Rule((
+    ReturnInRegion(ret, r), !FunctionRegion(r),
+    Region(r, mode, OptOp::Some(owner), slot, entry),
+    Operation(owner, k, Place::InBlock(b), pos, d, loc),
+    Block(b, OptRegion::Some(outer), bpos)
+) -> ReturnInRegion(ret, outer));
+let return_in_parent_graph<ret, r, mode, owner, slot, entry, k, outer, pos, d, loc>: Rule((
+    ReturnInRegion(ret, r), !FunctionRegion(r),
+    Region(r, mode, OptOp::Some(owner), slot, entry),
+    Operation(owner, k, Place::InGraph(outer), pos, d, loc)
+) -> ReturnInRegion(ret, outer));
+let cfg_return<op, r, out, ret>: Rule((
+    FunctionBody(op, r, out), ReturnInRegion(ret, r)
+) -> CfgReturn(ret, out));
+
+let body_scan<op, ins, out>: Rule(
+    FunctionSignature(op, ins, out) -> BodyScan(op, ins, 0, 0)
+);
+let body_scan_state<op, ins, slot, index, t>: Rule((
+    BodyScan(op, ins, slot, index), BodyPort(op, slot, t), StateType(t)
+) -> BodyScan(op, ins, slot + 1, index));
+let body_scan_data<op, ins, slot, index, t>: Rule((
+    BodyScan(op, ins, slot, index), BodyPort(op, slot, t), !StateType(t)
+) -> BodyScan(op, ins, slot + 1, index + 1));
+let body_port_types<op, ins, slot, index, expected, actual>: Rule((
+    BodyScan(op, ins, slot, index), BodyPort(op, slot, actual),
+    vec_get(ins, index) == TypeArgument::Child(expected), !StateType(actual)
+) -> (FunctionPortTypes(op, slot, expected, actual), HasFunctionPortType(op, slot)));
+let mismatched_function_parameter<op, p, expected, actual>: Rule((
+    FunctionPortTypes(op, p, expected, actual), expected != actual
+) -> InvalidContext(op, "function parameter", p, expected, actual));
+let body_params_match<op, ins, count, index>: Rule((
+    BodyScan(op, ins, count, index), BodyExtent(op, count), vec_length(ins) == index
+) -> FunctionParametersMatch(op));
+let cfg_return_value<ret, out, slot, t>: Rule((
+    CfgReturn(ret, out), Slot(ret, 0, slot, 0, 0), InputType(ret, slot, t)
+) -> (ReturnValue(ret, slot, t), HasReturnValue(ret)));
+
+let missing_function_body<op>: Rule((
+    FunctionDeclaration(op), !HasFunctionBody(op)
+) -> InvalidContext(op, "function body", -1, -1, -1));
+let bad_function_parameter<op, p, t>: Rule((
+    BodyPort(op, p, t), !StateType(t), !HasFunctionPortType(op, p)
+) -> InvalidContext(op, "function parameter", p, -1, t));
+let bad_function_parameters<op, r, out>: Rule((
+    FunctionBody(op, r, out), !FunctionParametersMatch(op)
+) -> InvalidContext(op, "function parameter count", -1, -1, -1));
+let bad_cfg_return<ret, expected, actual, slot>: Rule((
+    CfgReturn(ret, expected), ReturnValue(ret, slot, actual), expected != actual
+) -> InvalidContext(ret, "function return", slot, expected, actual));
+let missing_cfg_return<ret, expected>: Rule((
+    CfgReturn(ret, expected), !UnitType(expected), !HasReturnValue(ret)
+) -> InvalidContext(ret, "missing function return", 0, expected, -1));
+
+let GraphFunction: Relation<(OperationId, RegionId, TypeId)>;
+let UnitType: Relation<TypeId>;
+let GraphFunctionYield: Relation<(RegionId, Int)>;
+let WellTypedGraphYield: Relation<(RegionId, Int)>;
+let GraphDataYield: Relation<(RegionId, Int)>;
+let HasGraphReturn: Relation<RegionId>;
+let OrderedLoop: Relation<OperationId>;
+let HasOrderedBody: Relation<OperationId>;
+let OrderedBody: Relation<(OperationId, RegionId, BlockId)>;
+let OrderedYield: Relation<(OperationId, OperationId)>;
+let WellTypedOrderedYield: Relation<(OperationId, Int)>;
+
+let unit_type<t, c, args, decl, defaults, kind>: Rule((
+    TypeTerm(c, args, t), TypeCtor(c, "builtin", "unit", decl, defaults, kind)
+) -> UnitType(t));
+let graph_function<op, r, block, out>: Rule((
+    FunctionBody(op, r, out), Region(r, "graph", OptOp::Some(op), 0, block)
+) -> GraphFunction(op, r, out));
+let bad_function_result<op, r, expected, actual, ins>: Rule((
+    FunctionBody(op, r, expected), FunctionSignature(op, ins, actual), expected != actual
+) -> InvalidContext(op, "function result", 0, expected, actual));
+let graph_function_yield<op, r, out, p>: Rule((
+    GraphFunction(op, r, out), ActualYield(r, p)
+) -> GraphFunctionYield(r, p));
+let graph_state_yield<r, p, t>: Rule((
+    GraphFunctionYield(r, p), YieldType(r, p, t), StateType(t)
+) -> WellTypedGraphYield(r, p));
+let graph_data_yield<op, r, out, p>: Rule((
+    GraphFunction(op, r, out), YieldType(r, p, out), !UnitType(out)
+) -> (WellTypedGraphYield(r, p), GraphDataYield(r, p), HasGraphReturn(r)));
+let duplicate_graph_data<op, r, out, p, first>: Rule((
+    GraphFunction(op, r, out), GraphDataYield(r, p), GraphDataYield(r, first),
+    less(first, p) == true
+) -> InvalidContext(op, "function yields", p, -1, out));
+let invalid_graph_yield<op, r, out, p>: Rule((
+    GraphFunction(op, r, out), GraphFunctionYield(r, p), !WellTypedGraphYield(r, p)
+) -> InvalidContext(op, "function yields", p, -1, -1));
+let missing_graph_return<op, r, out>: Rule((
+    GraphFunction(op, r, out), !UnitType(out), !HasGraphReturn(r)
+) -> InvalidContext(op, "function yields", 0, -1, -1));
+
+let ordered_loop<op, place, pos, display, loc>: Rule(
+    Operation(op, scf::ordered_for.kind, place, pos, display, loc) -> OrderedLoop(op)
+);
+let ordered_body<op, r, b, bpos>: Rule((
+    OrderedLoop(op), Region(r, "cfg", OptOp::Some(op), 0, OptBlock::Some(b)),
+    Block(b, OptRegion::Some(r), bpos)
+) -> (OrderedBody(op, r, b), HasOrderedBody(op)));
+let missing_ordered_body<op>: Rule(
+    (OrderedLoop(op), !HasOrderedBody(op)) -> InvalidContext(op, "ordered loop body", -1, -1, -1)
+);
+
+let OrderedInitial: Relation<(OperationId, Int, TypeId)>;
+let HasOrderedInitial: Relation<(OperationId, Int)>;
+let HasOrderedPort: Relation<(OperationId, Int)>;
+let HasOrderedResult: Relation<(OperationId, Int)>;
+
+let ordered_initial<op, p, field, offset, t>: Rule((
+    OrderedLoop(op), Slot(op, 0, p, field, offset), less(field, 2) == true,
+    InputType(op, p, t)
+) -> (OrderedInitial(op, p, t), HasOrderedInitial(op, p)));
+let ordered_port<op, r, b, p, t>: Rule((
+    OrderedBody(op, r, b), BlockArgument(b, p, t)
+) -> HasOrderedPort(op, p));
+let ordered_result<op, p, t>: Rule((
+    OrderedLoop(op), ResultType(op, p, t)
+) -> HasOrderedResult(op, p));
+let mismatched_ordered_entry<op, r, b, p, expected, actual>: Rule((
+    OrderedBody(op, r, b), OrderedInitial(op, p, expected), BlockArgument(b, p, actual),
+    expected != actual
+) -> InvalidContext(op, "ordered loop entry", p, expected, actual));
+let unexpected_ordered_entry<op, r, b, p, actual>: Rule((
+    OrderedBody(op, r, b), BlockArgument(b, p, actual), !HasOrderedInitial(op, p)
+) -> InvalidContext(op, "ordered loop entry", p, -1, actual));
+let missing_ordered_entry<op, r, b, p, expected>: Rule((
+    OrderedBody(op, r, b), OrderedInitial(op, p, expected), !HasOrderedPort(op, p)
+) -> InvalidContext(op, "ordered loop entry", p, expected, -1));
+let mismatched_ordered_result<op, p, expected, actual>: Rule((
+    OrderedInitial(op, p, expected), ResultType(op, p, actual), expected != actual
+) -> InvalidContext(op, "ordered loop result", p, expected, actual));
+let unexpected_ordered_result<op, p, actual>: Rule((
+    OrderedLoop(op), ResultType(op, p, actual), !HasOrderedInitial(op, p)
+) -> InvalidContext(op, "ordered loop result", p, -1, actual));
+let missing_ordered_result<op, p, expected>: Rule((
+    OrderedInitial(op, p, expected), !HasOrderedResult(op, p)
+) -> InvalidContext(op, "ordered loop result", p, expected, -1));
+let ordered_yield<op, r, entry, b, bpos, y, ypass, ydisplay, yloc>: Rule((
+    OrderedBody(op, r, entry), Block(b, OptRegion::Some(r), bpos),
+    Operation(y, scf::r#yield.kind, Place::InBlock(b), ypass, ydisplay, yloc)
+) -> OrderedYield(op, y));
+let ordered_yield_type<op, y, p, slot, t>: Rule((
+    OrderedYield(op, y), ResultType(op, p, t), InputType(y, slot, t), p == slot + 1
+) -> WellTypedOrderedYield(y, p));
+let invalid_ordered_result<op, y, p, t>: Rule((
+    OrderedYield(op, y), ResultType(op, p, t), p != 0, !WellTypedOrderedYield(y, p)
+) -> InvalidContext(op, "ordered loop yield", p, -1, -1));
+let invalid_ordered_yield<op, y, p, result, v, node, owners, site, epoch>: Rule((
+    OrderedYield(op, y), Operand(y, p, Expr::At(v, node, owners, site, epoch)),
+    result == p + 1, !WellTypedOrderedYield(y, result)
+) -> InvalidContext(op, "ordered loop yield", result, -1, -1));
+
+pub let rules = List(value_type, input_type, result_type, yield_type, block_argument, region_port,
+    expected_branch_arg, actual_branch_arg, branch_types, branch_arg, branch_start, branch_advance,
+    bound_port, entry, exit, feedback, live_edge,
+    actual_yield, exit_yield, feedback_yield, theta, gamma, predicate_type,
+    state_type, variadic_type_constructor, varargs_type, function_type, call,
+    bitcast, integer_width, float_width,
+    unit_type, function_declaration, function_body, function_signature, graph_function_port,
+    cfg_function_port, body_extent, return_in_region, graph_function, graph_function_yield, graph_state_yield,
+    ordered_loop, ordered_body, ordered_yield, ordered_yield_type,
+    index_type, input_layout_scope, result_layout_scope, graph_layout_scope, block_layout_scope,
+    layout_index, layout_pointer);
+pub let select_layout = List(scoped_index);
+pub let complete = List(
+    call_type, parameter, variadic_call, actual_call_arg, fixed_call_arg, variadic_call_arg, call_result,
+    bitcast_operand, bitcast_result, bitcast_input_width, bitcast_result_width, bitcast_width, same_index_width,
+    body_scan, body_scan_state, body_scan_data, body_port_types, body_params_match,
+    return_in_parent_block, return_in_parent_graph, cfg_return, cfg_return_value,
+    ordered_initial, ordered_port, ordered_result,
+    missing_yield, extra_yield, graph_data_yield, index_option, pointer_fallback, index_input_width, index_result_width,
+);
+pub let diagnose = List(bad_branch_arg, mismatched_branch_arg, branch_gap, bad_entry, missing_entry, bad_exit, bad_feedback, bad_successor, bad_predicate,
+    invalid_yield_shape, invalid_region_mode, bad_callee, bad_call_arg, unexpected_call_arg, missing_call_arg, bad_call_result, bad_bitcast,
+    bad_function_result, missing_function_body, bad_function_parameter, mismatched_function_parameter,
+    bad_function_parameters, bad_cfg_return, missing_cfg_return,
+    invalid_graph_yield, duplicate_graph_data, missing_graph_return,
+    missing_ordered_body, mismatched_ordered_entry, unexpected_ordered_entry, missing_ordered_entry,
+    mismatched_ordered_result, unexpected_ordered_result, missing_ordered_result,
+    invalid_ordered_result, invalid_ordered_yield);
+pub let diagnostics = ir::scope::written_table(bad_entry);

@@ -1,5 +1,3 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
 // RUN: not tir opt %s 2>&1 | filecheck %s
 
 // The new gamma's arms are unordered regions; a block-structured arm parses
@@ -15,4 +13,4 @@ module {
   module_end
 }
 
-// CHECK: failed typechecking: region shape
+// CHECK: region shape mismatch

@@ -76,6 +76,7 @@ pub enum MlParamKind {
     Sym,
     FloatFormat,
     IndexOrInt,
+    Unsupported,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +181,19 @@ pub struct MlImm {
     pub allow_text: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlTyping {
+    Apply {
+        callee: usize,
+        arguments: usize,
+        result: usize,
+    },
+    EqualWidth {
+        input: usize,
+        result: usize,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct MlOpDef {
     pub op_qname: Sym,
@@ -197,6 +211,7 @@ pub struct MlOpDef {
     pub interfaces: Vec<MlInterface>,
     pub binds: Option<MlBind>,
     pub counted: Option<MlCounted>,
+    pub typing: Option<MlTyping>,
     pub immediates: Vec<MlImm>,
     pub macro_def: bool,
     pub custom_format: bool,
@@ -1190,25 +1205,30 @@ pub fn decode_egglog_program(
 // ── Structured OpDef Decoding (Real Dependent Types!) ────────────────────────
 
 fn unwrap_port_type(sig: &Signature, t: &Term) -> (Term, PortArity, bool) {
-    match t {
-        Term::Ind(sym, args) => {
-            let nm = leaf_name(sig.interner.resolve(*sym));
-            match (nm, args.as_slice()) {
-                ("Variadic", [inner]) => {
-                    let (base, _, is_st) = unwrap_port_type(sig, inner);
-                    (base, PortArity::Variadic, is_st)
-                }
-                ("Option" | "Optional", [inner]) => {
-                    let (base, _, is_st) = unwrap_port_type(sig, inner);
-                    (base, PortArity::Optional, is_st)
-                }
-                ("El", [inner]) => unwrap_port_type(sig, inner),
-                ("State", []) => (t.clone(), PortArity::Fixed, true),
-                _ => (t.clone(), PortArity::Fixed, false),
+    if let Term::Ind(sym, args) = t {
+        let name = sig.interner.resolve(*sym);
+        match (name, args.as_slice()) {
+            ("std::core::Variadic", [inner]) => {
+                let (base, _, is_state) = unwrap_port_type(sig, inner);
+                return (base, PortArity::Variadic, is_state);
             }
+            ("std::core::Option", [inner]) => {
+                let (base, _, is_state) = unwrap_port_type(sig, inner);
+                return (base, PortArity::Optional, is_state);
+            }
+            _ => {}
         }
-        _ => (t.clone(), PortArity::Fixed, false),
+        match egg_tag(sig, *sym).map(|(tag, _)| tag) {
+            Some("@identity") => {
+                if let [inner] = args.as_slice() {
+                    return unwrap_port_type(sig, inner);
+                }
+            }
+            Some("builtin.state") if args.is_empty() => return (t.clone(), PortArity::Fixed, true),
+            _ => {}
+        }
     }
+    (t.clone(), PortArity::Fixed, false)
 }
 
 fn decode_port_list(sig: &Signature, list_term: &Term) -> Result<Vec<MlPort>, Error> {
@@ -1486,17 +1506,71 @@ fn is_op_def_result_type(sig: &Signature, ty: &Rc<Value>) -> bool {
 }
 
 fn classify_param_kind(sig: &Signature, ann: Option<&Term>) -> MlParamKind {
+    use MlParamKind::*;
     match ann {
-        Some(Term::Ind(s, _)) | Some(Term::Global(s)) => {
-            match leaf_name(sig.interner.resolve(*s)) {
-                "Nat" | "Int" => MlParamKind::Nat,
-                "Format" => MlParamKind::FloatFormat,
-                "IndexOrInt" => MlParamKind::IndexOrInt,
-                "Rounding" | "Contraction" => MlParamKind::Sym,
-                _ => MlParamKind::Data,
-            }
+        None | Some(Term::Sort(crate::core::Sort::Type)) => Data,
+        Some(Term::Ind(sym, args)) if args.is_empty() => kind_annotation(sig, *sym),
+        Some(Term::Global(sym)) => kind_annotation(sig, *sym),
+        _ => Unsupported,
+    }
+}
+
+fn kind_annotation(sig: &Signature, sym: Sym) -> MlParamKind {
+    use MlParamKind::*;
+    if matches!(
+        sig.interner.resolve(sym),
+        "std::core::Nat" | "Int" | "std::core::Int"
+    ) {
+        return Nat;
+    }
+    match egg_tag(sig, sym).map(|(tag, _)| tag) {
+        Some("@format") => FloatFormat,
+        Some("@symbol") => Sym,
+        Some("@index_or_int") => IndexOrInt,
+        _ => Unsupported,
+    }
+}
+
+fn decode_typing(
+    sig: &Signature,
+    typing: &Term,
+    operands: &[MlPort],
+    results: &[MlPort],
+) -> Result<Option<MlTyping>, Error> {
+    let Term::Ctor(_, kind, args) = typing else {
+        return Err(Error("operation typing contract".into()));
+    };
+    let port = |ports: &[MlPort], term: &Term, arity: PortArity, direction: &str| {
+        let name = decode_str(sig, term)?;
+        ports
+            .iter()
+            .position(|candidate| {
+                candidate.name == name && candidate.arity == arity && !candidate.is_state
+            })
+            .ok_or_else(|| {
+                Error(format!(
+                    "typing contract {direction} '{name}' must be a {arity:?} data port"
+                ))
+            })
+    };
+    match (sig.interner.resolve(*kind), args.as_slice()) {
+        ("None", []) => Ok(None),
+        ("Apply", [callee, arguments, result]) => {
+            let callee = port(operands, callee, PortArity::Fixed, "callee")?;
+            let arguments = port(operands, arguments, PortArity::Variadic, "argument segment")?;
+            let result = port(results, result, PortArity::Fixed, "result")?;
+            Ok(Some(MlTyping::Apply {
+                callee,
+                arguments,
+                result,
+            }))
         }
-        _ => MlParamKind::Data,
+        ("EqualWidth", [input, result]) => {
+            let input = port(operands, input, PortArity::Fixed, "input")?;
+            let result = port(results, result, PortArity::Fixed, "result")?;
+            Ok(Some(MlTyping::EqualWidth { input, result }))
+        }
+        _ => Err(Error("operation typing contract".into())),
     }
 }
 
@@ -1540,6 +1614,14 @@ fn decode_op_def(sig: &mut Signature, name: Sym, body: &Term) -> Result<Option<M
             let binds = decode_bind_spec(sig, &args[11], &operands)?;
             let counted = decode_counted_spec(sig, &args[12], &operands)?;
             let immediates = decode_imm_list(sig, &args[13])?;
+            let typing = match args.get(15) {
+                Some(Term::Ctor(_, _, flags)) => flags
+                    .get(5)
+                    .map(|typing| decode_typing(sig, typing, &operands, &results))
+                    .transpose()?
+                    .flatten(),
+                _ => None,
+            };
             let (assembly_attrs, macro_def, custom_format, widened, format_enabled, machine) =
                 if args.len() >= 16 {
                     let asm = decode_attr_list(sig, &args[14])?;
@@ -1580,6 +1662,7 @@ fn decode_op_def(sig: &mut Signature, name: Sym, body: &Term) -> Result<Option<M
                 interfaces,
                 binds,
                 counted,
+                typing,
                 immediates,
                 macro_def,
                 custom_format,
@@ -1618,6 +1701,7 @@ fn decode_op_def(sig: &mut Signature, name: Sym, body: &Term) -> Result<Option<M
                 interfaces,
                 binds: None,
                 counted: None,
+                typing: None,
                 immediates: Vec::new(),
                 macro_def: false,
                 custom_format: false,
@@ -4274,9 +4358,8 @@ pub fn erase_program_mode(
                     continue;
                 }
                 let has_rust = sig.extracts.contains_key(&(ExtractTarget::Rust, ind.iname));
-                let has_egg = sig
-                    .extracts
-                    .contains_key(&(ExtractTarget::Egglog, ind.iname));
+                let has_egg = egg_tag(sig, ind.iname)
+                    .is_some_and(|(tag, _)| !matches!(tag, "@format" | "@symbol"));
                 if !has_rust && !has_egg {
                     decls_out.push(MlDecl::Ind(ind));
                 }
@@ -4412,9 +4495,8 @@ fn erase_opdef_mode(sig: &mut Signature, module_prefix: Option<&str>) -> Result<
                     continue;
                 }
                 let has_rust = sig.extracts.contains_key(&(ExtractTarget::Rust, ind.iname));
-                let has_egg = sig
-                    .extracts
-                    .contains_key(&(ExtractTarget::Egglog, ind.iname));
+                let has_egg = egg_tag(sig, ind.iname)
+                    .is_some_and(|(tag, _)| !matches!(tag, "@format" | "@symbol"));
                 if !has_rust && !has_egg {
                     decls_out.push(MlDecl::Ind(ind));
                 }

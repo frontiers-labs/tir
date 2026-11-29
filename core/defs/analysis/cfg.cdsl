@@ -160,7 +160,7 @@ pub let output_table = rec |rule: Rule, index: Int| -> String {
 };
 
 pub let state_type = {
-    let state_ty<ctor, decl, def, ty, args>: Rule((TypeCtor(ctor, "builtin", "state", decl, def), TypeTerm(ty, ctor, args)) -> StateTypeId(ty));
+    let state_ty<ctor, decl, def, ty, args, type_kind>: Rule((TypeCtor(ctor, "builtin", "state", decl, def, type_kind), TypeTerm(ctor, args, ty)) -> StateTypeId(ty));
     state_ty
 };
 

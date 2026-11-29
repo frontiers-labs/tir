@@ -1,5 +1,7 @@
 // RUN: tir opt %s | filecheck %s
 
+#dl = #layout.spec<!ptr.p = {size = !nat.max<32, 64>, abi = 64}>
+
 module {
   %fn_to_double = func.func @to_double(%0: !i64) -> !f64 {
     %1 = bitcast %0 : !f64
@@ -8,6 +10,17 @@ module {
   %fn_to_integer = func.func @to_integer(%0: !f64) -> !i64 {
     %1 = bitcast %0 : !i64
     func.return %1
+  }
+  %fn_index = func.func @index_identity(%0: !index) -> !index {
+    %1 = bitcast %0 : !index
+    func.return %1
+  }
+  module {layout.spec = #dl} {
+    %fn_to_index = func.func @to_index(%0: !i64) -> !index {
+      %1 = bitcast %0 : !index
+      func.return %1
+    }
+    module_end
   }
   module_end
 }
@@ -18,3 +31,9 @@ module {
 // CHECK: %{{[0-9]+}} = func.func @to_integer(%{{[0-9]+}}: !f64) -> !i64 {
 // CHECK-NEXT: %{{[0-9]+}} = bitcast %{{[0-9]+}} : !i64
 // CHECK-NEXT: func.return %{{[0-9]+}}
+// CHECK: %{{[0-9]+}} = func.func @index_identity(%[[ARG:[0-9]+]]: !index) -> !index {
+// CHECK-NEXT: %[[BITS:[0-9]+]] = bitcast %[[ARG]] : !index
+// CHECK-NEXT: func.return %[[BITS]]
+// CHECK: %{{[0-9]+}} = func.func @to_index(%[[ARG:[0-9]+]]: !i64) -> !index {
+// CHECK-NEXT: %[[BITS:[0-9]+]] = bitcast %[[ARG]] : !index
+// CHECK-NEXT: func.return %[[BITS]]

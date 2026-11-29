@@ -2,16 +2,15 @@ use std::core::*;
 use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
 use values::Expr;
 
+pub mod types;
 pub mod scope;
 pub mod lowering;
+pub mod contextual;
 pub mod signatures;
-pub mod types;
 pub mod interfaces;
 pub mod rewrites;
 
-pub let integer_width: Int -> Int;
-pub let fp_format: Int -> Int;
-pub let type_argument: (Int, Int) -> Int;
+pub let integer_width: BigInt -> Int;
 pub let bool_attribute: AttrHandle -> Bool;
 pub let case_attribute: AttrHandle -> String;
 pub let int_attribute: (Int, Int) -> AttrHandle;
@@ -22,6 +21,9 @@ pub let int_to_string: Int -> String;
 pub let bit_attribute: AttrHandle -> Int;
 pub let int_attr_value: AttrHandle -> Int;
 pub let fp_exceptions_observable: AttrHandle -> Bool;
+pub let ctor_variadic_tail: Int -> Bool;
+pub let layout_index_option: AttrHandle -> Int;
+pub let layout_opaque_pointer_width: AttrHandle -> Int;
 pub let int_aligned: (Int, Int) -> Bool;
 pub let inc_last_segment: AttrHandle -> AttrHandle;
 pub let segments_1: Int -> AttrHandle;
@@ -73,8 +75,19 @@ extract egglog Def => "Def";
 extract egglog ValueSpec => "ValueSpec";
 extract egglog AttrOwner => "AttrOwner";
 
-pub let TypeTerm: Relation<{ id: TypeId, constructor: Int, arguments: Int }>;
-pub let TypeCtor: Relation<{ id: Int, dialect: String, name: String, declaration: Int, default_argument: Int }>;
+pub enum TypeArgument {
+    Nat(BigInt),
+    Symbol(Int),
+    Child(TypeId),
+    Bound(Int),
+    Lambda(Int, TypeArgument),
+    List(Vec<TypeArgument>),
+}
+
+extract egglog TypeArgument => "TypeArgument";
+
+pub let TypeTerm: Table<(Int, Vec<TypeArgument>), TypeId, Merge::Unique>;
+pub let TypeCtor: Relation<{ id: Int, dialect: String, name: String, declaration: Int, default_argument: Pair<Int, Vec<TypeArgument>>, kind: Int }>;
 pub let Symbol: Relation<{ id: Int, spelling: String, entity: Int, kind: Int }>;
 pub let Operand: Table<(OperationId, Int), Expr, Merge::Unique>;
 

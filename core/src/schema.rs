@@ -10,7 +10,9 @@ use linkme::distributed_slice;
 use crate::ty::{Kind, Param, TypeArg};
 use crate::{Context, TypeId};
 
-pub use crate::typecheck::signature::{Argument, BinderKind, Pattern, Port, Signature};
+pub use crate::typecheck::contract::{
+    ContextualTyping, SignatureArity, SignatureKind, TypeNode, TypePort, TypeTest, TypingContract,
+};
 
 /// An operand or result: its name, its type in the op's scheme (`?` first
 /// for an optional one, `*` for a variadic segment), and whether it is a
@@ -56,8 +58,8 @@ pub struct OpSchema {
     /// The signature scheme the operands and results are checked against;
     /// see [`tir_symbolic::scheme`].
     pub scheme: &'static str,
-    /// Type patterns and quantified binders from the CDSL signature.
-    pub signature: &'static Signature,
+    /// Compiled relational instructions for the CDSL signature.
+    pub typing: &'static TypingContract,
     /// The assembly form, when the fields above describe the pre-allocation form.
     pub assembly: Option<OpLayout>,
 }

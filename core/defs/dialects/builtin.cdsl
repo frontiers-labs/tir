@@ -161,10 +161,10 @@ pub let trunci<In: Nat, Out: Nat> = op {
 };
 
 pub let bitcast<w: Nat> = op {
-    signature: (input: Bits<w>) -> (result: Bits<w>),
+    signature: (input: BitCarrier<w>) -> (result: BitCarrier<w>),
     exec: |input| bits::bitcast(input),
+    typing: Typing::EqualWidth("input", "result"),
     interfaces: (Speculatable,),
-    widened: true,
 };
 
 pub let assume = op {

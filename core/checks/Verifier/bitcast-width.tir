@@ -1,6 +1,4 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
-// RUN: not tir opt %s
+// RUN: not tir opt %s 2>&1 | filecheck %s
 
 // A bitcast preserves the complete bit pattern, so its source and result must
 // have the same width.
@@ -12,3 +10,5 @@ module {
   }
   module_end
 }
+
+// CHECK: bitcast width mismatch

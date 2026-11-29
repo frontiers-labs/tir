@@ -1,4 +1,4 @@
-mod attribute_store;
+pub(crate) mod attribute_store;
 mod keys;
 mod op_spec;
 mod queries;
@@ -127,10 +127,6 @@ impl Context {
         let mut engine = EGraph::default();
         ir_program::bind_integer_width(engine.database_mut(), tir_symbolic::term::integer_width)
             .unwrap_or_else(|error| panic!("IR integer width: {error}"));
-        ir_program::bind_type_argument(engine.database_mut(), tir_symbolic::term::type_argument)
-            .unwrap_or_else(|error| panic!("IR type argument: {error}"));
-        ir_program::bind_fp_format(engine.database_mut(), tir_symbolic::term::fp_format)
-            .unwrap_or_else(|error| panic!("IR floating-point format: {error}"));
         ir_program::bind_bool_attribute(engine.database_mut(), attribute_store::boolean)
             .unwrap_or_else(|error| panic!("IR bool attribute: {error}"));
         ir_program::bind_case_attribute(engine.database_mut(), attribute_store::case_name)
@@ -154,6 +150,21 @@ impl Context {
             attribute_store::fp_exceptions_observable,
         )
         .unwrap_or_else(|error| panic!("IR fp exceptions observable: {error}"));
+        ir_program::bind_ctor_variadic_tail(
+            engine.database_mut(),
+            tir_symbolic::term::ctor_variadic_tail,
+        )
+        .expect("IR type constructor variadic tail");
+        ir_program::bind_layout_index_option(
+            engine.database_mut(),
+            attribute_store::layout_index_option,
+        )
+        .expect("IR layout index option");
+        ir_program::bind_layout_opaque_pointer_width(
+            engine.database_mut(),
+            attribute_store::layout_opaque_pointer_width,
+        )
+        .expect("IR layout pointer width");
         ir_program::bind_int_aligned(engine.database_mut(), attribute_store::int_aligned)
             .unwrap_or_else(|error| panic!("IR int aligned: {error}"));
         ir_program::bind_inc_last_segment(engine.database_mut(), attribute_store::inc_last_segment)
@@ -164,6 +175,7 @@ impl Context {
             .unwrap_or_else(|error| panic!("IR segments_2: {error}"));
         ir_program::bind_segments_4(engine.database_mut(), attribute_store::segments_4)
             .unwrap_or_else(|error| panic!("IR segments_4: {error}"));
+        crate::typecheck::bind(engine.database_mut()).expect("typechecking primitives");
         op_spec::bind_native(&mut engine);
         ir_program::install_schema(engine.database_mut()).expect(stringify!(IR schema));
         crate::passes::eqsat::generated::install_schema(engine.database_mut())

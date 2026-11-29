@@ -7,7 +7,7 @@ use std::int::less;
 use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
 use ir::{
     Arm, AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
-    OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    OptRegion, Place, Region, Successor, SuccessorArgument, TypeArgument, TypeCtor, TypeTerm, Value, ValueSpec,
     Yield, int_attribute, integer_width, segments_2,
 };
 use ir::scope::{CyclePath, DependsOn, ReaderAt, cycles, dependencies, readers};
@@ -186,13 +186,14 @@ let phase_views = {
     let v_port<r, sl, v, ty, decl>: Rule(
         Value(Def::RegionPort(r), sl, ValueSpec::Of(v, ty, decl)) -> PortVal(r, sl, v)
     );
-    let st_ty<ctor, decl, def, ty, args>: Rule(
-        (TypeCtor(ctor, "builtin", "state", decl, def), TypeTerm(ty, ctor, args))
+    let st_ty<ctor, decl, def, ty, args, type_kind>: Rule(
+        (TypeCtor(ctor, "builtin", "state", decl, def, type_kind), TypeTerm(ctor, args, ty))
         -> StateTypeId(ty)
     );
-    let int_ty<ctor, decl, def, ty, args>: Rule(
-        (TypeCtor(ctor, "builtin", "i", decl, def), TypeTerm(ty, ctor, args))
-        -> (IntTypeId(ty), IntTypeWidth(ty, integer_width(args)))
+    let int_ty<ctor, decl, def, ty, args, type_kind, n>: Rule(
+        (TypeCtor(ctor, "builtin", "i", decl, def, type_kind), TypeTerm(ctor, args, ty),
+         vec_length(args) == 1, vec_get(args, int_lit(0)) == TypeArgument::Nat(n))
+        -> (IntTypeId(ty), IntTypeWidth(ty, integer_width(n)))
     );
     Schedule::Once(List(op_v, y_v, v_ty, v_def, v_port, st_ty, int_ty))
 };

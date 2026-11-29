@@ -12,6 +12,13 @@ use crate::attributes::AttributeValue;
 struct Payload {
     key: Key,
     value: Arc<AttributeValue>,
+    opaque_pointer_width: Option<OpaquePointerWidth>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OpaquePointerWidth {
+    Known(u32),
+    Invalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -42,12 +49,25 @@ impl Hash for Payload {
 impl BaseValue for Payload {}
 
 pub(super) fn encode_id(context: &Context, value: AttributeValue) -> i64 {
+    let opaque_pointer_width = match &value {
+        AttributeValue::LayoutSpec(spec) => {
+            let terms = context.terms();
+            let opaque = crate::ptr::opaque_pointer(terms);
+            spec.entry_for(terms, opaque).map(|_| {
+                spec.entry_layout(terms, opaque)
+                    .and_then(|(size, _, _)| u32::try_from(size).ok())
+                    .map_or(OpaquePointerWidth::Invalid, OpaquePointerWidth::Known)
+            })
+        }
+        _ => None,
+    };
     let id = context.mint();
     let engine = context.engine();
     let db = engine.database();
     let payload = db.base(Payload {
         key: Key::Native(id),
         value: Arc::new(value),
+        opaque_pointer_width,
     });
     i64::from(payload.raw())
 }
@@ -128,6 +148,7 @@ pub(super) fn literal(
             .base(Payload {
                 key: Key::Integer { width, bits },
                 value: Arc::new(value),
+                opaque_pointer_width: None,
             })
             .raw(),
     ))
@@ -149,6 +170,7 @@ pub(super) fn predicate(context: &tir_egglog::PrimCtx<'_>, name: String) -> Opti
             .base(Payload {
                 key: Key::Predicate(pred),
                 value: Arc::new(AttributeValue::Predicate(pred)),
+                opaque_pointer_width: None,
             })
             .raw(),
     ))
@@ -218,6 +240,36 @@ pub(super) fn fp_exceptions_observable(
     Some(observable)
 }
 
+pub(super) fn layout_index_option(context: &tir_egglog::PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context
+        .base_values()
+        .try_read::<Payload>(Value::new(index))?;
+    let AttributeValue::LayoutSpec(spec) = payload.value.as_ref() else {
+        return None;
+    };
+    Some(
+        spec.option("index")?
+            .as_int()
+            .and_then(|value| u32::try_from(value).ok())
+            .map_or(-1, i64::from),
+    )
+}
+
+pub(super) fn layout_opaque_pointer_width(
+    context: &tir_egglog::PrimCtx<'_>,
+    handle: i64,
+) -> Option<i64> {
+    let index = u32::try_from(handle).ok()?;
+    let payload = context
+        .base_values()
+        .try_read::<Payload>(Value::new(index))?;
+    match payload.opaque_pointer_width? {
+        OpaquePointerWidth::Known(width) => Some(i64::from(width)),
+        OpaquePointerWidth::Invalid => Some(-1),
+    }
+}
+
 pub(super) fn int_aligned(_: &tir_egglog::PrimCtx<'_>, offset: i64, align: i64) -> Option<bool> {
     Some(align > 0 && offset >= 0 && offset % align == 0)
 }
@@ -249,6 +301,7 @@ pub(super) fn inc_last_segment(context: &tir_egglog::PrimCtx<'_>, handle: i64) -
             .base(Payload {
                 key: Key::Segments(sizes),
                 value: Arc::new(updated),
+                opaque_pointer_width: None,
             })
             .raw(),
     ))
@@ -272,6 +325,7 @@ fn segments(context: &tir_egglog::PrimCtx<'_>, raw: &[i64]) -> Option<i64> {
             .base(Payload {
                 key: Key::Segments(sizes),
                 value: Arc::new(value),
+                opaque_pointer_width: None,
             })
             .raw(),
     ))
@@ -293,4 +347,57 @@ pub(super) fn segments_4(
     d: i64,
 ) -> Option<i64> {
     segments(context, &[a, b, c, d])
+}
+
+pub(crate) fn signature_segments_length(
+    context: &tir_egglog::PrimCtx<'_>,
+    handle: i64,
+) -> Option<i64> {
+    let payload = context
+        .base_values()
+        .try_read::<Payload>(Value::new(u32::try_from(handle).ok()?))?;
+    match payload.value.as_ref() {
+        AttributeValue::Array(items) => i64::try_from(items.len()).ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn signature_segment_size(
+    context: &tir_egglog::PrimCtx<'_>,
+    handle: i64,
+    index: i64,
+) -> Option<i64> {
+    let payload = context
+        .base_values()
+        .try_read::<Payload>(Value::new(u32::try_from(handle).ok()?))?;
+    let AttributeValue::Array(items) = payload.value.as_ref() else {
+        return None;
+    };
+    match items.get(usize::try_from(index).ok()?)? {
+        AttributeValue::UInt(size) => i64::try_from(*size).ok(),
+        AttributeValue::Int(size) if *size >= 0 => Some(*size),
+        _ => None,
+    }
+}
+
+pub(crate) fn signature_attribute_matches(
+    context: &tir_egglog::PrimCtx<'_>,
+    handle: i64,
+    kind: String,
+    vocabulary: String,
+) -> Option<bool> {
+    let payload = context
+        .base_values()
+        .try_read::<Payload>(Value::new(u32::try_from(handle).ok()?))?;
+    let kind = kind.strip_prefix('?').unwrap_or(&kind);
+    let value = payload.value.as_ref();
+    Some(
+        crate::operation::attr_type_matches(kind, value)
+            && match value {
+                AttributeValue::Predicate(predicate) if !vocabulary.is_empty() => vocabulary
+                    .split_ascii_whitespace()
+                    .any(|name| name == predicate.name()),
+                _ => true,
+            },
+    )
 }

@@ -43,9 +43,9 @@ let EraseRegion: Relation<RegionId>;
 let EraseBlock: Relation<BlockId>;
 
 let phase_kinds = || -> Schedule {
-    let state_ty<c, decl, def, ty, args>: Rule((
-        TypeCtor(c, "builtin", "state", decl, def),
-        TypeTerm(ty, c, args)
+    let state_ty<c, decl, def, ty, args, type_kind>: Rule((
+        TypeCtor(c, "builtin", "state", decl, def, type_kind),
+        TypeTerm(c, args, ty)
     ) -> StateTypeId(ty));
 
     let e_const: Rule(() -> EliminableKind(builtin::constant.kind));

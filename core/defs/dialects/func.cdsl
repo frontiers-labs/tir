@@ -3,6 +3,7 @@ use ir::types::{AnyRegion, Function, TypeAttr};
 
 pub let call = op {
     signature: (callee: Function<Any, Any>, args: ..Any, state: ..State) -> (result: Any, out_state: ..State),
+    typing: Typing::Apply("callee", "args", "result"),
     interfaces: (Apply, ResourceEffects),
     custom_format: true,
     macro_def: true,

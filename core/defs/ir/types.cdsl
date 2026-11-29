@@ -61,3 +61,20 @@ pub type IntegerPred;
 pub type FloatPred;
 pub type PointerPred;
 pub type Predicate<V>;
+
+
+// Exponent width, stored mantissa width, and the IEEE storage width.
+pub let ieee_formats = List((5, 10, 16), (8, 23, 32), (11, 52, 64));
+extract rust ieee_formats => "@ct";
+
+extract egglog Ptr => "ptr.p";
+extract egglog Vector => "vector.v";
+extract egglog Tuple => "builtin.tuple";
+extract egglog Function => "builtin.fn";
+extract egglog Index => "builtin.index";
+extract egglog UnitTy => "builtin.unit";
+extract egglog VaList => "cir.va_list";
+extract egglog El => "@identity";
+extract egglog Counter => "@identity";
+extract egglog Float => "@identity";
+extract egglog IndexOrInt => "@index_or_int";
