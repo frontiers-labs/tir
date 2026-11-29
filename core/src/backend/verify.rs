@@ -15,9 +15,10 @@ pub fn verify_machine_ir(context: &Context, root: OpId) -> Result<(), Error> {
     // the chains rather than re-deriving them, so the rule that describes them
     // is the one that already did.
     crate::verify_state_forks(context, root)?;
+    let view = context.view();
     let mut stack = vec![root];
     while let Some(op_id) = stack.pop() {
-        if !context.has_operation(op_id) {
+        if !view.has_operation(op_id) {
             continue;
         }
         let op = context.get_op(op_id);
@@ -29,7 +30,7 @@ pub fn verify_machine_ir(context: &Context, root: OpId) -> Result<(), Error> {
             verify_assignment(context, &op)?;
         }
         for region in op.regions().iter().copied() {
-            for block in context.get_region(region).iter(context.clone()) {
+            for block in context.get_region(region).iter() {
                 if symbol {
                     crate::backend::verify_block_order(context, &block)?;
                 }
@@ -41,13 +42,14 @@ pub fn verify_machine_ir(context: &Context, root: OpId) -> Result<(), Error> {
 }
 
 fn verify_state_operands(context: &Context, op: &OpHandle) -> Result<(), Error> {
+    let view = context.view();
     for value in op.state_operands().iter().copied() {
-        if !context.has_value(value) {
+        if !view.has_value(value) {
             continue;
         }
-        let defined = match context.get_value(value).defining_op() {
-            Some(def) => context.has_operation(def),
-            None => context.is_block_argument(value),
+        let defined = match view.get_value(value).defining_op() {
+            Some(def) => view.has_operation(def),
+            None => view.is_block_argument(value),
         };
         if !defined {
             return Err(Error::VerificationError(format!(
@@ -63,8 +65,9 @@ fn verify_state_operands(context: &Context, op: &OpHandle) -> Result<(), Error> 
 fn verify_instruction_ports(context: &Context, op: &OpHandle) -> Result<(), Error> {
     // An operand or result the rest of the IR has retired names nothing: the op
     // that produced it went, and this one was not rewritten with it.
+    let view = context.view();
     for value in op.operands().iter().chain(op.results().iter()) {
-        if !context.has_value(*value) {
+        if !view.has_value(*value) {
             return Err(Error::VerificationError(format!(
                 "{} names %{}, which no longer exists",
                 op.name().as_str(),
@@ -197,7 +200,10 @@ fn register_values(context: &Context, symbol: &OpHandle) -> Vec<ValueId> {
     let mut seen = HashSet::new();
     let mut values = Vec::new();
     let record = |value: ValueId, seen: &mut HashSet<ValueId>, values: &mut Vec<ValueId>| {
-        if context.has_value(value) && value_class(context, value).is_some() && seen.insert(value) {
+        if context.view().has_value(value)
+            && value_class(context, value).is_some()
+            && seen.insert(value)
+        {
             values.push(value);
         }
     };

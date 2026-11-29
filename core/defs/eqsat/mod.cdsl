@@ -1,12 +1,21 @@
 // EqSat Equality Saturation Pass.
 use std::core::*;
+use ir::{Attribute, Operand, Operation, Value, Yield};
+use ir::lowering::{seed, type_evidence};
 
 mod rewrites;
-pub use ir::lowering::{Evidence, seed, type_evidence};
-pub let project: List<Rule> = ir::lowering::project(rewrites::builtin_list);
-pub let builtin_rewrites: List<Rule> = ir::lowering::lower(rewrites::builtin_list);
 
-pub let run = |rules: List<Rewrite>, cost: CostModel| {
-    std::saturate(rules);
-    std::extract(cost)
-};
+let project: List<Rule> = ir::lowering::project(rewrites::builtin_list);
+let builtin_rewrites: List<Rule> = ir::lowering::lower(rewrites::builtin_list);
+extract rust project => "@ct";
+extract rust builtin_rewrites => "@ct";
+
+pub let run = |root: OperationId| executable(List(
+    bind_invocation(root),
+    saturate(append(seed, append(project, append(type_evidence, builtin_rewrites)))),
+    extract(
+        List(table_keys(Operand), table_rows(Yield)),
+        List(carry_relation(Operation), carry_table(Value), carry_table(Operand), carry_table(Attribute)),
+        default_cost
+    )
+));

@@ -107,9 +107,10 @@ macro_rules! impl_target_machine {
             }
 
             fn register_dialects(&self, context: &$crate::Context) {
-                context.register_dialect::<$crate::backend::AsmDialect>();
-                context.register_dialect::<$dialect>();
-                context.register_reg_classes(register_info().classes);
+                let mut registry = context.registry_mut();
+                registry.register_dialect::<$crate::backend::AsmDialect>();
+                registry.register_dialect::<$dialect>();
+                registry.register_reg_classes(register_info().classes);
             }
 
             fn data_layout(

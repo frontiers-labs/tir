@@ -49,8 +49,6 @@ pub struct Dependences {
     /// of operation `index` are `predecessors[starts[index]..starts[index + 1]]`.
     predecessors: Vec<usize>,
     starts: Vec<usize>,
-    register_users: Vec<Vec<OpId>>,
-    register_live_out: Vec<bool>,
 }
 
 impl Dependences {
@@ -62,8 +60,6 @@ impl Dependences {
             ops: ops.to_vec(),
             predecessors: Vec::new(),
             starts: Vec::with_capacity(ops.len() + 1),
-            register_users: vec![Vec::new(); ops.len()],
-            register_live_out: vec![false; ops.len()],
         };
         // `(operation, predecessor)`: the one column the graph is sorted from.
         let mut edges = Vec::new();
@@ -81,7 +77,7 @@ impl Dependences {
     // A register a definition and a use share orders them; see
     // [`in_place_edges`].
     fn add_register_edges(
-        &mut self,
+        &self,
         context: &Context,
         assignment: &RegAssignment,
         edges: &mut Vec<(usize, usize)>,
@@ -97,24 +93,7 @@ impl Dependences {
             let defs = defs.chain(regs.defs.iter().filter_map(placed));
             accesses.extend(defs.map(|register| (register, index, true)));
         }
-        let mut users: Vec<(usize, usize)> = Vec::new();
-        let live_out = &mut self.register_live_out;
-        in_place_edges(
-            accesses,
-            edges,
-            |writer, reader| users.push((writer, reader)),
-            |writer| live_out[writer] = true,
-        );
-        users.sort_unstable();
-        for (writer, reader) in users {
-            self.register_users[writer].push(self.ops[reader]);
-        }
-    }
-
-    /// Readers of this operation's register definitions, unless a definition
-    /// leaves the block. A final write remains observable in successor blocks.
-    pub fn local_register_users(&self, index: usize) -> Option<&[OpId]> {
-        (!self.register_live_out[index]).then_some(&self.register_users[index])
+        in_place_edges(accesses, edges);
     }
 
     /// The operations the reference order's `index` must follow, as indices
@@ -193,14 +172,10 @@ fn terminator_barriers(context: &Context, ops: &[OpId], edges: &mut Vec<(usize, 
 // The order a name written in place carries, as edges: a read follows the
 // last write, and a write follows both the last write and every read since
 // it. `accesses` is `(name, operation, writes)`, in any order: an operation
-// reads before it writes. `read` is told the writer and the reader of each
-// read of a name written in the block, and `left` the last writer of each
-// name.
+// reads before it writes.
 fn in_place_edges<N: Ord + Copy>(
     mut accesses: Vec<(N, usize, bool)>,
     edges: &mut Vec<(usize, usize)>,
-    mut read: impl FnMut(usize, usize),
-    mut left: impl FnMut(usize),
 ) {
     accesses.sort_unstable();
     for name in accesses.chunk_by(|a, b| a.0 == b.0) {
@@ -211,9 +186,6 @@ fn in_place_edges<N: Ord + Copy>(
                 edges.push((index, writer));
             }
             if !writes {
-                if let Some(writer) = writer {
-                    read(writer, index);
-                }
                 continue;
             }
             let readers = name[unwritten..at].iter().map(|reader| reader.1);
@@ -224,9 +196,6 @@ fn in_place_edges<N: Ord + Copy>(
             );
             writer = Some(index);
             unwritten = at + 1;
-        }
-        if let Some(writer) = writer {
-            left(writer);
         }
     }
 }
@@ -243,12 +212,13 @@ fn value_edges(context: &Context, ops: &[OpId], edges: &mut Vec<(usize, usize)>)
     let mut read: Vec<(ValueId, usize)> = Vec::new();
     let mut defined: Vec<(ValueId, usize)> = Vec::new();
     let mut parameters: Vec<(ValueId, usize, bool)> = Vec::new();
+    let view = context.view();
     let mut holders = Vec::new();
     for (index, &op) in ops.iter().enumerate() {
         let op = context.get_op(op);
         read.extend(op.operands().iter().map(|&operand| (operand, index)));
         for result in op.results() {
-            match context.block_of_argument(result) {
+            match view.block_of_argument(result) {
                 Some(_) => parameters.push((result, index, true)),
                 None => defined.push((result, index)),
             }
@@ -263,7 +233,7 @@ fn value_edges(context: &Context, ops: &[OpId], edges: &mut Vec<(usize, usize)>)
     }
     defined.sort_unstable();
     for &(value, index) in &read {
-        if context.block_of_argument(value).is_some() {
+        if view.block_of_argument(value).is_some() {
             parameters.push((value, index, false));
             continue;
         }
@@ -275,7 +245,7 @@ fn value_edges(context: &Context, ops: &[OpId], edges: &mut Vec<(usize, usize)>)
             _ => {}
         }
     }
-    in_place_edges(parameters, edges, |_, _| {}, |_| {});
+    in_place_edges(parameters, edges);
 }
 
 /// Every operation of `block` follows what it depends on: the definitions it
@@ -327,7 +297,7 @@ pub fn verify_block_order(context: &Context, block: &BlockHandle) -> Result<(), 
 fn nested_operands(context: &Context, op: &OpHandle) -> Vec<ValueId> {
     let mut operands = Vec::new();
     for region in op.regions().iter().copied() {
-        for block in context.get_region(region).iter(context.clone()) {
+        for block in context.get_region(region).iter() {
             for nested in block.op_ids() {
                 let nested = context.get_op(nested);
                 operands.extend(nested.operands());

@@ -16,9 +16,11 @@ fn control_flow_derived_from_pc_writes() {
     use tir::Operation;
 
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<AsmDialect>();
-    context.register_dialect::<RiscvDialect>();
-    context.register_dialect::<tir_arm64::Arm64Dialect>();
+    context.registry_mut().register_dialect::<AsmDialect>();
+    context.registry_mut().register_dialect::<RiscvDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_arm64::Arm64Dialect>();
 
     let gpr = |index: u16| {
         AttributeValue::Register(RegisterAttr::Physical {

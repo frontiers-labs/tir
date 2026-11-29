@@ -1,51 +1,26 @@
 id: eqsat-native-entry
 language: rust
 severity: error
-message: EqSat executes the checked CDSL driver on the live operand and yield relations.
+message: EqSat schedules the checked CDSL executable.
 files:
   - core/src/passes/eqsat.rs
 rule:
   any:
     - pattern: >-
-        fn run(&mut self, $ROOT: OpId, $CTX: &Context) -> Result<(), PassError> { $$$BODY }
+        fn schedule(&self, $ROOT: OpId) -> Result<Executable, PassError> { $$$BODY }
       not:
-        has:
-          pattern: >-
-            generated::run(db, &roots, &[operations, values, operands, attributes],
-            &[generated::seed(), generated::project(),
-            generated::type_evidence(), generated::builtin_rewrites()], DEFAULT_COST_MODEL)
-          stopBy: end
+        pattern: >-
+          fn schedule(&self, $ROOT: OpId) -> Result<Executable, PassError> {
+            Ok(generated::run(generated::OperationId::from_raw($ROOT.number())))
+          }
     - kind: call_expression
       not:
         any:
-          - pattern: context.egraph()
-          - pattern: context.begin_eqsat(root)
-          - pattern: engine.database_mut()
-          - pattern: db.table(stringify!(Operand))
-          - pattern: db.table(stringify!(Operation))
-          - pattern: db.table(stringify!(Attribute))
-          - pattern: db.table(stringify!(Value))
-          - pattern: db.table(stringify!(Yield))
-          - pattern: db.rows(operands)
-          - pattern: row.values()
-          - pattern: $ROW.take(2)
-          - pattern: roots.push(ExtractRoot::Table(yields))
-          - pattern: ExtractRoot::Key(operands, $KEY)
-          - pattern: ExtractRoot::Table(yields)
-          - pattern: generated::seed()
-          - pattern: generated::project()
-          - pattern: generated::type_evidence()
-          - pattern: generated::builtin_rewrites()
-          - pattern: >-
-              generated::run(db, &roots, &[operations, values, operands, attributes],
-              &[generated::seed(), generated::project(),
-              generated::type_evidence(), generated::builtin_rewrites()], DEFAULT_COST_MODEL)
-          - pattern: PassError::InvalidRuleSet(error.to_string())
-          - pattern: error.to_string()
-          - pattern: $EXPR.collect()
-          - pattern: $EXPR.map($ARG)
-          - pattern: $EXPR.map_err($ARG)
+          - pattern: generated::run(generated::OperationId::from_raw($ROOT.number()))
+          - pattern: generated::OperationId::from_raw($ROOT.number())
+          - pattern: $ROOT.number()
+          - pattern: Ok($EXPR)
     - any:
         - kind: type_identifier
         - kind: identifier
-      regex: '^RuleCollection$'
+      regex: '^(RootSpec|RuleCollection|SeedValue)$'

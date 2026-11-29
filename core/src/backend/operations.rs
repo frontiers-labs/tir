@@ -50,14 +50,6 @@ impl tir::Speculatable for SymbolAddressOp {}
 
 impl tir::Pure for SymbolAddressOp {}
 
-/// The address of `name`, as an opaque pointer.
-pub fn symbol_address_of(context: &tir::Context, name: &str) -> SymbolAddressOp {
-    SymbolAddressOpBuilder::new(context)
-        .sym_name(name)
-        .result_type(tir::ptr::PtrType::opaque(context))
-        .build()
-}
-
 __cdsl_asm_DataRelocOp!();
 
 __cdsl_asm_BlockEndOp!();

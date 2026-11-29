@@ -258,8 +258,8 @@ pub fn supported_targets() -> Vec<&'static str> {
 macro_rules! register_target {
     ($select:path, [$($name:expr),+ $(,)?]) => {
         const _: () = {
-            #[$crate::backend::linkme::distributed_slice($crate::backend::TARGETS)]
-            #[linkme(crate = $crate::backend::linkme)]
+            #[$crate::linkme::distributed_slice($crate::backend::TARGETS)]
+            #[linkme(crate = $crate::linkme)]
             static REGISTRATION: $crate::backend::TargetInfo = $crate::backend::TargetInfo {
                 canonical_names: &[$($name),+],
                 select: $select,

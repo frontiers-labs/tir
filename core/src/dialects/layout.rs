@@ -209,10 +209,18 @@ impl LayoutSpec {
     /// The most specific entry matching `ty`, with the widths its variables
     /// stand for.
     pub fn entry_for(&self, terms: &Terms, ty: TypeId) -> Option<(&TypeEntry, Vec<u64>)> {
+        self.entry_for_in(terms, ty)
+    }
+
+    pub(crate) fn entry_for_in<L: TermLookup>(
+        &self,
+        terms: &L,
+        ty: TypeId,
+    ) -> Option<(&TypeEntry, Vec<u64>)> {
         let mut best: Option<((bool, usize), &TypeEntry, Vec<u64>)> = None;
         for entry in &self.entries {
             let mut bound = vec![None; entry.vars.len()];
-            if !matches(
+            if !matches_in(
                 terms,
                 &TypeArg::Type(entry.key),
                 &TypeArg::Type(ty),
@@ -223,7 +231,10 @@ impl LayoutSpec {
             let Some(bound) = bound.into_iter().collect::<Option<Vec<_>>>() else {
                 continue;
             };
-            let rank = (entry.vars.is_empty(), terms.term(entry.key).args().len());
+            let rank = (
+                entry.vars.is_empty(),
+                terms.term_of(entry.key)?.args().len(),
+            );
             if best.as_ref().is_none_or(|(best, ..)| rank >= *best) {
                 best = Some((rank, entry, bound));
             }
@@ -233,11 +244,19 @@ impl LayoutSpec {
 
     /// `ty`'s size, ABI and preferred alignment in bits, by its entry.
     pub fn entry_layout(&self, terms: &Terms, ty: TypeId) -> Option<(u64, u64, u64)> {
-        let (entry, widths) = self.entry_for(terms, ty)?;
-        let size = eval(terms, &entry.size, &widths)?;
-        let abi = eval(terms, &entry.abi, &widths)?;
+        self.entry_layout_in(terms, ty)
+    }
+
+    pub(crate) fn entry_layout_in<L: TermLookup>(
+        &self,
+        terms: &L,
+        ty: TypeId,
+    ) -> Option<(u64, u64, u64)> {
+        let (entry, widths) = self.entry_for_in(terms, ty)?;
+        let size = eval_in(terms, &entry.size, &widths)?;
+        let abi = eval_in(terms, &entry.abi, &widths)?;
         let preferred = match &entry.preferred {
-            Some(preferred) => eval(terms, preferred, &widths)?,
+            Some(preferred) => eval_in(terms, preferred, &widths)?,
             None => abi,
         };
         Some((size, abi, preferred))
@@ -308,7 +327,7 @@ impl LayoutSpec {
         }
         for entry in &self.entries {
             separate(fmt)?;
-            let text = |arg: &TypeArg| context.type_arg_to_string(arg, &entry.vars);
+            let text = |arg: &TypeArg| context.registry().type_arg_to_string(arg, &entry.vars);
             fmt.write(text(&TypeArg::Type(entry.key)))?;
             fmt.write(format!(
                 " = {{size = {}, abi = {}",
@@ -324,7 +343,27 @@ impl LayoutSpec {
     }
 }
 
-fn matches(terms: &Terms, key: &TypeArg, ty: &TypeArg, bound: &mut [Option<u64>]) -> bool {
+pub(crate) trait TermLookup {
+    fn term_of(&self, id: TypeId) -> Option<crate::ty::TypeTerm>;
+    fn ctor_of(&self, dialect: &str, name: &str) -> Option<crate::ty::CtorId>;
+}
+
+impl TermLookup for Terms {
+    fn term_of(&self, id: TypeId) -> Option<crate::ty::TypeTerm> {
+        Some(self.term(id))
+    }
+
+    fn ctor_of(&self, dialect: &str, name: &str) -> Option<crate::ty::CtorId> {
+        self.ctor_named(dialect, name)
+    }
+}
+
+fn matches_in<L: TermLookup>(
+    terms: &L,
+    key: &TypeArg,
+    ty: &TypeArg,
+    bound: &mut [Option<u64>],
+) -> bool {
     match (key, ty) {
         (TypeArg::Var(index), TypeArg::Nat(width)) => {
             let slot = &mut bound[*index as usize];
@@ -332,24 +371,23 @@ fn matches(terms: &Terms, key: &TypeArg, ty: &TypeArg, bound: &mut [Option<u64>]
         }
         (TypeArg::Type(key), TypeArg::Type(ty)) if key == ty => true,
         (TypeArg::Type(key), TypeArg::Type(ty)) => {
-            if terms.ctor(*key) != terms.ctor(*ty) {
+            let (Some(key), Some(ty)) = (terms.term_of(*key), terms.term_of(*ty)) else {
                 return false;
-            }
-            let (key, ty) = (terms.term(*key), terms.term(*ty));
+            };
             key.ctor() == ty.ctor()
                 && key.args().len() <= ty.args().len()
                 && key
                     .args()
                     .iter()
                     .zip(ty.args())
-                    .all(|(key, ty)| matches(terms, key, ty, bound))
+                    .all(|(key, ty)| matches_in(terms, key, ty, bound))
         }
         (TypeArg::List(keys), TypeArg::List(tys)) => {
             keys.len() == tys.len()
                 && keys
                     .iter()
                     .zip(tys.iter())
-                    .all(|(key, ty)| matches(terms, key, ty, bound))
+                    .all(|(key, ty)| matches_in(terms, key, ty, bound))
         }
         (key, ty) => key == ty,
     }
@@ -357,25 +395,31 @@ fn matches(terms: &Terms, key: &TypeArg, ty: &TypeArg, bound: &mut [Option<u64>]
 
 /// The value of a width term, its variables replaced by `widths`.
 pub fn eval(terms: &Terms, arg: &TypeArg, widths: &[u64]) -> Option<u64> {
+    eval_in(terms, arg, widths)
+}
+
+fn eval_in<L: TermLookup>(terms: &L, arg: &TypeArg, widths: &[u64]) -> Option<u64> {
     match arg {
         TypeArg::Nat(n) => Some(*n),
         TypeArg::Var(index) => widths.get(*index as usize).copied(),
         TypeArg::Type(id) => {
-            let term = terms.term(*id);
+            let term = terms.term_of(*id)?;
             let args = match term.args() {
                 [TypeArg::List(items)] if term.ctor() == ctor::NAT_ADD => items,
                 args => args,
             };
             let values = args
                 .iter()
-                .map(|arg| eval(terms, arg, widths))
+                .map(|arg| eval_in(terms, arg, widths))
                 .collect::<Option<Vec<_>>>()?;
             match (term.ctor(), values.as_slice()) {
                 (ctor, values) if ctor == ctor::NAT_ADD => Some(values.iter().sum()),
-                (ctor, &[a, b]) if ctor == ALIGN_TO.id(terms) => align_to(a, b),
-                (ctor, &[a, b]) if ctor == MIN.id(terms) => Some(a.min(b)),
-                (ctor, &[a, b]) if ctor == MAX.id(terms) => Some(a.max(b)),
-                (ctor, &[a]) if ctor == POW2_CEIL.id(terms) => a.checked_next_power_of_two(),
+                (ctor, &[a, b]) if Some(ctor) == terms.ctor_of("nat", "align_to") => align_to(a, b),
+                (ctor, &[a, b]) if Some(ctor) == terms.ctor_of("nat", "min") => Some(a.min(b)),
+                (ctor, &[a, b]) if Some(ctor) == terms.ctor_of("nat", "max") => Some(a.max(b)),
+                (ctor, &[a]) if Some(ctor) == terms.ctor_of("nat", "pow2_ceil") => {
+                    a.checked_next_power_of_two()
+                }
                 _ => None,
             }
         }

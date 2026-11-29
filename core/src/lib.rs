@@ -3,7 +3,7 @@ extern crate self as tir;
 // Re-exported so the `register_pass!` macro can reference linkme from
 // downstream crates without each of them depending on it directly.
 pub use linkme;
-pub use tir_egglog::{NativeDeclaration, NativeIdentity};
+pub use tir_egglog::{Executable, NativeDeclaration, NativeIdentity};
 
 #[doc(hidden)]
 pub fn bind_native_operation<T: NativeDeclaration>(
@@ -55,16 +55,17 @@ mod cdsl_operations {
     include!(concat!(env!("OUT_DIR"), "/vector_ops.rs"));
 }
 
+pub mod analysis;
 pub mod attributes;
 pub mod backend;
 pub mod binding;
 mod block;
+mod builder;
 mod context;
-mod diagnostics;
+mod db;
 mod dialect;
 mod dialects;
 mod error;
-mod idmap;
 pub mod interfaces;
 #[cfg(feature = "interp")]
 pub mod interp;
@@ -78,6 +79,7 @@ pub mod passes;
 mod print;
 mod region;
 pub mod region_format;
+mod registry;
 pub mod schema;
 mod scoped_attr;
 pub mod sem;
@@ -88,6 +90,7 @@ mod ty;
 mod typecheck;
 pub mod utils;
 mod value;
+mod view;
 
 pub mod helpers {
     pub use tir_macros::dialect;
@@ -95,25 +98,23 @@ pub mod helpers {
 pub mod parse;
 
 pub use block::{BlockHandle, BlockId};
-pub use context::{Context, ContextIterator, GetFromContext, Names};
-pub use diagnostics::{print_error_range, print_parse_error};
+pub use builder::IrBuilder;
+pub use context::Context;
 pub use dialect::{Dialect, OperationParser};
 pub use error::Error;
-pub use idmap::{IdMap, IdSet, RowId};
 pub use interfaces::{
     Additive, Apply, Binding, BranchGuard, BranchTerminator, Callable, CaseGuard, Commutative,
     Congruent, ConstantLike, CountedLoop, ExitScope, ExitScopeKind, ExitTarget, Gamma, Global,
     IntegerArithmetic, MemoryRead, MemoryWrite, NonLocalExit, OpCost, PromotableAllocation, Pure,
-    RegionBinding, ResourceAccess, ResourceEffect, ResourceEffects, SameOperandAndResultType,
-    Speculatable, Subtractive, Symbol, Terminator, Theta, Visibility,
+    ResourceAccess, ResourceEffect, ResourceEffects, SameOperandAndResultType, Speculatable,
+    Subtractive, Symbol, Terminator, Theta, Visibility,
 };
 pub use ir_formatter::IRFormatter;
 pub use layout::{DataLayout, Endianness, LAYOUT_SPEC, data_layout_spec};
 pub use operand::Operand;
 pub use operation::{
-    DialectName, ErasedOpInterface, ImplementsOpInterface, InsertionPoint, NewOp, NewOpParts,
-    OpHandle, OpId, OpInterfaceConverter, Operation, OperationName, RegionIds, ValueIds,
-    check_opdef_attributes, downcast_op_interface, erase_op_interface, op_interface_converter,
+    DialectName, ImplementsOpInterface, InsertionPoint, NewOp, NewOpParts, OpHandle, OpId,
+    Operation, OperationName, RegionIds, ValueIds, check_opdef_attributes,
 };
 pub use pass::{
     PASSES, Pass, PassError, PassInfo, PassManager, PassTarget, parse_pipeline, registered_passes,
@@ -121,6 +122,7 @@ pub use pass::{
 };
 pub use print::print_ir;
 pub use region::{RegionHandle, RegionId, RegionKind};
+pub use registry::Registry;
 pub use schema::{
     AttrSchema, FieldSchema, OP_SCHEMAS, OpSchema, build_type, schema_json, type_schema_json,
 };
@@ -139,6 +141,7 @@ pub use typecheck::{
     check_types,
 };
 pub use value::{Use, Value, ValueId};
+pub use view::IrView;
 
 pub use dialects::builtin;
 pub use dialects::cfg;

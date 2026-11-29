@@ -1,0 +1,17 @@
+id: pass-private-collection-use
+language: rust
+severity: error
+message: Pass imports its own hash table or queue beside the IR
+note: Pass state lives in relations the engine owns; importing a private map or worklist is forbidden in passes (AGENTS.md, coding guideline 5).
+files:
+  - core/src/passes/**
+  - fcc/src/passes/**
+  - backends/**
+rule:
+  any:
+    - kind: type_identifier
+    - kind: identifier
+  regex: '^(Fx)?(HashMap|HashSet)$|^BTree(Map|Set)$|^VecDeque$|^Index(Map|Set)$|^BinaryHeap$'
+  inside: { kind: use_declaration, stopBy: end }
+  not:
+    inside: { kind: use_as_clause, stopBy: end }

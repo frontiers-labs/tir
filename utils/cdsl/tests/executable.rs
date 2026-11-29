@@ -750,6 +750,8 @@ pub enum Val {
     Res(Op, Int),
 }
 
+pub let Root: Relation<Val>;
+
 extract egglog Op => "Op" [ Node => "OpNode" ];
 extract egglog Val => "Val" [ Res => "Res" ];
 
@@ -808,10 +810,10 @@ mod rewrites;
 
 pub use rewrites::core_rewrites;
 
-pub let run = |rules: List<Rewrite>, cost: CostModel| {
-    std::saturate(rules);
-    std::extract(cost)
-};
+pub let run = executable(List(
+    saturate(ir::lower_rewrites("core_eqsat", core_rewrites())),
+    extract(List(relation_rows(ir::Root)), List(), default_cost)
+));
 "#,
     );
     core_sources.write(
@@ -833,7 +835,7 @@ pub let core_rewrites = || -> List<Rewrite> { List(idemp) };
 "#,
     );
 
-    // Compile the core eqsat pass driver (`pub use` + `std::saturate` + `std::extract` + `CostModel`).
+    // Compile an executable that uses declarations from another module in the package.
     let core_built = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
@@ -858,11 +860,9 @@ pub let core_rewrites = || -> List<Rewrite> { List(idemp) };
         "{eqsat_rs}"
     );
     assert!(
-        eqsat_rs.contains("pub fn run<__C: ::tir_egglog::extract::Cost"),
+        eqsat_rs.contains("pub fn run() -> ::tir_egglog::Executable"),
         "{eqsat_rs}"
     );
-    assert!(eqsat_rs.contains("Program::saturate_in"), "{eqsat_rs}");
-    assert!(eqsat_rs.contains("commit_extracted_in"), "{eqsat_rs}");
     assert!(!eqsat_rs.contains("pub struct OperationId"), "{eqsat_rs}");
 
     // Compile an external dialect crate that imports `core_pkg::ir::*` with ZERO duplicated tables.

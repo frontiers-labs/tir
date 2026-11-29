@@ -94,9 +94,9 @@ impl PtrType {
         self.pointee
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: PTR.id(context),
+            ctor: PTR.id(terms),
             keys: &["p"],
             parse: |_, parser, context| {
                 use tir::parse::common::Cursor;

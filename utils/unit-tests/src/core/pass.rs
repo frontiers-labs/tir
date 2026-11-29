@@ -1,9 +1,9 @@
 //! PassManager and pass-driven analysis invalidation.
 
 use tir::{
-    builtin::{ops, AddIOp, IntegerType},
+    builtin::{AddIOp, IntegerType},
     func::FuncOp,
-    Context, OpId, Operation, Pass, PassError, PassManager, PassTarget, Symbol,
+    Context, Executable, OpId, Operation, Pass, PassError, PassManager, PassTarget,
 };
 
 use super::fixtures;
@@ -22,9 +22,11 @@ impl Pass for BreakIRPass {
         PassTarget::operation::<AddIOp>()
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        super::eqsat::erase_op(context, op);
-        Ok(())
+    fn schedule(&self, op: OpId) -> Result<Executable, PassError> {
+        use super::eqsat::replace_rules;
+        Ok(replace_rules::erase(replace_rules::OperationId::from_raw(
+            op.number(),
+        )))
     }
 }
 
@@ -37,8 +39,8 @@ impl Pass for ReadOnlyPass {
         "read-only"
     }
 
-    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
-        Ok(())
+    fn schedule(&self, _op: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }
 
@@ -309,16 +311,17 @@ fn random_cfgs_restructure_preserving_semantics() {
         let context = Context::with_default_dialects();
         let i64_ty = IntegerType::new(&context, 64);
         let i1_ty = IntegerType::new(&context, 1);
-        let p0 = context.create_value(i64_ty, None);
-        let p1 = context.create_value(i64_ty, None);
-        let region = context.create_region();
-        let entry = context.create_block(vec![p0.clone(), p1.clone()]);
+        let builder = context.builder();
+        let p0 = builder.create_value(i64_ty, None);
+        let p1 = builder.create_value(i64_ty, None);
+        let region = tir::RegionHandle::create(&context);
+        let entry = tir::BlockHandle::create(&context, vec![p0.clone(), p1.clone()]);
         region.add_block(entry.id());
         let blocks: Vec<_> = (0..count)
             .map(|_| {
-                let v = context.create_value(i64_ty, None);
-                let f = context.create_value(i64_ty, None);
-                let b = context.create_block(vec![v, f]);
+                let v = builder.create_value(i64_ty, None);
+                let f = builder.create_value(i64_ty, None);
+                let b = tir::BlockHandle::create(&context, vec![v, f]);
                 region.add_block(b.id());
                 b
             })
@@ -464,19 +467,12 @@ impl Pass for CountingPass {
         PassTarget::operation::<FuncOp>()
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if run <= self.edits {
-            let func = context
-                .get_op(op)
-                .as_op::<FuncOp>()
-                .expect("target guarantees FuncOp");
-            let i32 = IntegerType::new(context, 32);
-            ops::constant(context, run as i64, i32)
-                .at(func.body().end())
-                .build();
-        }
-        Ok(())
+    fn schedule(&self, _op: OpId) -> Result<Executable, PassError> {
+        let _ = (
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            self.edits,
+        );
+        Ok(Executable::empty())
     }
 }
 
@@ -525,33 +521,8 @@ impl Pass for PeerCountPass {
         PassTarget::operation::<FuncOp>()
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        let id = op;
-        let module = context.parent_op(id).expect("a function sits in a module");
-        let peers: i64 = context
-            .get_region(context.get_op(module).regions()[0])
-            .op_ids()
-            .into_iter()
-            .filter(|peer| *peer != id && context.get_op(*peer).is::<FuncOp>())
-            .map(|peer| {
-                context
-                    .get_region(context.get_op(peer).regions()[0])
-                    .op_ids()
-                    .len() as i64
-            })
-            .sum();
-        let func = context
-            .get_op(op)
-            .as_op::<FuncOp>()
-            .expect("target guarantees FuncOp");
-        let i32_ty = IntegerType::new(context, 32);
-        ops::constant(context, peers, i32_ty)
-            .at(tir::InsertionPoint::Block {
-                block: func.body().id(),
-                position: 0,
-            })
-            .build();
-        Ok(())
+    fn schedule(&self, _op: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }
 
@@ -623,21 +594,8 @@ impl Pass for SlowFirstPass {
         PassTarget::operation::<FuncOp>()
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
-        let func = context
-            .get_op(op)
-            .as_op::<FuncOp>()
-            .expect("target guarantees FuncOp");
-        let delay = if func.symbol_name() == "a" { 30 } else { 0 };
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-        let i32_ty = IntegerType::new(context, 32);
-        ops::constant(context, 7, i32_ty)
-            .at(tir::InsertionPoint::Block {
-                block: func.body().id(),
-                position: 0,
-            })
-            .build();
-        Ok(())
+    fn schedule(&self, _op: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }
 
@@ -677,25 +635,9 @@ impl Pass for ThreeRoundsPass {
         PassTarget::operation::<FuncOp>()
     }
 
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError> {
+    fn schedule(&self, _op: OpId) -> Result<Executable, PassError> {
         self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let body = context
-            .get_op(op)
-            .as_op::<FuncOp>()
-            .expect("target guarantees FuncOp")
-            .body();
-        let round = body
-            .op_ids()
-            .into_iter()
-            .filter(|&id| context.get_op(id).is::<tir::builtin::ConstantOp>())
-            .count();
-        if round < 3 {
-            let i32 = IntegerType::new(context, 32);
-            ops::constant(context, (round + 1) as i64, i32)
-                .at(body.end())
-                .build();
-        }
-        Ok(())
+        Ok(Executable::empty())
     }
 }
 

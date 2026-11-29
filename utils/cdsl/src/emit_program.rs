@@ -6,7 +6,7 @@
 //! `entry_*`/`lookup_*`/`rows_*`/`index_*_by_result`, auto-linked
 //! `NativeDeclaration`s, `bind_*` extern binders, `table_*` getters,
 //! `install_schema`, `attach`, `Program<'db>`, schedules, `RuleCollection`s,
-//! equality-saturation drivers, and cached `memo` functions — with ZERO
+//! executables, and cached `memo` functions — with ZERO
 //! hardcoded domain types or string templates in `.cdsl` files!
 
 use std::{
@@ -16,13 +16,12 @@ use std::{
 
 use crate::{
     check::Signature,
-    core::{ExtractSpec, ExtractTarget, Lit, Neutral, PrimOp, Sym, Value},
+    core::{Lit, PrimOp, Sym, Term},
     erase::{
-        MlCodec, MlDecl, MlEqEnum, MlExpr, MlExtern, MlLinkedOp, MlMemoBody, MlProgram,
-        MlProgramBundle, MlProgramMemo, MlRuleCollection, MlScheduleDecl, MlTable, MlValueTy,
-        is_cost_model_type, is_rewrite_list_type, to_snake,
+        MlCodec, MlDecl, MlEqEnum, MlExecutable, MlExpr, MlExtern, MlExtractRoot, MlLinkedOp,
+        MlMemoBody, MlProgram, MlProgramBundle, MlProgramMemo, MlRuleCollection, MlScheduleDecl,
+        MlStep, MlTable, MlValueTy, to_snake,
     },
-    nbe,
     tegg::{ContainerKind, IrSchedule},
 };
 
@@ -511,6 +510,11 @@ fn collect_bundle_newtypes(
             c.collect_newtypes(ints, natives, eqs);
         }
         ext.output.0.collect_newtypes(ints, natives, eqs);
+    }
+    for executable in &b.executables {
+        for (_, codec) in &executable.params {
+            codec.collect_newtypes(ints, natives, eqs);
+        }
     }
     for memo in &b.memos {
         for (_, c) in &memo.params {
@@ -1221,6 +1225,22 @@ fn emit_memo_expr(
     }
 }
 
+fn codec_seed_expr(c: &MlCodec, expr: &str) -> Option<String> {
+    match c {
+        MlCodec::Int => Some(format!("::tir_egglog::SeedValue::int({expr})")),
+        MlCodec::Bool => Some(format!("::tir_egglog::SeedValue::bool({expr})")),
+        MlCodec::Str => Some(format!("::tir_egglog::SeedValue::string({expr})")),
+        MlCodec::NewtypeInt { wide: true, .. } => {
+            Some(format!("::tir_egglog::SeedValue::int(({expr}).raw())"))
+        }
+        MlCodec::NewtypeInt { wide: false, .. } => Some(format!(
+            "::tir_egglog::SeedValue::int(i64::from(({expr}).raw()))"
+        )),
+        MlCodec::NewtypeEq { .. } => Some(format!("::tir_egglog::SeedValue::eq(({expr}).raw())")),
+        _ => None,
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, isolated: bool) {
     let fname = &memo.rust_name;
@@ -1228,7 +1248,9 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
     let pascal = pascal_from_snake(fname);
     let res_struct = format!("{pascal}Result");
     let sched_fn = format!("frame_schedule_{fname}");
+    let frame_const = format!("__FRAME_BYTES_{}", fname.to_ascii_uppercase());
     let memo_key = format!("@cdsl:memo:{fname}");
+    let analysis_memo_key = format!("@cdsl:analysis:{fname}");
     let scoped_root = matches!(
         memo.params.first(),
         Some((
@@ -1241,6 +1263,12 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
     let _ = write!(out, "fn {sched_fn}() -> ::tir_egglog::Schedule {{ ");
     emit_schedule_expr(&memo.schedule, out);
     out.push_str(" }\n\n");
+
+    if matches!(memo.body, MlMemoBody::Tables { .. }) {
+        let _ = write!(out, "static {frame_const}: &[u8] = ");
+        emit_byte_literal(&memo.bytes, out);
+        out.push_str(";\n\n");
+    }
 
     let ret_ty = match &memo.body {
         MlMemoBody::Tables { outputs } => {
@@ -1474,13 +1502,10 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
 
     match &memo.body {
         MlMemoBody::Tables { outputs } => {
-            out.push_str("    static FRAME_BYTES: &[u8] = ");
-            emit_byte_literal(&memo.bytes, out);
-            out.push_str(";\n");
             let locals_lit: Vec<String> = memo.locals.iter().map(|s| format!("{s:?}")).collect();
             let _ = writeln!(
                 out,
-                "    let (mut prog, tables) = ::tir_egglog::Program::from_static_with_tables(FRAME_BYTES, db, &[{}], &[])\n\
+                "    let (mut prog, tables) = ::tir_egglog::Program::from_static_with_tables({frame_const}, db, &[{}], &[])\n\
                  \x20       .map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?;",
                 locals_lit.join(", ")
             );
@@ -1575,6 +1600,52 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
         }
     }
     out.push_str("}\n\n");
+
+    if let MlMemoBody::Tables { outputs } = &memo.body {
+        let seeds: Option<Vec<String>> = memo
+            .params
+            .iter()
+            .map(|(px, pc)| codec_seed_expr(pc, &escape_rust_ident(sig.interner.resolve(*px))))
+            .collect();
+        if let Some(seeds) = seeds {
+            let mut spec_params = String::new();
+            for (i, (px, pc)) in memo.params.iter().enumerate() {
+                if i > 0 {
+                    spec_params.push_str(", ");
+                }
+                let pn = escape_rust_ident(sig.interner.resolve(*px));
+                let _ = write!(spec_params, "{pn}: {}", codec_class_ty(pc));
+            }
+            let locals_lit: Vec<String> = memo.locals.iter().map(|s| format!("{s:?}")).collect();
+            let outputs_lit: Vec<String> = outputs
+                .iter()
+                .map(|(_, eng, _)| {
+                    let slot = memo.locals.iter().position(|l| l == eng).unwrap_or(0);
+                    format!("({eng:?}, {slot}usize)")
+                })
+                .collect();
+            let reads_lit: Vec<String> = memo.reads.iter().map(|r| format!("{r:?}")).collect();
+            let _ = writeln!(
+                out,
+                "pub fn {fname}_spec({spec_params}) -> ::tir_egglog::AnalysisSpec {{\n\
+                 \x20   ::tir_egglog::AnalysisSpec {{\n\
+                 \x20       bytes: {frame_const},\n\
+                 \x20       install: __install_schema_load,\n\
+                 \x20       locals: &[{}],\n\
+                 \x20       outputs: &[{}],\n\
+                 \x20       reads: &[{}],\n\
+                 \x20       schedule: {sched_fn}(),\n\
+                 \x20       memo_key: {analysis_memo_key:?},\n\
+                 \x20       args: vec![{}],\n\
+                 \x20   }}\n\
+                 }}\n",
+                locals_lit.join(", "),
+                outputs_lit.join(", "),
+                reads_lit.join(", "),
+                seeds.join(", "),
+            );
+        }
+    }
 }
 
 fn emit_isolated_query(
@@ -1687,217 +1758,72 @@ pub(crate) fn emit_query_module(sig: &Signature, ml: &MlProgram) -> Result<Strin
     Ok(emit_bundle(sig, bundle, false, true))
 }
 
-fn lookup_rust_tag(sig: &Signature, qname: Sym) -> Option<&str> {
-    match sig.extracts.get(&(ExtractTarget::Rust, qname)) {
-        Some(ExtractSpec::Const(s))
-        | Some(ExtractSpec::Inductive(s, _))
-        | Some(ExtractSpec::Tag(s, _)) => Some(s.as_str()),
-        None => None,
+fn emit_executable(sig: &Signature, executable: &MlExecutable, out: &mut String) {
+    fn param(sig: &Signature, symbol: Sym) -> String {
+        escape_rust_ident(sig.interner.resolve(symbol))
     }
-}
 
-fn eqsat_expr_uses_extract(sig: &Signature, e: &MlExpr) -> bool {
-    match e {
-        MlExpr::Global(g) => lookup_rust_tag(sig, *g) == Some("@eqsat_extract"),
-        MlExpr::Lam(_, b) | MlExpr::Fix(_, b) | MlExpr::Proj(b, _) => {
-            eqsat_expr_uses_extract(sig, b)
-        }
-        MlExpr::App(f, a) | MlExpr::Let(_, f, a) => {
-            eqsat_expr_uses_extract(sig, f) || eqsat_expr_uses_extract(sig, a)
-        }
-        MlExpr::Ctor(_, _, xs) | MlExpr::Prim(_, xs) => {
-            xs.iter().any(|x| eqsat_expr_uses_extract(sig, x))
-        }
-        MlExpr::Rec(fs) => fs.iter().any(|(_, v)| eqsat_expr_uses_extract(sig, v)),
-        MlExpr::Match(s, bs) => {
-            eqsat_expr_uses_extract(sig, s)
-                || bs.iter().any(|(_, b)| eqsat_expr_uses_extract(sig, b))
-        }
-        _ => false,
-    }
-}
-
-fn emit_eqsat_body(sig: &Signature, e: &MlExpr, out: &mut String) {
-    match e {
-        MlExpr::Let(x, rhs, body) => {
-            let xs = sig.interner.resolve(*x);
-            if xs == "_" {
-                emit_eqsat_body(sig, rhs, out);
-                out.push_str(";\n        ");
-                emit_eqsat_body(sig, body, out);
-            } else {
-                let id = escape_rust_ident(xs);
-                let _ = write!(out, "let {id} = ");
-                emit_eqsat_body(sig, rhs, out);
-                out.push_str(";\n        ");
-                emit_eqsat_body(sig, body, out);
-            }
-        }
-        MlExpr::App(_, _) => {
-            let mut args = Vec::new();
-            let mut cur = e;
-            while let MlExpr::App(f, a) = cur {
-                args.push(a.as_ref());
-                cur = f.as_ref();
-            }
-            args.reverse();
-            if let MlExpr::Global(g) = cur {
-                match (lookup_rust_tag(sig, *g), args.as_slice()) {
-                    (Some("@eqsat_saturate"), [rules_arg]) => {
-                        let mut arg_s = String::new();
-                        emit_eqsat_body(sig, rules_arg, &mut arg_s);
-                        let _ = write!(
-                            out,
-                            "{{\n\
-                             \x20           let mut __loaded = Vec::with_capacity(({arg_s}).len());\n\
-                             \x20           for __col in {arg_s} {{\n\
-                             \x20               __loaded.push(__col.load(db).map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?);\n\
-                             \x20           }}\n\
-                             \x20           let __c = match __color {{\n\
-                             \x20               Some(__c) => __c,\n\
-                             \x20               None => {{\n\
-                             \x20                   __mark = db.mark();\n\
-                             \x20                   let __c = db.color(&[]);\n\
-                             \x20                   __color = Some(__c);\n\
-                             \x20                   __c\n\
-                             \x20               }}\n\
-                             \x20           }};\n\
-                             \x20           let mut __refs: Vec<(&mut ::tir_egglog::Program, &str)> = __loaded\n\
-                             \x20               .iter_mut()\n\
-                             \x20               .map(|(p, rs)| (p, *rs))\n\
-                             \x20               .collect();\n\
-                             \x20           ::tir_egglog::Program::saturate_in(db, __c, &mut __refs, &[])?;\n\
-                             \x20       }}"
-                        );
-                        return;
-                    }
-                    (Some("@eqsat_extract"), [cost_arg]) => {
-                        let mut arg_s = String::new();
-                        emit_eqsat_body(sig, cost_arg, &mut arg_s);
-                        let _ = write!(
-                            out,
-                            "{{\n\
-                             \x20           let __c = match __color {{\n\
-                             \x20               Some(__c) => __c,\n\
-                             \x20               None => {{\n\
-                             \x20                   __mark = db.mark();\n\
-                             \x20                   let __c = db.color(&[]);\n\
-                             \x20                   __color = Some(__c);\n\
-                             \x20                   __c\n\
-                             \x20               }}\n\
-                             \x20           }};\n\
-                             \x20           db.commit_extracted_in(__c, __mark, roots, carried, {arg_s})?;\n\
-                             \x20           __committed = true;\n\
-                             \x20       }}"
-                        );
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            emit_eqsat_body(sig, cur, out);
-            out.push('(');
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                emit_eqsat_body(sig, a, out);
-            }
-            out.push(')');
-        }
-        MlExpr::Var(x) => out.push_str(&escape_rust_ident(sig.interner.resolve(*x))),
-        MlExpr::Global(g) => {
-            if let Some(s) = lookup_rust_tag(sig, *g) {
-                out.push_str(s);
-            } else {
-                let name = sig.interner.resolve(*g);
-                out.push_str(&escape_rust_ident(name.rsplit("::").next().unwrap_or(name)));
-            }
-        }
-        MlExpr::Lit(Lit::Int(n)) => {
-            let _ = write!(out, "{n}i64");
-        }
-        MlExpr::Lit(Lit::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
-        MlExpr::Lit(Lit::Str(s)) => {
-            let _ = write!(out, "{s:?}");
-        }
-        MlExpr::Lit(Lit::Unit) | MlExpr::Erased => out.push_str("()"),
-        _ => out.push_str("()"),
-    }
-}
-
-fn emit_eqsat_driver_fn(
-    sig: &Signature,
-    name: Sym,
-    rust_name: &str,
-    body: &MlExpr,
-    out: &mut String,
-) {
-    let mut cur_e = body;
-    let mut cur_ty = sig.types[&name].clone();
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut has_cost = false;
-    while let (MlExpr::Lam(x, b), Value::Pi(_, dom, cod)) = (cur_e, cur_ty.as_ref().clone()) {
-        let pname = escape_rust_ident(sig.interner.resolve(*x));
-        let pty = if is_rewrite_list_type(sig, &dom) {
-            "&[::tir_egglog::RuleCollection]".to_owned()
-        } else if is_cost_model_type(sig, &dom) {
-            has_cost = true;
-            "__M".to_owned()
-        } else if let Value::Ind(s, _) = dom.as_ref() {
-            lookup_rust_tag(sig, *s)
-                .map(str::to_owned)
-                .unwrap_or_else(|| "()".to_owned())
-        } else {
-            "()".to_owned()
+    fn cell(sig: &Signature, codec: &MlCodec, term: &Term) -> String {
+        let expr = match term {
+            Term::Var(v) => param(sig, *v),
+            Term::Lit(Lit::Int(value)) => format!("{value}i64"),
+            Term::Lit(Lit::Bool(value)) => value.to_string(),
+            Term::Lit(Lit::Str(value)) => format!("{value:?}"),
+            _ => unreachable!("checked executable input"),
         };
-        params.push((pname, pty));
-        let next_v = std::rc::Rc::new(Value::Neutral(Neutral::Global(*x)));
-        cur_ty = nbe::apply_closure(&sig.values, &sig.interner, &cod, next_v)
-            .unwrap_or_else(|_| sig.val_unit.clone());
-        cur_e = b;
+        codec_seed_expr(codec, &expr).expect("checked executable input codec")
     }
-    let uses_extract = eqsat_expr_uses_extract(sig, cur_e);
-    let generics = if has_cost {
-        "<__C: ::tir_egglog::extract::Cost, __M: ::tir_egglog::extract::TreeCostModel<__C>>"
-    } else {
-        ""
-    };
-    let _ = write!(
-        out,
-        "#[allow(unused_variables, unused_parens, clippy::all)]\n\
-         pub fn {rust_name}{generics}(\n\
-         \x20   db: &mut ::tir_egglog::Database,"
-    );
-    if uses_extract {
-        out.push_str(
-            "\n    roots: &[::tir_egglog::ExtractRoot],\n    carried: &[::tir_egglog::TableId],",
-        );
+
+    let _ = write!(out, "pub fn {}(", executable.rust_name);
+    for (name, codec) in &executable.params {
+        let _ = write!(out, "{}: {}, ", param(sig, *name), codec_rust_ty(codec));
     }
-    for (pname, pty) in &params {
-        let _ = write!(out, "\n    {pname}: {pty},");
+    out.push_str(") -> ::tir_egglog::Executable {\n    executable()");
+    for step in &executable.steps {
+        match step {
+            MlStep::Invocation(codec, term) => {
+                let _ = write!(
+                    out,
+                    "\n        .with_invocation(&[{}])",
+                    cell(sig, codec, term)
+                );
+            }
+            MlStep::Seed(table, cells) => {
+                let _ = write!(out, "\n        .seed({table:?}, &[");
+                for (codec, value) in cells {
+                    let _ = write!(out, "{}, ", cell(sig, codec, value));
+                }
+                out.push_str("])");
+            }
+            MlStep::Run(schedule) => {
+                out.push_str("\n        .run_schedule(");
+                emit_schedule_expr(schedule, out);
+                out.push(')');
+            }
+            MlStep::Reject(table, template) => {
+                let _ = write!(out, "\n        .reject_non_empty({table:?}, {template:?})");
+            }
+            MlStep::Saturate(ruleset) => {
+                let _ = write!(out, "\n        .saturate({ruleset:?})");
+            }
+            MlStep::Extract {
+                roots,
+                carries,
+                cost,
+            } => {
+                out.push_str("\n        .extract(&[");
+                for root in roots {
+                    let (variant, table) = match root {
+                        MlExtractRoot::Rows(table) => ("Table", table),
+                        MlExtractRoot::Keys(table) => ("TableKeys", table),
+                    };
+                    let _ = write!(out, "::tir_egglog::RootSpec::{variant}({table:?}), ");
+                }
+                let _ = write!(out, "], &{carries:?}, {cost})");
+            }
+        }
     }
-    out.push_str(
-        "\n) -> Result<(), ::tir_egglog::Error> {\n\
-         \x20   let mut __mark: u32 = 0;\n\
-         \x20   let mut __color: Option<::tir_egglog::Color> = None;\n\
-         \x20   let mut __committed = false;\n\
-         \x20   let __res: Result<(), ::tir_egglog::Error> = (|| {\n\
-         \x20       ",
-    );
-    emit_eqsat_body(sig, cur_e, out);
-    out.push_str(
-        ";\n\
-         \x20       Ok(())\n\
-         \x20   })();\n\
-         \x20   if !__committed {\n\
-         \x20       if let Some(__c) = __color {\n\
-         \x20           db.drop_color(__c);\n\
-         \x20       }\n\
-         \x20   }\n\
-         \x20   __res\n\
-         }\n\n",
-    );
+    out.push_str("\n}\n\n");
 }
 
 fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolated: bool) -> String {
@@ -1942,7 +1868,23 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
     }
     out.push_str("    Ok(())\n}\n\n");
 
-    // 4. Static CODE bytes + attach
+    out.push_str(
+        "#[allow(dead_code, clippy::cognitive_complexity)]\nfn __bind_linked_ops(db: &mut ::tir_egglog::Database) -> Result<(), ::tir_egglog::LoadError> {\n",
+    );
+    if b.linked_ops.is_empty() {
+        out.push_str("    let _ = db;\n");
+    } else {
+        for (i, op) in b.linked_ops.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "    if db.declaration({:?}).is_none() {{ db.bind_declaration::<__CdslLinkedOp{i}>().map_err(|_| ::tir_egglog::LoadError::Malformed(\"native declaration binding failed\"))?; }}",
+                op.symbol
+            );
+        }
+    }
+    out.push_str("    Ok(())\n}\n\n");
+
+    // 4. Static CODE bytes + attach + executable
     let has_code = !catalog_only && b.code_bytes.is_some();
     if let Some(code_bytes) = &b.code_bytes
         && !catalog_only
@@ -1955,6 +1897,9 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
              \x20   install_schema(engine.database_mut())?;\n\
              \x20   engine.attach_program(CODE)?;\n\
              \x20   Ok(())\n\
+             }\n\n\
+             pub fn executable() -> ::tir_egglog::Executable {\n\
+             \x20   ::tir_egglog::Executable::from_static_local(CODE, Some(__bind_linked_ops))\n\
              }\n\n",
         );
     }
@@ -2004,11 +1949,10 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
         }
         // 9b. CDSL pass driver functions
         for f in &b.fns {
-            if f.is_eqsat {
-                emit_eqsat_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
-            } else {
-                crate::emit_rust::emit_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
-            }
+            crate::emit_rust::emit_driver_fn(sig, f.qname, &f.rust_name, &f.body, &mut out);
+        }
+        for executable in &b.executables {
+            emit_executable(sig, executable, &mut out);
         }
     }
 

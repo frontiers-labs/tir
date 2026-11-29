@@ -15,7 +15,7 @@ use ir::{
 };
 use values::Expr;
 
-pub let DceRoot: Relation<OperationId>;
+let DceRoot: Relation<OperationId>;
 
 let StateTypeId: Relation<TypeId>;
 let EliminableKind: Relation<OperationKind>;
@@ -379,7 +379,7 @@ let phase_sweep = || -> Schedule {
     ))
 };
 
-pub let transform = || -> Schedule {
+let transform = || -> Schedule {
     Schedule::Seq(List(
         phase_kinds(),
         phase_scope(),
@@ -398,3 +398,9 @@ extract rust phase_effects => "@ct";
 extract rust phase_liveness => "@ct";
 extract rust phase_mark_dead => "@ct";
 extract rust phase_sweep => "@ct";
+
+pub let run = |root: OperationId| executable(List(
+    seed_relation(DceRoot, root),
+    run_schedule(transform())
+));
+extract rust transform => "@ct";

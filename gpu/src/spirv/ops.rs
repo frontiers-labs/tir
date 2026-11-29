@@ -44,7 +44,9 @@ impl AccessChainOp {
             fmt.write(format!(", %{}", index.number()))?;
         }
         fmt.write(" : ")?;
-        context.print_type(context.get_value(self.result()).ty(), fmt)?;
+        context
+            .registry()
+            .print_type(context.view().get_value(self.result()).ty(), fmt)?;
         fmt.write("\n")
     }
 

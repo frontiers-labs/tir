@@ -79,7 +79,7 @@ pub(crate) fn with_context<T: Copy>(
 
 pub(crate) fn op_instance(ctx: &Context, id: u32) -> Option<OpHandle> {
     let op_id = OpId::from_number(id);
-    if ctx.has_operation(op_id) {
+    if ctx.view().has_operation(op_id) {
         Some(ctx.get_op(op_id))
     } else {
         set_error(format!("no operation with id {id}"));

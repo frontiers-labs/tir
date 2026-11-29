@@ -10,9 +10,9 @@ use tir_sim::ProgramImage;
 
 /// Assemble RISC-V `asm` and lay it out at 0x8000_0000, entered at `entry`.
 pub fn riscv_program(context: &Context, asm: &str, entry: &str) -> ProgramImage {
-    context.register_dialect::<AsmDialect>();
-    context.register_dialect::<RiscvDialect>();
-    let dialect = context.find_dialect::<RiscvDialect>().unwrap();
+    context.registry_mut().register_dialect::<AsmDialect>();
+    context.registry_mut().register_dialect::<RiscvDialect>();
+    let dialect = context.registry().find_dialect::<RiscvDialect>().unwrap();
     let module = dialect.get_asm_parser().parse_asm(context, asm).unwrap();
     ProgramImage::from_module(context, module, 0x8000_0000, Some(entry)).unwrap()
 }

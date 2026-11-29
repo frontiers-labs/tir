@@ -134,7 +134,9 @@ impl Symbols {
             signature.ret.ty,
             &signature.argument_types(context),
         );
-        context.insert(self.module_body.end(), declaration.id());
+        context
+            .builder()
+            .insert(self.module_body.end(), declaration.id());
         let value = declaration.fn_value();
         self.by_name.insert(name.to_string(), value);
         value
@@ -300,7 +302,9 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                 let sig = signatures.get(&entity).unwrap();
                 let declaration =
                     func_ops::declare_op(context, name, sig.ret.ty, &sig.argument_types(context));
-                context.insert(module.body().end(), declaration.id());
+                context
+                    .builder()
+                    .insert(module.body().end(), declaration.id());
                 symbols.define(name, declaration.fn_value());
             }
             AstKind::Function => {
@@ -581,9 +585,10 @@ fn create_function_shell(
 ) -> (func_ops::FuncOp, tir::RegionId, Vec<ValueId>) {
     // Entry block arguments carry the incoming parameter values; parameters are
     // the function node's leading children.
+    let builder = context.builder();
     let mut param_values = Vec::new();
     if signature.ret.indirect {
-        param_values.push(context.create_value(PtrType::opaque(context), None));
+        param_values.push(builder.create_value(PtrType::opaque(context), None));
     }
     for parameter in &signature.params {
         if parameter.grouped {
@@ -591,23 +596,23 @@ fn create_function_shell(
                 context,
                 parameter.pieces.iter().map(|piece| piece.ty).collect(),
             );
-            param_values.push(context.create_value(ty, None));
+            param_values.push(builder.create_value(ty, None));
         } else {
             param_values.extend(
                 parameter
                     .pieces
                     .iter()
-                    .map(|piece| context.create_value(piece.ty, None)),
+                    .map(|piece| builder.create_value(piece.ty, None)),
             );
         }
     }
     if signature.varargs {
-        param_values.push(context.create_value(VarArgsType::new(context), None));
+        param_values.push(builder.create_value(VarArgsType::new(context), None));
     }
     let param_ids: Vec<ValueId> = param_values.iter().map(|v| v.id()).collect();
 
-    let region = context.create_region();
-    let block = context.create_block(param_values);
+    let region = tir::RegionHandle::create(context);
+    let block = tir::BlockHandle::create(context, param_values);
     region.add_block(block.id());
 
     let mut func_builder = func_ops::func(

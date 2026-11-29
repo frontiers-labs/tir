@@ -1983,7 +1983,6 @@ dependencies = [
 name = "tir"
 version = "0.1.0"
 dependencies = [
- "ariadne",
  "criterion",
  "linkme",
  "logos",

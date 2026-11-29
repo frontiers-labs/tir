@@ -1,4 +1,4 @@
-use crate::{Context, OpId, Pass, PassError};
+use crate::{Executable, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct ControlSimplifyPass;
@@ -16,7 +16,7 @@ impl Pass for ControlSimplifyPass {
         "control-simplify"
     }
 
-    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
+    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
         Err(PassError::InvalidRuleSet(
             stringify!(control-simplify is unavailable in the current IR).into(),
         ))

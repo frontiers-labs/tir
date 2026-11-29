@@ -105,9 +105,9 @@ impl VectorType {
         self.length
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: VEC.id(context),
+            ctor: VEC.id(terms),
             keys: &["vec"],
             parse: |_, parser, context| {
                 use tir::parse::common::Cursor;
@@ -126,9 +126,12 @@ impl VectorType {
                 let name = parser
                     .parse_ident()
                     .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
-                let element = context
-                    .parse_type_mnemonic("builtin", name)
+                let elem_parser = context
+                    .registry()
+                    .get_type_parser("builtin", name)
                     .map_err(|err| (parser.span(), err))?;
+                let element = elem_parser(name, &mut crate::parse::text::Parser::new(""), context)
+                    .map_err(|(_, err)| (parser.span(), err))?;
                 if !parser.parse_token(">") {
                     return Err((parser.span(), Error::ExpectedToken(">")));
                 }
@@ -148,18 +151,12 @@ impl VectorType {
     }
 }
 
-macro_rules! vector_binop {
-    ($op:ident, $definition:ident) => {
-        $definition!();
-    };
-}
-
 // An elementwise operation works lane by lane: its operands and its result
 // are one vector type.
 
-vector_binop!(AddOp, __cdsl_vector_AddOp);
-vector_binop!(SubOp, __cdsl_vector_SubOp);
-vector_binop!(MulOp, __cdsl_vector_MulOp);
+__cdsl_vector_AddOp!();
+__cdsl_vector_SubOp!();
+__cdsl_vector_MulOp!();
 
 // `vector_len(avl)` yields the number of lanes the target grants for a request
 // of `avl` — `min(avl, VLMAX)` on RVV, where it selects as `vsetvli rd, avl`.

@@ -104,7 +104,7 @@ impl FnCodegen<'_> {
         );
         if self.typed.integer_width(source).is_some() && target_floating {
             let source_ty = lower_type(self.context, self.typed, source);
-            let value = if self.context.get_value(value).ty() == source_ty {
+            let value = if self.context.view().get_value(value).ty() == source_ty {
                 value
             } else {
                 self.promote_boolean_result(value, source_ty)
@@ -145,7 +145,7 @@ impl FnCodegen<'_> {
         }
         if source_floating && target_floating {
             let target_ty = lower_type(self.context, self.typed, target);
-            return if self.context.get_value(value).ty() == target_ty {
+            return if self.context.view().get_value(value).ty() == target_ty {
                 value
             } else {
                 fp::convert(self.context, value, target_ty)

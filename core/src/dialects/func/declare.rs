@@ -78,14 +78,15 @@ impl DeclareOp {
             .signature()
             .expect("a declaration's result is a function type");
         fmt.write("(")?;
+        let registry = context.registry();
         for (idx, ty) in arg_types.iter().enumerate() {
             if idx > 0 {
                 fmt.write(", ")?;
             }
-            context.print_type(*ty, fmt)?;
+            registry.print_type(*ty, fmt)?;
         }
         fmt.write(") -> ")?;
-        context.print_type(ret_type, fmt)?;
+        registry.print_type(ret_type, fmt)?;
         fmt.write("\n")
     }
 

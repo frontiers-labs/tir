@@ -1,0 +1,170 @@
+version = 1
+
+[analysis]
+# Keep analysis scoped to the core compiler crates and backend pass crate so
+# `cargo xtask lint` stays fast (generated backend tables are huge).
+packages = ["tir", "fcc", "tir-riscv"]
+target_kinds = ["library"]
+# CDSL-generated modules included from OUT_DIR are intentionally not expanded
+# when `build_scripts = false`; allow incomplete semantic expansion so check
+# runs in seconds while still resolving every hand-written Rust import and call.
+incomplete = "allow"
+proc_macros = false
+build_scripts = false
+
+[selectors.passes]
+modules = [
+    "tir::passes::**",
+    "fcc::passes::**",
+    "tir_riscv::vsetvli",
+]
+
+[selectors.imperative_ir]
+modules = [
+    "tir::context::**",
+    "tir::db::**",
+    "tir::builder::**",
+    "tir::view::**",
+    "tir::region::**",
+    "tir::block::**",
+    "tir::binding::**",
+    "tir::registry::**",
+    "tir::value::**",
+    "tir::operand::**",
+    "tir::dialects::**",
+    "tir::parse::**",
+    "tir::symbol_table::**",
+    "tir::typecheck::**",
+    "tir::interp::**",
+    "tir::ir_formatter::**",
+    "tir::print::**",
+]
+
+[selectors.egglog_engine]
+modules = [
+    "tir_egglog::core::**",
+    "tir_egglog::exec_state::**",
+    "tir_egglog::plan::**",
+    "tir_egglog::sort::**",
+    "tir_egglog::termdag::**",
+]
+
+[selectors.adt_collections]
+modules = ["tir_adt::**"]
+
+[selectors.std_crate]
+external_crates = ["std"]
+
+[selectors.db]
+modules = ["tir::db::**"]
+
+[selectors.db_forbidden]
+modules = [
+    "tir::passes::**",
+    "tir::backend::**",
+    "tir::parse::ir::**",
+    "tir::parse::text::**",
+    "tir::parse::tokens::**",
+    "tir::builder::**",
+    "tir::view::**",
+    "tir::context::**",
+    "tir::registry::**",
+]
+
+[selectors.view]
+modules = ["tir::view::**"]
+
+[selectors.view_forbidden]
+modules = [
+    "tir::passes::**",
+    "tir::context::**",
+    "tir::builder::**",
+    "tir::backend::**",
+    "tir::registry::**",
+]
+
+[selectors.builder]
+modules = ["tir::builder::**"]
+
+[selectors.builder_forbidden]
+modules = [
+    "tir::passes::**",
+    "tir::context::**",
+    "tir::backend::**",
+]
+
+[selectors.registry]
+modules = ["tir::registry::**"]
+
+[selectors.registry_forbidden]
+modules = [
+    "tir::passes::**",
+    "tir::db::**",
+    "tir::view::**",
+    "tir::builder::**",
+    "tir::context::**",
+]
+
+[[rule]]
+id = "passes-no-imperative-ir"
+kind = "forbid-dependencies"
+from = "passes"
+to = "imperative_ir"
+scope = "actual"
+because = "passes must declare CDSL/egglog schedules rather than touching Context, IrBuilder, IrView, Registry, or imperative IR handles"
+
+[[rule]]
+id = "passes-no-egglog-engine"
+kind = "forbid-dependencies"
+from = "passes"
+to = "egglog_engine"
+scope = "actual"
+because = "passes return checked CDSL programs without access to Database or EGraph"
+
+[[rule]]
+id = "passes-no-std"
+kind = "forbid-dependencies"
+from = "passes"
+to = "std_crate"
+scope = "actual"
+because = "passes must not depend on std (including HashMap, HashSet, I/O, or side-channel state)"
+
+[[rule]]
+id = "passes-no-adt"
+kind = "forbid-dependencies"
+from = "passes"
+to = "adt_collections"
+scope = "actual"
+because = "passes must not keep private IndexMap, hashers, or ADT containers beside the IR"
+
+[[rule]]
+id = "db-layer-isolation"
+kind = "forbid-dependencies"
+from = "db"
+to = "db_forbidden"
+scope = "actual"
+because = "tir::db is the low-level IR relation layer and must not depend on passes, backends, parsers, builder, view, registry, or context"
+
+[[rule]]
+id = "view-layer-isolation"
+kind = "forbid-dependencies"
+from = "view"
+to = "view_forbidden"
+scope = "actual"
+because = "tir::view is a read-only query layer and must not depend on passes, context, builder, registry, or backends"
+
+[[rule]]
+id = "builder-layer-isolation"
+kind = "forbid-dependencies"
+from = "builder"
+to = "builder_forbidden"
+scope = "actual"
+because = "tir::builder must not depend on passes, context, or backends"
+
+[[rule]]
+id = "registry-layer-isolation"
+kind = "forbid-dependencies"
+from = "registry"
+to = "registry_forbidden"
+scope = "actual"
+because = "tir::registry must not depend on passes, db, view, builder, or context"

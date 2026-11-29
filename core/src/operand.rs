@@ -8,10 +8,6 @@ impl Operand {
         Self(None)
     }
 
-    pub fn some(value: ValueId) -> Self {
-        Self(Some(value))
-    }
-
     pub fn into_option(self) -> Option<ValueId> {
         self.0
     }

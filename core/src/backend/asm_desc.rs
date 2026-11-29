@@ -112,7 +112,7 @@ pub fn parse_and_insert<
         return Err(());
     }
     let op = build(attributes).map_err(|_| ())?;
-    context.insert(insertion, op.id());
+    context.builder().insert(insertion, op.id());
     Ok(())
 }
 

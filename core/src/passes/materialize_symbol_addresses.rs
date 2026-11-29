@@ -1,4 +1,4 @@
-use crate::{Context, OpId, Pass, PassError};
+use crate::{Executable, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct MaterializeSymbolAddressesPass;
@@ -18,7 +18,7 @@ impl Pass for MaterializeSymbolAddressesPass {
     fn name(&self) -> &'static str {
         "materialize-symbol-addresses"
     }
-    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
-        Ok(())
+    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }

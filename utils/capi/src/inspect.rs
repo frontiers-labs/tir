@@ -153,11 +153,12 @@ pub unsafe extern "C" fn tir_op_region(ctx: *const tir::Context, op: u32, i: usi
 pub unsafe extern "C" fn tir_value_type(ctx: *const tir::Context, value: u32) -> u32 {
     with_context(ctx, TIR_INVALID_ID, |ctx| {
         let vid = ValueId::from_number(value);
-        if !ctx.has_value(vid) {
+        let view = ctx.view();
+        if !view.has_value(vid) {
             set_error(format!("no value with id {value}"));
             return TIR_INVALID_ID;
         }
-        ctx.get_value(vid).ty().number()
+        view.get_value(vid).ty().number()
     })
 }
 
@@ -169,11 +170,11 @@ pub unsafe extern "C" fn tir_value_type(ctx: *const tir::Context, value: u32) ->
 pub unsafe extern "C" fn tir_region_num_blocks(ctx: *const tir::Context, region: u32) -> usize {
     with_context(ctx, usize::MAX, |ctx| {
         let rid = RegionId::from_number(region);
-        if !ctx.has_region(rid) {
+        if !ctx.view().has_region(rid) {
             set_error(format!("no region with id {region}"));
             return usize::MAX;
         }
-        ctx.get_region(rid).iter(ctx.clone()).len()
+        ctx.get_region(rid).iter().len()
     })
 }
 
@@ -185,11 +186,11 @@ pub unsafe extern "C" fn tir_region_num_blocks(ctx: *const tir::Context, region:
 pub unsafe extern "C" fn tir_region_block(ctx: *const tir::Context, region: u32, i: usize) -> u32 {
     with_context(ctx, TIR_INVALID_ID, |ctx| {
         let rid = RegionId::from_number(region);
-        if !ctx.has_region(rid) {
+        if !ctx.view().has_region(rid) {
             set_error(format!("no region with id {region}"));
             return TIR_INVALID_ID;
         }
-        match ctx.get_region(rid).iter(ctx.clone()).nth(i) {
+        match ctx.get_region(rid).iter().nth(i) {
             Some(block) => block.id().number(),
             None => {
                 set_error(format!("block index {i} out of range"));
@@ -207,7 +208,7 @@ pub unsafe extern "C" fn tir_region_block(ctx: *const tir::Context, region: u32,
 pub unsafe extern "C" fn tir_block_num_ops(ctx: *const tir::Context, block: u32) -> usize {
     with_context(ctx, usize::MAX, |ctx| {
         let bid = tir::BlockId::from_number(block);
-        if !ctx.has_block(bid) {
+        if !ctx.view().has_block(bid) {
             set_error(format!("no block with id {block}"));
             return usize::MAX;
         }
@@ -223,7 +224,7 @@ pub unsafe extern "C" fn tir_block_num_ops(ctx: *const tir::Context, block: u32)
 pub unsafe extern "C" fn tir_block_op(ctx: *const tir::Context, block: u32, i: usize) -> u32 {
     with_context(ctx, TIR_INVALID_ID, |ctx| {
         let bid = tir::BlockId::from_number(block);
-        if !ctx.has_block(bid) {
+        if !ctx.view().has_block(bid) {
             set_error(format!("no block with id {block}"));
             return TIR_INVALID_ID;
         }
@@ -245,7 +246,7 @@ pub unsafe extern "C" fn tir_block_op(ctx: *const tir::Context, block: u32, i: u
 pub unsafe extern "C" fn tir_block_num_args(ctx: *const tir::Context, block: u32) -> usize {
     with_context(ctx, usize::MAX, |ctx| {
         let bid = tir::BlockId::from_number(block);
-        if !ctx.has_block(bid) {
+        if !ctx.view().has_block(bid) {
             set_error(format!("no block with id {block}"));
             return usize::MAX;
         }
@@ -261,7 +262,7 @@ pub unsafe extern "C" fn tir_block_num_args(ctx: *const tir::Context, block: u32
 pub unsafe extern "C" fn tir_block_arg(ctx: *const tir::Context, block: u32, i: usize) -> u32 {
     with_context(ctx, TIR_INVALID_ID, |ctx| {
         let bid = tir::BlockId::from_number(block);
-        if !ctx.has_block(bid) {
+        if !ctx.view().has_block(bid) {
             set_error(format!("no block with id {block}"));
             return TIR_INVALID_ID;
         }
@@ -282,7 +283,7 @@ pub unsafe extern "C" fn tir_block_arg(ctx: *const tir::Context, block: u32, i: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tir_type_to_string(ctx: *const tir::Context, ty: u32) -> *mut c_char {
     with_context(ctx, std::ptr::null_mut(), |ctx| {
-        into_cstring(ctx.type_to_string(TypeId::from_number(ty)))
+        into_cstring(ctx.registry().type_to_string(TypeId::from_number(ty)))
     })
 }
 

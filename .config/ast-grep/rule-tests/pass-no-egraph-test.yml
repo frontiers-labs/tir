@@ -1,0 +1,11 @@
+id: pass-no-egraph
+valid:
+  - 'use tir_egglog::Executable;'
+  - 'generated::run(generated::OperationId::from_raw(root.number()))'
+invalid:
+  - 'use tir_egglog::EGraph;'
+  - 'use tir_egglog::EGraph as Graph;'
+  - 'fn f(eg: &mut EGraph) {}'
+  - 'fn f(db: &mut Database) {}'
+  - 'Executable::from_static_local(bytes, Some(|db| Ok(())))'
+  - 'executable.seed("Root", &[])'

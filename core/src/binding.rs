@@ -45,20 +45,6 @@ pub fn operand_segments(op: &OpHandle, groups: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// How many ports (or results) the op's `index`-th region has; zero for a
-/// region the op does not hold, so a gamma with no arms still answers.
-pub fn region_list_len(context: &Context, op: &OpHandle, index: usize, ports: bool) -> usize {
-    let Some(&region) = op.regions().get(index) else {
-        return 0;
-    };
-    let region = context.get_region(region);
-    if ports {
-        region.ports().len()
-    } else {
-        region.results().len()
-    }
-}
-
 /// The attribute a gamma names its cases in; see [`crate::Gamma::cases`].
 pub const GAMMA_CASES: &str = "cases";
 
@@ -97,7 +83,7 @@ pub fn gamma_cases_attribute(cases: &[u64]) -> Option<AttributeValue> {
 fn predicate_width(context: &Context, predicate: ValueId) -> u32 {
     context
         .terms()
-        .bit_width(context.get_value(predicate).ty())
+        .bit_width(context.view().get_value(predicate).ty())
         .map_or(64, |width| width as u32)
 }
 
@@ -121,19 +107,6 @@ pub fn signed_bits(bits: u64, width: u32) -> i64 {
 
 fn slice(values: &[ValueId], range: &Range<usize>) -> Vec<ValueId> {
     values[range.start.min(values.len())..range.end.min(values.len())].to_vec()
-}
-
-/// The binding a loop or a gate declares: what it carries in, through and out.
-pub fn declared(op: &OpHandle) -> Option<Binding> {
-    if let Some(theta) = op.clone().as_interface::<dyn crate::Theta>() {
-        return Some(theta.binding());
-    }
-    if let Some(gamma) = op.clone().as_interface::<dyn crate::Gamma>() {
-        return Some(gamma.binding());
-    }
-    op.clone()
-        .as_interface::<dyn crate::RegionBinding>()
-        .map(|region| region.binding())
 }
 
 /// One value a loop carries, named on every side of the op: the operand it
@@ -166,102 +139,6 @@ pub fn carried(context: &Context, op: &OpHandle) -> Vec<Carried> {
             result: op_results[binding.results.start + index],
         })
         .collect()
-}
-
-/// One state a loop or a gate carries: the state it enters on, the port each
-/// region reads it through, the state each region leaves (and, for a loop,
-/// the one the next iteration takes), and the state the op leaves. A gate's
-/// i-th forwarded and i-th joined state are one chain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateChain {
-    pub entered: ValueId,
-    pub ports: Vec<ValueId>,
-    pub next: Option<ValueId>,
-    pub exits: Vec<ValueId>,
-    pub left: ValueId,
-}
-
-/// The states a loop or a gate carries, in chain order.
-pub fn state_chains(context: &Context, op: &OpHandle) -> Vec<StateChain> {
-    if op.has_interface::<dyn crate::Theta>() {
-        return carried(context, op)
-            .into_iter()
-            .filter(|value| context.is_state_type(context.get_value(value.port).ty()))
-            .map(|value| StateChain {
-                entered: value.init,
-                ports: vec![value.port],
-                next: Some(value.next),
-                exits: vec![value.exit],
-                left: value.result,
-            })
-            .collect();
-    }
-    let Some(gamma) = op.clone().as_interface::<dyn crate::Gamma>() else {
-        let Some(owner) = op.clone().as_interface::<dyn crate::RegionBinding>() else {
-            return Vec::new();
-        };
-        let binding = owner.binding();
-        let region = context.get_region(owner.region());
-        let forwarded = (0..binding.operands.len())
-            .map(|index| binding.operands.start + index)
-            .filter(|&at| context.is_state_type(context.get_value(op.operands()[at]).ty()));
-        let joined = (0..binding.results.len())
-            .map(|index| binding.results.start + index)
-            .filter(|&at| context.is_state_type(context.get_value(op.results()[at]).ty()));
-        return forwarded
-            .zip(joined)
-            .map(|(entered, left)| StateChain {
-                entered: op.operands()[entered],
-                ports: vec![
-                    region.ports()[entered - binding.operands.start + binding.ports.start].id(),
-                ],
-                next: None,
-                exits: vec![region.results()[left - binding.results.start + binding.exit.start]],
-                left: op.results()[left],
-            })
-            .collect();
-    };
-    let binding = gamma.binding();
-    let arms: Vec<_> = gamma
-        .arms()
-        .into_iter()
-        .map(|arm| context.get_region(arm))
-        .collect();
-    let (operands, results) = (op.operands(), op.results());
-    let forwarded = (0..binding.operands.len())
-        .map(|index| binding.operands.start + index)
-        .filter(|&at| context.is_state_type(context.get_value(operands[at]).ty()));
-    let joined = (0..binding.results.len())
-        .map(|index| binding.results.start + index)
-        .filter(|&at| context.is_state_type(context.get_value(results[at]).ty()));
-    forwarded
-        .zip(joined)
-        .map(|(entered, left)| StateChain {
-            entered: operands[entered],
-            ports: arms
-                .iter()
-                .map(|arm| arm.ports()[entered - binding.operands.start + binding.ports.start].id())
-                .collect(),
-            next: None,
-            exits: arms
-                .iter()
-                .map(|arm| arm.results()[left - binding.results.start + binding.exit.start])
-                .collect(),
-            left: results[left],
-        })
-        .collect()
-}
-
-/// Whether every region hands the chain's port straight back: the chain flows
-/// past the operation rather than through it, since nothing under it changed
-/// the memory.
-pub fn forwards_state(chain: &StateChain) -> bool {
-    chain.next.is_none_or(|next| next == chain.ports[0])
-        && chain
-            .ports
-            .iter()
-            .zip(&chain.exits)
-            .all(|(port, exit)| port == exit)
 }
 
 fn print_pairs(
@@ -401,7 +278,7 @@ pub(crate) fn value(parser: &mut Parser, context: &Context) -> ParseResult<Value
 }
 
 fn bind_port(parser: &mut Parser, context: &Context, name: &str, ty: TypeId) -> crate::Value {
-    let port = context.create_value(ty, None);
+    let port = context.builder().create_value(ty, None);
     parser.define_value(name, port.id());
     port
 }
@@ -427,7 +304,7 @@ pub fn parse_port_bindings(parser: &mut Parser, context: &Context) -> ParseResul
             .to_string();
         expect(parser, "=")?;
         let init = value(parser, context)?;
-        let ty = context.get_value(init).ty();
+        let ty = context.view().get_value(init).ty();
         bound.ports.push(bind_port(parser, context, &name, ty));
         bound.inits.push(init);
         if !parser.parse_token(",") {
@@ -447,13 +324,14 @@ fn order_theta_results(
     ports: &[crate::Value],
     results: Vec<ValueId>,
 ) -> Vec<ValueId> {
+    let view = context.view();
     let (values, states): (Vec<_>, Vec<_>) = results
         .iter()
         .copied()
-        .partition(|&value| !context.is_state_type(context.get_value(value).ty()));
+        .partition(|&value| crate::builtin::StateType::view(view.get_value(value).ty()).is_none());
     let value_ports = ports
         .iter()
-        .filter(|port| !context.is_state_type(port.ty()))
+        .filter(|port| crate::builtin::StateType::view(port.ty()).is_none())
         .count();
     let state_ports = ports.len() - value_ports;
     if values.len() != 1 + 2 * value_ports || states.len() != 2 * state_ports {
@@ -521,7 +399,7 @@ pub fn parse_gamma(parser: &mut Parser, context: &Context) -> ParseResult<Parsed
                     .parse_value_ref()
                     .ok_or_else(|| (parser.span(), Error::ExpectedValueRef))?
                     .to_string();
-                let ty = context.get_value(input).ty();
+                let ty = context.view().get_value(input).ty();
                 ports.push(bind_port(parser, context, &name, ty));
             }
             expect(parser, ")")?;
@@ -560,7 +438,7 @@ pub fn parse_gamma(parser: &mut Parser, context: &Context) -> ParseResult<Parsed
         result_types: first
             .results()
             .iter()
-            .map(|&result| context.get_value(result).ty())
+            .map(|&result| context.view().get_value(result).ty())
             .collect(),
     })
 }

@@ -26,7 +26,9 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     let input = std::fs::read_to_string(&args.input)
         .map_err(|err| format!("{}: {err}", args.input.display()))?;
     let context = Context::with_default_dialects();
-    context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_gpu::spirv::SpirvDialect>();
     crate::common::parse_tir(&context, &input)
         .map_err(|err| format!("{}: {err}", args.input.display()))?;
     let mut egraph = context

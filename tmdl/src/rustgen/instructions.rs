@@ -1132,11 +1132,13 @@ fn emit_instruction(
                     resource,
                     access,
                     observed: self.0.state_operands().into_iter().filter(|value| {
-                        self.0.context.state_resource(self.0.context.get_value(*value).ty())
+                        tir::builtin::StateType::view(self.0.context.view().get_value(*value).ty())
+                            .map(|state| state.resource())
                             == Some(resource)
                     }).collect(),
                     produced: self.0.state_results().into_iter().filter(|value| {
-                        self.0.context.state_resource(self.0.context.get_value(*value).ty())
+                        tir::builtin::StateType::view(self.0.context.view().get_value(*value).ty())
+                            .map(|state| state.resource())
                             == Some(resource)
                     }).collect(),
                 };

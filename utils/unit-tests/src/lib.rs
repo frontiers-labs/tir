@@ -114,7 +114,6 @@ mod core {
     mod encodings;
     mod eqsat;
     mod fixtures;
-    mod idmap;
     mod instcombine;
     mod interfaces;
     #[cfg(feature = "interp")]

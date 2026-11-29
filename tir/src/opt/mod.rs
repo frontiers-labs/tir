@@ -43,7 +43,9 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     let input = read_input(args.input.as_ref())?;
 
     let context = Context::with_default_dialects();
-    context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_gpu::spirv::SpirvDialect>();
     let module = crate::common::parse_declared_tir(&context, &input)?;
     if let Some(path) = &args.merge {
         let other = tir::parse::ir::parse_ir::<ModuleOp>(&context, &read_input(Some(path))?)

@@ -115,14 +115,15 @@ fn decoder_round_trips_golden_words() {
     ];
 
     let module = tir::builtin::ops::module(&context, None).build();
-    let region = context.create_region();
-    let block = context.create_block(vec![]);
+    let builder = context.builder();
+    let region = tir::RegionHandle::create(&context);
+    let block = tir::BlockHandle::create(&context, vec![]);
     region.add_block(block.id());
     let bb = context.get_block(block.id());
     for &(w, asm) in cases {
         let id = tir_arm64::decode_instruction(&context, w)
             .unwrap_or_else(|| panic!("failed to decode {asm} ({w:#010x})"));
-        context.insert(bb.end(), id);
+        builder.insert(bb.end(), id);
     }
     tir::backend::SymbolEndOpBuilder::new(&context)
         .at(bb.end())

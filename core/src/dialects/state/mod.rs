@@ -27,7 +27,8 @@ impl EntryStateOp {
         fmt.write("state.entry_state : ")?;
         self.0
             .context
-            .print_type(self.0.context.get_value(self.result()).ty(), fmt)?;
+            .registry()
+            .print_type(self.0.context.view().get_value(self.result()).ty(), fmt)?;
         fmt.write("\n")
     }
 
@@ -43,7 +44,7 @@ impl EntryStateOp {
         let ty = parser
             .parse_type(context)?
             .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
-        if context.state_resource(ty).is_none() {
+        if crate::builtin::StateType::view(ty).is_none() {
             return Err((parser.span(), Error::ExpectedType));
         }
         Ok(Box::new(

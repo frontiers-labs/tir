@@ -1,6 +1,6 @@
 use std::core::*;
 use tir::ir::types::{RegionId, ValueId};
-use tir::ir::{AttrOwner, Attribute, Def, Operand, Operation, Value, Yield};
+use tir::ir::{AttrOwner, Attribute, Def, Operand, Operation, OptOp, Place, Region, Value, Yield};
 use tir::values::{Expr, Node};
 
 pub let ReplaceUse: Relation<(ValueId, ValueId)>;
@@ -45,9 +45,9 @@ pub let strip_non_cases_attrs = || -> Schedule {
     Schedule::Once(List(del))
 };
 
-pub let EraseOp: Relation<OperationId>;
+let EraseOp: Relation<OperationId>;
 
-pub let erase_ops = || -> Schedule {
+let erase_ops = || -> Schedule {
     let del_op<op, k, pl, pos, d, loc>: Rule((
         EraseOp(op),
         Operation(op, k, pl, pos, d, loc)
@@ -67,3 +67,37 @@ pub let erase_ops = || -> Schedule {
 
     Schedule::Once(List(del_op, del_opnd, del_attr, del_res))
 };
+
+let LowerRoot: Relation<OperationId>;
+
+let lower_test_arithmetic = || -> Schedule {
+    let lower_add<root, r, mode, sl, en, op, pos, d, loc>: Rule((
+        LowerRoot(root),
+        Region(r, mode, OptOp::Some(root), sl, en),
+        Operation(op, dialects::test::deferred_add.kind, Place::InGraph(r), pos, d, loc)
+    ) -> (
+        delete(Operation(op, dialects::test::deferred_add.kind, Place::InGraph(r), pos, d, loc)),
+        Operation(op, tir::dialects::builtin::addi.kind, Place::InGraph(r), pos, d, loc)
+    ));
+    let lower_xor<root, r, mode, sl, en, op, pos, d, loc>: Rule((
+        LowerRoot(root),
+        Region(r, mode, OptOp::Some(root), sl, en),
+        Operation(op, dialects::test::deferred_xor.kind, Place::InGraph(r), pos, d, loc)
+    ) -> (
+        delete(Operation(op, dialects::test::deferred_xor.kind, Place::InGraph(r), pos, d, loc)),
+        Operation(op, tir::dialects::builtin::xori.kind, Place::InGraph(r), pos, d, loc)
+    ));
+    Schedule::Once(List(lower_add, lower_xor))
+};
+
+pub let erase = |op: OperationId| executable(List(
+    seed_relation(EraseOp, op),
+    run_schedule(erase_ops())
+));
+
+pub let lower = |root: OperationId| executable(List(
+    seed_relation(LowerRoot, root),
+    run_schedule(lower_test_arithmetic())
+));
+extract rust erase_ops => "@ct";
+extract rust lower_test_arithmetic => "@ct";

@@ -4,14 +4,12 @@ use std::collections::HashMap;
 
 use crate::{Context, IRFormatter, Operation};
 
-pub fn region_block_numbers(
-    region: &RegionHandle,
-    context: &Context,
-) -> HashMap<crate::BlockId, u32> {
+fn region_block_numbers(region: &RegionHandle) -> HashMap<crate::BlockId, u32> {
     region
-        .iter(context.clone())
+        .block_ids()
+        .into_iter()
         .enumerate()
-        .map(|(index, block)| (block.id(), index as u32))
+        .map(|(index, block)| (block, index as u32))
         .collect()
 }
 
@@ -31,7 +29,7 @@ pub fn print_block_label(
                 fmt.write(", ")?;
             }
             fmt.write(format!("%{}: ", arg.id().number()))?;
-            context.print_type(arg.ty(), fmt)?;
+            context.registry().print_type(arg.ty(), fmt)?;
         }
         fmt.write(")")?;
     }
@@ -62,17 +60,17 @@ pub fn print_region(
     if region.is_nodes() {
         return print_nodes_region(fmt, context, region);
     }
-    let numbers = region_block_numbers(region, context);
+    let numbers = region_block_numbers(region);
     fmt.push_region_block_numbers(numbers);
     fmt.writeln(open_brace(fmt))?;
     fmt.push();
-    for (index, block) in region.iter(context.clone()).enumerate() {
+    for (index, block) in region.iter().enumerate() {
         // The entry block is implicit, so its label appears only when needed to
         // carry attributes.
         if index > 0 || !block.attributes().is_empty() {
             print_block_label(fmt, context, &block, index as u32)?;
         }
-        for op in block.iter(context.clone()) {
+        for op in block.iter() {
             op.as_dyn_op().print(fmt)?;
         }
     }
@@ -150,8 +148,9 @@ pub fn print_value_group(
     context: &Context,
     ids: &[crate::ValueId],
 ) -> Result<(), std::fmt::Error> {
-    let mut ordered = context.values_among(ids);
-    ordered.extend(context.states_among(ids));
+    let view = context.view();
+    let mut ordered = view.values_among(ids);
+    ordered.extend(view.states_among(ids));
     print_value_list(fmt, &ordered)
 }
 
@@ -225,7 +224,9 @@ pub fn print_generic(
     let results = op.value_results();
     if let Some(&result) = results.first() {
         fmt.write(" : ")?;
-        context.print_type(context.get_value(result).ty(), fmt)?;
+        context
+            .registry()
+            .print_type(context.view().get_value(result).ty(), fmt)?;
     }
     let regions = op.regions();
     match regions.first() {
@@ -240,6 +241,9 @@ pub fn print_op_region(
     op: &impl Operation,
     index: usize,
 ) -> Result<(), std::fmt::Error> {
-    let region = op.regions().nth(index).unwrap();
-    print_region(fmt, context, &region)
+    print_region(
+        fmt,
+        context,
+        &context.get_region(op.handle().regions()[index]),
+    )
 }

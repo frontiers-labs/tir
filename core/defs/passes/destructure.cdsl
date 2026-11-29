@@ -15,9 +15,9 @@ use values::{Expr, Node};
 
 // ── Public pass entry & diagnostic tables ────────────────────────────────────
 
-pub let TargetRoot: Relation<OperationId>;
-pub let UndemandedGraphEffect: Relation<OperationId>;
-pub let UnsupportedGraphCapture: Relation<OperationId>;
+let TargetRoot: Relation<OperationId>;
+let UndemandedGraphEffect: Relation<(OperationId, OperationKind)>;
+let UnsupportedGraphCapture: Relation<OperationId>;
 
 // ── Pass-local enums & fresh entity constructors ─────────────────────────────
 
@@ -475,10 +475,11 @@ let phase_parts_and_state = {
         GraphDepth(r, n, d), GraphDemand(r, n, "exit"),
         !GraphDemand(r, n, "head"), !GraphDemand(r, n, "feedback"), !DelayedGraphOp(n)
     ) -> GraphExecution(r, "exit", d, n));
-    let undemanded<r, n, d, v, ty, sl>: Rule((
+    let undemanded<r, n, d, k, pl, pos, disp, loc, v, ty, sl>: Rule((
         GraphDepth(r, n, d), !GraphDemand(r, n, "yield"),
+        Operation(n, k, pl, pos, disp, loc),
         ValDef(v, n, sl), ValTy(v, ty), StateTypeId(ty)
-    ) -> UndemandedGraphEffect(n));
+    ) -> UndemandedGraphEffect(n, k));
 
     let loc_res<r, part, d, mem, node, v, sl, ty>: Rule((
         GraphExecution(r, part, d, mem), ReaderAt(node, r, mem),
@@ -1087,7 +1088,7 @@ let phase_emit_and_cleanup = {
 
 // ── Public schedules ─────────────────────────────────────────────────────────
 
-pub let analyze = || -> Schedule {
+let analyze = || -> Schedule {
     Schedule::Seq(List(
         Schedule::Saturate(readers), Schedule::Saturate(dependencies), Schedule::Saturate(cycles),
         phase_views, phase_scope, phase_depth, phase_live_bindings, phase_op_reads,
@@ -1095,9 +1096,19 @@ pub let analyze = || -> Schedule {
     ))
 };
 
-pub let rewrite = || -> Schedule {
+let rewrite = || -> Schedule {
     Schedule::Seq(List(
         phase_schedule, phase_blocks_and_segments, phase_topology,
         phase_expand_and_resolve, phase_emit_and_cleanup
     ))
 };
+
+pub let run = |root: OperationId| executable(List(
+    seed_relation(TargetRoot, root),
+    run_schedule(analyze()),
+    reject_rows(UndemandedGraphEffect, "{1} leaves a dependency no result demands"),
+    reject_rows(UnsupportedGraphCapture, "cannot preserve the lazy capture of operation {0}"),
+    run_schedule(rewrite())
+));
+extract rust analyze => "@ct";
+extract rust rewrite => "@ct";

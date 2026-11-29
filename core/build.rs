@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("core::dialects::vector::*", OpDef("vector_ops.rs")),
         ("core::eqsat::*", Program("eqsat.rs")),
         ("core::analysis::*", Program("analyses.rs")),
+        ("core::state_forks::*", Program("state_forks.rs")),
         ("core::passes::dce::*", Program("dce.rs")),
         ("core::passes::memopt::*", Program("memopt.rs")),
         ("core::passes::destructure::*", Program("destructure.rs")),

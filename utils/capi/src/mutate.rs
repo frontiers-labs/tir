@@ -12,7 +12,7 @@ use crate::{TIR_INVALID_ID, set_error, str_from_raw, with_context};
 
 fn block_checked(ctx: &tir::Context, block: u32) -> Option<BlockHandle> {
     let bid = BlockId::from_number(block);
-    if ctx.has_block(bid) {
+    if ctx.view().has_block(bid) {
         Some(ctx.get_block(bid))
     } else {
         set_error(format!("no block with id {block}"));
@@ -21,7 +21,7 @@ fn block_checked(ctx: &tir::Context, block: u32) -> Option<BlockHandle> {
 }
 
 fn op_exists(ctx: &tir::Context, op: u32) -> bool {
-    if ctx.has_operation(OpId::from_number(op)) {
+    if ctx.view().has_operation(OpId::from_number(op)) {
         true
     } else {
         set_error(format!("no operation with id {op}"));
@@ -63,7 +63,9 @@ pub unsafe extern "C" fn tir_parse_op(
 /// `ctx` must be a valid context handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tir_region_create(ctx: *const tir::Context) -> u32 {
-    with_context(ctx, TIR_INVALID_ID, |ctx| ctx.create_region().id().number())
+    with_context(ctx, TIR_INVALID_ID, |ctx| {
+        tir::RegionHandle::create(ctx).id().number()
+    })
 }
 
 /// Create a block with `n` arguments of the given type ids, returning its id.
@@ -86,11 +88,12 @@ pub unsafe extern "C" fn tir_block_create(
         } else {
             unsafe { std::slice::from_raw_parts(arg_types, n) }
         };
+        let builder = ctx.builder();
         let args = types
             .iter()
-            .map(|&t| ctx.create_value(TypeId::from_number(t), None))
+            .map(|&t| builder.create_value(TypeId::from_number(t), None))
             .collect();
-        ctx.create_block(args).id().number()
+        tir::BlockHandle::create(ctx, args).id().number()
     })
 }
 
@@ -106,7 +109,7 @@ pub unsafe extern "C" fn tir_region_append_block(
 ) -> bool {
     with_context(ctx, false, |ctx| {
         let rid = RegionId::from_number(region);
-        if !ctx.has_region(rid) {
+        if !ctx.view().has_region(rid) {
             set_error(format!("no region with id {region}"));
             return false;
         }
@@ -135,7 +138,10 @@ pub unsafe extern "C" fn tir_block_append_op(
         if !op_exists(ctx, op) {
             return false;
         }
-        block.context.insert(block.end(), OpId::from_number(op));
+        block
+            .context
+            .builder()
+            .insert(block.end(), OpId::from_number(op));
         true
     })
 }
@@ -163,7 +169,7 @@ pub unsafe extern "C" fn tir_block_insert_op(
             set_error(format!("insert index {index} exceeds block length"));
             return false;
         }
-        block.context.insert(
+        block.context.builder().insert(
             tir::InsertionPoint::Block {
                 block: block.id(),
                 position: index,

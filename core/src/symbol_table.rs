@@ -38,7 +38,7 @@ impl SymbolTable {
         let mut symbols: IndexMap<String, Vec<SymbolEntry>> = IndexMap::new();
         let instance = context.get_op(module);
         for region in instance.regions() {
-            for block in context.get_region(region).iter(context.clone()) {
+            for block in context.get_region(region).iter() {
                 for op in block.op_ids() {
                     let op_instance = context.get_op(op);
                     let Some(symbol) = op_instance.as_interface::<dyn Symbol>() else {
@@ -274,7 +274,7 @@ pub fn merge_modules(context: &Context, into: OpId, from: OpId) -> Result<(), cr
             collect_type_renames(context, &moved, &renames),
         )
     };
-    context.apply_module_merge(
+    context.builder().apply_module_merge(
         &erase,
         &placements,
         &moved_roots,
@@ -298,10 +298,15 @@ fn collect_type_renames(
 ) -> MergeRenames {
     let mut memo = HashMap::new();
     let mut attrs = Vec::new();
-    for op in context.subtree_ops(roots) {
+    for op in crate::analysis::subtree_ops(context, roots) {
         let instance = context.get_op(op);
         for result in instance.results().iter() {
-            rename_type(context, context.get_value(*result).ty(), renames, &mut memo);
+            rename_type(
+                context,
+                context.view().get_value(*result).ty(),
+                renames,
+                &mut memo,
+            );
         }
         let renamed = instance
             .clone()
@@ -396,7 +401,11 @@ pub fn format_symbol(context: &Context, name: &str, signature: Option<&[TypeId]>
     match signature {
         None => format!("@{name}"),
         Some(types) => {
-            let types: Vec<_> = types.iter().map(|ty| context.type_to_string(*ty)).collect();
+            let registry = context.registry();
+            let types: Vec<_> = types
+                .iter()
+                .map(|ty| registry.type_to_string(*ty))
+                .collect();
             format!("@{name}({})", types.join(", "))
         }
     }

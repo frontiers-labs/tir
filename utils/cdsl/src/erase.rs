@@ -133,7 +133,6 @@ pub enum MlInterface {
     Gamma,
     Global,
     NonLocalExit,
-    RegionBinding,
     Theta,
     FloatingPoint,
     Custom(String),
@@ -427,7 +426,33 @@ pub struct MlDriverFn {
     pub qname: Sym,
     pub rust_name: String,
     pub body: MlExpr,
-    pub is_eqsat: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MlExecutable {
+    pub rust_name: String,
+    pub params: Vec<(Sym, MlCodec)>,
+    pub steps: Vec<MlStep>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MlStep {
+    Invocation(MlCodec, Term),
+    Seed(String, Vec<(MlCodec, Term)>),
+    Run(IrSchedule),
+    Reject(String, String),
+    Saturate(String),
+    Extract {
+        roots: Vec<MlExtractRoot>,
+        carries: Vec<String>,
+        cost: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum MlExtractRoot {
+    Rows(String),
+    Keys(String),
 }
 
 #[derive(Clone, Debug)]
@@ -440,6 +465,7 @@ pub struct MlProgramBundle {
     pub collections: Vec<MlRuleCollection>,
     pub memos: Vec<MlProgramMemo>,
     pub fns: Vec<MlDriverFn>,
+    pub executables: Vec<MlExecutable>,
     pub catalog_bytes: Vec<u8>,
     pub code_bytes: Option<Vec<u8>>,
 }
@@ -1355,7 +1381,6 @@ fn decode_interface(sig: &Signature, t: &Term) -> Result<(MlInterface, String), 
                 "Gamma" => MlInterface::Gamma,
                 "Global" => MlInterface::Global,
                 "NonLocalExit" => MlInterface::NonLocalExit,
-                "RegionBinding" => MlInterface::RegionBinding,
                 "Theta" => MlInterface::Theta,
                 "FloatingPoint" => MlInterface::FloatingPoint,
                 "Custom" if !args.is_empty() => MlInterface::Custom(decode_str(sig, &args[0])?),
@@ -1745,27 +1770,14 @@ pub(crate) fn is_rewrite_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
     false
 }
 
-pub(crate) fn is_cost_model_type(sig: &Signature, ty: &Rc<Value>) -> bool {
-    matches!(ty.as_ref(), Value::Ind(name, _) if rust_tag(sig, *name) == Some("@cost_model"))
-}
-
-fn body_uses_eqsat_ops(sig: &Signature, t: &Term) -> bool {
-    match t {
-        Term::Global(g) => matches!(
-            rust_tag(sig, *g),
-            Some("@eqsat_saturate" | "@eqsat_extract")
-        ),
-        Term::Lam(_, _, b) | Term::Fix(_, _, b) => body_uses_eqsat_ops(sig, b),
-        Term::App(f, a) => body_uses_eqsat_ops(sig, f) || body_uses_eqsat_ops(sig, a),
-        Term::Let(_, _, rhs, body) => {
-            body_uses_eqsat_ops(sig, rhs) || body_uses_eqsat_ops(sig, body)
+fn is_executable_type(sig: &Signature, ty: &Value) -> bool {
+    match ty {
+        Value::Ind(name, _) => rust_tag(sig, *name) == Some("@executable"),
+        Value::Pi(x, _, cod) => {
+            let arg = Rc::new(Value::Neutral(Neutral::Global(*x)));
+            nbe::apply_closure(&sig.values, &sig.interner, cod, arg)
+                .is_ok_and(|ret| is_executable_type(sig, &ret))
         }
-        Term::Match(s, bs) => {
-            body_uses_eqsat_ops(sig, s) || bs.iter().any(|(_, b)| body_uses_eqsat_ops(sig, b))
-        }
-        Term::Ctor(_, _, xs) | Term::Prim(_, xs) => xs.iter().any(|x| body_uses_eqsat_ops(sig, x)),
-        Term::Rec(fs) => fs.iter().any(|(_, v)| body_uses_eqsat_ops(sig, v)),
-        Term::Proj(e, _) => body_uses_eqsat_ops(sig, e),
         _ => false,
     }
 }
@@ -1784,7 +1796,7 @@ fn is_rule_list_type(sig: &Signature, ty: &Rc<Value>) -> bool {
 fn is_ct_name(sig: &Signature, tn: Sym) -> bool {
     (sig.extracts.contains_key(&(ExtractTarget::Egglog, tn))
         && !sig.extracts.contains_key(&(ExtractTarget::Rust, tn)))
-        || matches!(rust_tag(sig, tn), Some("@ct" | "@op_def"))
+        || matches!(rust_tag(sig, tn), Some("@ct" | "@op_def" | "@executable"))
 }
 
 fn has_ct_type(sig: &Signature, ty: &Rc<Value>) -> bool {
@@ -3017,12 +3029,10 @@ fn build_program_bundle(
             {
                 return true;
             }
-            if body_uses_eqsat_ops(sig, body) {
-                return true;
-            }
             if let Some(vty) = sig.types.get(name) {
                 let inner_ty = unwrap_unit_fn_ty(sig, vty);
-                return is_schedule_type(sig, &inner_ty)
+                return is_executable_type(sig, vty)
+                    || is_schedule_type(sig, &inner_ty)
                     || is_rewrite_list_type(sig, &inner_ty)
                     || is_rule_list_type(sig, &inner_ty);
             }
@@ -3173,6 +3183,7 @@ fn build_program_bundle(
     let mut collections: Vec<MlRuleCollection> = Vec::new();
     let mut memos: Vec<MlProgramMemo> = Vec::new();
     let mut fns: Vec<MlDriverFn> = Vec::new();
+    let mut executables = Vec::new();
     let mut all_rulesets: Vec<IrRuleset> = Vec::new();
     let mut tables_used: BTreeSet<String> = BTreeSet::new();
     let mut rule_tables_used: BTreeSet<String> = BTreeSet::new();
@@ -3364,17 +3375,24 @@ fn build_program_bundle(
                 continue;
             }
 
-            // 5. Check CDSL runtime pass driver function (eqsat or generic driver)
-            let is_eqsat = body_uses_eqsat_ops(sig, &body);
-            if matches!(vty.as_ref(), Value::Pi(_, _, _)) && (is_eqsat || !has_ct_type(sig, &vty)) {
-                let mut sink = DriverSink {
-                    rulesets: &mut all_rulesets,
-                    tables_used: &mut rule_tables_used,
-                    calls_used: &mut calls_used,
-                    decls_used: &mut decls_used,
-                    ctor_aliases: &ctor_aliases,
-                    stage_counter: 0,
-                };
+            let mut sink = DriverSink {
+                rulesets: &mut all_rulesets,
+                tables_used: &mut rule_tables_used,
+                calls_used: &mut calls_used,
+                decls_used: &mut decls_used,
+                ctor_aliases: &ctor_aliases,
+                stage_counter: 0,
+            };
+            if is_executable_type(sig, &vty) {
+                executables.push(decode_executable(
+                    sig,
+                    rust_name,
+                    &vty,
+                    &body,
+                    module_prefix,
+                    &mut sink,
+                )?);
+            } else if matches!(vty.as_ref(), Value::Pi(_, _, _)) && !has_ct_type(sig, &vty) {
                 let mut ctx = Ctx::empty();
                 let em = erase_driver_check(sig, &mut ctx, &rust_name, &body, &vty, &mut sink)?;
                 if !matches!(em, MlExpr::Erased) {
@@ -3382,7 +3400,6 @@ fn build_program_bundle(
                         qname: name,
                         rust_name,
                         body: em,
-                        is_eqsat,
                     });
                 }
             }
@@ -3496,7 +3513,7 @@ fn build_program_bundle(
     };
     let catalog_bytes = tegg::compile(&catalog_ir)?;
 
-    let code_bytes = if !catalog_only && !all_rulesets.is_empty() {
+    let code_bytes = if !catalog_only && (!all_rulesets.is_empty() || !executables.is_empty()) {
         let mut all_code_tables = tables.clone();
         all_code_tables.extend(code_only_tables);
         let (code_sorts, code_externs, code_ir_tables) =
@@ -3522,6 +3539,7 @@ fn build_program_bundle(
         collections,
         memos,
         fns,
+        executables,
         catalog_bytes,
         code_bytes,
     })
@@ -3544,14 +3562,48 @@ impl DriverSink<'_> {
         hint: &str,
         t: &Term,
     ) -> Result<IrSchedule, Error> {
-        self.stage_counter += 1;
-        let stage_name = format!("{hint}_s{}", self.stage_counter);
         let v = nbe::eval(&sig.values, &sig.interner, &ctx.env, t)?;
         let norm = nbe::quote(&sig.values, &mut sig.interner, 0, &v)?;
-        let (mut rss, sched) = decode_schedule(sig, &stage_name, &norm)?;
+        let stage = self.stage_name(hint);
+        let (rulesets, schedule) = decode_schedule(sig, &stage, &norm)?;
+        self.add_rulesets(rulesets);
+        Ok(schedule)
+    }
+
+    fn compile_saturation(
+        &mut self,
+        sig: &mut Signature,
+        hint: &str,
+        rules: &Term,
+    ) -> Result<String, Error> {
+        let terms = decode_list(sig, rules)?
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let rules = terms
+            .iter()
+            .map(|term| decode_rule(sig, 0, term))
+            .collect::<Result<_, _>>()?;
+        let name = self.stage_name(hint);
+        self.add_rulesets(vec![IrRuleset {
+            name: name.clone(),
+            rules,
+            members: Vec::new(),
+            once: false,
+            colored: false,
+        }]);
+        Ok(name)
+    }
+
+    fn stage_name(&mut self, hint: &str) -> String {
+        self.stage_counter += 1;
+        format!("{hint}_s{}", self.stage_counter)
+    }
+
+    fn add_rulesets(&mut self, mut rulesets: Vec<IrRuleset>) {
         let mut dummy_w = BTreeSet::new();
         let mut dummy_r = BTreeSet::new();
-        for rs in &mut rss {
+        for rs in &mut rulesets {
             for r in &mut rs.rules {
                 rewrite_rule_ctor_aliases(r, self.ctor_aliases);
                 collect_refs_in_rule(
@@ -3564,9 +3616,231 @@ impl DriverSink<'_> {
                 );
             }
         }
-        self.rulesets.extend(rss);
-        Ok(sched)
+        self.rulesets.extend(rulesets);
     }
+}
+
+fn executable_call<'s, 't>(
+    sig: &'s Signature,
+    mut term: &'t Term,
+) -> Result<(&'s str, Vec<&'t Term>), Error> {
+    let mut args = Vec::new();
+    while let Term::App(head, arg) = term {
+        args.push(arg.as_ref());
+        term = head;
+    }
+    let Term::Global(name) = term else {
+        return Err(Error("expected a declared executable step".into()));
+    };
+    let tag = rust_tag(sig, *name).ok_or_else(|| {
+        Error(format!(
+            "invalid executable declaration: {}",
+            sig.interner.resolve(*name)
+        ))
+    })?;
+    args.reverse();
+    Ok((tag, args))
+}
+
+fn executable_table(
+    sig: &Signature,
+    term: &Term,
+    prefix: Option<&str>,
+    kind: TableKind,
+    sink: &mut DriverSink<'_>,
+) -> Result<MlTable, Error> {
+    if let Term::Global(name) = term
+        && let Some(ty) = sig.types.get(name)
+        && let Some(table) = try_decode_table_axiom(sig, *name, ty, prefix, false)?
+        && table.kind == kind
+    {
+        sink.tables_used.insert(table.engine_name.clone());
+        return Ok(table);
+    }
+    Err(Error(format!(
+        "expected a declared {kind:?} for executable step, got {}",
+        pp_term(&sig.interner, term)
+    )))
+}
+
+fn executable_cell(codec: MlCodec, value: &Term) -> Result<(MlCodec, Term), Error> {
+    if !matches!(
+        codec,
+        MlCodec::Int
+            | MlCodec::Bool
+            | MlCodec::Str
+            | MlCodec::NewtypeInt { .. }
+            | MlCodec::NewtypeEq { .. }
+    ) || !matches!(
+        value,
+        Term::Var(_) | Term::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Str(_))
+    ) {
+        return Err(Error(
+            "executable input must be a scalar parameter or literal".into(),
+        ));
+    }
+    Ok((codec, value.clone()))
+}
+
+fn check_diagnostic_template(template: &str, arity: usize) -> Result<(), Error> {
+    let mut rest = template;
+    while let Some(index) = rest.find(['{', '}']) {
+        if rest.as_bytes()[index] == b'{'
+            && let Some((slot, tail)) = rest[index + 1..].split_once('}')
+            && slot
+                .parse::<usize>()
+                .is_ok_and(|index| index < arity && index.to_string() == slot)
+        {
+            rest = tail;
+        } else {
+            return Err(Error(format!(
+                "invalid diagnostic placeholder for relation with {arity} columns: {template:?}",
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn decode_executable(
+    sig: &mut Signature,
+    rust_name: String,
+    ty: &Rc<Value>,
+    body: &Term,
+    prefix: Option<&str>,
+    sink: &mut DriverSink<'_>,
+) -> Result<MlExecutable, Error> {
+    let mut ctx = Ctx::empty();
+    let mut value = nbe::eval(&sig.values, &sig.interner, &ctx.env, body)?;
+    let mut ty = ty.clone();
+    let mut params = Vec::new();
+    while let Value::Pi(name, domain, codomain) = ty.as_ref() {
+        let arg = ctx.push_var(*name, domain.clone());
+        params.push((*name, value_to_codec(sig, domain, prefix)?.0));
+        value = nbe::vapp(&sig.values, &sig.interner, &value, arg.clone())?;
+        ty = nbe::apply_closure(&sig.values, &sig.interner, codomain, arg)?;
+    }
+
+    let normalized = nbe::quote(&sig.values, &mut sig.interner, ctx.lvl, &value)?;
+    let (tag, args) = executable_call(sig, &normalized)?;
+    let ("@executable", [list]) = (tag, args.as_slice()) else {
+        return Err(Error(format!(
+            "{rust_name} does not declare executable steps"
+        )));
+    };
+    let terms = decode_list(sig, list)?;
+    let mut steps = Vec::new();
+    for term in terms {
+        let (tag, args) = executable_call(sig, term)?;
+        let step = match (tag, args.as_slice()) {
+            ("@exec_invocation", [_, value]) if steps.is_empty() => {
+                let ty = check::infer(sig, &mut ctx, value)?;
+                let (codec, term) = executable_cell(value_to_codec(sig, &ty, prefix)?.0, value)?;
+                MlStep::Invocation(codec, term)
+            }
+            ("@exec_seed", [_, relation, value]) => {
+                let table = executable_table(sig, relation, prefix, TableKind::Relation, sink)?;
+                let cells: Vec<&Term> = match value {
+                    Term::Rec(fields) => fields.iter().map(|(_, v)| v).collect(),
+                    Term::Lit(Lit::Unit) => Vec::new(),
+                    v => vec![v],
+                };
+                if cells.len() != table.cols.len() {
+                    return Err(Error(format!(
+                        "{} seed expects {} columns",
+                        table.engine_name,
+                        table.cols.len()
+                    )));
+                }
+                let cells = table
+                    .cols
+                    .into_iter()
+                    .zip(cells)
+                    .map(|(col, value)| executable_cell(col.codec, value))
+                    .collect::<Result<_, _>>()?;
+                MlStep::Seed(table.engine_name, cells)
+            }
+            ("@exec_run", [schedule]) => {
+                let stage = sink.stage_name(&rust_name);
+                let (rulesets, schedule) = decode_schedule(sig, &stage, schedule)?;
+                sink.add_rulesets(rulesets);
+                MlStep::Run(schedule)
+            }
+            ("@exec_reject", [_, relation, template]) => {
+                let table = executable_table(sig, relation, prefix, TableKind::Relation, sink)?;
+                let template = decode_str(sig, template)?;
+                check_diagnostic_template(&template, table.cols.len())?;
+                MlStep::Reject(table.engine_name, template)
+            }
+            ("@exec_saturate", [rules]) => {
+                let ruleset = sink.compile_saturation(sig, &rust_name, rules)?;
+                MlStep::Saturate(ruleset)
+            }
+            ("@exec_extract", [roots, carries, Term::Global(cost)]) => {
+                decode_extraction(sig, roots, carries, *cost, prefix, sink)?
+            }
+            _ => {
+                return Err(Error(format!(
+                    "invalid step in {rust_name}: {}",
+                    pp_term(&sig.interner, term)
+                )));
+            }
+        };
+        steps.push(step);
+    }
+    Ok(MlExecutable {
+        rust_name,
+        params,
+        steps,
+    })
+}
+
+fn decode_extraction(
+    sig: &Signature,
+    roots: &Term,
+    carries: &Term,
+    cost: Sym,
+    prefix: Option<&str>,
+    sink: &mut DriverSink<'_>,
+) -> Result<MlStep, Error> {
+    let cost = rust_tag(sig, cost)
+        .ok_or_else(|| Error("expected an extracted cost model".into()))?
+        .to_owned();
+    let roots = decode_list(sig, roots)?
+        .into_iter()
+        .map(|term| {
+            let (tag, args) = executable_call(sig, term)?;
+            let (kind, keys, table) = match (tag, args.as_slice()) {
+                ("@exec_relation_rows", [_, table]) => (TableKind::Relation, false, table),
+                ("@exec_table_rows", [_, _, _, table]) => (TableKind::Function, false, table),
+                ("@exec_table_keys", [_, _, _, table]) => (TableKind::Function, true, table),
+                _ => return Err(Error("invalid extraction root".into())),
+            };
+            let table = executable_table(sig, table, prefix, kind, sink)?.engine_name;
+            Ok(if keys {
+                MlExtractRoot::Keys(table)
+            } else {
+                MlExtractRoot::Rows(table)
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let carries = decode_list(sig, carries)?
+        .into_iter()
+        .map(|term| {
+            let (tag, args) = executable_call(sig, term)?;
+            let (kind, table) = match (tag, args.as_slice()) {
+                ("@exec_carry_relation", [_, table]) => (TableKind::Relation, table),
+                ("@exec_carry_table", [_, _, _, table]) => (TableKind::Function, table),
+                _ => return Err(Error("invalid extraction carry".into())),
+            };
+            Ok(executable_table(sig, table, prefix, kind, sink)?.engine_name)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(MlStep::Extract {
+        roots,
+        carries,
+        cost,
+    })
 }
 
 fn find_def_body(sig: &Signature, target: Sym) -> Option<Term> {

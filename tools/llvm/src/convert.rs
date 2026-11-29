@@ -73,14 +73,14 @@ pub fn import(
     }));
     let mut prepared = Vec::with_capacity(module.functions.len());
     for func in &module.functions {
-        let region = context.create_region();
+        let region = tir::RegionHandle::create(context);
         let ret_ty = lower_type(context, &func.ret)?;
         let mut parameters = Vec::with_capacity(func.params.len());
         let mut entry_args = Vec::with_capacity(func.params.len());
         for param in &func.params {
             let ty = lower_type(context, &param.ty)?;
             parameters.push(ty);
-            entry_args.push(context.create_value(ty, None));
+            entry_args.push(context.builder().create_value(ty, None));
         }
         let op = func_ops::func(
             context,
@@ -136,7 +136,9 @@ impl Callees {
         }
         let declaration = tir::func::declare_op(context, name, ret, args);
         let value = declaration.fn_value();
-        context.insert(self.module_body.end(), declaration.id());
+        context
+            .builder()
+            .insert(self.module_body.end(), declaration.id());
         self.by_name.insert(name.to_string(), value);
         value
     }
@@ -334,12 +336,14 @@ fn lower_function(
         };
         for inst in &block.insts {
             if let Inst::Phi { result, ty, .. } = inst {
-                let value = context.create_value(lower_type(context, ty)?, None);
+                let value = context
+                    .builder()
+                    .create_value(lower_type(context, ty)?, None);
                 values.insert(result.clone(), value.id());
                 args.push(value);
             }
         }
-        let created = context.create_block(args);
+        let created = tir::BlockHandle::create(context, args);
         region.add_block(created.id());
         if let Some(label) = &block.label {
             by_label.insert(label.clone(), created.clone());
@@ -894,7 +898,7 @@ fn lower_inst(
             }
             let arg_types: Vec<_> = arg_ids
                 .iter()
-                .map(|&arg| context.get_value(arg).ty())
+                .map(|&arg| context.view().get_value(arg).ty())
                 .collect();
             let signature = FnType::new(context, &arg_types, ret_ty);
             let callee = match callee {
@@ -971,9 +975,10 @@ fn lower_binary(
         BinOp::FMul => BinaryOp::Mul,
         BinOp::FDiv => BinaryOp::Div,
     };
+    let view = context.view();
     if FloatType::view(context, ty).is_none()
-        || context.get_value(lhs).ty() != ty
-        || context.get_value(rhs).ty() != ty
+        || view.get_value(lhs).ty() != ty
+        || view.get_value(rhs).ty() != ty
     {
         return Err(Error::Parse(
             "floating arithmetic operands must match their declared float type".into(),
@@ -1166,7 +1171,7 @@ fn resize_integer(
     signed: bool,
 ) -> ValueId {
     let width = |ty| IntegerType::view(context, ty).map(|integer| integer.width());
-    match width(context.get_value(value).ty()).cmp(&width(ty)) {
+    match width(context.view().get_value(value).ty()).cmp(&width(ty)) {
         std::cmp::Ordering::Less if signed => bops::extsi(context, value, ty)
             .at(body.end())
             .build()
@@ -1282,7 +1287,7 @@ fn lower_select(
         Type::Int(_) => result_ty,
         _ => return Err(Error::Unsupported("aggregate select".into())),
     };
-    let mask = if context.get_value(cond).ty() == work_ty {
+    let mask = if context.view().get_value(cond).ty() == work_ty {
         cond
     } else {
         bops::extsi(context, cond, work_ty)
@@ -1529,10 +1534,11 @@ fn lower_gep(
     let mut address = base;
     // A previously lowered GEP leaves its literal byte displacement outermost.
     // Combine that displacement here so the next dynamic index precedes it.
-    if let Some(definition) = context.get_value(base).defining_op()
+    let view = context.view();
+    if let Some(definition) = view.get_value(base).defining_op()
         && let Some(add) = context.get_op(definition).as_op::<tir::ptr::PtrAddOp>()
-        && context.get_value(add.operands()[1]).ty() == offset_ty
-        && let Some(definition) = context.get_value(add.operands()[1]).defining_op()
+        && view.get_value(add.operands()[1]).ty() == offset_ty
+        && let Some(definition) = view.get_value(add.operands()[1]).defining_op()
         && let Some(literal) = context.get_op(definition).as_op::<builtin::ConstantOp>()
         && let Some(AttributeValue::Int(value)) = literal.attr("value")
     {

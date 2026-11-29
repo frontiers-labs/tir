@@ -47,7 +47,7 @@ impl StateType {
         self.resource
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &crate::ty::Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::STATE,
             keys: &["state"],

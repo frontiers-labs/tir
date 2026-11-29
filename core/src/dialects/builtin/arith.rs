@@ -14,7 +14,7 @@ use crate::Context;
 impl crate::ConstantLike for ConstantOp {
     fn constant_value(&self) -> tir::utils::APInt {
         let context = self.0.context.clone();
-        let ty = context.get_value(self.result()).ty();
+        let ty = context.view().get_value(self.result()).ty();
         let width = crate::builtin::IntegerType::view(&context, ty).map_or(64, |int| int.width());
         self.0
             .attr("value")

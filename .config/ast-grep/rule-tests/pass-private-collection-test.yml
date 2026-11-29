@@ -1,7 +1,10 @@
 id: pass-private-collection
 valid:
   - 'let rows: Vec<Row> = Vec::new();'
+  - 'use std::collections::HashMap;'
 invalid:
   - 'let seen: HashSet<OpId> = HashSet::new();'
   - 'let order = VecDeque::new();'
   - 'fn f(map: &FxHashMap<u32, u32>) {}'
+  - 'use std::collections::HashMap as Map;'
+  - 'use std::collections::{HashSet as Set, BTreeMap as Ordered};'

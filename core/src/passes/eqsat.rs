@@ -1,8 +1,8 @@
-use crate::{Context, OpId, Pass, PassError};
-use tir_egglog::{ExtractRoot, extract::DEFAULT_COST_MODEL};
+use crate::{OpId, Pass, PassError};
+use tir_egglog::Executable;
 
 #[allow(dead_code)]
-pub(crate) mod generated {
+mod generated {
     include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
 }
 
@@ -23,33 +23,9 @@ impl Pass for EqSatPass {
         "eqsat"
     }
 
-    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
-        let mut engine = context.egraph();
-        let db = engine.database_mut();
-        let invalid = |error: tir_egglog::Error| PassError::InvalidRuleSet(error.to_string());
-        let operands = db.table(stringify!(Operand)).map_err(invalid)?;
-        let operations = db.table(stringify!(Operation)).map_err(invalid)?;
-        let attributes = db.table(stringify!(Attribute)).map_err(invalid)?;
-        let values = db.table(stringify!(Value)).map_err(invalid)?;
-        let yields = db.table(stringify!(Yield)).map_err(invalid)?;
-        let mut roots: Vec<_> = db
-            .rows(operands)
-            .map(|row| ExtractRoot::Key(operands, row.values().take(2).collect()))
-            .collect();
-        roots.push(ExtractRoot::Table(yields));
-        let _scope = context.begin_eqsat(root);
-        generated::run(
-            db,
-            &roots,
-            &[operations, values, operands, attributes],
-            &[
-                generated::seed(),
-                generated::project(),
-                generated::type_evidence(),
-                generated::builtin_rewrites(),
-            ],
-            DEFAULT_COST_MODEL,
-        )
-        .map_err(invalid)
+    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
+        Ok(generated::run(generated::OperationId::from_raw(
+            root.number(),
+        )))
     }
 }

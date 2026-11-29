@@ -62,9 +62,9 @@ macro_rules! unit_type {
                 $ctor.is(terms, ty).then_some(Self)
             }
 
-            pub fn spelling(context: &Context) -> TypeSpelling {
+            pub fn spelling(terms: &Terms) -> TypeSpelling {
                 TypeSpelling {
-                    ctor: $ctor.id(context),
+                    ctor: $ctor.id(terms),
                     keys: &[$mnemonic],
                     parse: |_, _, context| Ok(Self::new(context)),
                     print: |_, _, fmt| fmt.write(concat!("cir.", $mnemonic)),

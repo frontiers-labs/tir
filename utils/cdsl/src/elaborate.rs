@@ -1132,14 +1132,15 @@ fn elab_ast_decls<'src>(
                     ))
                 })?;
                 let saved = ctx.locals.len();
-                for &(x, _) in tps {
+                let mut binders = Vec::with_capacity(tps.len());
+                for &(x, t) in tps {
+                    binders.push((ctx.interner.intern(x), elab_type(ctx, &cur_sc, ast, t)?));
                     ctx.locals.push(x);
                 }
                 let mut full_ty = elab_type(ctx, &cur_sc, ast, ann)?;
                 ctx.locals.truncate(saved);
-                for &(x, t) in tps.iter().rev() {
-                    let tx = elab_type(ctx, &cur_sc, ast, t)?;
-                    full_ty = Term::Pi(ctx.interner.intern(x), Box::new(tx), Rc::new(full_ty));
+                for (x, ty) in binders.into_iter().rev() {
+                    full_ty = Term::Pi(x, Box::new(ty), Rc::new(full_ty));
                 }
                 out.push(Decl::Axiom(q, full_ty));
             }

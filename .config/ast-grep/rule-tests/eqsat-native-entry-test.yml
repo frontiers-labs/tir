@@ -1,12 +1,12 @@
 id: eqsat-native-entry
 valid:
-  - 'let rules = [generated::seed(), generated::project(), generated::builtin_rewrites()];'
-  - 'generated::run(db, &roots, &[operations, values, operands, attributes], &[generated::seed(), generated::project(), generated::type_evidence(), generated::builtin_rewrites()], DEFAULT_COST_MODEL).map_err(invalid)'
-  - 'roots.push(ExtractRoot::Table(yields));'
+  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { Ok(generated::run(generated::OperationId::from_raw(root.number()))) }'
 invalid:
   - 'let rule = RuleCollection::from_static(bytes, name, install);'
   - 'commit_operand_edits(context, edits)?;'
   - 'db.insert(operands, row)?;'
   - 'let operations = context.subtree_ops(&[root]);'
-  - 'fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> { todo!() }'
-  - 'generated::run(db, &roots, &[], custom, DEFAULT_COST_MODEL)'
+  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { todo!() }'
+  - 'let _ = RootSpec::Table("Yield");'
+  - 'generated::run(generated::OperationId::from_raw(root.number())).run_schedule(custom)'
+  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { generated::run(generated::OperationId::from_raw(root.number())); Ok(fallback) }'

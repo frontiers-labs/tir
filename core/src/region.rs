@@ -1,4 +1,6 @@
-use crate::{BlockId, Context, ContextIterator, GetFromContext, IdMap, OpId, Value, ValueId};
+use std::collections::BTreeMap;
+
+use crate::{BlockId, Context, OpId, Value, ValueId};
 
 id_newtype!(RegionId);
 
@@ -27,20 +29,22 @@ impl std::fmt::Debug for RegionHandle {
 }
 
 impl RegionHandle {
+    /// Create a detached region in the context.
+    pub fn create(context: &Context) -> Self {
+        Self {
+            context: context.clone(),
+            id: context.builder().create_region(),
+        }
+    }
+
     fn context(&self) -> Context {
         let context = self.context.clone();
         debug_assert!(
-            context.has_region(self.id),
+            context.view().has_region(self.id),
             "handle to erased region {:?}",
             self.id
         );
         context
-    }
-
-    /// Whether this handle still names the region it was minted for; see
-    /// [`crate::OpHandle::is_live`].
-    pub fn is_live(&self) -> bool {
-        self.context.has_region(self.id)
     }
 
     pub fn id(&self) -> RegionId {
@@ -49,26 +53,27 @@ impl RegionHandle {
 
     /// The operation owning this region, if it has been attached to one.
     pub fn parent_op(&self) -> Option<OpId> {
-        self.context().region_parent_op(self.id)
+        self.context().view().region_parent_op(self.id)
     }
 
     /// Whether this region holds an unordered graph rather than blocks.
     pub fn is_nodes(&self) -> bool {
-        self.context().region_is_nodes(self.id)
+        self.context().view().region_is_nodes(self.id)
     }
 
     pub fn add_block(&self, id: BlockId) {
-        self.context().add_block_to_region(self.id, id);
+        self.context().builder().add_block_to_region(self.id, id);
     }
 
     pub fn block_ids(&self) -> Vec<BlockId> {
-        self.context().region_blocks(self.id)
+        self.context().view().region_blocks(self.id)
     }
 
     /// The entry block of an ordered region: where control enters and where its
     /// arguments live.
     pub fn entry_block(&self) -> BlockId {
         self.context()
+            .view()
             .region_entry(self.id)
             .expect("ordered region with entry block")
     }
@@ -78,12 +83,13 @@ impl RegionHandle {
     /// the region's contents iterates, whichever kind it is.
     pub fn op_ids(&self) -> Vec<OpId> {
         let context = self.context();
-        if context.region_is_nodes(self.id) {
-            return context.region_ops(self.id);
+        let view = context.view();
+        if view.region_is_nodes(self.id) {
+            return view.region_ops(self.id);
         }
         self.block_ids()
             .into_iter()
-            .flat_map(|block| context.block_ops(block))
+            .flat_map(|block| view.block_ops(block))
             .collect()
     }
 
@@ -92,51 +98,45 @@ impl RegionHandle {
     /// need not know which kind it holds.
     pub fn ports(&self) -> Vec<Value> {
         let context = self.context();
-        if context.region_is_nodes(self.id) {
-            return context.region_ports(self.id);
+        let view = context.view();
+        if view.region_is_nodes(self.id) {
+            return view.region_ports(self.id);
         }
         match self.block_ids().first() {
-            Some(entry) => context.block_arguments(*entry),
+            Some(entry) => view.block_arguments(*entry),
             None => Vec::new(),
         }
     }
 
     /// The arguments that are not resource states.
     pub fn value_arguments(&self) -> Vec<Value> {
-        let context = self.context();
         self.ports()
             .into_iter()
-            .filter(|port| !context.is_state_type(port.ty()))
-            .collect()
-    }
-
-    /// The resource states carried into the region.
-    pub fn state_arguments(&self) -> Vec<Value> {
-        let context = self.context();
-        self.ports()
-            .into_iter()
-            .filter(|port| context.is_state_type(port.ty()))
+            .filter(|port| crate::builtin::StateType::view(port.ty()).is_none())
             .collect()
     }
 
     /// The values an unordered region produces; empty for an ordered one,
     /// which binds its results through its terminator instead.
     pub fn results(&self) -> Vec<ValueId> {
-        self.context().region_results(self.id)
+        self.context().view().region_results(self.id)
     }
 
     /// The results that are not memory states.
     pub fn value_results(&self) -> Vec<ValueId> {
-        self.context().values_among(&self.results()).to_vec()
+        self.context().view().values_among(&self.results()).to_vec()
     }
 
     /// The results that are memory states.
     pub fn state_results(&self) -> Vec<ValueId> {
-        self.context().states_among(&self.results()).to_vec()
+        self.context().view().states_among(&self.results()).to_vec()
     }
 
-    pub fn iter(&self, context: Context) -> ContextIterator<BlockId> {
-        ContextIterator::new(context, self.block_ids())
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = crate::BlockHandle> + use<> {
+        let context = self.context.clone();
+        self.block_ids()
+            .into_iter()
+            .map(move |id| context.get_block(id))
     }
 }
 
@@ -170,8 +170,8 @@ fn topological_order_picking(
     mut pick: impl FnMut(&mut std::collections::BTreeSet<OpId>) -> Option<OpId>,
 ) -> Result<Vec<OpId>, crate::Error> {
     let ops = context.get_region(region).op_ids();
-    let mut readers: IdMap<OpId, Vec<OpId>> = IdMap::new();
-    let mut pending: IdMap<OpId, usize> = IdMap::new();
+    let mut readers: BTreeMap<OpId, Vec<OpId>> = BTreeMap::new();
+    let mut pending: BTreeMap<OpId, usize> = BTreeMap::new();
     for &op in &ops {
         let mut read = 0;
         for producer in reads.of(op) {
@@ -209,22 +209,6 @@ fn topological_order_picking(
     )))
 }
 
-pub(crate) fn values_read(context: &Context, op: OpId) -> Vec<ValueId> {
-    let instance = context.get_op(op);
-    let mut values = instance.operands().to_vec();
-    // The operands above stand as they are: an operation naming its own result
-    // is the shortest dependency cycle there is, and subtracting what this
-    // operation defines would hide it from the order that reports one.
-    let mut nested = Vec::new();
-    let mut defined = std::collections::HashSet::new();
-    for region in instance.regions() {
-        collect_region_reads(context, region, &mut nested, &mut defined);
-    }
-    nested.retain(|value| !defined.contains(value));
-    values.extend(nested);
-    values
-}
-
 // A value defined under the reader has its producer in another region and
 // orders nothing beside the reader.
 #[derive(Default)]
@@ -235,7 +219,7 @@ pub(crate) struct SiblingReads {
 
 impl SiblingReads {
     pub(crate) fn of_region(context: &Context, region: RegionId) -> Self {
-        Self::sorted(context.sibling_reads(region))
+        Self::sorted(crate::analysis::sibling_reads(context, region))
     }
 
     fn sorted(mut pairs: Vec<(OpId, OpId)>) -> Self {
@@ -253,26 +237,7 @@ impl SiblingReads {
     }
 }
 
-fn collect_region_reads(
-    context: &Context,
-    region: RegionId,
-    values: &mut Vec<ValueId>,
-    defined: &mut std::collections::HashSet<ValueId>,
-) {
-    let handle = context.get_region(region);
-    values.extend(handle.results());
-    defined.extend(handle.ports().iter().map(crate::Value::id));
-    for child in handle.op_ids() {
-        let child = context.get_op(child);
-        values.extend(child.operands().iter().copied());
-        defined.extend(child.results());
-        for nested in child.regions() {
-            collect_region_reads(context, nested, values, defined);
-        }
-    }
-}
-
-fn cycle_member(reads: &SiblingReads, pending: &IdMap<OpId, usize>) -> OpId {
+fn cycle_member(reads: &SiblingReads, pending: &BTreeMap<OpId, usize>) -> OpId {
     let blocked = |op: &OpId| pending.get(op).is_some_and(|count| *count > 0);
     let start = pending
         .keys()
@@ -296,13 +261,5 @@ fn cycle_member(reads: &SiblingReads, pending: &IdMap<OpId, usize>) -> OpId {
                 .expect("a cycle is walked");
         }
         path.push(next);
-    }
-}
-
-impl GetFromContext for RegionId {
-    type Item = RegionHandle;
-
-    fn get_from_context(&self, context: &Context) -> Self::Item {
-        context.get_region(*self)
     }
 }

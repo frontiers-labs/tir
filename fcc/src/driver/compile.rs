@@ -131,7 +131,9 @@ fn run_pass(
 
 pub(super) fn fcc_context() -> tir::Context {
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<crate::cir::CirDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<crate::cir::CirDialect>();
     context
 }
 

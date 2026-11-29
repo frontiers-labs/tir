@@ -1,15 +1,9 @@
 use crate::{
-    Context, ContextIterator, GetFromContext, OpId, Value,
+    Context, OpId, Value,
     attributes::{AttributeValue, NamedAttribute},
 };
 
 id_newtype!(BlockId);
-
-impl BlockId {
-    /// A block no context holds: what a branch is bound to before the block it
-    /// will reach exists.
-    pub const PLACEHOLDER: BlockId = BlockId(u32::MAX);
-}
 
 /// A reference to a basic block: the context that owns it, and its id.
 ///
@@ -30,20 +24,22 @@ impl std::fmt::Debug for BlockHandle {
 }
 
 impl BlockHandle {
+    /// Create a detached block in the context.
+    pub fn create(context: &Context, arguments: Vec<Value>) -> Self {
+        Self {
+            context: context.clone(),
+            id: context.builder().create_block(arguments),
+        }
+    }
+
     fn context(&self) -> Context {
         let context = self.context.clone();
         debug_assert!(
-            context.has_block(self.id),
+            context.view().has_block(self.id),
             "handle to erased block {:?}",
             self.id
         );
         context
-    }
-
-    /// Whether this handle still names the block it was minted for; see
-    /// [`crate::OpHandle::is_live`].
-    pub fn is_live(&self) -> bool {
-        self.context.has_block(self.id)
     }
 
     pub fn id(&self) -> BlockId {
@@ -51,35 +47,17 @@ impl BlockHandle {
     }
 
     pub fn arguments(&self) -> Vec<Value> {
-        self.context().block_arguments(self.id)
-    }
-
-    /// The arguments that are not resource states.
-    pub fn value_arguments(&self) -> Vec<Value> {
-        let context = self.context();
-        self.arguments()
-            .into_iter()
-            .filter(|argument| !context.is_state_type(argument.ty()))
-            .collect()
-    }
-
-    /// The resource states that carry execution dependencies into the block.
-    pub fn state_arguments(&self) -> Vec<Value> {
-        let context = self.context();
-        self.arguments()
-            .into_iter()
-            .filter(|argument| context.is_state_type(argument.ty()))
-            .collect()
+        self.context().view().block_arguments(self.id)
     }
 
     pub fn attributes(&self) -> Vec<NamedAttribute> {
-        self.context().block_attributes(self.id)
+        self.context().view().block_attributes(self.id)
     }
 
     /// The value of the attribute called `name`, resolving the name through the
     /// owning context's interner.
     pub fn attr(&self, name: &str) -> Option<AttributeValue> {
-        self.context().block_attr(self.id, name)
+        self.context().view().block_attr(self.id, name)
     }
 
     pub fn len(&self) -> usize {
@@ -91,7 +69,7 @@ impl BlockHandle {
     }
 
     pub fn op_ids(&self) -> Vec<OpId> {
-        self.context().block_ops(self.id)
+        self.context().view().block_ops(self.id)
     }
 
     /// The position after this block's current operations.
@@ -102,15 +80,8 @@ impl BlockHandle {
         }
     }
 
-    pub fn iter(&self, context: Context) -> ContextIterator<OpId> {
-        ContextIterator::new(context, self.op_ids())
-    }
-}
-
-impl GetFromContext for BlockId {
-    type Item = BlockHandle;
-
-    fn get_from_context(&self, context: &crate::Context) -> Self::Item {
-        context.get_block(*self)
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = crate::OpHandle> + use<> {
+        let context = self.context.clone();
+        self.op_ids().into_iter().map(move |id| context.get_op(id))
     }
 }
