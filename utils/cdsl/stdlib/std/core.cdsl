@@ -1,0 +1,628 @@
+// CDSL v3 core standard library.
+//
+// Pure CDSL definitions with Rocq-style `extract` bindings.
+// ZERO string templates, ZERO `RustChunk`, ZERO compiler hardcoding.
+
+// ── Core algebraic data types & dependent primitives ─────────────────────────
+
+pub let Nat: Type = Int;
+pub type Any;
+pub type Variadic<T>;
+pub type BigInt;
+pub type Vec<T>;
+pub type Set<T>;
+pub type MultiSet<T>;
+pub type Map<K, V>;
+pub type Pair<A, B>;
+
+pub type Bits<W: Nat>;
+pub type BackendReg;
+pub type Register;
+pub type State;
+pub type OperationId;
+pub type OperationKind;
+
+extract rust OperationId   => "@scoped:OperationId";
+extract rust OperationKind => "OperationKind";
+extract egglog OperationId   => "OperationId";
+extract egglog OperationKind => "NativeIdentity";
+
+pub enum Option<A> {
+    None,
+    Some(A),
+}
+
+pub let Optional<A>: Type = Option<A>;
+
+pub enum List<A> {
+    Nil,
+    Cons(A, List<A>),
+}
+
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+pub let append<A> = rec |xs: List<A>, ys: List<A>| -> List<A> {
+    match xs {
+        List::Nil => ys,
+        List::Cons(h, t) => List::Cons(h, append(t, ys)),
+    }
+};
+
+pub let map<A, B> = rec |f: A -> B, xs: List<A>| -> List<B> {
+    match xs {
+        List::Nil => List::Nil,
+        List::Cons(h, t) => List::Cons(f(h), map(f, t)),
+    }
+};
+
+pub let flat_map<A, B> = rec |f: A -> List<B>, xs: List<A>| -> List<B> {
+    match xs {
+        List::Nil => List::Nil,
+        List::Cons(h, t) => append(f(h), flat_map(f, t)),
+    }
+};
+
+pub let fold<A, B> = rec |acc: B, f: (B, A) -> B, xs: List<A>| -> B {
+    match xs {
+        List::Nil => acc,
+        List::Cons(h, t) => fold(f(acc, h), f, t),
+    }
+};
+
+pub let length<A> = rec |xs: List<A>| -> Int {
+    match xs {
+        List::Nil => 0,
+        List::Cons(_, t) => 1 + length(t),
+    }
+};
+
+pub let map_indexed<A, B> = rec |idx: Int, f: (Int, A) -> B, xs: List<A>| -> List<B> {
+    match xs {
+        List::Nil => List::Nil,
+        List::Cons(h, t) => List::Cons(f(idx, h), map_indexed(idx + 1, f, t)),
+    }
+};
+
+extract egglog List     => "list"   [ Nil => "nil", Cons => "cons" ];
+extract egglog BigInt   => "BigInt";
+extract egglog Vec      => "@vec";
+extract egglog Set      => "@set";
+extract egglog MultiSet => "@multiset";
+extract egglog Map      => "@map";
+extract egglog Pair     => "@pair";
+
+extract rust Option => "::core::option::Option" [ None => "None", Some => "Some" ];
+extract rust List   => "::std::vec::Vec"        [ Nil => "::std::vec::Vec::new()", Cons => "::tir_cdsl_rt::vec_cons" ];
+extract rust Result => "::core::result::Result" [ Ok => "Ok", Err => "Err" ];
+extract rust BigInt => "::tir_egglog::sort::BigInt";
+
+extract lean Option => "Option" [ None => "Option.none", Some => "Option.some" ];
+extract lean List   => "List"   [ Nil => "List.nil", Cons => "List.cons" ];
+
+extract rust append      => "@ct";
+extract rust map         => "@ct";
+extract rust flat_map    => "@ct";
+extract rust fold        => "@ct";
+extract rust length      => "@ct";
+extract rust map_indexed => "@ct";
+
+// ── Logical proofs (live in Prop -> erased in Rust & egglog, kept in Lean 4) ─
+
+pub enum Eq<A: Type, x: A, y: A>: Prop {
+    Refl: Eq<A, x, x>,
+}
+
+pub enum SoundRewrite: Prop {
+    Assumed,
+}
+
+pub enum TrueProp: Prop {
+    Trivial,
+}
+
+// ── Relational tables & lattice merges ───────────────────────────────────────
+
+pub enum Merge<V> {
+    Union,
+    Unique,
+    Min: Merge<Int>,
+    Max: Merge<Int>,
+    Old,
+    New,
+    With((V, V) -> V),
+}
+
+pub type Relation<Args>;
+pub type Table<K, V, M: Merge<V>>;
+pub type Fresh<K, V>;
+
+extract egglog Merge => "merge" [
+    Union  => "union",
+    Unique => "unique",
+    Min    => "min",
+    Max    => "max",
+    Old    => "old",
+    New    => "new",
+    With   => "custom",
+];
+extract egglog Relation => "@relation";
+extract egglog Table    => "@table";
+extract egglog Fresh    => "@fresh";
+
+// ── Engine IR (staged at compile time via NbE -> TEGG v15 bytecode) ──────────
+
+pub enum SortDecl {
+    EqSort(String),
+    BaseSort(String),
+    ContainerSort(String),
+    VecSort(String, String),
+    SetSort(String, String),
+    MultiSetSort(String, String),
+    MapSort(String, String, String),
+    PairSort(String, String, String),
+}
+
+pub enum ExternDecl {
+    Extern(String, List<String>, String),
+}
+
+pub enum TableDecl {
+    Relation(String, List<String>),
+    Constructor(String, List<String>),
+    Function(String, List<String>, String),
+    FunctionK(String, List<String>, Int, String),
+}
+
+pub enum Atom {
+    Var(String),
+    VarId(Int),
+    IntLit(Int),
+    BoolLit(Bool),
+    StrLit(String),
+    UnitLit,
+    Arg(Int),
+    Call(String, List<Atom>),
+}
+
+pub enum Fact {
+    Row(String, List<Atom>),
+    NotRow(String, List<Atom>),
+    Eq(Atom, Atom),
+    Neq(Atom, Atom),
+    Lt(Atom, Atom),
+    Le(Atom, Atom),
+    Gt(Atom, Atom),
+    Ge(Atom, Atom),
+}
+
+pub enum Action {
+    Insert(String, List<Atom>),
+    Union(Atom, Atom),
+    Delete(String, List<Atom>),
+    Subsume(String, List<Atom>),
+    Call(String, List<Atom>),
+    Panic(String),
+}
+
+pub enum Rule {
+    Forall(Atom -> Rule),
+    Clause(String, List<Fact>, List<Action>),
+    ClauseIdx(String, Int, List<Fact>, List<Action>),
+}
+
+pub enum Ruleset {
+    Ruleset(String, List<Rule>, Bool, Bool),
+    Combined(String, List<String>, Bool),
+}
+
+pub enum Schedule {
+    Once(List<Rule>),
+    Repeat(Int, List<Rule>),
+    Saturate(List<Rule>),
+    RunNamed(String, Int),
+    RepeatNamed(String, Int, List<Rule>),
+    Seq(List<Schedule>),
+    Colored(List<Rule>),
+    OnceFlag(List<Rule>),
+    RepeatSched(Int, Schedule),
+    SaturateSched(Schedule),
+}
+
+pub enum EgglogProgram {
+    Program(List<SortDecl>, List<TableDecl>, Schedule),
+    ProgramFull(List<SortDecl>, List<ExternDecl>, List<TableDecl>, List<Ruleset>, Schedule),
+}
+
+extract egglog SortDecl => "sort_decl" [
+    EqSort => "eq_sort",
+    BaseSort => "base_sort",
+    ContainerSort => "container_sort",
+    VecSort => "vec_sort",
+    SetSort => "set_sort",
+    MultiSetSort => "multiset_sort",
+    MapSort => "map_sort",
+    PairSort => "pair_sort",
+];
+extract egglog ExternDecl => "extern_decl" [
+    Extern => "extern",
+];
+extract egglog TableDecl => "table_decl" [
+    Relation => "relation",
+    Constructor => "constructor",
+    Function => "function",
+    FunctionK => "function_k",
+];
+extract egglog Atom => "atom" [
+    Var => "var",
+    VarId => "var_id",
+    IntLit => "int_lit",
+    BoolLit => "bool_lit",
+    StrLit => "str_lit",
+    UnitLit => "unit_lit",
+    Arg => "arg",
+    Call => "call",
+];
+extract egglog Fact => "fact" [
+    Row => "row",
+    NotRow => "not_row",
+    Eq => "eq",
+    Neq => "neq",
+    Lt => "lt",
+    Le => "le",
+    Gt => "gt",
+    Ge => "ge",
+];
+extract egglog Action => "action" [
+    Insert => "insert",
+    Union => "union",
+    Delete => "delete",
+    Subsume => "subsume",
+    Call => "call",
+    Panic => "panic",
+];
+extract egglog Rule => "rule" [
+    Forall => "forall",
+    Clause => "clause",
+    ClauseIdx => "clause_idx",
+];
+extract egglog Ruleset => "ruleset" [
+    Ruleset => "ruleset",
+    Combined => "combined_ruleset",
+];
+extract egglog Schedule => "schedule" [
+    Once => "once",
+    Repeat => "repeat",
+    Saturate => "saturate",
+    RunNamed => "run_named",
+    RepeatNamed => "repeat_named",
+    Seq => "seq",
+    Colored => "colored",
+    OnceFlag => "once_flag",
+    RepeatSched => "repeat_sched",
+    SaturateSched => "saturate_sched",
+];
+extract egglog EgglogProgram => "egg_program" [
+    Program => "program",
+    ProgramFull => "program_full",
+];
+
+// ── Unified Typed Operation Descriptor (`op { ... }` target) ─────────────────
+
+pub enum Port {
+    Port(String, Type),
+}
+
+pub enum Sem {
+    None,
+    Body { ty: Type, func: ty },
+}
+
+pub enum Interface {
+    Pure,
+    PureInterface,
+    ConstantLike,
+    ConstantLikeExternal,
+    Speculatable,
+    Commutative,
+    SameOperandAndResultType,
+    IntegerArithmetic,
+    Additive,
+    Subtractive,
+    OpCost(Int),
+    MemoryRead,
+    MemoryWrite,
+    ResourceEffects,
+    PromotableAllocation,
+    Terminator,
+    ExitScope,
+    Congruent,
+    Symbol,
+    Visibility,
+    Callable,
+    Apply,
+    BranchGuard,
+    BranchTerminator,
+    CaseGuard,
+    CountedLoop,
+    Gamma,
+    Global,
+    NonLocalExit,
+    RegionBinding,
+    Theta,
+    FloatingPoint,
+    Custom(String),
+}
+
+pub enum BindSpec {
+    None,
+    Theta(String, String, String, String, String, Int, Int),
+    Gamma(String, String, String, String, String),
+}
+
+pub enum CountedSpec {
+    None,
+    Counted(String, String, String, String, String),
+}
+
+pub enum ImmSpec {
+    Imm(String, String, Int, Int, Bool, Bool, Bool),
+}
+
+pub enum OpFlags {
+    Flags(Bool, Bool, Bool, Bool, Bool),
+}
+
+pub enum OpDef {
+    Define(
+        String,
+        String,
+        String,
+        List<Port>,
+        List<Port>,
+        List<Port>,
+        List<Port>,
+        List<Port>,
+        List<Interface>,
+        Sem,
+        Sem,
+        BindSpec,
+        CountedSpec,
+        List<ImmSpec>,
+        List<Port>,
+        OpFlags,
+    ),
+}
+
+extract rust   OpDef       => "@op_def";
+extract egglog OpDef       => "@op_def";
+extract egglog Port        => "compile_time";
+extract egglog Sem         => "compile_time";
+extract egglog Interface   => "compile_time";
+extract egglog BindSpec    => "compile_time";
+extract egglog CountedSpec => "compile_time";
+extract egglog ImmSpec     => "compile_time";
+extract egglog OpFlags     => "compile_time";
+
+// ── High-Level Rewrite ADT (lowered by pure CDSL via NbE) ────────────────────
+
+pub enum Term {
+    TVar(Atom),
+    TConst(OpDef, Int),
+    TAllOnes,
+    TOp(OpDef, List<Term>),
+}
+
+pub enum Guard {
+    True,
+    And(Guard, Guard),
+    Fact(Fact),
+    Not(Fact),
+    Defined(Atom),
+    Wrapping,
+    SameType,
+    LayoutScoped,
+    NotI1(Atom),
+    NoSemantics,
+}
+
+pub enum Rewrite {
+    Forall(Term -> Rewrite),
+    Equiv(Term, Guard, Term),
+    Refine(Term, Guard, Term),
+    Raw(Rule),
+}
+
+extract egglog Term    => "compile_time";
+extract egglog Guard   => "compile_time";
+extract egglog Rewrite => "@rewrite";
+
+pub let term_to_atom = |t: Term| -> Atom {
+    match t {
+        Term::TVar(a) => a,
+        _ => Atom::Var("_invalid_term_var"),
+    }
+};
+
+pub let op_decl_atom = |op: OpDef| -> Atom {
+    match op {
+        OpDef::Define(dialect, name, _, _, _, _, _, _, _, _, _, _, _, _, _, _) =>
+            Atom::Call("@cdsl:decl:" ++ dialect ++ "." ++ name, List()),
+    }
+};
+
+let has_commutative = rec |ifaces: List<Interface>| -> Bool {
+    match ifaces {
+        List::Nil => false,
+        List::Cons(h, t) => match h {
+            Interface::Commutative => true,
+            _ => has_commutative(t),
+        },
+    }
+};
+
+pub let op_is_commutative = |op: OpDef| -> Bool {
+    match op {
+        OpDef::Define(_, _, _, _, _, _, _, _, ifaces, _, _, _, _, _, _, _) =>
+            has_commutative(ifaces),
+    }
+};
+
+extract rust term_to_atom      => "@ct";
+extract rust op_decl_atom      => "@ct";
+extract rust has_commutative   => "@ct";
+extract rust op_is_commutative => "@ct";
+
+// ── Equality Saturation Pass Combinators ─────────────────────────────────────
+
+pub type CostModel;
+pub let saturate: List<Rewrite> -> ();
+pub let extract: CostModel -> ();
+
+extract rust CostModel => "@cost_model";
+extract rust saturate  => "@eqsat_saturate";
+extract rust extract   => "@eqsat_extract";
+
+// ── Memoization combinator (`memo |root| ...`) ───────────────────────────────
+
+pub let memo<Key, Out>: (Key -> Out) -> Key -> Out;
+extract rust memo => "@memo";
+
+pub let has_row<Args>: (Relation<Args>, Args) -> Bool;
+extract rust has_row => "@ct";
+
+// ── Rule argument & typed container combinators ──────────────────────────────
+
+pub let arg = |i: Int| -> Atom { Atom::Arg(i) };
+pub let int_lit = |n: Int| -> Atom { Atom::IntLit(n) };
+pub let bool_lit = |b: Bool| -> Atom { Atom::BoolLit(b) };
+pub let str_lit = |s: String| -> Atom { Atom::StrLit(s) };
+
+pub let vec_empty = || -> Atom { Atom::Call("vec-empty", List()) };
+pub let vec_of = |xs: List<Atom>| -> Atom { Atom::Call("vec-of", xs) };
+pub let vec1 = |a: Atom| -> Atom { Atom::Call("vec-of", List(a)) };
+pub let vec2 = |a: Atom, b: Atom| -> Atom { Atom::Call("vec-of", List(a, b)) };
+pub let vec3 = |a: Atom, b: Atom, c: Atom| -> Atom { Atom::Call("vec-of", List(a, b, c)) };
+pub let vec_push = |v: Atom, x: Atom| -> Atom { Atom::Call("vec-push", List(v, x)) };
+pub let vec_pop = |v: Atom| -> Atom { Atom::Call("vec-pop", List(v)) };
+pub let vec_length = |v: Atom| -> Atom { Atom::Call("vec-length", List(v)) };
+pub let vec_get = |v: Atom, i: Atom| -> Atom { Atom::Call("vec-get", List(v, i)) };
+pub let vec_set = |v: Atom, i: Atom, x: Atom| -> Atom { Atom::Call("vec-set", List(v, i, x)) };
+pub let vec_remove = |v: Atom, i: Atom| -> Atom { Atom::Call("vec-remove", List(v, i)) };
+pub let vec_slice = |v: Atom, start: Atom, end: Atom| -> Atom { Atom::Call("vec-slice", List(v, start, end)) };
+pub let vec_append = |a: Atom, b: Atom| -> Atom { Atom::Call("vec-append", List(a, b)) };
+pub let vec_union = |a: Atom, b: Atom| -> Atom { Atom::Call("vec-union", List(a, b)) };
+pub let vec_to_set = |v: Atom| -> Atom { Atom::Call("vec-to-set", List(v)) };
+pub let vec_filter_not = |v: Atom, s: Atom| -> Atom { Atom::Call("vec-filter-not", List(v, s)) };
+pub let vec_contains = |v: Atom, x: Atom| -> Fact { Fact::Row("vec-contains", List(v, x)) };
+pub let vec_not_contains = |v: Atom, x: Atom| -> Fact { Fact::Row("vec-not-contains", List(v, x)) };
+
+pub let set_empty = || -> Atom { Atom::Call("set-empty", List()) };
+pub let set_of = |xs: List<Atom>| -> Atom { Atom::Call("set-of", xs) };
+pub let set1 = |a: Atom| -> Atom { Atom::Call("set-of", List(a)) };
+pub let set_get = |s: Atom, i: Atom| -> Atom { Atom::Call("set-get", List(s, i)) };
+pub let set_index = |s: Atom, x: Atom| -> Atom { Atom::Call("set-index", List(s, x)) };
+pub let set_to_vec = |s: Atom| -> Atom { Atom::Call("set-to-vec", List(s)) };
+pub let set_insert = |s: Atom, x: Atom| -> Atom { Atom::Call("set-insert", List(s, x)) };
+pub let set_remove = |s: Atom, x: Atom| -> Atom { Atom::Call("set-remove", List(s, x)) };
+pub let set_length = |s: Atom| -> Atom { Atom::Call("set-length", List(s)) };
+pub let set_union = |a: Atom, b: Atom| -> Atom { Atom::Call("set-union", List(a, b)) };
+pub let set_diff = |a: Atom, b: Atom| -> Atom { Atom::Call("set-diff", List(a, b)) };
+pub let set_intersect = |a: Atom, b: Atom| -> Atom { Atom::Call("set-intersect", List(a, b)) };
+pub let set_contains = |s: Atom, x: Atom| -> Fact { Fact::Row("set-contains", List(s, x)) };
+pub let set_not_contains = |s: Atom, x: Atom| -> Fact { Fact::Row("set-not-contains", List(s, x)) };
+
+pub let map_empty = || -> Atom { Atom::Call("map-empty", List()) };
+pub let map_of = |kvs: List<Atom>| -> Atom { Atom::Call("map-of", kvs) };
+pub let map1 = |k: Atom, v: Atom| -> Atom { Atom::Call("map-of", List(k, v)) };
+pub let map_get = |m: Atom, k: Atom| -> Atom { Atom::Call("map-get", List(m, k)) };
+pub let map_insert = |m: Atom, k: Atom, v: Atom| -> Atom { Atom::Call("map-insert", List(m, k, v)) };
+pub let map_remove = |m: Atom, k: Atom| -> Atom { Atom::Call("map-remove", List(m, k)) };
+pub let map_union = |a: Atom, b: Atom| -> Atom { Atom::Call("map-union", List(a, b)) };
+pub let map_union_sets = |a: Atom, b: Atom| -> Atom { Atom::Call("map-union-sets", List(a, b)) };
+pub let map_sets_index = |m: Atom, k: Atom, v: Atom| -> Atom { Atom::Call("map-sets-index", List(m, k, v)) };
+pub let map_sets_total = |m: Atom| -> Atom { Atom::Call("map-sets-total", List(m)) };
+pub let map_sets_get = |m: Atom, i: Atom| -> Atom { Atom::Call("map-sets-get", List(m, i)) };
+pub let map_prefix_sum = |m: Atom, k: Atom| -> Atom { Atom::Call("map-prefix-sum", List(m, k)) };
+pub let map_sum = |m: Atom| -> Atom { Atom::Call("map-sum", List(m)) };
+pub let map_length = |m: Atom| -> Atom { Atom::Call("map-length", List(m)) };
+pub let map_contains = |m: Atom, k: Atom| -> Fact { Fact::Row("map-contains", List(m, k)) };
+pub let map_not_contains = |m: Atom, k: Atom| -> Fact { Fact::Row("map-not-contains", List(m, k)) };
+pub let dag_postorder = |roots: Atom, edges: Atom| -> Atom { Atom::Call("dag-postorder", List(roots, edges)) };
+
+pub let set_merge<T>: (Set<T>, Set<T>) -> Set<T>;
+pub let map_merge<K, V>: (Map<K, V>, Map<K, V>) -> Map<K, V>;
+pub let map_merge_sets<K, V>: (Map<K, Set<V>>, Map<K, Set<V>>) -> Map<K, Set<V>>;
+extract egglog set_merge      => "set-union";
+extract egglog map_merge      => "map-union";
+extract egglog map_merge_sets => "map-union-sets";
+
+pub let pair_of = |a: Atom, b: Atom| -> Atom { Atom::Call("pair", List(a, b)) };
+pub let pair_first = |p: Atom| -> Atom { Atom::Call("pair-first", List(p)) };
+pub let pair_second = |p: Atom| -> Atom { Atom::Call("pair-second", List(p)) };
+
+pub let multiset_of = |xs: List<Atom>| -> Atom { Atom::Call("multiset-of", xs) };
+pub let multiset_insert = |s: Atom, x: Atom| -> Atom { Atom::Call("multiset-insert", List(s, x)) };
+pub let multiset_length = |s: Atom| -> Atom { Atom::Call("multiset-length", List(s)) };
+
+extract rust arg              => "@ct";
+extract rust int_lit          => "@ct";
+extract rust bool_lit         => "@ct";
+extract rust str_lit          => "@ct";
+extract rust vec_empty        => "@ct";
+extract rust vec_of           => "@ct";
+extract rust vec1             => "@ct";
+extract rust vec2             => "@ct";
+extract rust vec3             => "@ct";
+extract rust vec_push         => "@ct";
+extract rust vec_pop          => "@ct";
+extract rust vec_length       => "@ct";
+extract rust vec_get          => "@ct";
+extract rust vec_set          => "@ct";
+extract rust vec_remove       => "@ct";
+extract rust vec_slice        => "@ct";
+extract rust vec_append       => "@ct";
+extract rust vec_union        => "@ct";
+extract rust vec_to_set       => "@ct";
+extract rust vec_filter_not   => "@ct";
+extract rust vec_contains     => "@ct";
+extract rust vec_not_contains => "@ct";
+extract rust set_empty        => "@ct";
+extract rust set_of           => "@ct";
+extract rust set1             => "@ct";
+extract rust set_get          => "@ct";
+extract rust set_index        => "@ct";
+extract rust set_to_vec       => "@ct";
+extract rust set_insert       => "@ct";
+extract rust set_remove       => "@ct";
+extract rust set_length       => "@ct";
+extract rust set_union        => "@ct";
+extract rust set_diff         => "@ct";
+extract rust set_intersect    => "@ct";
+extract rust set_contains     => "@ct";
+extract rust set_not_contains => "@ct";
+extract rust map_empty        => "@ct";
+extract rust map_of           => "@ct";
+extract rust map1             => "@ct";
+extract rust map_get          => "@ct";
+extract rust map_insert       => "@ct";
+extract rust map_remove       => "@ct";
+extract rust map_union        => "@ct";
+extract rust map_union_sets   => "@ct";
+extract rust map_sets_index   => "@ct";
+extract rust map_sets_total   => "@ct";
+extract rust map_sets_get     => "@ct";
+extract rust map_prefix_sum   => "@ct";
+extract rust map_sum          => "@ct";
+extract rust map_length       => "@ct";
+extract rust map_contains     => "@ct";
+extract rust map_not_contains => "@ct";
+extract rust dag_postorder    => "@ct";
+extract rust pair_of          => "@ct";
+extract rust pair_first       => "@ct";
+extract rust pair_second      => "@ct";
+extract rust multiset_of      => "@ct";
+extract rust multiset_insert  => "@ct";
+extract rust multiset_length  => "@ct";
