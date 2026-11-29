@@ -4,13 +4,13 @@ use tir::RegionHandle;
 
 use tir::attributes::AttributeValue;
 use tir::{
-    BlockId, InsertionPoint, NewOpParts, Operation,
-    builtin::{ModuleEndOp, ModuleOp},
+    BlockId, InsertionPoint, Operation,
+    builtin::{ModuleEndOpBuilder, ModuleOp, ModuleOpBuilder},
     parse::tokens::Parser,
 };
 
 use crate::backend::{
-    LiteralOp, MachineInstruction, SectionOp, SymbolEndOp, SymbolOp, lex, lexer::Token,
+    LiteralOpBuilder, SectionOpBuilder, SymbolEndOpBuilder, SymbolOpBuilder, lex, lexer::Token,
 };
 
 pub type AsmInstructionParser =
@@ -43,15 +43,17 @@ impl AsmParser {
 
     #[allow(clippy::result_unit_err)]
     pub fn parse_asm(&self, context: &tir::Context, src: &str) -> Result<ModuleOp, ()> {
-        let module = ModuleOp::new(context, None, Default::default(), InsertionPoint::Root);
+        let module = ModuleOpBuilder::new(context).build();
 
         let tokens = lex(src)?;
 
         let mut parser = Parser::new(&tokens);
 
         let module_body = module.body();
-        let section_op = SectionOp::new(context, None, Default::default(), module_body.end());
-        ModuleEndOp::new(context, Default::default(), module_body.end());
+        let section_op = SectionOpBuilder::new(context).at(module_body.end()).build();
+        ModuleEndOpBuilder::new(context)
+            .at(module_body.end())
+            .build();
         let section_body = section_op.body();
         let mut insertion = InsertionPoint::Block {
             block: section_body.id(),
@@ -76,21 +78,16 @@ impl AsmParser {
                     let name = parser.bump();
                     match name {
                         Some(Token::Ident(name)) => {
-                            let global_op = SymbolOp::new(
-                                context,
-                                None,
-                                NewOpParts {
-                                    attributes: vec![context.named_attribute(
-                                        "name",
-                                        AttributeValue::Str((*name).into()),
-                                    )],
-                                },
-                                InsertionPoint::Block {
+                            let global_op = SymbolOpBuilder::new(context)
+                                .attr("name", AttributeValue::Str((*name).into()))
+                                .at(InsertionPoint::Block {
                                     block: section_body.id(),
                                     position: 0,
-                                },
-                            );
-                            SymbolEndOp::new(context, Default::default(), global_op.body().end());
+                                })
+                                .build();
+                            SymbolEndOpBuilder::new(context)
+                                .at(global_op.body().end())
+                                .build();
                             insertion = InsertionPoint::Block {
                                 block: global_op.body().id(),
                                 position: 0,
@@ -121,7 +118,11 @@ impl AsmParser {
                         } else {
                             let block = context.create_block(vec![]);
                             region.add_block(block.id());
-                            block.set_attr("name", AttributeValue::Str(name.clone().into()));
+                            context.set_block_attr(
+                                block.id(),
+                                "name",
+                                AttributeValue::Str(name.clone().into()),
+                            );
                             labels.insert(name, block.id());
                             insertion = InsertionPoint::Block {
                                 block: block.id(),
@@ -147,17 +148,11 @@ impl AsmParser {
                                 Some(Token::HexNumber(n)) => parse_hex(n)?,
                                 _ => return Err(()),
                             };
-                            LiteralOp::new(
-                                context,
-                                AttributeValue::Str(kind.into()),
-                                NewOpParts {
-                                    attributes: vec![
-                                        context
-                                            .named_attribute("value", AttributeValue::Int(value)),
-                                    ],
-                                },
-                                insertion,
-                            );
+                            LiteralOpBuilder::new(context)
+                                .attr("kind", AttributeValue::Str(kind.into()))
+                                .attr("value", AttributeValue::Int(value))
+                                .at(insertion)
+                                .build();
                             if let InsertionPoint::Block { position, .. } = &mut insertion {
                                 *position += 1;
                             }
@@ -167,17 +162,11 @@ impl AsmParser {
                             let Some(Token::StringLit(value)) = parser.bump() else {
                                 return Err(());
                             };
-                            LiteralOp::new(
-                                context,
-                                AttributeValue::Str(kind.into()),
-                                NewOpParts {
-                                    attributes: vec![context.named_attribute(
-                                        "value",
-                                        AttributeValue::Str((*value).into()),
-                                    )],
-                                },
-                                insertion,
-                            );
+                            LiteralOpBuilder::new(context)
+                                .attr("kind", AttributeValue::Str(kind.into()))
+                                .attr("value", AttributeValue::Str((*value).into()))
+                                .at(insertion)
+                                .build();
                             if let InsertionPoint::Block { position, .. } = &mut insertion {
                                 *position += 1;
                             }
@@ -231,45 +220,10 @@ impl AsmParser {
         }
 
         if !labels.is_empty() {
-            resolve_labels(context, &module.body(), &labels);
+            context.resolve_asm_labels(&labels);
         }
 
         Ok(module)
-    }
-}
-
-fn resolve_labels(context: &tir::Context, block: &BlockHandle, labels: &HashMap<String, BlockId>) {
-    for op_id in block.op_ids() {
-        let op = context.get_op(op_id);
-        if op
-            .clone()
-            .as_interface::<dyn MachineInstruction>()
-            .is_some()
-        {
-            let mut attrs = op.attributes().to_vec();
-            let imm = context.sym("imm");
-            let mut changed = false;
-            for attr in &mut attrs {
-                if Some(attr.name) != imm {
-                    continue;
-                }
-                if let AttributeValue::Str(symbol) = &attr.value
-                    && let Some(target) = labels.get(&**symbol)
-                {
-                    attr.value = AttributeValue::Block(*target);
-                    changed = true;
-                }
-            }
-            if changed {
-                context.set_op_attributes(op_id, attrs);
-            }
-        }
-        for region_id in op.regions() {
-            let region = context.get_region(region_id);
-            for child in region.iter(context.clone()) {
-                resolve_labels(context, &child, labels);
-            }
-        }
     }
 }
 

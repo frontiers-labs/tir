@@ -1,2 +1,4 @@
-pub mod ir;
+pub mod dialects;
 pub mod values;
+pub mod ir;
+pub mod passes;

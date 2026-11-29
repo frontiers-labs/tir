@@ -8,9 +8,7 @@ use tir::backend::binary::{ObjectEmission, render_ascii, write_elf};
 use tir::backend::pipeline::{Oracles, StopAfter, build_pipeline, lower_and_emit, structure};
 use tir::{Context, IRFormatter, Operation};
 
-use crate::common::{
-    InputKind, TargetArgs, attach_data_layout, parse_module, parse_tir, read_input, resolve_kind,
-};
+use crate::common::{InputKind, TargetArgs, parse_module, read_input, resolve_kind};
 
 #[derive(Args)]
 pub struct ToolArgs {
@@ -83,23 +81,31 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
             return Err("--march is required for assembly input".into());
         }
         None if kind == InputKind::Llvm => {
-            return Err("--march is required for LLVM input".into());
+            return Err("--march is required for LLVM IR input".into());
         }
         None => {
-            let module = parse_tir(&context, &read_input(args.input.as_ref())?)?;
-            let arch = tir::TargetEnv::for_op(&context, module.id())
-                .and_then(|env| env.arch().map(str::to_string))
-                .ok_or("no --march given and the input declares no target_env 'arch'")?;
-            let target = select(&arch)?;
+            let input = read_input(args.input.as_ref())?;
+            let mut chosen: Option<Box<dyn tir::backend::TargetMachine>> = None;
+            let module = tir::parse::ir::parse_module_with_layout(&context, &input, |env| {
+                let arch = env.and_then(|env| env.arch()).ok_or_else(|| {
+                    "no --march given and the input declares no target_env 'arch'".to_string()
+                })?;
+                let target = select(arch)?;
+                let layout = target.data_layout(&context);
+                chosen = Some(target);
+                Ok(layout)
+            })
+            .map_err(|(span, err)| format!("failed to parse input at byte {}: {err:?}", span.0))?;
+            let target = chosen.expect("target resolved while parsing module");
             target.register_dialects(&context);
-            attach_data_layout(&context, &module, target.as_ref());
             (target, module, true)
         }
     };
 
     if needs_lowering {
-        tir::verify_op_tree(&context, module.id())
-            .map_err(|e| format!("verification failed: {e}"))?;
+        tir::check_types(&context).map_err(|error| error.to_string())?;
+        tir::SymbolTable::build(&context, module.id()).verify(&context)?;
+        tir::verify_state_forks(&context, module.id())?;
         // IR text and LLVM IR hold control-flow graphs; the backend takes
         // regions.
         structure(&context, context.get_op(module.id()))

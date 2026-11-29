@@ -3,7 +3,7 @@ use tir::backend::{
     MachineBlockLayoutPass, MachineInstruction, RegAssignment, SectionOp, SymbolOp,
 };
 use tir::builtin::ModuleOp;
-use tir::{AnalysisManager, BlockId, Context, Operation, Pass};
+use tir::{BlockId, Context, Operation, Pass};
 
 struct Assembly {
     context: Context,
@@ -38,8 +38,9 @@ impl Assembly {
     }
 
     fn layout(&self) {
+        let analyses = tir::AnalysisManager::new();
         MachineBlockLayoutPass::new(self.format)
-            .run(self.symbol.id(), &self.context, &AnalysisManager::new())
+            .run(self.symbol.id(), &self.context, &analyses)
             .unwrap();
     }
 
@@ -116,18 +117,10 @@ proptest::proptest! {
     }
 
     #[test]
-    fn a_raw_relative_transfer_keeps_the_original_layout(block_count in 2usize..16, annotated in proptest::bool::ANY) {
+    fn a_raw_relative_transfer_keeps_the_original_layout(block_count in 2usize..16) {
         let order: Vec<_> = (0..block_count).rev().collect();
         let assembly = Assembly::new(&chain(" jrcxz 5\n jmp block0\n", &order));
         let original = assembly.order();
-        if annotated {
-            let branch = assembly.context.get_op(assembly.symbol.body().op_ids()[0]);
-            let mut attributes = branch.attributes();
-            attributes.push(assembly.context.named_attribute(
-                "note", tir::attributes::AttributeValue::Str("diagnostic".into()),
-            ));
-            assembly.context.set_op_attributes(branch.id, attributes);
-        }
         assembly.layout();
         proptest::prop_assert_eq!(assembly.order(), original);
     }

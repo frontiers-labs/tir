@@ -1,0 +1,168 @@
+use std::core::*;
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::{
+    AttrOwner, Attribute, Block, Def, Operand, Operation, OptOp, OptRegion, Place, Region, Value,
+    ValueSpec, Yield, case_attribute,
+};
+use values::{Expr, Node};
+
+pub let ForwardRef: Relation<(ValueId, ValueId)>;
+let RewriteOpnd: Relation<(OperationId, Int, ValueId, RegionId)>;
+let RewriteYield: Relation<(RegionId, Int, ValueId, RegionId)>;
+
+pub let bind_forward_values = || -> Schedule {
+    let find_opnd<op, sl, old, new, n, o, r, inv>: Rule((
+        ForwardRef(old, new),
+        Operand(op, sl, Expr::At(old, n, o, r, inv))
+    ) -> RewriteOpnd(op, sl, new, r));
+    let find_yield<reg, sl, old, new, n, o, r, inv>: Rule((
+        ForwardRef(old, new),
+        Yield(reg, sl, Expr::At(old, n, o, r, inv))
+    ) -> RewriteYield(reg, sl, new, r));
+    let del_opnd<op, sl, new, r>: Rule(RewriteOpnd(op, sl, new, r) -> delete(Operand(op, sl)));
+    let del_yield<reg, sl, new, r>: Rule(RewriteYield(reg, sl, new, r) -> delete(Yield(reg, sl)));
+    let put_opnd<op, sl, new, r>: Rule(
+        RewriteOpnd(op, sl, new, r)
+        -> Operand(op, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+    let put_yield<reg, sl, new, r>: Rule(
+        RewriteYield(reg, sl, new, r)
+        -> Yield(reg, sl, Expr::At(new, Node::Anchor(new), vec_empty(), r, int_lit(0)))
+    );
+
+    Schedule::Seq(List(
+        Schedule::Once(List(find_opnd, find_yield)),
+        Schedule::Once(List(del_opnd, del_yield)),
+        Schedule::Once(List(put_opnd, put_yield))
+    ))
+};
+
+pub let AsmLabel: Relation<(String, AttrHandle)>;
+let RewriteLabel: Relation<(OperationId, AttrHandle)>;
+
+pub let resolve_asm_labels = || -> Schedule {
+    let find<op, h, name, target>: Rule((
+        Attribute(AttrOwner::Op(op), "imm", h),
+        name == case_attribute(h),
+        AsmLabel(name, target)
+    ) -> RewriteLabel(op, target));
+    let del<op, target>: Rule(
+        RewriteLabel(op, target) -> delete(Attribute(AttrOwner::Op(op), "imm"))
+    );
+    let put<op, target>: Rule(
+        RewriteLabel(op, target) -> Attribute(AttrOwner::Op(op), "imm", target)
+    );
+
+    Schedule::Seq(List(
+        Schedule::Once(List(find)),
+        Schedule::Once(List(del)),
+        Schedule::Once(List(put))
+    ))
+};
+
+pub let MergeErase: Relation<OperationId>;
+pub let MergePlace: Relation<(OperationId, BlockId, Int)>;
+pub let MergeMovedRoot: Relation<OperationId>;
+pub let MergeTypeRename: Relation<(TypeId, TypeId, Int)>;
+pub let MergeAttrRename: Relation<(OperationId, String, AttrHandle)>;
+
+let MergePlaceSnap: Relation<(
+    OperationId, OperationKind, Place, Int, Int, Pair<Int, Vec<OperationId>>, BlockId, Int
+)>;
+let MergeMovedOp: Relation<OperationId>;
+let MergeMovedRegion: Relation<RegionId>;
+let MergeMovedBlock: Relation<BlockId>;
+let MergeRewriteVal: Relation<(Def, Int, ValueId, TypeId, Int)>;
+
+pub let merge_modules = || -> Schedule {
+    let seed_root<op>: Rule(MergeMovedRoot(op) -> MergeMovedOp(op));
+    let walk_reg<op, r, mode, sl, entry>: Rule((
+        MergeMovedOp(op),
+        Region(r, mode, OptOp::Some(op), sl, entry)
+    ) -> MergeMovedRegion(r));
+    let walk_blk<r, b, pos>: Rule((
+        MergeMovedRegion(r),
+        Block(b, OptRegion::Some(r), pos)
+    ) -> MergeMovedBlock(b));
+    let walk_graph_op<r, op, k, pos, d, loc>: Rule((
+        MergeMovedRegion(r),
+        Operation(op, k, Place::InGraph(r), pos, d, loc)
+    ) -> MergeMovedOp(op));
+    let walk_blk_op<b, op, k, pos, d, loc>: Rule((
+        MergeMovedBlock(b),
+        Operation(op, k, Place::InBlock(b), pos, d, loc)
+    ) -> MergeMovedOp(op));
+
+    let snap_place<op, k, pl, pos, d, loc, dst, new_pos>: Rule((
+        MergePlace(op, dst, new_pos),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> MergePlaceSnap(op, k, pl, pos, d, loc, dst, new_pos));
+    let snap_res<op, sl, v, old_ty, decl, new_ty, new_decl>: Rule((
+        MergeMovedOp(op),
+        Value(Def::Result(op), sl, ValueSpec::Of(v, old_ty, decl)),
+        MergeTypeRename(old_ty, new_ty, new_decl)
+    ) -> MergeRewriteVal(Def::Result(op), sl, v, new_ty, decl));
+    let snap_port<r, sl, v, old_ty, decl, new_ty, new_decl>: Rule((
+        MergeMovedRegion(r),
+        Value(Def::RegionPort(r), sl, ValueSpec::Of(v, old_ty, decl)),
+        MergeTypeRename(old_ty, new_ty, new_decl)
+    ) -> MergeRewriteVal(Def::RegionPort(r), sl, v, new_ty, new_decl));
+    let snap_barg<b, sl, v, old_ty, decl, new_ty, new_decl>: Rule((
+        MergeMovedBlock(b),
+        Value(Def::BlockArg(b), sl, ValueSpec::Of(v, old_ty, decl)),
+        MergeTypeRename(old_ty, new_ty, new_decl)
+    ) -> MergeRewriteVal(Def::BlockArg(b), sl, v, new_ty, new_decl));
+
+    let del_erase_op<op, k, pl, pos, d, loc>: Rule((
+        MergeErase(op),
+        Operation(op, k, pl, pos, d, loc)
+    ) -> delete(Operation(op, k, pl, pos, d, loc)));
+    let del_erase_attr<op, name, h>: Rule((
+        MergeErase(op),
+        Attribute(AttrOwner::Op(op), name, h)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_erase_res<op, sl, spec>: Rule((
+        MergeErase(op),
+        Value(Def::Result(op), sl, spec)
+    ) -> delete(Value(Def::Result(op), sl)));
+    let del_erase_opnd<op, sl, expr>: Rule((
+        MergeErase(op),
+        Operand(op, sl, expr)
+    ) -> delete(Operand(op, sl)));
+
+    let del_place<op, k, pl, pos, d, loc, dst, new_pos>: Rule(
+        MergePlaceSnap(op, k, pl, pos, d, loc, dst, new_pos)
+        -> delete(Operation(op, k, pl, pos, d, loc))
+    );
+    let del_val<def, sl, v, new_ty, new_decl>: Rule(
+        MergeRewriteVal(def, sl, v, new_ty, new_decl)
+        -> delete(Value(def, sl))
+    );
+    let del_attr<op, name, h>: Rule(
+        MergeAttrRename(op, name, h)
+        -> delete(Attribute(AttrOwner::Op(op), name))
+    );
+
+    let put_place<op, k, pl, pos, d, loc, dst, new_pos>: Rule(
+        MergePlaceSnap(op, k, pl, pos, d, loc, dst, new_pos)
+        -> Operation(op, k, Place::InBlock(dst), new_pos, d, loc)
+    );
+    let put_val<def, sl, v, new_ty, new_decl>: Rule(
+        MergeRewriteVal(def, sl, v, new_ty, new_decl)
+        -> Value(def, sl, ValueSpec::Of(v, new_ty, new_decl))
+    );
+    let put_attr<op, name, h>: Rule(
+        MergeAttrRename(op, name, h)
+        -> Attribute(AttrOwner::Op(op), name, h)
+    );
+
+    Schedule::Seq(List(
+        Schedule::Saturate(List(seed_root, walk_reg, walk_blk, walk_graph_op, walk_blk_op)),
+        Schedule::Once(List(snap_place, snap_res, snap_port, snap_barg)),
+        Schedule::Once(List(
+            del_erase_op, del_erase_attr, del_erase_res, del_erase_opnd,
+            del_place, del_val, del_attr
+        )),
+        Schedule::Once(List(put_place, put_val, put_attr))
+    ))
+};

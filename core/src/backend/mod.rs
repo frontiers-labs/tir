@@ -12,6 +12,7 @@ pub mod exec;
 pub mod isel;
 mod lexer;
 pub mod lower;
+pub mod operand;
 mod operations;
 mod parser;
 pub mod pipeline;
@@ -37,9 +38,8 @@ pub use target_boilerplate::{apply_mattr, normalize_name};
 pub use linkme;
 
 pub use registers::{
-    ASSIGNMENT_ATTR, PINS_ATTR, RegAssignment, RegClassType, assigned_register, fresh_reg,
-    phys_attr, pin_slot, reg_class_type_parser, register_attr, retype_untyped, slot_pin,
-    type_class, value_class,
+    ASSIGNMENT_ATTR, PINS_ATTR, RegAssignment, RegClassType, assigned_register, phys_attr,
+    reg_class_type_parser, register_attr, slot_pin, type_class, value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;
@@ -374,6 +374,8 @@ pub struct InstrInfo {
     pub width_bytes: (u8, u8),
     pub control_flow: ControlFlow,
     pub program: exec::Program,
+    /// Physical register attributes in the assembly form and their access roles.
+    pub register_attrs: &'static [(&'static str, tir::attributes::AttributeRole)],
     /// Fixed registers the behavior touches without naming them in an operand.
     pub implicit_regs: &'static [tir::attributes::ImplicitReg],
     /// FP flag accumulations that an out-of-order scheduler may rename independently.
@@ -404,6 +406,7 @@ impl InstrInfo {
         width_bytes: (0, 0),
         control_flow: ControlFlow::None,
         program: exec::Program::Unsupported("instruction has no behavior"),
+        register_attrs: &[],
         implicit_regs: &[],
         implicit_or_updates: &[],
         copy: None,
@@ -461,6 +464,12 @@ impl InstrInfo {
 pub trait MachineInstruction {
     fn info(&self) -> &'static InstrInfo;
     fn instance(&self) -> &tir::OpHandle;
+    fn assembly_layout(&self) -> Option<&'static tir::schema::OpLayout> {
+        None
+    }
+    fn verify_immediates(&self, _context: &tir::Context) -> Result<(), tir::Error> {
+        Ok(())
+    }
     /// Scheduling facts for this instance, using register values before execution.
     /// See [`InstrInfo::sched_for`] for first-match and fallback behavior.
     fn sched_on(
@@ -636,38 +645,6 @@ pub fn parse_machine_op<T: tir::Operation>(
     )))
 }
 
-/// Hand `new` the state ports `old` carried, so a lowering that replaces one
-/// instruction with another keeps it on the chain.
-///
-/// The ports are grown onto `new` whatever its own opcode says about memory: a
-/// call's effect is the callee's, and no per-opcode record can state it —
-/// `bl` and `jal` write a link register and touch no memory of their own, yet
-/// the call they finalize observes and leaves every object the outside can
-/// reach. Called before `new` is inserted, because an opcode's builder cannot
-/// know the chain.
-pub fn forward_state(context: &tir::Context, old: &tir::OpHandle, new: &dyn tir::Operation) {
-    for observed in old.state_operands() {
-        context.append_operand(new.id(), observed);
-    }
-    for published in old.state_results() {
-        context.adopt_result(new.id(), published);
-    }
-}
-
-/// Put `op` on the chain `observed` names and hand back the state it leaves
-/// behind. Machine instructions built by a target's own opcode builders —
-/// spill code, the stores that place a call's stack arguments — know nothing
-/// of the memory they land in, so the ports are grown onto the instruction
-/// here.
-pub fn put_on_chain(
-    context: &tir::Context,
-    op: &dyn tir::Operation,
-    observed: tir::ValueId,
-) -> tir::ValueId {
-    context.append_operand(op.id(), observed);
-    context.append_result(op.id(), context.get_value(observed).ty())
-}
-
 /// Whether the operation exists only to name a memory state: the root of a
 /// chain, a merge of several, or the re-naming of a merge. They carry the
 /// mid-end's memory order into machine IR and assemble to nothing.
@@ -750,16 +727,6 @@ pub(crate) fn fallthrough_branch(
 }
 
 /// The IEEE-754 bit pattern of an `fp.constant` f64.
-pub fn f64_constant_bits(context: &tir::Context, op: &crate::fp::ops::ConstantOp) -> Option<i64> {
-    let ty = context.get_value(op.result()).ty();
-    let is_f64 =
-        crate::builtin::FloatType::view(context, ty).is_some_and(|float| float.bit_width() == 64);
-    if !is_f64 {
-        return None;
-    }
-    Some(op.bits() as i64)
-}
-
 pub fn int_attr(op: &impl tir::Operation, name: &str) -> Option<i64> {
     as_int_attr(op.attr(name))
 }
@@ -864,11 +831,10 @@ pub fn emit_uncond_branch(
     dest: tir::BlockId,
     args: &[tir::ValueId],
 ) -> Box<dyn tir::Operation> {
-    Box::new(VirtualBranchOp::new(
-        context,
-        args.to_vec(),
-        tir::attributes::AttributeValue::Block(dest),
-        Default::default(),
-        tir::InsertionPoint::Root,
-    ))
+    Box::new(
+        VirtualBranchOpBuilder::new(context)
+            .dest_args(args.to_vec())
+            .dest(dest)
+            .build(),
+    )
 }

@@ -21,20 +21,26 @@ pub struct Layouts {
     context: Context,
     module: ModuleOp,
     defined: HashSet<String>,
-    spec: AttributeValue,
     // A `DataLayout` reads the module's definitions once, so a new definition
     // drops it.
     layout: RefCell<Option<DataLayout>>,
 }
 
 impl Layouts {
-    pub(super) fn new(context: &Context, spec: AttributeValue) -> Self {
-        let module = b::module(context, None, Default::default(), tir::InsertionPoint::Root);
+    pub(super) fn new(
+        context: &Context,
+        spec: AttributeValue,
+        target_env: Option<AttributeValue>,
+    ) -> Self {
+        let mut module = b::module(context, None).attr(tir::LAYOUT_SPEC, spec);
+        if let Some(env) = target_env {
+            module = module.attr(tir::TARGET_ENV, env);
+        }
+        let module = module.build();
         Self {
             context: context.clone(),
             module,
             defined: HashSet::new(),
-            spec,
             layout: RefCell::new(None),
         }
     }
@@ -45,13 +51,9 @@ impl Layouts {
             RecordKind::Union => AggregateKind::Union,
         };
         let body = AggregateType::get(&self.context, kind, fields).expect("a record body");
-        type_def(
-            &self.context,
-            name,
-            Some(body),
-            Default::default(),
-            self.module.body().end(),
-        );
+        type_def(&self.context, name, Some(body))
+            .at(self.module.body().end())
+            .build();
         self.defined.insert(name.to_string());
         *self.layout.get_mut() = None;
     }
@@ -70,14 +72,14 @@ impl Layouts {
     // Records still without a definition get an incomplete one.
     pub(super) fn declare_incomplete<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         for name in names.filter(|name| !self.defined.contains(*name)) {
-            type_def(
-                &self.context,
-                name,
-                None,
-                Default::default(),
-                self.module.body().end(),
-            );
+            type_def(&self.context, name, None)
+                .at(self.module.body().end())
+                .build();
         }
+    }
+
+    pub(super) fn is_defined(&self, name: &str) -> bool {
+        self.defined.contains(name)
     }
 
     // An identifier the IR does not spell a type of its own with.
@@ -100,7 +102,7 @@ impl Layouts {
     fn with_layout<T>(&self, query: impl FnOnce(&DataLayout) -> T) -> T {
         let mut layout = self.layout.borrow_mut();
         let layout = layout.get_or_insert_with(|| {
-            DataLayout::for_op_with_default(&self.context, self.module.id(), Some(&self.spec))
+            DataLayout::for_op(&self.context, self.module.id())
                 .expect("the target's spec is a layout")
         });
         query(layout)
