@@ -243,6 +243,14 @@ impl Context {
         self.engine()
     }
 
+    #[cfg(feature = "interp")]
+    pub(crate) fn eqsat_database_with_tables(
+        &self,
+        tables: &[&tir_egglog::LocalTable],
+    ) -> Result<(tir_egglog::Database, Vec<tir_egglog::LocalTable>), tir_egglog::Error> {
+        self.egraph().database().clone_with_local_tables(tables)
+    }
+
     fn engine(&self) -> RefMut<'_, EGraph> {
         self.0.engine.borrow_mut()
     }
