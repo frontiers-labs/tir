@@ -23,12 +23,7 @@ impl Pass for EqSatPass {
         "eqsat"
     }
 
-    fn run(
-        &mut self,
-        root: OpId,
-        context: &Context,
-        _analyses: &crate::analysis::AnalysisManager,
-    ) -> Result<(), PassError> {
+    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
         let mut engine = context.egraph();
         let db = engine.database_mut();
         let invalid = |error: tir_egglog::Error| PassError::InvalidRuleSet(error.to_string());

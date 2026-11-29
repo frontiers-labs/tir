@@ -60,7 +60,7 @@ fn def_use_reads_ports_and_leaves_physical_registers_out() {
             .rs(source)
             .result_type(RegClassType::new(context, r()))
     });
-    let regs = tir::analysis::op_regs(&f.add);
+    let regs = tir::backend::op_regs(&f.add);
     assert_eq!(regs.defs.len(), 1, "the destination slot is a result");
     assert_eq!(regs.uses.len(), 1, "the source slot is an operand");
     assert!(regs.phys_defs.is_empty());
@@ -71,17 +71,17 @@ fn def_use_reads_ports_and_leaves_physical_registers_out() {
     let f = function(|context, builder| {
         builder
             .attr(
-                tir::analysis::defuse::USES_ATTR,
+                tir::backend::USES_ATTR,
                 AttributeValue::Array(vec![phys_attr((r(), 3))].into()),
             )
             .result_type(RegClassType::new(context, r()))
     });
-    let regs = tir::analysis::op_regs(&f.add);
+    let regs = tir::backend::op_regs(&f.add);
     assert!(regs.uses.is_empty());
     assert_eq!(regs.phys_uses, vec![(r(), 3)]);
 
     // Execution additionally sees the register the behavior writes by path.
-    let execution = tir::analysis::execution_regs(&f.add);
+    let execution = tir::backend::execution_regs(&f.add);
     assert_eq!(execution.phys_defs, vec![(r(), 7)]);
 }
 

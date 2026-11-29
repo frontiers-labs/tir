@@ -38,9 +38,8 @@ impl Assembly {
     }
 
     fn layout(&self) {
-        let analyses = tir::AnalysisManager::new();
         MachineBlockLayoutPass::new(self.format)
-            .run(self.symbol.id(), &self.context, &analyses)
+            .run(self.symbol.id(), &self.context)
             .unwrap();
     }
 

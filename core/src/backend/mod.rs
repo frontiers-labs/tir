@@ -38,8 +38,9 @@ pub use target_boilerplate::{apply_mattr, normalize_name};
 pub use linkme;
 
 pub use registers::{
-    ASSIGNMENT_ATTR, PINS_ATTR, RegAssignment, RegClassType, assigned_register, phys_attr,
-    reg_class_type_parser, register_attr, slot_pin, type_class, value_class,
+    ASSIGNMENT_ATTR, CLOBBERS_ATTR, OpRegs, PINS_ATTR, PhysReg, RegAssignment, RegClassType,
+    USES_ATTR, assigned_register, execution_regs, op_regs, phys_attr, reg_class_type_parser,
+    register_attr, slot_pin, type_class, value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;
@@ -379,7 +380,7 @@ pub struct InstrInfo {
     /// Fixed registers the behavior touches without naming them in an operand.
     pub implicit_regs: &'static [tir::attributes::ImplicitReg],
     /// FP flag accumulations that an out-of-order scheduler may rename independently.
-    pub implicit_or_updates: &'static [crate::analysis::defuse::PhysReg],
+    pub implicit_or_updates: &'static [PhysReg],
     /// A plain register-to-register copy recognized from the TMDL behavior.
     pub copy: Option<CopyPorts>,
     pub effects: MemoryEffects,
@@ -712,7 +713,7 @@ pub(crate) fn fallthrough_branch(
             AsmItem::Skip => continue,
             AsmItem::Instruction => {
                 let instruction = op.clone().as_interface::<dyn MachineInstruction>()?;
-                let registers = crate::analysis::execution_regs(&op);
+                let registers = execution_regs(&op);
                 return (instruction.info().control_flow == ControlFlow::Unconditional
                     && instruction.info().effects == MemoryEffects::NONE
                     && registers.defs.is_empty()

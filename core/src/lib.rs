@@ -55,7 +55,6 @@ mod cdsl_operations {
     include!(concat!(env!("OUT_DIR"), "/vector_ops.rs"));
 }
 
-pub mod analysis;
 pub mod attributes;
 pub mod backend;
 pub mod binding;
@@ -93,7 +92,6 @@ pub mod helpers {
 }
 pub mod parse;
 
-pub use analysis::{Analysis, AnalysisManager};
 pub use block::{BlockHandle, BlockId};
 pub use context::{Context, ContextIterator, GetFromContext, Names};
 pub use diagnostics::{print_error_range, print_parse_error};

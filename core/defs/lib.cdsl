@@ -2,4 +2,5 @@ pub mod dialects;
 pub mod values;
 pub mod ir;
 pub mod eqsat;
+pub mod analysis;
 pub mod passes;

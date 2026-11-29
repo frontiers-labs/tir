@@ -79,7 +79,9 @@ pub(super) struct Keys {
     pub(super) def_region_port_by_out: IndexId,
 
     pub(super) attr_owner_op: TableId,
+    pub(super) attr_owner_op_by_out: IndexId,
     pub(super) attr_owner_block: TableId,
+    pub(super) attr_owner_block_by_out: IndexId,
 
     pub(super) operand: OperandRef,
 }
@@ -167,6 +169,14 @@ impl Keys {
     pub(super) fn encode_attr_block(&self, db: &mut Database, block: crate::BlockId) -> Value {
         db.entry(self.attr_owner_block, &[db.find(Value::new(block.raw()))])
             .expect("AttrOwner::Block")
+    }
+
+    pub(super) fn decode_attr_op(&self, db: &Database, val: Value) -> Option<crate::OpId> {
+        Self::decode_opt(db, self.attr_owner_op_by_out, val).map(crate::OpId::new)
+    }
+
+    pub(super) fn decode_attr_block(&self, db: &Database, val: Value) -> Option<crate::BlockId> {
+        Self::decode_opt(db, self.attr_owner_block_by_out, val).map(crate::BlockId::new)
     }
 }
 
@@ -281,7 +291,9 @@ pub(super) fn install(engine: &mut EGraph) -> Result<Keys, Error> {
         def_region_port,
         def_region_port_by_out: db.add_kept_index(def_region_port, &[1], &[]),
         attr_owner_op,
+        attr_owner_op_by_out: db.add_kept_index(attr_owner_op, &[1], &[]),
         attr_owner_block,
+        attr_owner_block_by_out: db.add_kept_index(attr_owner_block, &[1], &[]),
         operand: OperandRef {
             expr,
             anchor,

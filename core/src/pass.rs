@@ -1,6 +1,6 @@
 use linkme::distributed_slice;
 
-use crate::{Context, OpId, Operation, RegionKind, analysis::AnalysisManager};
+use crate::{Context, OpId, Operation, RegionKind};
 
 /// A pass made available to the pipeline parser by name.
 ///
@@ -286,12 +286,7 @@ pub trait Pass: Send {
 
     /// Run on `op`, selecting relevant operation IDs through egglog queries on
     /// the IR database rather than traversing the operation graph.
-    fn run(
-        &mut self,
-        op: OpId,
-        context: &Context,
-        analyses: &AnalysisManager,
-    ) -> Result<(), PassError>;
+    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError>;
 }
 
 enum PipelineStep {
@@ -343,16 +338,11 @@ impl PassManager {
     }
 
     pub fn run(&mut self, context: &Context, op: OpId) -> Result<(), PassError> {
-        self.run_on_op_id(context, op, &AnalysisManager::new())?;
+        self.run_on_op_id(context, op)?;
         Ok(())
     }
 
-    pub fn run_on_op_id(
-        &mut self,
-        context: &Context,
-        root: OpId,
-        analyses: &AnalysisManager,
-    ) -> Result<OpId, PassError> {
+    pub fn run_on_op_id(&mut self, context: &Context, root: OpId) -> Result<OpId, PassError> {
         for step in &mut self.steps {
             if !context.has_operation(root) {
                 break;
@@ -379,7 +369,7 @@ impl PassManager {
                             });
                         }
                     }
-                    pass.run(root, context, analyses)?;
+                    pass.run(root, context)?;
                 }
                 PipelineStep::Nest(name, pipeline) => {
                     for id in context.subtree_ops(&[root]) {
@@ -393,14 +383,14 @@ impl PassManager {
                         if op.name().as_str() == operation
                             && dialect.is_none_or(|d| op.dialect().as_str() == d)
                         {
-                            pipeline.run_on_op_id(context, id, analyses)?;
+                            pipeline.run_on_op_id(context, id)?;
                         }
                     }
                 }
                 PipelineStep::Repeat(cap, pipeline) => {
                     for _ in 0..*cap {
                         let previous = context.ir_revision();
-                        pipeline.run_on_op_id(context, root, analyses)?;
+                        pipeline.run_on_op_id(context, root)?;
                         if context.ir_revision() == previous || !context.has_operation(root) {
                             break;
                         }
