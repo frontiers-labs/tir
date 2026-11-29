@@ -118,7 +118,6 @@ fn restructure_source(source: &str) -> (Context, FuncOp, usize) {
 }
 
 #[test]
-#[ignore = "IR migration: the restructure pass is a registered no-op"]
 fn a_pathological_graph_grows_linearly() {
     let mut measured = Vec::new();
     for blocks in [4, 8, 16, 32] {
@@ -143,7 +142,6 @@ fn a_pathological_graph_grows_linearly() {
 }
 
 #[test]
-#[ignore = "IR migration: the restructure pass is a registered no-op"]
 fn random_cfgs_restructure_preserving_semantics() {
     use tir::builtin::ops as b;
     use tir::cfg::ops as cb;
