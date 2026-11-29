@@ -271,6 +271,15 @@ Proof.
   - destruct (to_Z r <? w); [now apply IH|discriminate].
 Qed.
 
+Inductive binds_requests : Z -> list tegg_core_ColReq_t -> list tegg_core_Bind_t -> Z -> Prop :=
+| binds_done w : binds_requests w [] [] w
+| binds_fresh w reg reqs binds final :
+    to_Z reg = w -> binds_requests (w + 1) reqs binds final ->
+    binds_requests w (Tegg_core_ColReq_Fresh :: reqs) (Tegg_core_Bind_New reg :: binds) final
+| binds_known w reg reqs binds final :
+    binds_requests w reqs binds final ->
+    binds_requests w (Tegg_core_ColReq_Known reg :: reqs) (Tegg_core_Bind_Same reg :: binds) final.
+
 Lemma rust_alloc_binds_loop (reqs : slice tegg_core_ColReq_t) (n : nat) (initial : Z)
   (w : usize) (binds : alloc_vec_Vec tegg_core_Bind_t) (i : usize) :
   (length (proj1_sig reqs) - Z.to_nat (to_Z i) < n)%nat ->
@@ -280,7 +289,9 @@ Lemma rust_alloc_binds_loop (reqs : slice tegg_core_ColReq_t) (n : nat) (initial
   check_binds initial (proj1_sig binds) = Some (to_Z w) ->
   valid_reqs (to_Z w) (skipn (Z.to_nat (to_Z i)) (proj1_sig reqs)) ->
   exists out w', tegg_core_alloc_binds_loop n w reqs binds i = Ok (out, w') /\
-    check_binds initial (proj1_sig out) = Some (to_Z w').
+    check_binds initial (proj1_sig out) = Some (to_Z w') /\
+    exists suffix, proj1_sig out = proj1_sig binds ++ suffix /\
+      binds_requests (to_Z w) (skipn (Z.to_nat (to_Z i)) (proj1_sig reqs)) suffix (to_Z w').
 Proof.
   revert w binds i. induction n as [|n IH]; intros w binds i Hfuel Hbound Hlen Hw Hcheck Hvalid; [lia|].
   cbn [tegg_core_alloc_binds_loop]. unfold scalar_ltb. rewrite slice_length.
@@ -298,24 +309,31 @@ Proof.
       destruct (usize_add_ok w 1%usize ltac:(change (to_Z w + 1 <= usize_max); lia)) as (w' & Hw' & Ew').
       change (to_Z w' = to_Z w + 1) in Ew'.
       rewrite Hpush. cbn [bind]. rewrite Hw'. cbn [bind]. rewrite Hi'. cbn [bind].
-      apply IH.
-      * rewrite Ni'. lia.
-      * exact Hbound.
-      * rewrite Epush, length_app. simpl. lia.
-      * lia.
-      * rewrite Epush, (check_binds_append _ _ _ _ Hcheck). simpl. rewrite Z.eqb_refl. now rewrite Ew'.
-      * now rewrite Ew', Ni', Hrest.
+      destruct (IH w' binds' i' ltac:(rewrite Ni'; lia) Hbound
+        ltac:(rewrite Epush, length_app; simpl; lia) ltac:(lia)
+        ltac:(rewrite Epush, (check_binds_append _ _ _ _ Hcheck); simpl; rewrite Z.eqb_refl; now rewrite Ew')
+        ltac:(now rewrite Ew', Ni', Hrest))
+        as (out & final & Hrun & Hlegal & suffix & Hout & Halloc).
+      exists out, final. split; [exact Hrun |]. split; [exact Hlegal |].
+      exists (Tegg_core_Bind_New w :: suffix). split.
+      * now rewrite Hout, Epush, <- app_assoc.
+      * rewrite Hdrop. constructor; [reflexivity |].
+        now rewrite Ew', Ni', Hrest in Halloc.
     + cbn [valid_reqs] in Hvalid. destruct Hvalid as [Hr Hvalid].
       destruct (vec_push_ok binds (Tegg_core_Bind_Same r) ltac:(lia)) as (binds' & Hpush & Epush).
       rewrite Hpush. cbn [bind]. rewrite Hi'. cbn [bind].
-      apply IH.
-      * rewrite Ni'. lia.
-      * exact Hbound.
-      * rewrite Epush, length_app. simpl. lia.
-      * lia.
-      * rewrite Epush, (check_binds_append _ _ _ _ Hcheck). simpl. now rewrite (proj2 (Z.ltb_lt _ _) Hr).
-      * now rewrite Ni', Hrest.
-  - exists binds, w. auto.
+      destruct (IH w binds' i' ltac:(rewrite Ni'; lia) Hbound
+        ltac:(rewrite Epush, length_app; simpl; lia) ltac:(lia)
+        ltac:(rewrite Epush, (check_binds_append _ _ _ _ Hcheck); simpl; now rewrite (proj2 (Z.ltb_lt _ _) Hr))
+        ltac:(now rewrite Ni', Hrest))
+        as (out & final & Hrun & Hlegal & suffix & Hout & Halloc).
+      exists out, final. split; [exact Hrun |]. split; [exact Hlegal |].
+      exists (Tegg_core_Bind_Same r :: suffix). split.
+      * now rewrite Hout, Epush, <- app_assoc.
+      * rewrite Hdrop. constructor. now rewrite Ni', Hrest in Halloc.
+  - exists binds, w. split; [reflexivity |]. split; [exact Hcheck |].
+    exists []. split; [now rewrite app_nil_r |].
+    rewrite skipn_all2; [constructor |]. apply Z.ltb_ge in Hlt. lia.
 Qed.
 
 Theorem rust_alloc_binds_valid (w : usize) (reqs : slice tegg_core_ColReq_t) (n : nat) :
@@ -323,10 +341,15 @@ Theorem rust_alloc_binds_valid (w : usize) (reqs : slice tegg_core_ColReq_t) (n 
   to_Z w + Z.of_nat (length (proj1_sig reqs)) <= usize_max ->
   valid_reqs (to_Z w) (proj1_sig reqs) ->
   exists out w', tegg_core_alloc_binds n w reqs = Ok (out, w') /\
-    check_binds (to_Z w) (proj1_sig out) = Some (to_Z w').
+    check_binds (to_Z w) (proj1_sig out) = Some (to_Z w') /\
+    binds_requests (to_Z w) (proj1_sig reqs) (proj1_sig out) (to_Z w').
 Proof.
   intros Hfuel Hbound Hvalid. unfold tegg_core_alloc_binds.
-  apply rust_alloc_binds_loop; cbn; trivial; lia.
+  destruct (rust_alloc_binds_loop reqs n (to_Z w) w (alloc_vec_Vec_new _) 0%usize
+    ltac:(cbn; lia) Hbound eq_refl ltac:(cbn; lia) eq_refl Hvalid)
+    as (out & final & Hrun & Hlegal & suffix & Hout & Halloc).
+  exists out, final. split; [exact Hrun |]. split; [exact Hlegal |].
+  rewrite Hout. exact Halloc.
 Qed.
 
 Definition valid_child_order {T} (nodes : list (tegg_core_VmNode_t T)) : Prop :=
@@ -351,20 +374,36 @@ Lemma rust_push_parent_node_valid {T} (nodes : alloc_vec_Vec (tegg_core_VmNode_t
   Z.of_nat (length (proj1_sig nodes)) + 1 <= usize_max ->
   valid_child_order (proj1_sig nodes) ->
   to_Z child < Z.of_nat (length (proj1_sig nodes)) ->
-  exists parent out, tegg_core_push_parent_node nodes child step = Ok (parent, out) /\
+  exists parent out children, tegg_core_push_parent_node nodes child step = Ok (parent, out) /\
     length (proj1_sig out) = S (length (proj1_sig nodes)) /\
-    to_Z parent = Z.of_nat (length (proj1_sig nodes)) /\ valid_child_order (proj1_sig out).
+    to_Z parent = Z.of_nat (length (proj1_sig nodes)) /\ valid_child_order (proj1_sig out) /\
+    proj1_sig out = proj1_sig nodes ++ [mktegg_core_VmNode_t step children] /\
+    proj1_sig children = [child].
 Proof.
   intros Hbound Hvalid Hchild. unfold tegg_core_push_parent_node.
   destruct (vec_push_ok (alloc_vec_Vec_new usize) child ltac:(cbn; pose proof usize_max_bound; unfold u32_max in *; lia))
     as (children & Hchildren & Echildren).
   destruct (vec_push_ok nodes (mktegg_core_VmNode_t step children) Hbound) as (out & Hout & Eout).
-  exists (alloc_vec_Vec_len nodes), out.
+  exists (alloc_vec_Vec_len nodes), out, children.
   rewrite Hchildren. cbn [bind]. rewrite Hout. split; [reflexivity|].
   split; [rewrite Eout, length_app; simpl; lia|]. split; [reflexivity|].
+  split; [|now split].
   rewrite Eout. apply valid_child_order_append; [exact Hvalid|].
   cbn. rewrite Echildren. cbn. intros c [E | F]; [now subst|contradiction].
 Qed.
+
+Definition vm_node_contents {T} (node : tegg_core_VmNode_t T) : T * list Z :=
+  (tegg_core_VmNode_payload node, map to_Z (proj1_sig (tegg_core_VmNode_children node))).
+
+Fixpoint parent_chain {T} (next : nat) (child : Z) (steps : list T) : list (T * list Z) :=
+  match steps with
+  | [] => []
+  | step :: rest => (step, [child]) :: parent_chain (S next) (Z.of_nat next) rest
+  end.
+
+Lemma slice_reverse_contents {T} (steps : slice T) :
+  proj1_sig (core_slice_Slice_reverse steps) = rev (proj1_sig steps).
+Proof. destruct steps. reflexivity. Qed.
 
 Lemma rust_build_chain_loop {T} (n : nat) (steps : alloc_vec_Vec T)
   (nodes : alloc_vec_Vec (tegg_core_VmNode_t T)) (child : usize) :
@@ -372,22 +411,40 @@ Lemma rust_build_chain_loop {T} (n : nat) (steps : alloc_vec_Vec T)
   Z.of_nat (length (proj1_sig nodes) + length (proj1_sig steps)) <= usize_max ->
   valid_child_order (proj1_sig nodes) ->
   to_Z child < Z.of_nat (length (proj1_sig nodes)) ->
-  exists out root, tegg_core_build_chain_aux_loop n steps nodes child = Ok (out, root) /\
-    valid_child_order (proj1_sig out) /\ to_Z root < Z.of_nat (length (proj1_sig out)).
+  exists out root suffix, tegg_core_build_chain_aux_loop n steps nodes child = Ok (out, root) /\
+    valid_child_order (proj1_sig out) /\ to_Z root < Z.of_nat (length (proj1_sig out)) /\
+    proj1_sig out = proj1_sig nodes ++ suffix /\
+    map vm_node_contents suffix =
+      parent_chain (length (proj1_sig nodes)) (to_Z child) (rev (proj1_sig steps)) /\
+    to_Z root = match rev (proj1_sig steps) with
+      | [] => to_Z child
+      | _ :: rest => Z.of_nat (length (proj1_sig nodes) + length rest)
+      end.
 Proof.
   revert steps nodes child. induction n as [|n IH]; intros steps nodes child Hfuel Hbound Hvalid Hchild; [lia|].
   cbn [tegg_core_build_chain_aux_loop alloc_vec_Vec_pop bind].
   destruct (rev (proj1_sig steps)) as [|step rest] eqn:E.
-  - exists nodes, child. auto.
+  - exists nodes, child, []. cbn [hd_error parent_chain map]. now rewrite app_nil_r.
   - cbn [hd_error].
     assert (Elen : length (proj1_sig steps) = S (length rest)).
     { rewrite <- (length_rev (proj1_sig steps)), E. reflexivity. }
-    assert (Etail : length (proj1_sig (vec_pop_tail steps)) = length rest).
-    { change (length (rev (tl (rev (proj1_sig steps)))) = length rest).
-      now rewrite E, length_rev. }
+    assert (Etail : rev (proj1_sig (vec_pop_tail steps)) = rest).
+    { change (rev (rev (tl (rev (proj1_sig steps)))) = rest).
+      now rewrite rev_involutive, E. }
+    assert (Ltail : length (proj1_sig (vec_pop_tail steps)) = length rest).
+    { now rewrite <- length_rev, Etail. }
     destruct (rust_push_parent_node_valid nodes child step ltac:(lia) Hvalid Hchild)
-      as (parent & nodes' & Hparent & Lnodes & Eparent & Hvalid').
-    rewrite Hparent. cbn [bind]. apply IH; [lia | lia | exact Hvalid' | lia].
+      as (parent & nodes' & children & Hparent & Lnodes & Eparent & Hvalid' & Enodes & Echildren).
+    rewrite Hparent. cbn [bind].
+    destruct (IH (vec_pop_tail steps) nodes' parent ltac:(lia) ltac:(lia) Hvalid' ltac:(lia))
+      as (out & root & suffix & Hrun & Horder & Hroot & Eout & Esuffix & Eroot).
+    exists out, root, (mktegg_core_VmNode_t step children :: suffix).
+    repeat split; try assumption.
+    + rewrite Eout, Enodes. now rewrite <- app_assoc.
+    + cbn [map parent_chain]. unfold vm_node_contents at 1. simpl.
+      now rewrite Echildren, Esuffix, Lnodes, Eparent, Etail.
+    + rewrite Etail, Lnodes, Eparent in Eroot.
+      destruct rest; simpl in *; lia.
 Qed.
 
 Theorem rust_build_chain_valid {T} (nodes : alloc_vec_Vec (tegg_core_VmNode_t T))
@@ -395,21 +452,39 @@ Theorem rust_build_chain_valid {T} (nodes : alloc_vec_Vec (tegg_core_VmNode_t T)
   (length (proj1_sig parents) < n)%nat ->
   Z.of_nat (length (proj1_sig nodes) + 1 + length (proj1_sig parents)) <= usize_max ->
   valid_child_order (proj1_sig nodes) ->
-  exists out root, tegg_core_build_chain n nodes leaf parents = Ok (out, root) /\
-    valid_child_order (proj1_sig out) /\ to_Z root < Z.of_nat (length (proj1_sig out)).
+  exists out root suffix, tegg_core_build_chain n nodes leaf parents = Ok (out, root) /\
+    valid_child_order (proj1_sig out) /\ to_Z root < Z.of_nat (length (proj1_sig out)) /\
+    proj1_sig out = proj1_sig nodes ++ suffix /\
+    map vm_node_contents suffix = (leaf, []) ::
+      parent_chain (S (length (proj1_sig nodes))) (Z.of_nat (length (proj1_sig nodes))) (proj1_sig parents) /\
+    to_Z root = Z.of_nat (length (proj1_sig nodes) + length (proj1_sig parents)).
 Proof.
   intros Hfuel Hbound Hvalid.
   unfold tegg_core_build_chain, tegg_core_build_chain_aux, alloc_vec_Vec_deref_mut.
   destruct (vec_push_ok nodes
     (mktegg_core_VmNode_t leaf (alloc_vec_Vec_new usize)) ltac:(lia)) as (nodes' & Hnodes & Enodes).
   rewrite Hnodes. cbn [bind].
-  assert (Eparents : length (proj1_sig (core_slice_Slice_reverse parents)) = length (proj1_sig parents)).
-  { destruct parents. cbn. apply length_rev. }
   assert (Lnodes : length (proj1_sig nodes') = S (length (proj1_sig nodes))).
   { rewrite Enodes, length_app. simpl. lia. }
-  apply rust_build_chain_loop.
-  - lia.
-  - lia.
-  - rewrite Enodes. apply valid_child_order_append. exact Hvalid. simpl. contradiction.
-  - change (Z.of_nat (length (proj1_sig nodes)) < Z.of_nat (length (proj1_sig nodes'))). lia.
+  assert (Hvalid' : valid_child_order (proj1_sig nodes')).
+  { rewrite Enodes. apply valid_child_order_append. exact Hvalid. simpl. contradiction. }
+  assert (Hchild : to_Z (alloc_vec_Vec_len nodes) < Z.of_nat (length (proj1_sig nodes'))).
+  { change (Z.of_nat (length (proj1_sig nodes)) < Z.of_nat (length (proj1_sig nodes'))). lia. }
+  lazymatch goal with
+  | |- context [tegg_core_build_chain_aux_loop n ?steps nodes' (alloc_vec_Vec_len nodes)] =>
+      destruct (rust_build_chain_loop n steps nodes' (alloc_vec_Vec_len nodes))
+        as (out & root & suffix & Hrun & Horder & Hroot & Eout & Esuffix & Eroot)
+  end.
+  - rewrite ?slice_reverse_contents, ?length_rev. exact Hfuel.
+  - rewrite ?slice_reverse_contents, ?length_rev. lia.
+  - exact Hvalid'.
+  - exact Hchild.
+  - exists out, root, (mktegg_core_VmNode_t leaf (alloc_vec_Vec_new usize) :: suffix).
+    repeat split; try assumption.
+    + rewrite Eout, Enodes. now rewrite <- app_assoc.
+    + cbn [map]. rewrite Esuffix, Lnodes, ?slice_reverse_contents, ?rev_involutive.
+      reflexivity.
+    + rewrite Lnodes, slice_reverse_contents, rev_involutive in Eroot.
+      change (to_Z (alloc_vec_Vec_len nodes)) with (Z.of_nat (length (proj1_sig nodes))) in Eroot.
+      destruct (proj1_sig parents); simpl in *; lia.
 Qed.
