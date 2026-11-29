@@ -13,12 +13,13 @@
 use std::collections::{HashMap, HashSet};
 
 use tir_adt::FxBuildHasher;
+use tir_adt::simd::hash_row;
 
 use crate::ast::Expr;
 use crate::sort::{BigInt, BigRat};
 use crate::{
-    ArcSort, Color, CommandOutput, Database, EGraph, Enode, Error, SortId, Span, TableId,
-    TableKind, TableSchema, TermDag, TermId, Value,
+    ArcSort, Color, CommandOutput, Database, EGraph, Enode, Error, Merge, SortId, SortKind, Span,
+    TableId, TableKind, TableSchema, TermDag, TermId, Value,
 };
 
 type Map<K, V> = HashMap<K, V, FxBuildHasher>;
@@ -230,36 +231,77 @@ impl<'g> TreeExtractor<'g, DefaultCost> {
     pub fn new_in(db: &'g Database, color: Color) -> Self {
         Self::build(db, color, DEFAULT_COST_MODEL)
     }
-
-    /// The best term of the e-class `value`.
-    pub fn best(&self, value: Value) -> Result<(TermDag, TermId), Error> {
-        let mut termdag = TermDag::default();
-        let class = self.db.find_in(self.color, value);
-        let missing = || Error::ExtractError(format!("no term for {value:?}"));
-        let (table, _) = self.parent.get(&class).ok_or_else(missing)?;
-        let sort = self
-            .db
-            .schema()
-            .table(*table)
-            .columns()
-            .last()
-            .copied()
-            .expect("an output");
-        let term = self.term(&mut termdag, class, sort, &mut Map::default());
-        Ok((termdag, term))
-    }
 }
 
 impl<'g, C: Cost> TreeExtractor<'g, C> {
     pub fn with_cost_model(db: &'g Database, model: impl TreeCostModel<C> + 'g) -> Self {
-        Self::build(db, Color::BASE, model)
+        Self::with_cost_model_in(db, Color::BASE, model)
+    }
+
+    /// The cheapest terms of the e-classes of `color` under `model`.
+    pub fn with_cost_model_in(
+        db: &'g Database,
+        color: Color,
+        model: impl TreeCostModel<C> + 'g,
+    ) -> Self {
+        Self::build(db, color, model)
+    }
+
+    /// The best term of the e-class `value`.
+    pub fn best(&self, value: Value) -> Result<(TermDag, TermId), Error> {
+        let mut termdag = TermDag::default();
+        let term = self
+            .best_term(&mut termdag, value, &mut Map::default())
+            .ok_or_else(|| Error::ExtractError(format!("no term for {value:?}")))?;
+        Ok((termdag, term))
+    }
+
+    /// The extracted cost of the e-class `value`, if it has a finite term.
+    pub fn cost_of(&self, value: Value) -> Option<&C> {
+        let class = self.db.find_in(self.color, value);
+        self.costs.get(&class)
+    }
+
+    /// The chosen constructor table and operand values for `value`, if any.
+    pub fn best_row(&self, value: Value) -> Option<(TableId, &[Value])> {
+        let class = self.db.find_in(self.color, value);
+        self.parent
+            .get(&class)
+            .map(|(table, row)| (*table, row.as_slice()))
+    }
+
+    pub(crate) fn best_terms(
+        &self,
+        termdag: &mut TermDag,
+        values: impl IntoIterator<Item = Value>,
+    ) -> Map<Value, TermId> {
+        let mut cache = Map::default();
+        values
+            .into_iter()
+            .filter_map(|value| {
+                self.best_term(termdag, value, &mut cache)
+                    .map(|term| (value, term))
+            })
+            .collect()
+    }
+
+    fn best_term(
+        &self,
+        termdag: &mut TermDag,
+        value: Value,
+        cache: &mut Map<(Value, SortId), TermId>,
+    ) -> Option<TermId> {
+        let class = self.db.find_in(self.color, value);
+        let (table, _) = self.parent.get(&class)?;
+        let sort = self.db.schema().table(*table).columns().last().copied()?;
+        Some(self.term(termdag, class, sort, cache))
     }
 
     fn build(db: &'g Database, color: Color, model: impl TreeCostModel<C> + 'g) -> Self {
         let schema = db.schema();
         let constructors = schema
             .tables()
-            .filter(|(_, t)| t.kind() == TableKind::Constructor);
+            .filter(|(_, t)| t.kind() == TableKind::Constructor && !t.is_unextractable());
         let made = constructors
             .map(|(_, t)| *t.columns().last().expect("an output"))
             .collect();
@@ -303,15 +345,14 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         if self.color == Color::BASE {
             return value;
         }
+        let canon = self.db.find_in(self.color, value);
         sort.value_type()
             .and_then(|ty| {
-                self.db.container_values().lookup_mapped(
-                    ty,
-                    self.db.find_in(self.color, value),
-                    &|v| self.db.find_in(self.color, v),
-                )
+                self.db
+                    .container_values()
+                    .lookup_mapped(ty, canon, &|v| self.db.find_in(self.color, v))
             })
-            .unwrap_or(value)
+            .unwrap_or(canon)
     }
 
     // The cost of `value` of `sort`; `None` if it has no term yet.
@@ -671,4 +712,942 @@ impl EGraph {
             terms,
         )])
     }
+}
+
+/// Which root rows [`Database::commit_extracted_in`] extracts and rewrites in place.
+#[derive(Clone, Debug)]
+pub enum ExtractRoot {
+    /// Every live row of `table` in the color (function or relation).
+    Table(TableId),
+    /// One entry of a function table, identified by its base key columns.
+    Key(TableId, Vec<Value>),
+}
+
+type IdSet = HashSet<u32, FxBuildHasher>;
+
+enum ExtractedNode {
+    Base(Value),
+    Leaf {
+        sort: SortId,
+        old: Value,
+    },
+    Container {
+        sort: SortId,
+        elems: Vec<usize>,
+    },
+    Ctor {
+        table: TableId,
+        old: Value,
+        children: Vec<usize>,
+    },
+}
+
+enum RootPlan {
+    FunctionTable {
+        table: TableId,
+        old_rows: Vec<(Vec<Value>, Value)>,
+        new_rows: Vec<(Vec<usize>, usize)>,
+    },
+    RelationTable {
+        table: TableId,
+        old_rows: Vec<Vec<Value>>,
+        new_rows: Vec<Vec<usize>>,
+    },
+    FunctionKey {
+        table: TableId,
+        key: Vec<Value>,
+        old_out: Option<Value>,
+        new_out: usize,
+    },
+}
+
+enum CarryCell {
+    Raw(Value),
+    Eq(Value),
+    Container(SortId, Vec<CarryCell>),
+    Ctor(TableId, Vec<CarryCell>),
+}
+
+struct CommitPlan {
+    nodes: Vec<ExtractedNode>,
+    roots: Vec<RootPlan>,
+    carried: Vec<(TableId, Vec<CarryCell>)>,
+    old_roots: Vec<(SortId, Value)>,
+}
+
+struct Materialized {
+    values: Vec<Value>,
+    color_to_base: Map<u32, Value>,
+    new_live: IdSet,
+}
+
+impl Database {
+    /// Extract optimal terms for `roots` from `color` under `model` and commit
+    /// ONLY the extracted DAG in place into the base without copying the
+    /// database.
+    ///
+    /// `color` (and any colors above it) are dropped and all speculative e-class
+    /// and container IDs allocated at or after `mark` are reclaimed before
+    /// materializing the extracted DAG. Facts in `carried` tables whose
+    /// surviving e-classes remain live are remapped and written back; unreachable
+    /// base rows previously owned only by replaced `roots` are swept.
+    ///
+    /// # Panics
+    ///
+    /// If `color` is the base, another surviving color holds an ID made at or
+    /// after `mark`, a base row holds an ID made at or after `mark`, or a
+    /// retained container holds an ID made at or after `mark`.
+    pub fn commit_extracted_in<C: Cost, M: TreeCostModel<C>>(
+        &mut self,
+        color: Color,
+        mark: u32,
+        roots: &[ExtractRoot],
+        carried: &[TableId],
+        model: M,
+    ) -> Result<(), Error> {
+        assert_ne!(color, Color::BASE, "the base is no color to commit");
+        if !self.colors.contains(color) {
+            return Err(Error::Unsupported(
+                "cannot commit a dropped color".to_owned(),
+            ));
+        }
+        if self.needs_rebuild() {
+            self.rebuild()?;
+        }
+        self.rebuild_colors()?;
+        self.check_commit_bounds(color, mark);
+
+        let plan = self.build_commit_plan(color, mark, roots, carried, model)?;
+        let old_base_eclasses = self.collect_base_reachable(&plan.old_roots);
+
+        self.drop_color(color);
+        self.containers.truncate(mark);
+        self.uf.truncate(mark);
+
+        let materialized = self.materialize_plan(&plan.nodes, mark)?;
+        self.apply_root_updates(&plan.roots, &materialized.values)?;
+        let carried_set: HashSet<TableId, FxBuildHasher> = carried.iter().copied().collect();
+        let truly_dead =
+            self.sweep_dead_rows(&old_base_eclasses, &materialized.new_live, &carried_set);
+        self.restore_carried(plan.carried, mark, &materialized.color_to_base, &truly_dead)?;
+        self.rebuild()
+    }
+
+    fn check_commit_bounds(&self, color: Color, mark: u32) {
+        self.containers.check_truncate(mark, self.uf.len());
+        let gone = self.colors.gone_with(color);
+        assert!(
+            !self.colors.other_holds_from(&gone, mark),
+            "another color holds an id made after the mark"
+        );
+        assert!(
+            self.tables.iter().all(|table| table.holds_none_from(mark)),
+            "a base row holds an id made after the mark"
+        );
+    }
+
+    fn build_commit_plan<C: Cost, M: TreeCostModel<C>>(
+        &self,
+        color: Color,
+        mark: u32,
+        roots: &[ExtractRoot],
+        carried: &[TableId],
+        model: M,
+    ) -> Result<CommitPlan, Error> {
+        let extractor = TreeExtractor::with_cost_model_in(self, color, model);
+        let mut nodes = Vec::new();
+        let mut memo = Map::default();
+        let mut root_plans = Vec::with_capacity(roots.len());
+        let mut old_roots = Vec::new();
+
+        for root in roots {
+            match root {
+                ExtractRoot::Table(table) => {
+                    let schema = self.schema().table(*table);
+                    match schema.kind() {
+                        TableKind::Function => {
+                            let keys = schema.key_arity();
+                            let cols = schema.columns();
+                            let mut old_rows = Vec::new();
+                            for row in self.rows(*table) {
+                                let cells: Vec<Value> = row.values().collect();
+                                for (&c, &s) in cells.iter().zip(cols) {
+                                    old_roots.push((s, c));
+                                }
+                                old_rows.push((cells[..keys].to_vec(), cells[keys]));
+                            }
+                            let mut new_rows = Vec::new();
+                            for row in self.rows_in(color, *table) {
+                                let cells: Vec<Value> = row.values().collect();
+                                let mut key_idxs = Vec::with_capacity(keys);
+                                for (&c, &s) in cells[..keys].iter().zip(cols) {
+                                    key_idxs
+                                        .push(plan_value(&extractor, c, s, &mut nodes, &mut memo)?);
+                                }
+                                let out_idx = plan_value(
+                                    &extractor,
+                                    cells[keys],
+                                    cols[keys],
+                                    &mut nodes,
+                                    &mut memo,
+                                )?;
+                                new_rows.push((key_idxs, out_idx));
+                            }
+                            root_plans.push(RootPlan::FunctionTable {
+                                table: *table,
+                                old_rows,
+                                new_rows,
+                            });
+                        }
+                        TableKind::Relation => {
+                            let cols = schema.columns();
+                            let mut old_rows = Vec::new();
+                            for row in self.rows(*table) {
+                                let cells: Vec<Value> = row.values().collect();
+                                for (&c, &s) in cells.iter().zip(cols) {
+                                    old_roots.push((s, c));
+                                }
+                                old_rows.push(cells);
+                            }
+                            let mut new_rows = Vec::new();
+                            for row in self.rows_in(color, *table) {
+                                let mut idxs = Vec::with_capacity(cols.len());
+                                for (c, &s) in row.values().zip(cols) {
+                                    idxs.push(plan_value(&extractor, c, s, &mut nodes, &mut memo)?);
+                                }
+                                new_rows.push(idxs);
+                            }
+                            root_plans.push(RootPlan::RelationTable {
+                                table: *table,
+                                old_rows,
+                                new_rows,
+                            });
+                        }
+                        TableKind::Constructor => {
+                            return Err(Error::Unsupported(format!(
+                                "cannot use constructor `{}` as an extraction root",
+                                schema.name()
+                            )));
+                        }
+                    }
+                }
+                ExtractRoot::Key(table, key) => {
+                    let schema = self.schema().table(*table);
+                    if schema.kind() != TableKind::Function {
+                        return Err(Error::Unsupported(format!(
+                            "root key requires function table, got `{}`",
+                            schema.name()
+                        )));
+                    }
+                    if key.len() != schema.key_arity() {
+                        return Err(Error::Arity {
+                            table: schema.name().to_owned(),
+                            expected: schema.key_arity(),
+                            found: key.len(),
+                        });
+                    }
+                    let out_sort = schema.columns()[schema.key_arity()];
+                    let old_out = self.lookup(*table, key);
+                    if let Some(old) = old_out {
+                        old_roots.push((out_sort, old));
+                    }
+                    let color_out =
+                        self.lookup_in(color, *table, key)
+                            .ok_or_else(|| Error::Missing {
+                                table: schema.name().to_owned(),
+                            })?;
+                    let new_out =
+                        plan_value(&extractor, color_out, out_sort, &mut nodes, &mut memo)?;
+                    root_plans.push(RootPlan::FunctionKey {
+                        table: *table,
+                        key: key.clone(),
+                        old_out,
+                        new_out,
+                    });
+                }
+            }
+        }
+
+        let mut planned_eqs = IdSet::default();
+        for node in &nodes {
+            match node {
+                ExtractedNode::Leaf { old, .. } | ExtractedNode::Ctor { old, .. } => {
+                    planned_eqs.insert(old.raw());
+                }
+                _ => {}
+            }
+        }
+        let carried_rows = snapshot_carried(self, color, mark, carried, &planned_eqs);
+        Ok(CommitPlan {
+            nodes,
+            roots: root_plans,
+            carried: carried_rows,
+            old_roots,
+        })
+    }
+
+    fn collect_base_reachable(&self, roots: &[(SortId, Value)]) -> IdSet {
+        let mut seen = IdSet::default();
+        let mut stack = Vec::new();
+        for &(sort, value) in roots {
+            self.push_base_eqs(sort, value, &mut seen, &mut stack);
+        }
+        let ctors: Vec<TableId> = self
+            .schema()
+            .tables()
+            .filter(|(_, t)| t.kind() == TableKind::Constructor)
+            .map(|(id, _)| id)
+            .collect();
+        while let Some(class) = stack.pop() {
+            for &table in &ctors {
+                let schema = self.schema().table(table);
+                let keys = schema.key_arity();
+                let cols = schema.columns();
+                for row in self.rows(table) {
+                    if row[keys].raw() == class {
+                        for col in 0..keys {
+                            self.push_base_eqs(cols[col], row[col], &mut seen, &mut stack);
+                        }
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    fn push_base_eqs(&self, sort: SortId, value: Value, seen: &mut IdSet, stack: &mut Vec<u32>) {
+        let schema = self.schema().sort(sort);
+        match schema.kind() {
+            SortKind::Eq => {
+                let root = self.find(value).raw();
+                if seen.insert(root) {
+                    stack.push(root);
+                }
+            }
+            SortKind::Container(_) => {
+                let canon = self.find(value);
+                for (inner_sort, inner_val) in schema
+                    .arcsort()
+                    .inner_values(self.container_values(), canon)
+                {
+                    if let Some(inner_id) = self.schema().sort_named(inner_sort.name()) {
+                        self.push_base_eqs(inner_id, inner_val, seen, stack);
+                    }
+                }
+            }
+            SortKind::Base(_) => {}
+        }
+    }
+
+    fn materialize_plan(
+        &mut self,
+        nodes: &[ExtractedNode],
+        mark: u32,
+    ) -> Result<Materialized, Error> {
+        let mut values = Vec::with_capacity(nodes.len());
+        let mut color_to_base = Map::default();
+        let mut new_live = IdSet::default();
+
+        for node in nodes {
+            let value = match node {
+                ExtractedNode::Base(v) => *v,
+                ExtractedNode::Leaf { sort, old } => {
+                    let v = if old.raw() < mark {
+                        self.find(*old)
+                    } else {
+                        self.fresh(*sort)
+                    };
+                    color_to_base.insert(old.raw(), v);
+                    new_live.insert(v.raw());
+                    v
+                }
+                ExtractedNode::Container { sort, elems } => {
+                    let arcsort = self.schema().sort(*sort).arcsort().clone();
+                    let make = crate::sort::rebuilt(&arcsort).ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "cannot materialize container sort `{}`",
+                            arcsort.name()
+                        ))
+                    })?;
+                    let data: Vec<Value> = elems.iter().map(|&idx| values[idx]).collect();
+                    make(self, data).ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "failed to rebuild container sort `{}`",
+                            arcsort.name()
+                        ))
+                    })?
+                }
+                ExtractedNode::Ctor {
+                    table,
+                    old,
+                    children,
+                } => {
+                    let key: Vec<Value> = children.iter().map(|&idx| values[idx]).collect();
+                    let v = self.entry(*table, &key)?;
+                    color_to_base.insert(old.raw(), v);
+                    new_live.insert(v.raw());
+                    v
+                }
+            };
+            values.push(value);
+        }
+        Ok(Materialized {
+            values,
+            color_to_base,
+            new_live,
+        })
+    }
+
+    fn apply_root_updates(&mut self, roots: &[RootPlan], values: &[Value]) -> Result<(), Error> {
+        for root in roots {
+            match root {
+                RootPlan::FunctionTable {
+                    table,
+                    old_rows,
+                    new_rows,
+                } => {
+                    let old_map: Map<&[Value], Value> =
+                        old_rows.iter().map(|(k, v)| (k.as_slice(), *v)).collect();
+                    let mut new_map: Map<Vec<Value>, Value> = Map::default();
+                    for (k_idxs, out_idx) in new_rows {
+                        let k: Vec<Value> = k_idxs.iter().map(|&i| values[i]).collect();
+                        new_map.insert(k, values[*out_idx]);
+                    }
+                    for (old_k, old_v) in old_rows {
+                        if new_map.get(old_k.as_slice()) != Some(old_v) {
+                            self.remove(*table, old_k);
+                        }
+                    }
+                    for (mut k, v) in new_map {
+                        if old_map.get(k.as_slice()) != Some(&v) {
+                            k.push(v);
+                            self.insert(*table, &k)?;
+                        }
+                    }
+                }
+                RootPlan::RelationTable {
+                    table,
+                    old_rows,
+                    new_rows,
+                } => {
+                    let old_set: HashSet<&[Value], FxBuildHasher> =
+                        old_rows.iter().map(Vec::as_slice).collect();
+                    let mut new_set: HashSet<Vec<Value>, FxBuildHasher> = HashSet::default();
+                    for idxs in new_rows {
+                        new_set.insert(idxs.iter().map(|&i| values[i]).collect());
+                    }
+                    for old_r in old_rows {
+                        if !new_set.contains(old_r.as_slice()) {
+                            self.remove(*table, old_r);
+                        }
+                    }
+                    for new_r in new_set {
+                        if !old_set.contains(new_r.as_slice()) {
+                            self.insert(*table, &new_r)?;
+                        }
+                    }
+                }
+                RootPlan::FunctionKey {
+                    table,
+                    key,
+                    old_out,
+                    new_out,
+                } => {
+                    let new_val = values[*new_out];
+                    if *old_out != Some(new_val) {
+                        if old_out.is_some() {
+                            self.remove(*table, key);
+                        }
+                        let mut row = key.clone();
+                        row.push(new_val);
+                        self.insert(*table, &row)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sweep_dead_rows(
+        &mut self,
+        old_base_eclasses: &IdSet,
+        new_live: &IdSet,
+        carried_set: &HashSet<TableId, FxBuildHasher>,
+    ) -> IdSet {
+        let dead_candidates: IdSet = old_base_eclasses.difference(new_live).copied().collect();
+        if dead_candidates.is_empty() {
+            return IdSet::default();
+        }
+        let ctors: Vec<TableId> = (0..self.tables.len())
+            .filter(|&t| self.tables[t].schema.kind == TableKind::Constructor)
+            .map(TableId::new)
+            .collect();
+        let protected = self.collect_protected(new_live, &dead_candidates, carried_set, &ctors);
+        let truly_dead: IdSet = dead_candidates.difference(&protected).copied().collect();
+        if truly_dead.is_empty() {
+            return truly_dead;
+        }
+        let dead_ids = self.close_dead_ids(&truly_dead, &protected, &ctors);
+        self.remove_dead_rows(&dead_ids, carried_set);
+        truly_dead
+    }
+
+    fn collect_protected(
+        &self,
+        new_live: &IdSet,
+        dead_candidates: &IdSet,
+        carried_set: &HashSet<TableId, FxBuildHasher>,
+        ctors: &[TableId],
+    ) -> IdSet {
+        let mut protected = new_live.clone();
+        let mut stack: Vec<u32> = new_live.iter().copied().collect();
+        for t in 0..self.tables.len() {
+            let tid = TableId::new(t);
+            let table = &self.tables[t];
+            if table.live_len() == 0
+                || table.schema.ids.is_empty()
+                || carried_set.contains(&tid)
+                || !matches!(table.schema.kind, TableKind::Function | TableKind::Relation)
+            {
+                continue;
+            }
+            for row in 0..table.len() as u32 {
+                if !table.is_live(row) {
+                    continue;
+                }
+                for (col, &sort) in table.schema.columns.iter().enumerate() {
+                    let cell = Value::new(table.cell(row, col));
+                    self.push_base_eqs(sort, cell, &mut protected, &mut stack);
+                }
+            }
+        }
+
+        let carried_fns: Vec<TableId> = carried_set
+            .iter()
+            .copied()
+            .filter(|&tid| self.tables[tid.index()].schema.kind == TableKind::Function)
+            .collect();
+        loop {
+            while let Some(class) = stack.pop() {
+                self.push_ctor_children(class, ctors, &mut protected, &mut stack);
+            }
+            let before = protected.len();
+            for &tid in &carried_fns {
+                self.protect_live_fn_outputs(
+                    tid,
+                    dead_candidates,
+                    ctors,
+                    &mut protected,
+                    &mut stack,
+                );
+            }
+            if protected.len() == before {
+                break;
+            }
+        }
+        protected
+    }
+
+    fn push_ctor_children(
+        &self,
+        class: u32,
+        ctors: &[TableId],
+        seen: &mut IdSet,
+        stack: &mut Vec<u32>,
+    ) {
+        for &tid in ctors {
+            let table = &self.tables[tid.index()];
+            let keys = table.schema.keys;
+            let cols = &table.schema.columns;
+            for row in 0..table.len() as u32 {
+                if table.is_live(row) && table.cell(row, keys) == class {
+                    for (col, &sort) in cols[..keys].iter().enumerate() {
+                        let cell = Value::new(table.cell(row, col));
+                        self.push_base_eqs(sort, cell, seen, stack);
+                    }
+                }
+            }
+        }
+    }
+
+    fn protect_live_fn_outputs(
+        &self,
+        tid: TableId,
+        dead_candidates: &IdSet,
+        ctors: &[TableId],
+        protected: &mut IdSet,
+        stack: &mut Vec<u32>,
+    ) {
+        let table = &self.tables[tid.index()];
+        if table.live_len() == 0 {
+            return;
+        }
+        let keys = table.schema.keys;
+        let cols = &table.schema.columns;
+        let out_sort = cols[keys];
+        if !matches!(
+            self.schema().sort(out_sort).kind(),
+            SortKind::Eq | SortKind::Container(_)
+        ) {
+            return;
+        }
+        let live_outs: Vec<Value> = (0..table.len() as u32)
+            .filter(|&row| {
+                table.is_live(row)
+                    && cols[..keys].iter().enumerate().all(|(col, &sort)| {
+                        self.base_value_alive(
+                            sort,
+                            Value::new(table.cell(row, col)),
+                            dead_candidates,
+                            protected,
+                            ctors,
+                        )
+                    })
+            })
+            .map(|row| Value::new(table.cell(row, keys)))
+            .collect();
+        for out in live_outs {
+            self.push_base_eqs(out_sort, out, protected, stack);
+        }
+    }
+
+    fn close_dead_ids(&self, truly_dead: &IdSet, protected: &IdSet, ctors: &[TableId]) -> IdSet {
+        let mut dead_ids = truly_dead.clone();
+        loop {
+            let before = dead_ids.len();
+            let dead_vec: Vec<u32> = dead_ids.iter().copied().collect();
+            for cid in self.containers.holding(&dead_vec, &|id| self.uf.find(id)) {
+                if !protected.contains(&cid) {
+                    dead_ids.insert(cid);
+                }
+            }
+            for &tid in ctors {
+                let table = &self.tables[tid.index()];
+                if table.live_len() == 0 || table.schema.ids.is_empty() {
+                    continue;
+                }
+                let keys = table.schema.keys;
+                for row in 0..table.len() as u32 {
+                    if !table.is_live(row) {
+                        continue;
+                    }
+                    let out = table.cell(row, keys);
+                    if !protected.contains(&out)
+                        && table
+                            .schema
+                            .ids
+                            .iter()
+                            .any(|&col| col < keys && dead_ids.contains(&table.cell(row, col)))
+                    {
+                        dead_ids.insert(out);
+                    }
+                }
+            }
+            if dead_ids.len() == before {
+                break;
+            }
+        }
+        dead_ids
+    }
+
+    fn remove_dead_rows(
+        &mut self,
+        dead_ids: &IdSet,
+        carried_set: &HashSet<TableId, FxBuildHasher>,
+    ) {
+        for t in 0..self.tables.len() {
+            let tid = TableId::new(t);
+            let is_ctor = self.tables[t].schema.kind == TableKind::Constructor;
+            if !is_ctor && !carried_set.contains(&tid) {
+                continue;
+            }
+            let table = &self.tables[t];
+            if table.live_len() == 0 || table.schema.ids.is_empty() {
+                continue;
+            }
+            let keys = table.schema.keys;
+            let to_remove: Vec<(u32, u32)> = (0..table.len() as u32)
+                .filter(|&row| {
+                    table.is_live(row)
+                        && table
+                            .schema
+                            .ids
+                            .iter()
+                            .any(|&col| dead_ids.contains(&table.cell(row, col)))
+                })
+                .map(|row| {
+                    let key: Vec<u32> = (0..keys).map(|c| table.cell(row, c)).collect();
+                    (row, hash_row(&key))
+                })
+                .collect();
+            if to_remove.is_empty() {
+                continue;
+            }
+            for (row, hash) in to_remove {
+                self.remove_row(tid, row, hash);
+            }
+            self.tables[t].maybe_compact();
+        }
+    }
+
+    fn base_value_alive(
+        &self,
+        sort: SortId,
+        value: Value,
+        dead_candidates: &IdSet,
+        protected: &IdSet,
+        ctors: &[TableId],
+    ) -> bool {
+        let mut seen = IdSet::default();
+        let mut stack = Vec::new();
+        self.push_base_eqs(sort, value, &mut seen, &mut stack);
+        while let Some(class) = stack.pop() {
+            if dead_candidates.contains(&class) && !protected.contains(&class) {
+                return false;
+            }
+            self.push_ctor_children(class, ctors, &mut seen, &mut stack);
+        }
+        true
+    }
+
+    fn restore_carried(
+        &mut self,
+        carried_rows: Vec<(TableId, Vec<CarryCell>)>,
+        mark: u32,
+        color_to_base: &Map<u32, Value>,
+        truly_dead: &IdSet,
+    ) -> Result<(), Error> {
+        for (table, cells) in carried_rows {
+            let Some(row) = cells
+                .into_iter()
+                .map(|cell| self.resolve_carry_cell(cell, mark, color_to_base, truly_dead))
+                .collect::<Option<Vec<Value>>>()
+            else {
+                continue;
+            };
+            let schema = self.schema().table(table);
+            if schema.kind() == TableKind::Function {
+                let keys = schema.key_arity();
+                let eager = matches!(
+                    schema.merge(),
+                    Some(Merge::Prim(..) | Merge::Const(_) | Merge::Function(..))
+                );
+                if !eager && self.lookup(table, &row[..keys]) == Some(row[keys]) {
+                    continue;
+                }
+            }
+            self.insert(table, &row)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_carry_cell(
+        &mut self,
+        cell: CarryCell,
+        mark: u32,
+        color_to_base: &Map<u32, Value>,
+        truly_dead: &IdSet,
+    ) -> Option<Value> {
+        match cell {
+            CarryCell::Raw(v) => Some(v),
+            CarryCell::Eq(c) => color_to_base.get(&c.raw()).copied().or_else(|| {
+                (c.raw() < mark && !truly_dead.contains(&c.raw())).then(|| self.find(c))
+            }),
+            CarryCell::Container(sort, elems) => {
+                let data: Vec<Value> = elems
+                    .into_iter()
+                    .map(|e| self.resolve_carry_cell(e, mark, color_to_base, truly_dead))
+                    .collect::<Option<_>>()?;
+                let arcsort = self.schema().sort(sort).arcsort().clone();
+                crate::sort::rebuilt(&arcsort)?(self, data)
+            }
+            CarryCell::Ctor(table, children) => {
+                let key: Vec<Value> = children
+                    .into_iter()
+                    .map(|e| self.resolve_carry_cell(e, mark, color_to_base, truly_dead))
+                    .collect::<Option<_>>()?;
+                self.entry(table, &key).ok()
+            }
+        }
+    }
+}
+
+fn plan_value<C: Cost>(
+    extractor: &TreeExtractor<'_, C>,
+    value: Value,
+    sort: SortId,
+    nodes: &mut Vec<ExtractedNode>,
+    memo: &mut Map<(Value, SortId), usize>,
+) -> Result<usize, Error> {
+    let arcsort = extractor.sort(sort);
+    if arcsort.is_container_sort() {
+        let mapped = extractor.container_value(value, arcsort);
+        if let Some(&idx) = memo.get(&(mapped, sort)) {
+            return Ok(idx);
+        }
+        if crate::sort::rebuilt(arcsort).is_none() {
+            return Err(Error::Unsupported(format!(
+                "cannot materialize container sort `{}`",
+                arcsort.name()
+            )));
+        }
+        let inner = arcsort.inner_values(extractor.db.container_values(), mapped);
+        let mut elems = Vec::with_capacity(inner.len());
+        for (elem_sort, elem_val) in inner {
+            let elem_sort_id = extractor.db.sort(elem_sort.name())?;
+            elems.push(plan_value(extractor, elem_val, elem_sort_id, nodes, memo)?);
+        }
+        let idx = nodes.len();
+        nodes.push(ExtractedNode::Container { sort, elems });
+        memo.insert((mapped, sort), idx);
+        return Ok(idx);
+    }
+    if arcsort.is_eq_sort() {
+        let canon = extractor.db.find_in(extractor.color, value);
+        if let Some(&idx) = memo.get(&(canon, sort)) {
+            return Ok(idx);
+        }
+        if let Some((table, row)) = extractor.parent.get(&canon) {
+            let schema = extractor.db.schema().table(*table);
+            let mut children = Vec::with_capacity(schema.key_arity());
+            for (&child_val, &child_sort) in row[..schema.key_arity()].iter().zip(schema.columns())
+            {
+                children.push(plan_value(extractor, child_val, child_sort, nodes, memo)?);
+            }
+            let idx = nodes.len();
+            nodes.push(ExtractedNode::Ctor {
+                table: *table,
+                old: canon,
+                children,
+            });
+            memo.insert((canon, sort), idx);
+            return Ok(idx);
+        }
+        if extractor.made.contains(&sort) {
+            return Err(Error::ExtractError(format!(
+                "no term for {canon:?} of sort `{}`",
+                arcsort.name()
+            )));
+        }
+        let idx = nodes.len();
+        nodes.push(ExtractedNode::Leaf { sort, old: canon });
+        memo.insert((canon, sort), idx);
+        return Ok(idx);
+    }
+    if let Some(&idx) = memo.get(&(value, sort)) {
+        return Ok(idx);
+    }
+    let idx = nodes.len();
+    nodes.push(ExtractedNode::Base(value));
+    memo.insert((value, sort), idx);
+    Ok(idx)
+}
+
+fn snapshot_carried(
+    db: &Database,
+    color: Color,
+    mark: u32,
+    carried: &[TableId],
+    planned_eqs: &IdSet,
+) -> Vec<(TableId, Vec<CarryCell>)> {
+    let ctors: Vec<TableId> = db
+        .schema()
+        .tables()
+        .filter(|(_, t)| t.kind() == TableKind::Constructor && !t.is_unextractable())
+        .map(|(id, _)| id)
+        .collect();
+    let mut rows = Vec::new();
+    let mut visiting = IdSet::default();
+    for &table in carried {
+        let cols = db.schema().table(table).columns().to_vec();
+        for row in db.rows_in(color, table) {
+            visiting.clear();
+            let cells: Option<Vec<CarryCell>> = row
+                .values()
+                .zip(&cols)
+                .map(|(v, &s)| {
+                    snapshot_carry_cell(db, color, mark, v, s, planned_eqs, &ctors, &mut visiting)
+                })
+                .collect();
+            if let Some(cells) = cells {
+                rows.push((table, cells));
+            }
+        }
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_carry_cell(
+    db: &Database,
+    color: Color,
+    mark: u32,
+    value: Value,
+    sort: SortId,
+    planned_eqs: &IdSet,
+    ctors: &[TableId],
+    visiting: &mut IdSet,
+) -> Option<CarryCell> {
+    let arcsort = db.schema().sort(sort).arcsort();
+    if arcsort.is_container_sort() {
+        let _ = crate::sort::rebuilt(arcsort)?;
+        let canon = db.find_in(color, value);
+        let mapped = arcsort
+            .value_type()
+            .and_then(|ty| {
+                db.container_values()
+                    .lookup_mapped(ty, canon, &|v| db.find_in(color, v))
+            })
+            .unwrap_or(canon);
+        let inner = arcsort.inner_values(db.container_values(), mapped);
+        let elems = inner
+            .into_iter()
+            .map(|(s, v)| {
+                let sid = db.schema().sort_named(s.name())?;
+                snapshot_carry_cell(db, color, mark, v, sid, planned_eqs, ctors, visiting)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        return Some(CarryCell::Container(sort, elems));
+    }
+    if arcsort.is_eq_sort() {
+        let canon = db.find_in(color, value);
+        if canon.raw() < mark || planned_eqs.contains(&canon.raw()) {
+            return Some(CarryCell::Eq(canon));
+        }
+        if !visiting.insert(canon.raw()) {
+            return None;
+        }
+        let mut found = None;
+        for &table in ctors {
+            let schema = db.schema().table(table);
+            let keys = schema.key_arity();
+            let cols = schema.columns();
+            if cols[keys] != sort {
+                continue;
+            }
+            for row in db.rows_in(color, table).filter(|r| !r.is_subsumed()) {
+                if db.find_in(color, row[keys]) != canon {
+                    continue;
+                }
+                if let Some(children) = row
+                    .values()
+                    .take(keys)
+                    .zip(&cols[..keys])
+                    .map(|(v, &s)| {
+                        snapshot_carry_cell(db, color, mark, v, s, planned_eqs, ctors, visiting)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                {
+                    found = Some(CarryCell::Ctor(table, children));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        visiting.remove(&canon.raw());
+        return found;
+    }
+    Some(CarryCell::Raw(value))
 }

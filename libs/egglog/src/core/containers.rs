@@ -3,7 +3,6 @@
 // Adapted from egglog 4b5686be, core-relations/src/containers/mod.rs. See libs/egglog/LICENSE-MIT.
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -23,9 +22,8 @@ pub trait ContainerValue: Hash + Eq + Clone + Send + Sync + 'static {
     /// anything changed. A container that returns `false` must be unchanged.
     fn rebuild_contents(&mut self, find: &dyn Fn(Value) -> Value) -> bool;
 
-    /// The values inside. A rebuild skips a container all of whose values
-    /// are canonical, so this must yield every e-class id inside; yielding
-    /// base values too is harmless.
+    /// The e-class ids inside. Must yield every e-class id and never base
+    /// values, whose raw ids share the numeric space with e-class ids.
     fn iter(&self) -> impl Iterator<Item = Value> + '_;
 }
 
@@ -106,16 +104,10 @@ impl<C: ContainerValue> Env for ContainerEnv<C> {
     }
 
     fn contents(&self, id: Value) -> Vec<Value> {
-        let Some(mut container) = self.values.get(&id).cloned() else {
-            return Vec::new();
-        };
-        let ids = RefCell::new(Vec::new());
-        // `iter` may also yield scalars whose raw values overlap e-class ids.
-        container.rebuild_contents(&|value| {
-            ids.borrow_mut().push(value);
-            value
-        });
-        ids.into_inner()
+        self.values
+            .get(&id)
+            .map(|container| container.iter().collect())
+            .unwrap_or_default()
     }
 
     fn adopt(
@@ -298,6 +290,13 @@ impl ContainerValues {
             self.envs.iter().all(|env| !env.retains_from(mark, end)),
             "a retained container holds an id made after the mark"
         );
+    }
+
+    pub(crate) fn truncate(&mut self, mark: u32) {
+        for env in &mut self.envs {
+            env.truncate(mark);
+        }
+        self.revision += 1;
     }
 
     pub(crate) fn adopt(

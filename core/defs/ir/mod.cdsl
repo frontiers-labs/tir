@@ -1,0 +1,105 @@
+use std::core::*;
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use values::Expr;
+
+pub mod scope;
+pub mod types;
+pub mod interfaces;
+pub mod rewrites;
+
+pub let integer_width: Int -> Int;
+pub let fp_format: Int -> Int;
+pub let type_argument: (Int, Int) -> Int;
+pub let bool_attribute: AttrHandle -> Bool;
+pub let case_attribute: AttrHandle -> String;
+pub let int_attribute: (Int, Int) -> AttrHandle;
+pub let predicate_attribute: String -> AttrHandle;
+pub let type_attribute: AttrHandle -> TypeId;
+pub let case_at: (AttrHandle, Int) -> String;
+pub let int_to_string: Int -> String;
+pub let bit_attribute: AttrHandle -> Int;
+pub let int_attr_value: AttrHandle -> Int;
+pub let fp_exceptions_observable: AttrHandle -> Bool;
+pub let int_aligned: (Int, Int) -> Bool;
+pub let inc_last_segment: AttrHandle -> AttrHandle;
+pub let segments_1: Int -> AttrHandle;
+pub let segments_2: (Int, Int) -> AttrHandle;
+pub let segments_4: (Int, Int, Int, Int) -> AttrHandle;
+
+pub enum Place {
+    Root,
+    InBlock(BlockId),
+    InGraph(RegionId),
+}
+
+pub enum OptOp {
+    None,
+    Some(OperationId),
+}
+
+pub enum OptBlock {
+    None,
+    Some(BlockId),
+}
+
+pub enum OptRegion {
+    None,
+    Some(RegionId),
+}
+
+pub enum Def {
+    Unbound(ValueId),
+    Result(OperationId),
+    BlockArg(BlockId),
+    RegionPort(RegionId),
+}
+
+pub enum ValueSpec {
+    Of(ValueId, TypeId, Int),
+}
+
+pub enum AttrOwner {
+    Op(OperationId),
+    Block(BlockId),
+}
+
+extract egglog Place => "Place";
+extract egglog OptOp => "OptOp";
+extract egglog OptBlock => "OptBlock";
+extract egglog OptRegion => "OptRegion";
+extract egglog Def => "Def";
+extract egglog ValueSpec => "ValueSpec";
+extract egglog AttrOwner => "AttrOwner";
+
+pub let TypeTerm: Relation<{ id: TypeId, constructor: Int, arguments: Int }>;
+pub let TypeCtor: Relation<{ id: Int, dialect: String, name: String, declaration: Int, default_argument: Int }>;
+pub let Symbol: Relation<{ id: Int, spelling: String, entity: Int, kind: Int }>;
+pub let Operand: Table<(OperationId, Int), Expr, Merge::Unique>;
+
+pub let Operation: Relation<{
+    id: OperationId, kind: String, place: Place,
+    position: Int, display: Int, origin: Pair<Int, Vec<OperationId>>,
+}>;
+pub let Region: Relation<{
+    id: RegionId, mode: String, owner: OptOp, slot: Int, entry: OptBlock,
+}>;
+pub let Block: Relation<{ id: BlockId, region: OptRegion, position: Int }>;
+
+pub let Attribute: Table<(AttrOwner, String), AttrHandle, Merge::Unique>;
+pub let Arm: Table<(OperationId, Bool, String), RegionId, Merge::Unique>;
+pub let Binding: Table<(RegionId, String, Int), Int, Merge::Unique>;
+pub let Control: Relation<{
+    id: OperationId, conditional: Bool, selector: Int, loop_body: Bool,
+    region: OptRegion, predicate: Int, polarity: String,
+}>;
+pub let Successor: Table<(OperationId, Int), BlockId, Merge::Unique>;
+pub let SuccessorArgument: Table<(OperationId, Int, Int), Int, Merge::Unique>;
+pub let Value: Table<(Def, Int), ValueSpec, Merge::Unique>;
+pub let Yield: Table<(RegionId, Int), Expr, Merge::Unique>;
+
+pub let structural_scope = memo || {
+    (
+        Schedule::Seq(List(Schedule::Saturate(scope::readers), Schedule::Saturate(scope::dependencies))),
+        scope::outputs,
+    )
+};

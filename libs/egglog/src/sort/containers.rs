@@ -8,10 +8,12 @@
 //! arguments given.
 
 use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use tir_adt::FxBuildHasher;
 
 use super::{Presort, Sort, VARIADIC, prim};
 use crate::ast::{Expr, Literal, Span};
@@ -73,7 +75,11 @@ impl<K: ContainerKind> ContainerValue for Container<K> {
     }
 
     fn iter(&self) -> impl Iterator<Item = Value> + '_ {
-        self.data.iter().copied()
+        self.data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.ids[*i % 2])
+            .map(|(_, &v)| v)
     }
 }
 
@@ -374,6 +380,13 @@ fn register_vec(sort: &Collection<VecKind>, db: &mut Database) {
         data.remove(at);
         put::<VecKind>(ctx, data, ids)
     });
+    prim!(db, "vec-slice", [c, i, i] -> c, |ctx; xs: Value, start: i64, end: i64| {
+        let data = get::<VecKind>(ctx, xs)?.data;
+        let len = data.len();
+        let start = usize::try_from(start.max(0)).unwrap_or(len).min(len);
+        let end = usize::try_from(end.max(0)).unwrap_or(len).min(len).max(start);
+        put::<VecKind>(ctx, data[start..end].to_vec(), ids)
+    });
     if sort.element().is_eq_sort() {
         let write = crate::WriteState::valid_contexts();
         prim!(db, "vec-union", [c, c] -> c, in write, |ctx; xs: Value, ys: Value| {
@@ -391,14 +404,27 @@ fn register_vec(sort: &Collection<VecKind>, db: &mut Database) {
             put::<VecKind>(ctx, data, ids)
         });
     }
+    let matching_sets: Vec<Arc<SetSort>> = db
+        .schema()
+        .sorts()
+        .filter_map(|(_, s)| downcast::<SetSort>(s.arcsort()))
+        .filter(|set| set.element().name() == sort.element().name())
+        .collect();
+    for set in matching_sets {
+        register_vec_set_pair(db, sort, &set);
+    }
 }
 
 #[rustfmt::skip]
 fn register_set(sort: &Collection<SetKind>, db: &mut Database) {
     let Sorts { c, k: e, i, u, ids, .. } = Sorts::of(sort, db);
     variadic(db, "set-of", |n| vec![e; n], c, move |ctx, xs| put::<SetKind>(ctx, xs.to_vec(), ids));
+    prim!(db, "singleton", [e] -> c, |ctx; item: Value| put::<SetKind>(ctx, vec![item], ids));
     prim!(db, "set-empty", [] -> c, |ctx;| put::<SetKind>(ctx, Vec::new(), ids));
     prim!(db, "set-get", [c, i] -> e, |ctx; xs: Value, at: i64| get::<SetKind>(ctx, xs)?.data.get(usize::try_from(at).ok()?).copied());
+    prim!(db, "set-index", [c, e] -> i, |ctx; xs: Value, x: Value| {
+        get::<SetKind>(ctx, xs)?.data.binary_search(&x).ok().and_then(|pos| i64::try_from(pos).ok())
+    });
     prim!(db, "set-insert", [c, e] -> c, |ctx; xs: Value, x: Value| {
         let data = [get::<SetKind>(ctx, xs)?.data, vec![x]].concat();
         put::<SetKind>(ctx, data, ids)
@@ -408,7 +434,9 @@ fn register_set(sort: &Collection<SetKind>, db: &mut Database) {
         data.retain(|&y| y != x);
         put::<SetKind>(ctx, data, ids)
     });
-    prim!(db, "set-length", [c] -> i, |ctx; xs: Value| i64::try_from(get::<SetKind>(ctx, xs)?.data.len()).ok());
+    for name in ["set-length", "cardinality"] {
+        prim!(db, name, [c] -> i, |ctx; xs: Value| i64::try_from(get::<SetKind>(ctx, xs)?.data.len()).ok());
+    }
     prim!(db, "set-contains", [c, e] -> u, |ctx; xs: Value, x: Value| get::<SetKind>(ctx, xs)?.data.binary_search(&x).ok().map(|_| ()));
     prim!(db, "set-not-contains", [c, e] -> u, |ctx; xs: Value, x: Value| get::<SetKind>(ctx, xs)?.data.binary_search(&x).err().map(|_| ()));
     prim!(db, "set-union", [c, c] -> c, |ctx; xs: Value, ys: Value| {
@@ -422,11 +450,46 @@ fn register_set(sort: &Collection<SetKind>, db: &mut Database) {
             put::<SetKind>(ctx, data, ids)
         });
     }
+    let matching_vecs: Vec<Arc<VecSort>> = db
+        .schema()
+        .sorts()
+        .filter_map(|(_, s)| downcast::<VecSort>(s.arcsort()))
+        .filter(|vec| vec.element().name() == sort.element().name())
+        .collect();
+    for vec in matching_vecs {
+        register_vec_set_pair(db, &vec, sort);
+    }
+}
+
+#[rustfmt::skip]
+fn register_vec_set_pair(db: &mut Database, vec: &VecSort, set: &SetSort) {
+    let (v, v_ids) = (Sorts::of(vec, db).c, vec.ids());
+    let (s, s_ids) = (Sorts::of(set, db).c, set.ids());
+    prim!(db, "set-to-vec", [s] -> v, |ctx; xs: Value| put::<VecKind>(ctx, get::<SetKind>(ctx, xs)?.data, v_ids));
+    prim!(db, "vec-to-set", [v] -> s, |ctx; xs: Value| put::<SetKind>(ctx, get::<VecKind>(ctx, xs)?.data, s_ids));
+    prim!(db, "vec-filter-not", [v, s] -> v, |ctx; xs: Value, drop: Value| {
+        let (mut data, drop) = (get::<VecKind>(ctx, xs)?.data, get::<SetKind>(ctx, drop)?.data);
+        data.retain(|x| drop.binary_search(x).is_err());
+        put::<VecKind>(ctx, data, v_ids)
+    });
 }
 
 // The key-value pairs of a map container.
 fn pairs(map: &MapContainer) -> impl Iterator<Item = (Value, Value)> + '_ {
     map.data.chunks(2).map(|kv| (kv[0], kv[1]))
+}
+
+// Map entries in canonical key order, using signed `i64` order when keys are `i64`.
+fn ordered_map_entries(
+    ctx: &PrimCtx<'_>,
+    map: &MapContainer,
+    key_is_i64: bool,
+) -> Vec<(Value, Value)> {
+    let mut entries: Vec<(Value, Value)> = pairs(map).collect();
+    if key_is_i64 {
+        entries.sort_by_key(|&(k, _)| ctx.base_value::<i64>(k));
+    }
+    entries
 }
 
 #[rustfmt::skip]
@@ -446,9 +509,132 @@ fn register_map(sort: &Collection<MapKind>, db: &mut Database) {
         let data = pairs(&get::<MapKind>(ctx, xs)?).filter(|kv| kv.0 != key).flat_map(|kv| [kv.0, kv.1]).collect();
         put::<MapKind>(ctx, data, ids)
     });
+    prim!(db, "map-union", [c, c] -> c, |ctx; xs: Value, ys: Value| {
+        let data = [get::<MapKind>(ctx, xs)?.data, get::<MapKind>(ctx, ys)?.data].concat();
+        put::<MapKind>(ctx, data, ids)
+    });
     prim!(db, "map-length", [c] -> i, |ctx; xs: Value| i64::try_from(get::<MapKind>(ctx, xs)?.data.len() / 2).ok());
     prim!(db, "map-contains", [c, k] -> u, |ctx; xs: Value, key: Value| pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key).then_some(()));
     prim!(db, "map-not-contains", [c, k] -> u, |ctx; xs: Value, key: Value| (!pairs(&get::<MapKind>(ctx, xs)?).any(|kv| kv.0 == key)).then_some(()));
+    if let Some(set_sort) = downcast::<SetSort>(&sort.value()) {
+        let elem = Sorts::of(&set_sort, db).k;
+        let set_ids = set_sort.ids();
+        let key_is_i64 = sort.key().name() == "i64";
+        prim!(db, "map-union-sets", [c, c] -> c, |ctx; xs: Value, ys: Value| {
+            let mut by_key: HashMap<Value, Vec<Value>, FxBuildHasher> = HashMap::default();
+            for map_val in [xs, ys] {
+                for (ek, sv) in pairs(&get::<MapKind>(ctx, map_val)?) {
+                    let elems = get::<SetKind>(ctx, sv)?.data;
+                    by_key.entry(ek).or_default().extend(elems);
+                }
+            }
+            let mut out = Vec::with_capacity(by_key.len() * 2);
+            for (ek, elems) in by_key {
+                let set_val = put::<SetKind>(ctx, elems, set_ids)?;
+                out.push(ek);
+                out.push(set_val);
+            }
+            put::<MapKind>(ctx, out, ids)
+        });
+        prim!(db, "map-sets-index", [c, k, elem] -> i, |ctx; xs: Value, key: Value, target: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut offset = 0usize;
+            let mut found: Option<i64> = None;
+            for (ek, sv) in ordered_map_entries(ctx, &map, key_is_i64) {
+                let data = get::<SetKind>(ctx, sv)?.data;
+                if ek == key {
+                    let pos = data.binary_search(&target).ok()?;
+                    found = i64::try_from(offset + pos).ok();
+                    break;
+                }
+                offset += data.len();
+            }
+            found
+        });
+        prim!(db, "map-sets-total", [c] -> i, |ctx; xs: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut total = 0usize;
+            for (_, sv) in pairs(&map) {
+                total += get::<SetKind>(ctx, sv)?.data.len();
+            }
+            i64::try_from(total).ok()
+        });
+        prim!(db, "map-sets-get", [c, i] -> elem, |ctx; xs: Value, at: i64| {
+            let mut idx = usize::try_from(at).ok()?;
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut found: Option<Value> = None;
+            for (_, sv) in ordered_map_entries(ctx, &map, key_is_i64) {
+                let data = get::<SetKind>(ctx, sv)?.data;
+                if idx < data.len() {
+                    found = Some(data[idx]);
+                    break;
+                }
+                idx -= data.len();
+            }
+            found
+        });
+    }
+    if sort.key().name() == "i64" && sort.value().name() == "i64" {
+        prim!(db, "map-prefix-sum", [c, i] -> i, |ctx; xs: Value, limit: i64| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut sum = 0i64;
+            for (ek, ev) in pairs(&map) {
+                if ctx.base_value::<i64>(ek) < limit {
+                    sum = sum.checked_add(ctx.base_value::<i64>(ev))?;
+                }
+            }
+            Some(sum)
+        });
+        prim!(db, "map-sum", [c] -> i, |ctx; xs: Value| {
+            let map = get::<MapKind>(ctx, xs)?;
+            let mut sum = 0i64;
+            for (_, ev) in pairs(&map) {
+                sum = sum.checked_add(ctx.base_value::<i64>(ev))?;
+            }
+            Some(sum)
+        });
+    }
+    if let Some(vec_sort) = downcast::<VecSort>(&sort.value())
+        && vec_sort.element().name() == sort.key().name()
+    {
+        let vec_ids = vec_sort.ids();
+        prim!(db, "dag-postorder", [v, c] -> v, |ctx; roots: Value, edges: Value| {
+            let roots = get::<VecKind>(ctx, roots)?.data;
+            let map = get::<MapKind>(ctx, edges)?;
+            let mut adj: HashMap<Value, Vec<Value>, FxBuildHasher> = HashMap::default();
+            for (node, deps_val) in pairs(&map) {
+                adj.insert(node, get::<VecKind>(ctx, deps_val)?.data);
+            }
+            let mut state: HashMap<Value, u8, FxBuildHasher> = HashMap::default();
+            let mut out = Vec::new();
+            for root in roots {
+                if state.get(&root) == Some(&2) {
+                    continue;
+                }
+                let mut stack = vec![(root, 0usize)];
+                state.insert(root, 1);
+                while let Some((node, idx)) = stack.last_mut() {
+                    let cur = *node;
+                    if let Some(dep) = adj.get(&cur).and_then(|deps| deps.get(*idx).copied()) {
+                        *idx += 1;
+                        match state.get(&dep).copied() {
+                            Some(2) => {}
+                            Some(1) => return None,
+                            _ => {
+                                state.insert(dep, 1);
+                                stack.push((dep, 0));
+                            }
+                        }
+                    } else {
+                        stack.pop();
+                        state.insert(cur, 2);
+                        out.push(cur);
+                    }
+                }
+            }
+            put::<VecKind>(ctx, out, vec_ids)
+        });
+    }
 }
 
 #[rustfmt::skip]
@@ -577,7 +763,10 @@ impl ContainerValue for FunctionContainer {
     }
 
     fn iter(&self) -> impl Iterator<Item = Value> + '_ {
-        self.args.iter().map(|(_, value)| *value)
+        self.args
+            .iter()
+            .filter(|(sort, _)| holds_ids(sort))
+            .map(|(_, value)| *value)
     }
 }
 
@@ -929,4 +1118,103 @@ pub(crate) fn rebuilt(sort: &ArcSort) -> Option<Make> {
         .or_else(|| maker::<MultiSetKind>(sort))
         .or_else(|| maker::<MapKind>(sort))
         .or_else(|| maker::<PairKind>(sort))
+}
+
+// The built-in container sort constructors that a program file can declare on load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContainerSpec {
+    Vec,
+    Set,
+    MultiSet,
+    Map,
+    Pair,
+}
+
+impl ContainerSpec {
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Vec => 3,
+            Self::Set => 4,
+            Self::MultiSet => 5,
+            Self::Map => 6,
+            Self::Pair => 7,
+        }
+    }
+
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
+        match code {
+            3 => Some(Self::Vec),
+            4 => Some(Self::Set),
+            5 => Some(Self::MultiSet),
+            6 => Some(Self::Map),
+            7 => Some(Self::Pair),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            Self::Vec | Self::Set | Self::MultiSet => 1,
+            Self::Map | Self::Pair => 2,
+        }
+    }
+}
+
+pub(crate) fn container_spec(sort: &ArcSort) -> Option<(ContainerSpec, Vec<ArcSort>)> {
+    if let Some(s) = downcast::<VecSort>(sort) {
+        Some((ContainerSpec::Vec, s.elements.clone()))
+    } else if let Some(s) = downcast::<SetSort>(sort) {
+        Some((ContainerSpec::Set, s.elements.clone()))
+    } else if let Some(s) = downcast::<MultiSetSort>(sort) {
+        Some((ContainerSpec::MultiSet, s.elements.clone()))
+    } else if let Some(s) = downcast::<MapSort>(sort) {
+        Some((ContainerSpec::Map, s.elements.clone()))
+    } else {
+        downcast::<PairSort>(sort).map(|s| (ContainerSpec::Pair, s.elements.clone()))
+    }
+}
+
+pub(crate) fn register_container_spec(
+    db: &mut Database,
+    name: &str,
+    spec: ContainerSpec,
+    elements: &[SortId],
+) -> Result<SortId, Error> {
+    match spec {
+        ContainerSpec::Vec => db.add_container_sort::<VecKind>(name, elements),
+        ContainerSpec::Set => db.add_container_sort::<SetKind>(name, elements),
+        ContainerSpec::MultiSet => db.add_container_sort::<MultiSetKind>(name, elements),
+        ContainerSpec::Map => db.add_container_sort::<MapKind>(name, elements),
+        ContainerSpec::Pair => db.add_container_sort::<PairKind>(name, elements),
+    }
+}
+
+impl Database {
+    /// Declare a container sort of kind `K` over `elements` and register its primitives.
+    pub fn add_container_sort<K: ContainerKind>(
+        &mut self,
+        name: &str,
+        elements: &[SortId],
+    ) -> Result<SortId, Error> {
+        if elements.len() != K::ARITY {
+            return Err(Error::Arity {
+                table: name.to_owned(),
+                expected: K::ARITY,
+                found: elements.len(),
+            });
+        }
+        let elements: Vec<ArcSort> = elements
+            .iter()
+            .map(|&s| self.schema().sort(s).arcsort().clone())
+            .collect();
+        let sort = Arc::new(Collection::<K> {
+            name: name.to_owned(),
+            elements,
+            kind: PhantomData,
+        });
+        let id = self.add_arcsort(sort.clone());
+        K::register(&sort, self);
+        super::register_generic(self, id);
+        Ok(id)
+    }
 }

@@ -114,7 +114,7 @@ fn position<T: PartialEq>(items: &mut Vec<T>, item: T) -> u32 {
 pub(crate) fn compile(
     sources: &[Source<'_>],
     schema: Schema<'_>,
-    keep_schema: bool,
+    keep_table: impl Fn(TableId) -> bool,
 ) -> Result<(ProgramFile, Vec<TableId>, Vec<ExternId>), Error> {
     let mut syms = Symmetries::new(schema);
     let mut rulesets: Vec<Vec<Rule>> = Vec::new();
@@ -230,7 +230,7 @@ pub(crate) fn compile(
     }
     // A table keeps its symmetries even when no rule is left to read it.
     for (table, _) in schema.tables() {
-        if keep_schema || !syms.of(table).is_empty() {
+        if keep_table(table) || !syms.of(table).is_empty() {
             symbols.table(table);
         }
     }
@@ -273,6 +273,22 @@ fn merge_constants(
     }
 }
 
+// Declares `sort` (and any inner sorts of a built-in container sort first)
+// and returns its position in `sorts`.
+fn declare_sort(schema: Schema<'_>, sorts: &mut Vec<SortId>, sort: SortId) -> u32 {
+    if let Some(at) = sorts.iter().position(|&s| s == sort) {
+        return at as u32;
+    }
+    if let Some((_, inner)) = sort::container_spec(schema.sort(sort).arcsort()) {
+        for elem in inner {
+            if let Some(elem_id) = schema.sort_named(elem.name()) {
+                declare_sort(schema, sorts, elem_id);
+            }
+        }
+    }
+    position(sorts, sort)
+}
+
 // The declarations of the tables the code refers to, of the tables and
 // primitives their merges refer to, and of the sorts of all of them.
 fn declare(
@@ -284,7 +300,7 @@ fn declare(
     let mut constant =
         |value: Value, sort: SortId, sorts: &mut Vec<SortId>| -> Result<Value, Error> {
             let value = sort::constant(schema.db, sort, value)?;
-            let sort = position(sorts, sort);
+            let sort = declare_sort(schema, sorts, sort);
             Ok(Value::new(position(&mut consts, ConstDecl { sort, value })))
         };
     let mut tables = Vec::new();
@@ -315,7 +331,9 @@ fn declare(
         tables.push(TableDecl {
             name: table.name().to_owned(),
             kind: table.kind(),
-            columns: columns.map(|&sort| position(&mut sorts, sort)).collect(),
+            columns: columns
+                .map(|&sort| declare_sort(schema, &mut sorts, sort))
+                .collect(),
             keys: table.key_arity(),
             merge,
             shapes: table.shapes().to_vec(),
@@ -327,7 +345,7 @@ fn declare(
     }
     let groups = (schema.db.groups.iter())
         .map(|group| GroupDecl {
-            sort: position(&mut sorts, group.sort),
+            sort: declare_sort(schema, &mut sorts, group.sort),
             keyed: symbols.table(group.keyed),
             members: group
                 .members
@@ -342,22 +360,41 @@ fn declare(
             let inputs = signature.inputs.iter();
             ExternDecl {
                 name: name.to_owned(),
-                inputs: inputs.map(|&sort| position(&mut sorts, sort)).collect(),
-                output: position(&mut sorts, signature.output),
+                inputs: inputs
+                    .map(|&sort| declare_sort(schema, &mut sorts, sort))
+                    .collect(),
+                output: declare_sort(schema, &mut sorts, signature.output),
                 required: 0,
             }
         })
         .collect();
     let sorts = (sorts.iter())
-        .map(|&sort| {
-            let sort = schema.sort(sort);
+        .map(|&sort_id| {
+            let sort = schema.sort(sort_id);
             let class = match sort.kind() {
                 SortKind::Eq => SortClass::Eq,
                 SortKind::Base(_) => SortClass::Base,
                 SortKind::Container(_) => SortClass::Container,
             };
+            let container = sort::container_spec(sort.arcsort()).map(|(spec, inner)| {
+                let args = inner
+                    .iter()
+                    .map(|elem| {
+                        let elem_id = schema.sort_named(elem.name()).expect("an inner sort");
+                        sorts
+                            .iter()
+                            .position(|&s| s == elem_id)
+                            .expect("inner sort precedes container") as u32
+                    })
+                    .collect();
+                (spec, args)
+            });
             let name = sort.name().to_owned();
-            SortDecl { name, class }
+            SortDecl {
+                name,
+                class,
+                container,
+            }
         })
         .collect();
     Ok((sorts, consts, tables, groups, externs))
