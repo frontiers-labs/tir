@@ -15,7 +15,7 @@ and omitted dependencies. State what success means before choosing a harness or
 theorem. A functional claim needs a functional postcondition; panic freedom alone
 does not establish lookup, ordering, or mutation correctness.
 
-- Use Hax/Lean for inductive invariants and properties over arbitrary valid
+- Use Charon and Aeneas with Rocq for inductive invariants and properties over arbitrary valid
   collection sizes. First confirm the selected production code extracts.
 - Use Kani for symbolic execution of the actual Rust implementation, including
   supported unsafe and SIMD operations. A naturally fixed domain can be covered
@@ -31,14 +31,12 @@ an opaque declaration, a stub, or a proof-only algorithm.
 
 Inspect the current integration rather than inferring it from crate names:
 
-- [Runner](../../../utils/xtask/src/formal_test.rs) resolves workspace packages
-  with Cargo metadata and reads their `hax.toml`.
-- [ADT configuration](../../../libs/adt/hax.toml) contains working extraction
-  scenarios and compatible tool/library pins.
-- [DenseTrie proofs](../../../libs/adt/proofs/dense-trie/lean/DenseTrie/Verification/ProofObligations.lean)
-  show a selected safe function and an explicit std contract.
-- [IndexMap proofs](../../../libs/adt/proofs/indexmap/lean/Indexmap/Verification/ProofObligations.lean)
-  show a representation invariant and library assumptions for stateful operations.
+- [Runner](../../../utils/xtask/src/formal_test.rs) locates each Cargo package's
+  `proofs/<scenario>/rocq` directory and generates its extraction in scratch.
+- [DenseTrie proofs](../../../libs/adt/proofs/dense-trie/rocq/Search.v)
+  use an explicit standard-library contract.
+- [IndexMap proofs](../../../libs/adt/proofs/indexmap/rocq/IndexMap.v)
+  cover lookup and insertion under named dependency contracts.
 - [DenseTrie Kani harnesses](../../../libs/adt/src/dense_trie/proofs.rs) call
   private production code with full-width symbolic values.
 
@@ -47,25 +45,19 @@ Inspect the current integration rather than inferring it from crate names:
 Read [setup](references/setup.md) when tools are missing, incompatible, or absent
 from PATH. Preserve working installations and the repository's version pins.
 
-Read [Hax/Lean](references/hax.md) when adding extraction scenarios, dependency
-models, or Lean theorems. Read [Kani](references/kani.md) when adding symbolic
-harnesses, bounds, or architecture coverage.
-
-The common command is:
+Read [Rust extraction](references/hax.md) when adding extraction scenarios,
+dependency models, or Rocq theorems. Read [Kani](references/kani.md) when adding
+symbolic harnesses, bounds, or architecture coverage.
 
 ```sh
 cargo xtask formal-test
 ```
 
-The runner discovers all workspace packages with Lean scenarios or Kani metadata.
-Use `-p tir-adt` to select one Cargo package. It regenerates each extraction,
-builds its Lean project, then runs `cargo kani -p <package>` when that package
-declares `metadata.kani`. Adding scenarios or harnesses needs no runner branch.
+Use `-p tir-adt` to select one Cargo package. The runner regenerates and checks
+its Rocq projects and runs Kani when the package declares `metadata.kani`.
 
-For a new package using Hax, add its own `hax.toml` and maintained Lean inputs.
-For Kani, add the metadata and harnesses. Kani-only packages need no Hax
-configuration or Lean installation. The runner checks tools needed by the
-selected packages and skips workspace members without configured proofs.
+For a new Rocq scenario, add its extraction roots, maintained proof sources, and
+compile order. Kani-only packages need no Rocq setup.
 
 Use xshell for any necessary xtask command changes. Xtask test targets are
 deliberately disabled; validate the real command without adding xtask tests.
@@ -73,7 +65,7 @@ deliberately disabled; validate the real command without adding xtask tests.
 ## Validate the claimed property
 
 1. Run the focused extraction/theorem or Kani harness first. Confirm the intended
-   theorem is imported by the Lean root and the intended harness actually ran.
+   theorem is imported by the Rocq project and the intended harness actually ran.
 2. Inspect dependency assumptions, symbolic input restrictions, size bounds, and
    architecture coverage. For stateful APIs, separate individual operation
    proofs from proofs that constructors and callers establish their invariants.
@@ -86,7 +78,7 @@ deliberately disabled; validate the real command without adding xtask tests.
    when production or orchestration code changes; skill-only edits need skill
    validation, not compiler builds or benchmarks.
 5. Inspect Git's actual file selection. Track Rust harnesses, configuration,
-   handwritten Lean models/theorems, and root imports. Generated extraction,
+   handwritten Rocq models and theorems, and the project inputs. Generated extraction,
    project files, templates, dependency caches, and solver artifacts stay ignored.
    Regenerate extraction on every formal-test run; valid dependency/build caches
    may be reused.

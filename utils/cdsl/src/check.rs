@@ -2,8 +2,7 @@
 //!
 //! Enforces:
 //!   1. Sound typing of lambda calculus + parameterized inductives + match + records.
-//!   2. Rocq's `Prop` elimination restriction: delegates directly to the formally
-//!      verified `kernel_core::prop_elim_allowed` (proved in Lean 4 via Hax).
+//!   2. Rocq's `Prop` elimination restriction via `kernel_core::prop_elim_allowed`.
 //!   3. ZERO string-matching on any library or domain name!
 //!   4. Extract declarations are stored in an auxiliary table and NEVER read
 //!      by the typing rules.
@@ -834,8 +833,6 @@ pub fn check(
     }
 }
 
-// Rocq's `Prop`-elimination restriction: delegates directly to the formally
-// verified `kernel_core::prop_elim_allowed` (proved in Lean 4 via Hax).
 fn check_prop_elim(
     sig: &mut Signature,
     lvl: u32,

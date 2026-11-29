@@ -1,0 +1,4 @@
+--start-from=tir_adt::hashmap::indexmap::_::new
+--start-from=tir_adt::hashmap::indexmap::_::get
+--start-from=tir_adt::hashmap::indexmap::_::insert
+--opaque=tir_adt::hashmap::fxhash

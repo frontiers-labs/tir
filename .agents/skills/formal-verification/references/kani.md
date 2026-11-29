@@ -28,7 +28,7 @@ Additional supported flags, such as `jobs`, belong here when useful. Match their
 value format to the existing [ADT manifest](../../../../libs/adt/Cargo.toml).
 Do not put a development-only harness filter in the package-wide configuration.
 This metadata also enables discovery for a Kani-only package; no `hax.toml` or
-dummy Lean scenario is needed.
+dummy Rocq scenario is needed.
 
 ## State a symbolic property
 
@@ -86,7 +86,7 @@ cargo kani -p my-package
 
 Check successful harness counts, failed checks, unwinding results, and covers.
 Then run `cargo xtask formal-test -p my-package`. Kani-only packages require
-only Kani; mixed packages also check their Lean scenarios. Run the unfiltered
+only Kani; mixed packages also check their Rocq scenarios. Run the unfiltered
 `cargo xtask formal-test` to discover every configured workspace package.
 
 Complete the actual-source mutation check and restored green run. Keep native

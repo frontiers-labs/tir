@@ -26,7 +26,7 @@ enum Emit {
     Egg,
     Tegg,
     Rust,
-    Lean,
+    Rocq,
 }
 
 fn options() -> Result<Options, Error> {
@@ -80,10 +80,10 @@ fn options() -> Result<Options, Error> {
         Some("egg") => Emit::Egg,
         Some("bin") | Some("binary") | Some("tegg") => Emit::Tegg,
         Some("rust") | Some("program") => Emit::Rust,
-        Some("lean") => Emit::Lean,
+        Some("rocq") => Emit::Rocq,
         _ => {
             return Err(Error(
-                "expected --emit ast, typed, miniml, egg, tegg|bin, rust|program, or lean".into(),
+                "expected --emit ast, typed, miniml, egg, tegg|bin, rust|program, or rocq".into(),
             ));
         }
     };
@@ -142,7 +142,7 @@ fn run() -> Result<(), Error> {
         Emit::Egg => program.emit_egg()?.into_bytes(),
         Emit::Tegg => program.emit_tegg()?,
         Emit::Rust => program.emit_rust()?.into_bytes(),
-        Emit::Lean => program.emit_lean().into_bytes(),
+        Emit::Rocq => program.emit_rocq()?.into_bytes(),
     };
     if options.output == "-" {
         io::stdout()

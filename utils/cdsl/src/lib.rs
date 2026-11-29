@@ -1,8 +1,5 @@
 //! CDSL v3 compiler: minimal formally verifiable kernel with Rocq-style
-//! extraction to Rust, TEGG v15 bytecode, and Lean 4.
-//!
-//! `kernel_core` and `tegg_core` are extracted to Lean 4 via Hax and verified
-//! against the standalone `CdslV3Spec` specifications.
+//! extraction to Rust, TEGG v15 bytecode, and Rocq.
 
 extern crate proc_macro;
 
@@ -12,9 +9,9 @@ pub mod check;
 mod compiler_sources;
 pub mod core;
 pub mod elaborate;
-pub mod emit_lean;
 pub mod emit_opdef;
 pub mod emit_program;
+pub mod emit_rocq;
 pub mod emit_rust;
 mod emit_typing;
 pub mod erase;
@@ -38,7 +35,7 @@ pub use check::Signature;
 pub use erase::MlProgram;
 pub use error::Error;
 
-/// A compiled and typechecked CDSL v3 program ready for extraction to Rust, TEGG, `.egg`, or Lean.
+/// A compiled and typechecked CDSL v3 program ready for extraction to Rust, TEGG, `.egg`, or Rocq.
 #[derive(Clone, Debug)]
 pub struct CheckedProgram {
     pub signature: Signature,
@@ -129,9 +126,10 @@ impl CheckedProgram {
             .ok_or_else(|| Error("no TEGG bytecode blob emitted".into()))
     }
 
-    /// Emit Lean 4 proof skeleton from the UNERASED kernel AST.
-    pub fn emit_lean(&self) -> String {
-        emit_lean::emit_lean(&self.signature)
+    /// Emit Rocq source from the unerased kernel AST.
+    /// Rocq checks exhaustiveness, positivity, and structural recursion when it compiles the output.
+    pub fn emit_rocq(&self) -> Result<String, Error> {
+        emit_rocq::emit_rocq(&self.signature)
     }
 
     /// Render a concise summary of checked kernel declarations.

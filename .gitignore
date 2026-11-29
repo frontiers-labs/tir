@@ -18,3 +18,19 @@ debug/
 /.audit/*.tsv
 
 __pycache__
+
+# Charon, Aeneas, and Rocq outputs from running proofs in place
+**/proofs/*/rocq/*.llbc
+**/proofs/*/rocq/*.llbc.postcard
+**/proofs/*/rocq/Primitives.v
+**/proofs/*/rocq/Extraction.v
+**/proofs/*/rocq/Extraction_Types.v
+**/proofs/*/rocq/Extraction_Funs.v
+**/proofs/*/rocq/*_Template.v
+**/proofs/*/rocq/*.glob
+**/proofs/*/rocq/*.vo
+**/proofs/*/rocq/*.vos
+**/proofs/*/rocq/*.vok
+**/proofs/*/rocq/.*.aux
+**/proofs/*/rocq/.coq-native/
+**/proofs/*/rocq/.*.cache

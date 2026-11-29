@@ -1,6 +1,6 @@
 //! Pure, formally verified TEGG v15 core algorithms.
 //!
-//! Extracted to Lean 4 via Hax and proved against `CdslV3Spec.TeggSpec`.
+//! Extracted to Rocq and checked against the TEGG specification.
 //! Directly executed at runtime by `tegg.rs` when emitting TEGG v15 bytecode.
 
 pub struct VmNode<T> {

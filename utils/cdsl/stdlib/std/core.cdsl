@@ -100,8 +100,9 @@ extract rust List   => "::std::vec::Vec"        [ Nil => "::std::vec::Vec::new()
 extract rust Result => "::core::result::Result" [ Ok => "Ok", Err => "Err" ];
 extract rust BigInt => "::tir_egglog::sort::BigInt";
 
-extract lean Option => "Option" [ None => "Option.none", Some => "Option.some" ];
-extract lean List   => "List"   [ Nil => "List.nil", Cons => "List.cons" ];
+extract rocq Option => "option" [ None => "None", Some => "Some" ];
+extract rocq List   => "list"   [ Nil => "nil", Cons => "cons" ];
+extract rocq Vec    => "list";
 
 extract rust append      => "@ct";
 extract rust map         => "@ct";
@@ -110,7 +111,7 @@ extract rust fold        => "@ct";
 extract rust length      => "@ct";
 extract rust map_indexed => "@ct";
 
-// ── Logical proofs (live in Prop -> erased in Rust & egglog, kept in Lean 4) ─
+// ── Logical proofs (live in Prop -> erased in Rust & egglog, kept in Rocq) ─
 
 pub enum Eq<A: Type, x: A, y: A>: Prop {
     Refl: Eq<A, x, x>,

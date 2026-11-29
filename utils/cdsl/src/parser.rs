@@ -1514,9 +1514,9 @@ where
                         let _ = self.inp.next();
                         ExtractTarget::Egglog
                     }
-                    Some(Token::Ident("lean")) => {
+                    Some(Token::Ident("rocq")) => {
                         let _ = self.inp.next();
-                        ExtractTarget::Lean
+                        ExtractTarget::Rocq
                     }
                     _ => return Err(self.fail_expected(Token::Ident("rust"))),
                 };
@@ -2295,7 +2295,7 @@ mod lossless {
                 });
 
             let extract_decl = just(Token::Extract)
-                .ignore_then(select! { Token::Ident("rust" | "egglog" | "lean") => () })
+                .ignore_then(select! { Token::Ident("rust" | "egglog" | "rocq") => () })
                 .ignore_then(l_path())
                 .ignore_then(just(Token::FatArrow))
                 .ignore_then(l_str().or(l_ident()))

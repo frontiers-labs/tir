@@ -59,16 +59,17 @@ jobs:
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: formal-hax-0.4.2-kani-0.68.0
+          shared-key: formal-hax-0.5.0-kani-0.68.0-rocq-9.2
           save-if: ${{ github.event_name == 'push' }}
-      - run: cargo install --locked cargo-hax --version 0.4.2
+      - run: cargo install --locked cargo-hax --version 0.5.0
+      - run: rustup toolchain install nightly-2026-09-17 --profile minimal --component rustc-dev,rust-src,llvm-tools
       - run: cargo install --locked kani-verifier --version 0.68.0
       - run: cargo kani setup
-      - name: Install Elan
-        run: |
-          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none --no-modify-path
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - run: cargo xtask formal-test
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 5.4.1
+      - run: opam install -y rocq-runtime.9.2.0 rocq-core.9.2.0 rocq-stdlib.9.2.0
+      - run: opam exec -- cargo xtask formal-test
 
   # Build and package once; test shards and memory checks reuse these tools.
   build:

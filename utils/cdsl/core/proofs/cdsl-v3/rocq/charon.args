@@ -1,0 +1,7 @@
+--start-from=tir_cdsl_core::kernel_core::prop_elim_allowed
+--start-from=tir_cdsl_core::kernel_core::infer_type
+--start-from=tir_cdsl_core::kernel_core::erase_term
+--start-from=tir_cdsl_core::tegg_core::alloc_binds
+--start-from=tir_cdsl_core::tegg_core::build_chain
+--start-from=tir_cdsl_core::tegg_core::sum_string_entry_bytes
+--start-from=tir_cdsl_core::tegg_core::tegg_file_bytes

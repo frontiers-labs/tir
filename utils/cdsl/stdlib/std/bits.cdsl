@@ -1,4 +1,4 @@
-// Bit-vector denotational primitives (for `op { exec: ..., poison: ... }` and Lean 4 proofs).
+// Bit-vector denotational primitives (for `op { exec: ..., poison: ... }` and Rocq proofs).
 
 use std::core::{BitCarrier, Bits, Nat};
 
@@ -41,14 +41,3 @@ pub let unsigned_add_overflows<w: Nat>: (Bits<w>, Bits<w>) -> Bool;
 pub let signed_sub_overflows<w: Nat>: (Bits<w>, Bits<w>) -> Bool;
 pub let unsigned_sub_overflows<w: Nat>: (Bits<w>, Bits<w>) -> Bool;
 pub let signed_div_defined<w: Nat>: (Bits<w>, Bits<w>) -> Bool;
-
-extract lean from_int => "BitVec.ofInt";
-extract lean add_wrap => "BitVec.add";
-extract lean add_wrapping => "BitVec.add";
-extract lean sub_wrap => "BitVec.sub";
-extract lean sub_wrapping => "BitVec.sub";
-extract lean mul_wrap => "BitVec.mul";
-extract lean and => "BitVec.and";
-extract lean or  => "BitVec.or";
-extract lean xor => "BitVec.xor";
-extract lean udiv => "BitVec.udiv";

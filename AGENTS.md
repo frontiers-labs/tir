@@ -45,7 +45,7 @@ Add minimal amount of required testing to prove your changes work. Do not add ne
 Key requirements summary:
 
 1. Pick only one appropriate tool in this order:
-   - Formal verification - prefer when the module can be formally described and verified in reasonable time. The instruments include Hax (with Lean backend), Kani, Isla golden references. Use `formal-verification` skill for more info.
+   - Formal verification - prefer when the module can be formally described and verified in reasonable time. The instruments include Charon and Aeneas (with Rocq), Kani, Isla golden references. Use `formal-verification` skill for more info.
    - Property exhaustion testing - proptest has a few precedents in the repository.
    - Snapshot testing - LLVM LIT-style tests for capturign the effect of a pass or transformation
    - Unit testing - only use as the last resort when other methods are unsuitable

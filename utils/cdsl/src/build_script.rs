@@ -20,8 +20,8 @@ pub enum OutputKind<'a> {
     Catalog(&'a str),
     /// Unified CDSL v3 Rust output (ops + analyses + passes + bytecode).
     Rust(&'a str),
-    /// Lean 4 proof skeleton output from unerased kernel AST.
-    Lean(&'a str),
+    /// Rocq source output from unerased kernel AST.
+    Rocq(&'a str),
 }
 
 struct OutputFile<'a> {
@@ -136,12 +136,12 @@ pub fn compile_with_packages<'a>(
                 let rust = checked.emit_for_mode(prefix_opt, crate::erase::EraseMode::Catalog)?;
                 (dest, rust.into_bytes())
             }
-            OutputKind::Lean(dest) => {
+            OutputKind::Rocq(dest) => {
                 if local_checked.is_none() {
                     local_checked = Some(check_package_with(&root, packages)?);
                 }
-                let lean = local_checked.as_ref().unwrap().emit_lean();
-                (dest, lean.into_bytes())
+                let rocq = local_checked.as_ref().unwrap().emit_rocq()?;
+                (dest, rocq.into_bytes())
             }
             OutputKind::OpDef(dest) => {
                 if local_checked.is_none() {

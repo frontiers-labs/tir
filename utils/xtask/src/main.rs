@@ -24,7 +24,7 @@ use crate::utils::project_root;
 enum Task {
     /// Build fresh tools and run the workspace tests with nextest or cargo test.
     Test(test::Options),
-    /// Regenerate Hax extractions and check configured Lean and Kani proofs.
+    /// Regenerate Rust extractions and check configured Rocq and Kani proofs.
     FormalTest(formal_test::Options),
     /// Run the benchmarks with nextest and save a benchmark summary.
     Bench(bench::Options),

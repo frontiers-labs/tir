@@ -1,5 +1,11 @@
-// RUN: cdslc --input %S/Inputs/prop-elim-ok.cdsl --emit lean --output - | filecheck %s --check-prefix=OK
+// RUN: cdslc --input %S/Inputs/prop-elim-ok.cdsl --emit rocq --output - | filecheck %s --check-prefix=OK
 // RUN: not cdslc --input %S/Inputs/prop-elim-bad.cdsl --emit typed --output /dev/null 2>&1 | filecheck %s --check-prefix=BAD
-// OK: inductive TrueP : Prop
-// OK: inductive OrP : Prop
+// OK: Inductive g_TrueP : Prop
+// OK: Inductive g_OrP : Prop
+// OK: Theorem g_swap_5for
+// OK: match v_p with
+// OK-NEXT: | (@c_OrP__Inl) => (@c_OrP__Inr)
+// OK-NEXT: | (@c_OrP__Inr) => (@c_OrP__Inl)
+// OK: Defined.
+// OK: Definition g_use_5fwitness
 // BAD: cannot eliminate Prop scrutinee (OrP) into Type result (Int)

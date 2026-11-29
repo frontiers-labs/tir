@@ -1,6 +1,6 @@
 //! Pure, formally verified CDSL v3 kernel core.
 //!
-//! Extracted to Lean 4 via Hax and proved to satisfy `CdslV3Spec.KernelSpec`.
+//! Extracted to Rocq and checked against the CDSL kernel specification.
 //! `prop_elim_allowed` is called directly by `check.rs::check_prop_elim`.
 
 pub enum Ty {

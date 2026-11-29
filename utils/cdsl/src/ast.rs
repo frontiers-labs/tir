@@ -46,7 +46,7 @@ pub enum Sort {
 pub enum ExtractTarget {
     Rust,
     Egglog,
-    Lean,
+    Rocq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
