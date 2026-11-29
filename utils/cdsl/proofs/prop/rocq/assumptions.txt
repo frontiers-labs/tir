@@ -1,0 +1,3 @@
+Extraction_FunsExternal.Extraction_FunsExternal.check_prop_elim_error
+Extraction_FunsExternal.Extraction_FunsExternal.fxhasher_callbacks
+Extraction_FunsExternal.Extraction_FunsExternal.nbe_apply_closure

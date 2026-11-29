@@ -1,0 +1,4 @@
+Require Import PropElimination.
+Print Assumptions production_sort_classifies_prop.
+Print Assumptions production_prop_elimination.
+Print Assumptions production_erasure_classification.

@@ -180,7 +180,7 @@ impl Signature {
 
     #[inline]
     pub fn is_prop_type(&self, lvl: u32, ty: &Rc<Value>) -> bool {
-        self.sort_of_type(lvl, ty) == Sort::Prop
+        matches!(self.sort_of_type(lvl, ty), Sort::Prop)
     }
 }
 
@@ -842,13 +842,22 @@ fn check_prop_elim(
     let scrut_prop = sig.is_prop_type(lvl, scrut_ty);
     let res_prop = sig.is_prop_type(lvl, res_ty);
     if !kernel_core::prop_elim_allowed(scrut_prop, res_prop) {
-        let s1 = quote_pp(sig, lvl, scrut_ty);
-        let s2 = quote_pp(sig, lvl, res_ty);
-        return Err(Error(format!(
-            "cannot eliminate Prop scrutinee ({s1}) into Type result ({s2}) — Prop is erased!"
-        )));
+        return Err(prop_elim_error(sig, lvl, scrut_ty, res_ty));
     }
     Ok(())
+}
+
+fn prop_elim_error(
+    sig: &mut Signature,
+    lvl: u32,
+    scrut_ty: &Rc<Value>,
+    res_ty: &Rc<Value>,
+) -> Error {
+    let s1 = quote_pp(sig, lvl, scrut_ty);
+    let s2 = quote_pp(sig, lvl, res_ty);
+    Error(format!(
+        "cannot eliminate Prop scrutinee ({s1}) into Type result ({s2}) — Prop is erased!"
+    ))
 }
 
 fn infer_ctor(

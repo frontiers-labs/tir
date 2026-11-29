@@ -232,7 +232,7 @@ impl RocqTools {
         let charon = &self.charon;
         cmd!(
             sh,
-            "{charon} cargo --preset=aeneas --dest-file {llbc} {args...} -- -p {package}"
+            "{charon} cargo --preset=aeneas --dest-file {llbc} {args...} -- -p {package} --lib"
         )
         .env("RUSTUP_TOOLCHAIN", &self.rust)
         .run()

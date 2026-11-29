@@ -1,7 +1,7 @@
-//! Pure, formally verified CDSL v3 core algorithms (kernel type/erasure core + TEGG v15 core).
+//! Production CDSL proposition guard and TEGG helpers, plus a reference calculus.
 //!
-//! Extracted to Rocq via Charon and Aeneas (`cargo xtask formal-test -p tir-cdsl-core`) and verified
-//! against the standalone `CdslV3Spec` specifications.
+//! The Rocq suites check the selected functions extracted from this crate. The
+//! reduced inference and erasure functions describe the reference calculus.
 
 // Explicit matches and `Vec::new() + push` keep the Rust extraction tractable.
 #![allow(

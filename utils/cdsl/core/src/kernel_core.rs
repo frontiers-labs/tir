@@ -1,7 +1,7 @@
-//! Pure, formally verified CDSL v3 kernel core.
+//! Reduced reference calculus for the Rocq typing and erasure theorems.
 //!
-//! Extracted to Rocq and checked against the CDSL kernel specification.
-//! `prop_elim_allowed` is called directly by `check.rs::check_prop_elim`.
+//! The compiler uses `prop_elim_allowed` from this module. Its production checker
+//! and eraser operate on the compiler's full syntax and values.
 
 pub enum Ty {
     Int,

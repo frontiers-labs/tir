@@ -1,0 +1,6 @@
+--start-from=tir_cdsl::check::check_prop_elim
+--start-from=tir_cdsl::erase::is_erased_type
+--opaque=tir_cdsl::nbe::apply_closure
+--opaque=tir_cdsl::check::prop_elim_error
+--include=tir_cdsl_core::kernel_core::prop_elim_allowed
+--opaque=tir_cdsl::core::{impl core::hash::Hasher for tir_cdsl::core::FxHasher}
