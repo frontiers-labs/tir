@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("core::analysis::*", Program("analyses.rs")),
         ("core::passes::dce::*", Program("dce.rs")),
         ("core::passes::memopt::*", Program("memopt.rs")),
+        ("core::passes::destructure::*", Program("destructure.rs")),
         ("core::passes::restructure::*", Program("restructure.rs")),
     ])?;
     Ok(())
