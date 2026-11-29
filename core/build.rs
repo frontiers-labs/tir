@@ -20,5 +20,8 @@ fn main() -> Result<(), Error> {
         ("core::dialects::state::*", OpDef("state_ops.rs")),
         ("core::dialects::type_def::*", OpDef("type_def_ops.rs")),
         ("core::dialects::vector::*", OpDef("vector_ops.rs")),
+        ("core::eqsat::*", Program("eqsat.rs")),
+        ("core::passes::dce::*", Program("dce.rs")),
+        ("core::passes::memopt::*", Program("memopt.rs")),
     ])
 }

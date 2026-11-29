@@ -1,47 +1,14 @@
 use std::core::*;
 
+pub mod dialects;
+pub mod eqsat;
 pub mod replace;
-
-pub let inst = op {
-    dialect: "test",
-    rust_name: "TestInstOp",
-    signature: () -> (results: ..Any),
-    macro_def: true,
-};
-
-pub let beq = op {
-    dialect: "test",
-    rust_name: "BeqDecodeOp",
-    signature: () -> (),
-    macro_def: true,
-};
-
-pub let cmv = op {
-    dialect: "test",
-    rust_name: "CmvDecodeOp",
-    signature: () -> (),
-    macro_def: true,
-};
-
-pub let narrow = op {
-    dialect: "test",
-    rust_name: "NarrowDecodeOp",
-    signature: () -> (),
-    macro_def: true,
-};
 
 pub let def_reg = op {
     dialect: "dep",
     name: "def",
     rust_name: "DefOp",
     signature: () -> (regs: ..BackendReg),
-    macro_def: true,
-};
-
-pub let update_param = op {
-    dialect: "dep",
-    rust_name: "UpdateParamOp",
-    signature: (rs: Option<BackendReg>) -> (regs: ..BackendReg),
     macro_def: true,
 };
 
@@ -63,5 +30,26 @@ pub let add = op {
     dialect: "test",
     rust_name: "AddTestOp",
     signature: (rs: BackendReg) -> (rd: BackendReg),
+    macro_def: true,
+};
+
+pub let beq = op {
+    dialect: "test",
+    rust_name: "BeqDecodeOp",
+    signature: () -> (),
+    macro_def: true,
+};
+
+pub let cmv = op {
+    dialect: "test",
+    rust_name: "CmvDecodeOp",
+    signature: () -> (),
+    macro_def: true,
+};
+
+pub let narrow = op {
+    dialect: "test",
+    rust_name: "NarrowDecodeOp",
+    signature: () -> (),
     macro_def: true,
 };
