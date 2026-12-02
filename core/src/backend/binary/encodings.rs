@@ -391,7 +391,7 @@ pub fn encode_with(
     };
     if !op.operands().is_empty()
         || !op.results().is_empty()
-        || op.context.parent_nodes_region(op.id).is_some()
+        || op.context.view().parent_nodes_region(op.id).is_some()
     {
         return Err(cannot_encode());
     }
@@ -578,9 +578,5 @@ pub fn decode_with(context: &Context, word: u32, spec: &DecodeSpec) -> Option<Op
         }
     }
     let instance = (spec.construct)(context, attributes);
-    Some(
-        context
-            .add_operation(tir::InsertionPoint::Root, instance)
-            .id,
-    )
+    Some(instance.insert(context, tir::InsertionPoint::Root).id)
 }

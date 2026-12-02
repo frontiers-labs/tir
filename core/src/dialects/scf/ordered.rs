@@ -75,8 +75,8 @@ impl OrderedForOp {
         let step = binding::value(parser, context)?;
         let bound = binding::parse_port_bindings(parser, context)?;
 
-        let counter_type = context.get_value(lb).ty();
-        let counter = context.create_value(counter_type, None);
+        let counter_type = context.view().get_value(lb).ty();
+        let counter = context.builder().create_value(counter_type, None);
         parser.define_value(&counter_name, counter.id());
         let mut ports = vec![counter];
         ports.extend(bound.ports.iter().cloned());

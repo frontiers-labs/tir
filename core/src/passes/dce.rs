@@ -1,6 +1,7 @@
 //! Dead code elimination pass executed in CDSL (`core/defs/passes/dce.cdsl`).
 
-use crate::{Context, OpId, Pass, PassError};
+use crate::{OpId, Pass, PassError};
+use tir_egglog::Executable;
 
 #[allow(dead_code)]
 mod generated {
@@ -18,24 +19,14 @@ impl DeadCodeEliminationPass {
 
 crate::register_pass!(DeadCodeEliminationPass, "dce");
 
-fn rule_err(error: impl std::fmt::Display) -> PassError {
-    PassError::InvalidRuleSet(error.to_string())
-}
-
 impl Pass for DeadCodeEliminationPass {
     fn name(&self) -> &'static str {
         "dce"
     }
 
-    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
-        let mut engine = context.egraph();
-        let mut program =
-            generated::Program::load_local(engine.database_mut(), &[]).map_err(rule_err)?;
-        program
-            .insert_dce_root((generated::OperationId::from_raw(root.number()),))
-            .map_err(rule_err)?;
-        program.transform().map_err(rule_err)?;
-        program.rebuild().map_err(rule_err)?;
-        Ok(())
+    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
+        Ok(generated::run(generated::OperationId::from_raw(
+            root.number(),
+        )))
     }
 }

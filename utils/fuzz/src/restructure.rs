@@ -33,7 +33,7 @@ pub fn check(data: &[u8]) {
     tir::check_types(&context)
         .unwrap_or_else(|error| panic!("restructured IR does not verify: {error}\n{source}"));
     assert!(
-        !has_branches(&context, &module),
+        !has_branches(&module),
         "restructured IR still holds a CFG:\n{}",
         render(&context, &module)
     );
@@ -49,11 +49,10 @@ fn restructure(context: &Context, module: &ModuleOp) -> Result<(), tir::PassErro
     passes.run(context, module.id())
 }
 
-fn has_branches(context: &Context, module: &ModuleOp) -> bool {
-    module.body().iter(context.clone()).any(|op| {
-        op.clone()
-            .as_op::<FuncOp>()
-            .is_some_and(|func| func.regions().any(|region| !region.is_nodes()))
+fn has_branches(module: &ModuleOp) -> bool {
+    module.body().iter().any(|op| {
+        op.as_op::<FuncOp>()
+            .is_some_and(|func| !func.body_region().is_nodes())
     })
 }
 
@@ -234,21 +233,22 @@ impl Program {
     fn build(&self, context: &Context) -> ModuleOp {
         let integer = IntegerType::new(context, 64);
         let boolean = IntegerType::new(context, 1);
+        let builder = context.builder();
         let parameters = [
-            context.create_value(integer, None),
-            context.create_value(integer, None),
+            builder.create_value(integer, None),
+            builder.create_value(integer, None),
         ];
         let arguments = [parameters[0].id(), parameters[1].id()];
-        let region = context.create_region();
-        let entry = context.create_block(parameters.to_vec());
+        let region = tir::RegionHandle::create(context);
+        let entry = tir::BlockHandle::create(context, parameters.to_vec());
         region.add_block(entry.id());
         let blocks = self
             .blocks
             .iter()
             .map(|_| {
-                let value = context.create_value(integer, None);
-                let fuel = context.create_value(integer, None);
-                let block = context.create_block(vec![value, fuel]);
+                let value = builder.create_value(integer, None);
+                let fuel = builder.create_value(integer, None);
+                let block = tir::BlockHandle::create(context, vec![value, fuel]);
                 region.add_block(block.id());
                 block
             })
@@ -283,7 +283,7 @@ impl Program {
                 Arith::Sub => b::subi(context, argument, seed, integer).build().id(),
                 Arith::Mul => b::muli(context, argument, seed, integer).build().id(),
             };
-            context.insert(block.end(), arithmetic);
+            builder.insert(block.end(), arithmetic);
             let value = context.get_op(arithmetic).results()[0];
             let left = match specification.terminator {
                 Terminator::Return => {
@@ -327,7 +327,7 @@ impl Program {
 
         let func = func_ops::lambda(context, "f", integer, &region).build();
         let module = b::module(context, None).build();
-        context.insert(module.body().end(), func.id());
+        builder.insert(module.body().end(), func.id());
         b::module_end(context).at(module.body().end()).build();
         module
     }

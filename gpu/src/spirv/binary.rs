@@ -85,8 +85,8 @@ impl<'a> Reader<'a> {
         self.collect_metadata()?;
         self.collect_types()?;
         let root = BuiltinModuleOpBuilder::new(self.context).build();
-        let region = self.context.create_region();
-        let block = self.context.create_block(vec![]);
+        let region = tir::RegionHandle::create(self.context);
+        let block = tir::BlockHandle::create(self.context, vec![]);
         region.add_block(block.id());
         ModuleOpBuilder::new(self.context)
             .version(version_string(self.version))
@@ -311,12 +311,13 @@ impl<'a> Reader<'a> {
         for inst in instructions.iter().filter(|inst| inst.opcode == 55) {
             let value = self
                 .context
+                .builder()
                 .create_value(self.type_ref(inst.operands[0])?, None);
             self.values.insert(inst.operands[1], value.id());
             args.push(value);
         }
         let parameter_types: Vec<_> = args.iter().map(tir::Value::ty).collect();
-        let region = self.context.create_region();
+        let region = tir::RegionHandle::create(self.context);
         let labels = instructions
             .iter()
             .filter(|inst| inst.opcode == 248)
@@ -346,11 +347,12 @@ impl<'a> Reader<'a> {
             for phi in phis.get(label).into_iter().flatten() {
                 let value = self
                     .context
+                    .builder()
                     .create_value(self.type_ref(phi.operands[0])?, None);
                 self.values.insert(phi.operands[1], value.id());
                 block_args.push(value);
             }
-            let block = self.context.create_block(block_args);
+            let block = tir::BlockHandle::create(self.context, block_args);
             region.add_block(block.id());
             blocks.insert(*label, block);
         }

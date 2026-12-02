@@ -236,8 +236,12 @@ fn arm64_branch_link_writes_the_link_register_and_pc() {
     use tir::Operation;
 
     let context = Context::with_default_dialects();
-    context.register_dialect::<tir::backend::AsmDialect>();
-    context.register_dialect::<tir_arm64::Arm64Dialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir::backend::AsmDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_arm64::Arm64Dialect>();
 
     let mut ex = Executor::new(64);
     MachineContext::write_pc(&mut ex, 0x2000);
@@ -444,8 +448,11 @@ fn effect_records_include_store_visibility_order() {
     use tir::backend::MachineContext;
     let context = Context::with_default_dialects();
     let base = 0x8000_0000;
-    let program = riscv_program(&context,
-        ".global done\ndone:\n add x0, x0, x0\n.global first\nfirst:\n sw x2, 0(x1)\n lw x3, 0(x1)\n", "first");
+    let program = riscv_program(
+        &context,
+        ".global done\ndone:\n add x0, x0, x0\n.global first\nfirst:\n sw x2, 0(x1)\n lw x3, 0(x1)\n",
+        "first",
+    );
     let mut executor = Executor::new_at(4096, base);
     executor
         .write_register("GPR", 1, APInt::new(64, base + 128))

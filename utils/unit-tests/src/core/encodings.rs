@@ -90,7 +90,7 @@ fn build(
         vec![],
         NewOpParts { attributes },
     );
-    context.add_operation(InsertionPoint::Root, instance)
+    instance.insert(context, InsertionPoint::Root)
 }
 
 // `lui rd, imm`: 55 | rd << 7 | (imm & 0xFFFFF) << 12
@@ -127,7 +127,7 @@ fn encode_rejects_out_of_range_and_unallocated() {
     // SSA register results cannot be encoded directly.
     let context = Context::with_default_dialects();
     let ty = RegClassType::new(&context, r());
-    let unplaced = context.create_value(ty, None).id();
+    let unplaced = context.builder().create_value(ty, None).id();
     let op = build(
         &context,
         vec![("imm", AttributeValue::Int(1))],

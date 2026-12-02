@@ -7,7 +7,6 @@ pub(crate) mod generated {
 mod arith;
 mod fn_type;
 mod global;
-mod module;
 mod state;
 mod tuple;
 mod type_def;
@@ -23,11 +22,11 @@ use crate as tir;
 pub use arith::*;
 pub use fn_type::*;
 pub use generated::{
-    Additive, Commutative, Congruent, ConstantLike, IntegerArithmetic, OpCost, PureInterface,
-    SameOperandAndResultType, Speculatable, Subtractive, Symbol, Terminator, Visibility,
+    Additive, Commutative, Congruent, ConstantLike, IntegerArithmetic, ModuleEndOp,
+    ModuleEndOpBuilder, ModuleOp, ModuleOpBuilder, OpCost, PureInterface, SameOperandAndResultType,
+    Speculatable, Subtractive, Symbol, Terminator, Visibility, module, module_end,
 };
 pub use global::*;
-pub use module::*;
 pub use state::*;
 pub use tuple::*;
 pub use type_def::*;
@@ -36,8 +35,10 @@ pub use ub::*;
 pub mod ops {
     pub use super::arith::*;
     pub use super::fn_type::*;
+    pub use super::generated::{
+        ModuleEndOp, ModuleEndOpBuilder, ModuleOp, ModuleOpBuilder, module, module_end,
+    };
     pub use super::global::*;
-    pub use super::module::*;
     pub use super::tuple::*;
     pub use super::type_def::{TypeDefOp, type_def};
     pub use super::ub::*;
@@ -106,7 +107,7 @@ impl IntegerType {
         self.width
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::INT,
             keys: &["i"],
@@ -221,7 +222,7 @@ impl FloatType {
         1 + self.exp_width + self.mant_width
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::FLOAT,
             keys: &["f", "bf"],
@@ -280,9 +281,9 @@ impl IndexType {
         INDEX.is(terms, ty).then_some(Self)
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: INDEX.id(context),
+            ctor: INDEX.id(terms),
             keys: &["index"],
             parse: |_, _, context| Ok(Self::new(context)),
             print: |_, _, fmt| fmt.write("index"),
@@ -308,7 +309,7 @@ impl UnitType {
         (terms.as_ref().ctor(ty) == ctor::UNIT).then_some(Self)
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::UNIT,
             keys: &["unit"],

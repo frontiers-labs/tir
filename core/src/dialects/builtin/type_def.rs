@@ -103,7 +103,7 @@ impl NamedType {
         &self.args
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::NAMED,
             // The parser reads a name no spelling claims as a named type.
@@ -231,9 +231,9 @@ impl AggregateType {
         self.fields.iter().position(|(field, _)| field == name)
     }
 
-    pub fn spelling(context: &Context, kind: AggregateKind) -> TypeSpelling {
+    pub fn spelling(terms: &Terms, kind: AggregateKind) -> TypeSpelling {
         TypeSpelling {
-            ctor: kind.ctor().id(context),
+            ctor: kind.ctor().id(terms),
             keys: kind.keys(),
             parse: |mnemonic, parser, context| {
                 let kind = match mnemonic {
@@ -551,7 +551,7 @@ impl TypeDefOp {
         fmt.set_type_params(params.into_iter().map(|(name, _)| name).collect());
         if let Some(body) = self.body() {
             fmt.write(" = ")?;
-            context.print_type(body, fmt)?;
+            context.registry().print_type(body, fmt)?;
         }
         fmt.set_type_params(vec![]);
         fmt.write("\n")
@@ -660,10 +660,11 @@ impl TypeDefOp {
     /// `type.def` may take.
     pub fn is_core_type_name(context: &Context, name: &str) -> bool {
         let terms = context.terms();
-        context.get_type_parser("builtin", name).is_ok()
+        let registry = context.registry();
+        registry.get_type_parser("builtin", name).is_ok()
             || terms.ctor_named("builtin", name).is_some()
             || terms.ctor_named("type", name).is_some()
-            || context
+            || registry
                 .core_type_names()
                 .is_some_and(|names| names.contains(&name))
     }
@@ -672,7 +673,7 @@ impl TypeDefOp {
 impl TypeDefOp {
     pub(crate) fn verify_declaration(&self, context: &Context) -> Result<(), Error> {
         let name = self.sym_name();
-        let holder = context.parent_op(self.0.id);
+        let holder = context.view().parent_op(self.0.id);
         if let Some(holder) = holder
             && !context.get_op(holder).is::<crate::builtin::ModuleOp>()
         {
@@ -709,7 +710,7 @@ fn enclosing_symbol(context: &Context, op: tir::OpId) -> Option<String> {
         if let Some(symbol) = context.get_op(id).as_interface::<dyn Symbol>() {
             return Some(symbol.symbol_name());
         }
-        current = context.parent_op(id);
+        current = context.view().parent_op(id);
     }
     None
 }

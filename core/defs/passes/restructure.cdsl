@@ -2173,7 +2173,7 @@ let phase_cleanup = || -> Schedule {
 
 // ── Public transform schedule ────────────────────────────────────────────────
 
-pub let transform = || -> Schedule {
+let transform = || -> Schedule {
     Schedule::Seq(List(
         phase_types(),
         phase_targets(),
@@ -2209,6 +2209,9 @@ pub let transform = || -> Schedule {
         phase_cleanup()
     ))
 };
+
+pub let run = executable(List(run_schedule(transform())));
+extract rust transform => "@ct";
 
 extract rust phase_types => "@ct";
 extract rust phase_targets => "@ct";

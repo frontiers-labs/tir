@@ -1,0 +1,275 @@
+use std::core::*;
+use ir::types::{BlockId, RegionId, TypeId, ValueId};
+use ir::{Arm, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp, OptRegion, Place, Region, TypeCtor, TypeTerm, Value, ValueSpec, Yield};
+use ir::scope::{DependsOn, dependencies, readers};
+use values::Expr;
+
+pub enum Consumer {
+    Inst(OperationId),
+    Export(RegionId, Int),
+}
+
+// Ordinary regions have one export path. A Theta has separate feedback and exit paths.
+let always = Atom::IntLit(0);
+let feedback = Atom::IntLit(1);
+let exit = Atom::IntLit(2);
+
+pub let StateRoot: Relation<OperationId>;
+pub let MemoryChange: Relation<OperationId>;
+pub let TerminatorEdge: Relation<(OperationId, BlockId)>;
+pub let TiedPosition: Relation<(OperationId, Int)>;
+
+pub let EffectSite: Relation<OperationId>;
+pub let TerminatorSite: Relation<OperationId>;
+pub let PositionTie: Relation<OperationId>;
+pub let StateConflict: Relation<(ValueId, Vec<Int>)>;
+
+let StateType: Relation<TypeId>;
+let StateValue: Relation<ValueId>;
+let ScopeOp: Relation<OperationId>;
+let ScopeRegion: Relation<RegionId>;
+let RegionMember: Relation<(RegionId, OperationId)>;
+let BlockInRegion: Relation<(BlockId, RegionId)>;
+let CfgMember: Relation<(RegionId, BlockId, OperationId, Int)>;
+let StateOperand: Relation<(ValueId, OperationId, Int)>;
+let ThetaBody: Relation<RegionId>;
+let ThetaRoot: Relation<(RegionId, Int, ValueId)>;
+let Exported: Relation<(RegionId, Int, Int, ValueId)>;
+let StateUse: Relation<(ValueId, Consumer)>;
+let CfgLifetime: Relation<(ValueId, RegionId)>;
+let ResetOperation: Relation<(ValueId, OperationId)>;
+let ResetBlock: Relation<(ValueId, BlockId)>;
+let TerminatorRegion: Relation<RegionId>;
+
+let members = {
+    let seed<root>: Rule(StateRoot(root) -> ScopeOp(root));
+    let graph_member<r, op, kind, pos, disp, origin>: Rule(
+        Operation(op, kind, Place::InGraph(r), pos, disp, origin) -> RegionMember(r, op));
+    let block<r, b, layout>: Rule(Block(b, OptRegion::Some(r), layout) -> BlockInRegion(b, r));
+    let cfg_member<r, block, layout, op, kind, pos, disp, origin>: Rule((
+        Block(block, OptRegion::Some(r), layout), Operation(op, kind, Place::InBlock(block), pos, disp, origin)
+    ) -> (RegionMember(r, op), CfgMember(r, block, op, pos)));
+    let owned<op, r, mode, slot, entry>: Rule((
+        ScopeOp(op), Region(r, mode, OptOp::Some(op), slot, entry)
+    ) -> ScopeRegion(r));
+    let child<r, op>: Rule((ScopeRegion(r), RegionMember(r, op)) -> ScopeOp(op));
+    List(seed, graph_member, cfg_member, block, owned, child)
+};
+
+let uses = {
+    let state_type<ctor, decl, default, kind, ty, args>: Rule((
+        TypeCtor(ctor, "builtin", "state", decl, default, kind), TypeTerm(ctor, args, ty)
+    ) -> StateType(ty));
+    let state_value<ty, def, slot, v, decl>: Rule((
+        StateType(ty), Value(def, slot, ValueSpec::Of(v, ty, decl))
+    ) -> StateValue(v));
+    let operand<op, slot, v, pn, po, ps, pe>: Rule((
+        ScopeOp(op), Operand(op, slot, Expr::At(v, pn, po, ps, pe)), StateValue(v)
+    ) -> (StateOperand(v, op, slot), StateUse(v, Consumer::Inst(op))));
+    let theta<owner, r, g, selector, p, polarity>: Rule((
+        Control(owner, g, selector, true, OptRegion::Some(r), p, polarity), ScopeRegion(r)
+    ) -> ThetaBody(r));
+    List(state_type, state_value, operand, theta)
+};
+
+let exports = {
+    let ordinary<r, slot, v, pn, po, ps, pe>: Rule((
+        ScopeRegion(r), !ThetaBody(r), Yield(r, slot, Expr::At(v, pn, po, ps, pe))
+    ) -> Exported(r, always, slot, v));
+    let feedback_yield<r, slot, i, v, pn, po, ps, pe>: Rule((
+        ThetaBody(r), Binding(r, "feedback", i, slot), Yield(r, slot, Expr::At(v, pn, po, ps, pe))
+    ) -> (Exported(r, feedback, slot, v), ThetaRoot(r, feedback, v)));
+    let exit_yield<r, slot, i, v, pn, po, ps, pe>: Rule((
+        ThetaBody(r), Binding(r, "exit", i, slot), Yield(r, slot, Expr::At(v, pn, po, ps, pe))
+    ) -> (Exported(r, exit, slot, v), ThetaRoot(r, exit, v)));
+    let predicate<owner, r, g, selector, slot, polarity, v, pn, po, ps, pe>: Rule((
+        ThetaBody(r), Control(owner, g, selector, true, OptRegion::Some(r), slot, polarity),
+        Yield(r, slot, Expr::At(v, pn, po, ps, pe))
+    ) -> (ThetaRoot(r, feedback, v), ThetaRoot(r, exit, v)));
+    let state_export<r, path, slot, v>: Rule((
+        Exported(r, path, slot, v), StateValue(v)
+    ) -> StateUse(v, Consumer::Export(r, path)));
+    Schedule::Seq(List(Schedule::Once(List(ordinary, feedback_yield, exit_yield, predicate)), Schedule::Once(List(state_export))))
+};
+
+let lifetimes = {
+    let defined_at_op<v, r, op, slot, ty, decl>: Rule((
+        StateValue(v), Value(Def::Result(op), slot, ValueSpec::Of(v, ty, decl)), RegionMember(r, op)
+    ) -> (CfgLifetime(v, r), ResetOperation(v, op)));
+    let defined_at_entry<v, r, b, layout, slot, ty, decl>: Rule((
+        StateValue(v), Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl)), Block(b, OptRegion::Some(r), layout)
+    ) -> (CfgLifetime(v, r), ResetBlock(v, b)));
+    Schedule::Once(List(defined_at_op, defined_at_entry))
+};
+
+pub let candidates = || -> Schedule {
+    let effect<v, op, slot>: Rule(StateOperand(v, op, slot) -> EffectSite(op));
+    let terminator_region<v, r, use_, slot, b, pos>: Rule((
+        StateOperand(v, use_, slot), CfgMember(r, b, use_, pos), CfgLifetime(v, r)
+    ) -> TerminatorRegion(r));
+    let terminator<r, block, op, pos>: Rule((
+        TerminatorRegion(r), CfgMember(r, block, op, pos)
+    ) -> TerminatorSite(op));
+    let tied<op, other, k, k2, r, pos, pos2, disp, origin, origin2>: Rule((
+        ScopeOp(op), Operation(op, k, Place::InGraph(r), pos, disp, origin),
+        Operation(other, k2, Place::InGraph(r), pos2, disp, origin2), op != other
+    ) -> PositionTie(op));
+    Schedule::Seq(List(
+        Schedule::Saturate(members), Schedule::Saturate(uses), exports, lifetimes,
+        Schedule::Once(List(effect, terminator_region, tied)), Schedule::Once(List(terminator))
+    ))
+};
+
+let PotentialConflict: Relation<(ValueId, OperationId, Consumer)>;
+let AtRegion: Relation<(Consumer, RegionId, Consumer)>;
+let Demanded: Relation<(RegionId, Int, OperationId)>;
+let OnPath: Relation<(Consumer, RegionId, Int)>;
+let SamePath: Relation<(Consumer, Consumer, RegionId)>;
+let Exclusive: Relation<(OperationId, Consumer)>;
+
+let containment = {
+    let operand<v, op, r, slot>: Rule((
+        StateOperand(v, op, slot), RegionMember(r, op)
+    ) -> AtRegion(Consumer::Inst(op), r, Consumer::Inst(op)));
+    let exported<v, r, path>: Rule(
+        StateUse(v, Consumer::Export(r, path)) -> AtRegion(Consumer::Export(r, path), r, Consumer::Export(r, path)));
+    let enclosing<c, inner, rep, owner, mode, slot, entry, outer>: Rule((
+        AtRegion(c, inner, rep), Region(inner, mode, OptOp::Some(owner), slot, entry), RegionMember(outer, owner)
+    ) -> AtRegion(c, outer, Consumer::Inst(owner)));
+    List(operand, exported, enclosing)
+};
+
+let demands = {
+    let seed<r, path, v, op, slot, ty, decl, kind, pos, disp, origin>: Rule((
+        ThetaRoot(r, path, v), Value(Def::Result(op), slot, ValueSpec::Of(v, ty, decl)),
+        Operation(op, kind, Place::InGraph(r), pos, disp, origin)
+    ) -> Demanded(r, path, op));
+    let transitive<r, path, op, input>: Rule((Demanded(r, path, op), DependsOn(r, op, input)) -> Demanded(r, path, input));
+    let inst<c, r, rep, path>: Rule((AtRegion(c, r, Consumer::Inst(rep)), Demanded(r, path, rep)) -> OnPath(c, r, path));
+    let exported<c, r, path>: Rule(AtRegion(c, r, Consumer::Export(r, path)) -> OnPath(c, r, path));
+    List(seed, transitive, inst, exported)
+};
+
+let structured = {
+    let same_path<v, op, right, r, path>: Rule((
+        PotentialConflict(v, op, right), OnPath(Consumer::Inst(op), r, path), OnPath(right, r, path)
+    ) -> SamePath(Consumer::Inst(op), right, r));
+    let theta<v, op, right, r, a, b>: Rule((
+        PotentialConflict(v, op, right), AtRegion(Consumer::Inst(op), r, a), AtRegion(right, r, b),
+        ThetaBody(r), !SamePath(Consumer::Inst(op), right, r)
+    ) -> Exclusive(op, right));
+    let gamma<v, op, right, l, r, a, b, owner, c1, c2, d1, d2>: Rule((
+        PotentialConflict(v, op, right), AtRegion(Consumer::Inst(op), l, a), AtRegion(right, r, b),
+        Arm(owner, d1, c1, l), Arm(owner, d2, c2, r), l != r
+    ) -> Exclusive(op, right));
+    Schedule::Seq(List(Schedule::Once(List(same_path)), Schedule::Once(List(theta, gamma))))
+};
+
+let NonEmptyBlock: Relation<BlockId>;
+let FirstSlot: Table<BlockId, Int, Merge::Min>;
+let NextSlot: Table<(BlockId, Int), Int, Merge::Min>;
+let CfgStep: Relation<(RegionId, OperationId, OperationId, OptBlock)>;
+let InvalidEdge: Relation<(RegionId, OperationId, BlockId)>;
+let CheckedRegion: Relation<RegionId>;
+let CfgCheck: Relation<(ValueId, RegionId, OperationId, OperationId)>;
+let Reachable: Relation<(ValueId, RegionId, OperationId, OperationId)>;
+let ReachesOrUnknown: Relation<(ValueId, OperationId, OperationId)>;
+let CfgExclusive: Relation<(ValueId, OperationId, OperationId)>;
+
+let cfg = {
+    let first<r, b, op, pos>: Rule((CheckedRegion(r), CfgMember(r, b, op, pos)) -> (FirstSlot(b, pos), NonEmptyBlock(b)));
+    let next<r, b, op, pos, other, later>: Rule((
+        CheckedRegion(r), CfgMember(r, b, op, pos), CfgMember(r, b, other, later), pos < later
+    ) -> NextSlot(b, pos, later));
+    let sequential<r, b, op, pos, other, later>: Rule((
+        CfgMember(r, b, op, pos), NextSlot(b, pos, later), CfgMember(r, b, other, later)
+    ) -> CfgStep(r, op, other, OptBlock::None));
+    let jump<r, b, op, pos, dst, first, target>: Rule((
+        CfgMember(r, b, op, pos), TerminatorEdge(op, dst), FirstSlot(dst, first), CfgMember(r, dst, target, first)
+    ) -> CfgStep(r, op, target, OptBlock::Some(dst)));
+    let outside<r, b, op, pos, dst>: Rule((
+        CfgMember(r, b, op, pos), TerminatorEdge(op, dst), !BlockInRegion(dst, r)
+    ) -> InvalidEdge(r, op, dst));
+    let empty<r, b, op, pos, dst, layout>: Rule((
+        CheckedRegion(r), CfgMember(r, b, op, pos), TerminatorEdge(op, dst), Block(dst, OptRegion::Some(r), layout), !NonEmptyBlock(dst)
+    ) -> InvalidEdge(r, op, dst));
+    let check<v, r, left, right, lb, rb, lpos, rpos>: Rule((
+        PotentialConflict(v, left, Consumer::Inst(right)), !Exclusive(left, Consumer::Inst(right)),
+        CfgMember(r, lb, left, lpos), CfgMember(r, rb, right, rpos), CfgLifetime(v, r),
+        !ResetOperation(v, left), !ResetOperation(v, right)
+    ) -> (CfgCheck(v, r, left, right), CheckedRegion(r)));
+    let seed<v, r, left, right>: Rule(CfgCheck(v, r, left, right)
+        -> (Reachable(v, r, left, left), Reachable(v, r, right, right)));
+    // Reaching the definition again starts another lifetime of the state.
+    let forward<v, r, start, current, next>: Rule((
+        Reachable(v, r, start, current), CfgStep(r, current, next, OptBlock::None),
+        !ResetOperation(v, next)
+    ) -> Reachable(v, r, start, next));
+    let branch<v, r, start, current, next, target>: Rule((
+        Reachable(v, r, start, current), CfgStep(r, current, next, OptBlock::Some(target)),
+        !ResetOperation(v, next), !ResetBlock(v, target)
+    ) -> Reachable(v, r, start, next));
+    let reaches<v, r, left, right>: Rule((
+        CfgCheck(v, r, left, right), Reachable(v, r, left, right)
+    ) -> ReachesOrUnknown(v, left, right));
+    let reverse<v, r, left, right>: Rule((
+        CfgCheck(v, r, left, right), Reachable(v, r, right, left)
+    ) -> ReachesOrUnknown(v, right, left));
+    let unknown<v, r, start, current, dst>: Rule((
+        Reachable(v, r, start, current), InvalidEdge(r, current, dst), !ResetBlock(v, dst)
+    ) -> ReachesOrUnknown(v, start, start));
+    let exclusive<v, r, left, right>: Rule((
+        CfgCheck(v, r, left, right), !ReachesOrUnknown(v, left, right), !ReachesOrUnknown(v, right, left),
+        !ReachesOrUnknown(v, left, left), !ReachesOrUnknown(v, right, right)
+    ) -> CfgExclusive(v, left, right));
+    Schedule::Seq(List(
+        Schedule::Once(List(check)), Schedule::Once(List(first, next)),
+        Schedule::Once(List(sequential, jump, outside, empty, seed)),
+        Schedule::Saturate(List(forward, branch)), Schedule::Once(List(reaches, reverse, unknown)), Schedule::Once(List(exclusive))
+    ))
+};
+
+let ConflictValue: Relation<ValueId>;
+let OpOrder: Relation<(OperationId, Vec<Int>)>;
+let GraphMemberOrder: Relation<(RegionId, OperationId, Int, Int)>;
+
+let diagnostics = {
+    let graph_tied<r, op, k, pos, disp, origin, tie>: Rule((
+        TiedPosition(op, tie), Operation(op, k, Place::InGraph(r), pos, disp, origin)
+    ) -> GraphMemberOrder(r, op, disp, tie));
+    let graph_untied<r, op, k, pos, disp, origin>: Rule((
+        ScopeOp(op), Operation(op, k, Place::InGraph(r), pos, disp, origin), !PositionTie(op)
+    ) -> GraphMemberOrder(r, op, disp, 0));
+    let root<op>: Rule(StateRoot(op) -> OpOrder(op, vec_empty()));
+    let graph<r, d, owner, rslot, entry, op, major, minor, prefix>: Rule((
+        Region(r, d, OptOp::Some(owner), rslot, entry), OpOrder(owner, prefix), GraphMemberOrder(r, op, major, minor)
+    ) -> OpOrder(op, vec_append(prefix, vec_of(List(2, rslot, major, minor)))));
+    let ordered<r, d, owner, rslot, entry, op, b, layout, pos, prefix>: Rule((
+        Region(r, d, OptOp::Some(owner), rslot, entry), OpOrder(owner, prefix), CfgMember(r, b, op, pos),
+        Block(b, OptRegion::Some(r), layout)
+    ) -> OpOrder(op, vec_append(prefix, vec_of(List(2, rslot, layout, pos)))));
+    let operand<v, op, slot, prefix>: Rule((
+        ConflictValue(v), StateOperand(v, op, slot), OpOrder(op, prefix)
+    ) -> StateConflict(v, vec_append(prefix, vec_of(List(0, slot)))));
+    let exported<v, r, path, slot, d, owner, rslot, entry, prefix>: Rule((
+        ConflictValue(v), Exported(r, path, slot, v), Region(r, d, OptOp::Some(owner), rslot, entry), OpOrder(owner, prefix)
+    ) -> StateConflict(v, vec_append(prefix, vec_of(List(1, 0 - rslot, path, slot)))));
+    Schedule::Seq(List(Schedule::Once(List(graph_tied, graph_untied)), Schedule::Saturate(List(root, graph, ordered)), Schedule::Once(List(operand, exported))))
+};
+
+pub let verify = || -> Schedule {
+    let potential<v, op, slot, other>: Rule((
+        MemoryChange(op), StateOperand(v, op, slot), StateUse(v, other), Consumer::Inst(op) != other
+    ) -> PotentialConflict(v, op, other));
+    let concurrent_ops<v, left, right>: Rule((
+        PotentialConflict(v, left, Consumer::Inst(right)), !Exclusive(left, Consumer::Inst(right)), !CfgExclusive(v, left, right)
+    ) -> ConflictValue(v));
+    let concurrent_export<v, left, r, path>: Rule((
+        PotentialConflict(v, left, Consumer::Export(r, path)), !Exclusive(left, Consumer::Export(r, path))
+    ) -> ConflictValue(v));
+    Schedule::Seq(List(
+        candidates(), Schedule::Once(List(potential)), Schedule::Saturate(containment),
+        Schedule::Saturate(readers), Schedule::Once(dependencies), Schedule::Saturate(demands),
+        structured, cfg, Schedule::Once(List(concurrent_ops, concurrent_export)), diagnostics
+    ))
+};

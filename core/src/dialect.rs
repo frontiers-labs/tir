@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::parse::Span;
 use crate::parse::text::Parser as IRParser;
-use crate::{Context, Error, OpHandle, Operation};
+use crate::{Context, Error, Operation, Registry};
 
 pub type OperationParser = fn(&mut IRParser, &Context) -> Result<Box<dyn Operation>, (Span, Error)>;
 
@@ -17,10 +17,8 @@ pub trait Dialect: 'static + Send + Sync + Any {
     where
         Self: Sized;
 
-    fn register_operations(&mut self, context: &Context);
-    fn register_types(&mut self, context: &Context);
-
-    fn get_dyn_op(&self, op: OpHandle) -> Box<dyn Operation>;
+    fn register_operations(&mut self, registry: &mut Registry);
+    fn register_types(&mut self, registry: &mut Registry);
 
     fn get_parser(&self, name: &str) -> Result<OperationParser, Error>;
 }

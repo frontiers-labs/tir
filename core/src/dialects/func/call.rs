@@ -73,7 +73,7 @@ impl CallOp {
 
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
-        let ret_type = context.get_value(self.result()).ty();
+        let ret_type = context.view().get_value(self.result()).ty();
         let is_unit = ret_type == UnitType::new(&context);
 
         // A unit result is not spelled, so the binding is written by hand:
@@ -105,14 +105,16 @@ impl CallOp {
                 if i > 0 {
                     fmt.write(", ")?;
                 }
-                context.print_type(context.get_value(*arg).ty(), fmt)?;
+                context
+                    .registry()
+                    .print_type(context.view().get_value(*arg).ty(), fmt)?;
             }
         }
         fmt.write(")")?;
 
         if !is_unit {
             fmt.write(" -> ")?;
-            context.print_type(ret_type, fmt)?;
+            context.registry().print_type(ret_type, fmt)?;
         }
         if self.has_result_address() {
             fmt.write(" result_address")?;

@@ -68,8 +68,8 @@ impl ComputationType {
             .expect("a binary16, binary32 or binary64 computation type")
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
-        Ctor::spelling(context, &COMPUTATION)
+    pub fn spelling(terms: &crate::ty::Terms) -> TypeSpelling {
+        Ctor::spelling(terms, &COMPUTATION)
     }
 }
 
@@ -164,7 +164,7 @@ impl BinaryOp {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
-        let storage = context.get_value(lhs).ty();
+        let storage = context.view().get_value(lhs).ty();
         let computation = ComputationType::new(
             context,
             storage,

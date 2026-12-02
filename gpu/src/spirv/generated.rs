@@ -258,7 +258,7 @@ pub(crate) fn build_generated(
     if operands.len() != arity {
         return None;
     }
-    let result = context.create_value(result_type, None).id();
+    let result = context.builder().create_value(result_type, None).id();
     let instance = tir::NewOp::new_dynamic(
         ("spirv", name),
         context.clone(),
@@ -267,6 +267,6 @@ pub(crate) fn build_generated(
         vec![],
         vec![],
     );
-    let op = context.add_operation(insertion, instance);
+    let op = instance.insert(context, insertion);
     Some((op.id, result))
 }

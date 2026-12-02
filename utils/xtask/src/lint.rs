@@ -40,6 +40,7 @@ pub struct Options {
 enum Lint {
     Scripts,
     Dependencies,
+    Bylaw,
     Dupehound,
     AstGrep,
     Clippy,
@@ -522,6 +523,7 @@ pub fn run(root: &Path, options: Options) -> anyhow::Result<()> {
     let rules: &[(Lint, &dyn LintRule)] = &[
         (Lint::Scripts, &crate::scripts::Scripts),
         (Lint::Dependencies, &Dependencies),
+        (Lint::Bylaw, &crate::bylaw::Bylaw),
         (Lint::Dupehound, &crate::dupehound::Dupehound),
         (Lint::AstGrep, &crate::ast_grep::RuleTests),
         (Lint::AstGrep, &crate::ast_grep::AstGrep),

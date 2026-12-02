@@ -48,7 +48,7 @@ fn fusion_pair(
     use tir_sim::scoreboard::{phys_regs, Prf, ScoreboardInstr};
 
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<LatencyDialect>();
+    context.registry_mut().register_dialect::<LatencyDialect>();
     let model = fusion_core_model();
     let prf = Prf {
         class_to_file: std::collections::HashMap::from([("Gpr".to_string(), "Gpr".to_string())]),
@@ -112,8 +112,8 @@ fn fusion_groups(
 
 fn record() -> (tir::Context, Executor) {
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<AsmDialect>();
-    context.register_dialect::<LatencyDialect>();
+    context.registry_mut().register_dialect::<AsmDialect>();
+    context.registry_mut().register_dialect::<LatencyDialect>();
     let parser = tir::backend::AsmParser::new(get_instruction_parsers(Feature::ALL).0);
     let module = parser
         .parse_asm(
@@ -190,7 +190,7 @@ fn add_imm_latency(imm: i64) -> u16 {
     use tir::backend::MachineInstruction;
     use tir::Operation;
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<LatencyDialect>();
+    context.registry_mut().register_dialect::<LatencyDialect>();
     let op = AddImmOpBuilder::new(&context)
         .attr("imm", AttributeValue::Int(imm))
         .try_build()
@@ -220,7 +220,7 @@ fn div_schedule(
     use tir::backend::{phys_attr, MachineInstruction};
     use tir::Operation;
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<LatencyDialect>();
+    context.registry_mut().register_dialect::<LatencyDialect>();
     let mut builder = DivOpBuilder::new(&context);
     if let Some(rhs) = rhs {
         builder = builder.attr("rhs", phys_attr((RegClass::Gpr.id(), rhs)));

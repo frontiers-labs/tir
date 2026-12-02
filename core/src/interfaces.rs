@@ -88,8 +88,7 @@ pub use generated::ResourceEffects;
 /// stops) and the op's results. The ranges have one length and the values at
 /// one offset share a type, which is what an op's `binds:` declaration states
 /// and its verifier checks. The ranges are the declaration; a reader wants
-/// the values, which [`crate::binding::carried`] and
-/// [`crate::binding::state_chains`] name.
+/// the values, which [`crate::binding::carried`] names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub operands: std::ops::Range<usize>,
@@ -116,9 +115,6 @@ pub use generated::Gamma;
 /// A δ node: a data object with an address, and an initializer image when it
 /// defines one here.
 pub use generated::Global;
-/// An operation that maps explicit operands to one region's ports and that
-/// region's yields to its results without loop or branch control flow.
-pub use generated::RegionBinding;
 /// A structured loop over an unordered body (θ): the body reads the carried
 /// values through its ports and produces a predicate, the values the next
 /// iteration carries, and the values the op produces once the predicate is

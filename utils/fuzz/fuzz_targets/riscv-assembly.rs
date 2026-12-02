@@ -11,10 +11,17 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok(input) = std::str::from_utf8(data) {
         let context = tir::Context::with_default_dialects();
-        context.register_dialect::<tir::backend::AsmDialect>();
-        context.register_dialect::<tir_riscv::RiscvDialect>();
+        context
+            .registry_mut()
+            .register_dialect::<tir::backend::AsmDialect>();
+        context
+            .registry_mut()
+            .register_dialect::<tir_riscv::RiscvDialect>();
 
-        let rv = context.find_dialect::<tir_riscv::RiscvDialect>().unwrap();
+        let rv = context
+            .registry()
+            .find_dialect::<tir_riscv::RiscvDialect>()
+            .unwrap();
         let parser = rv.get_asm_parser();
 
         let Ok(module) = parser.parse_asm(&context, input) else {

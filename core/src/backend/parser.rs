@@ -93,7 +93,11 @@ impl AsmParser {
                                 position: 0,
                             };
 
-                            cur_region = global_op.regions().next();
+                            cur_region = global_op
+                                .handle()
+                                .regions()
+                                .first()
+                                .map(|&id| context.get_region(id));
                             cur_entry = Some(global_op.body());
                             at_entry = true;
                             block_has_content = false;
@@ -116,9 +120,9 @@ impl AsmParser {
                             labels.insert(name, entry.id());
                             entry_named = true;
                         } else {
-                            let block = context.create_block(vec![]);
+                            let block = crate::BlockHandle::create(context, vec![]);
                             region.add_block(block.id());
-                            context.set_block_attr(
+                            context.builder().set_block_attr(
                                 block.id(),
                                 "name",
                                 AttributeValue::Str(name.clone().into()),
@@ -220,7 +224,7 @@ impl AsmParser {
         }
 
         if !labels.is_empty() {
-            context.resolve_asm_labels(&labels);
+            context.builder().resolve_asm_labels(&labels);
         }
 
         Ok(module)

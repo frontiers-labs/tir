@@ -116,7 +116,7 @@ impl FnCodegen<'_> {
             self.result_type = Some(result);
             self.open_return_value_slot(result);
         }
-        let exit = self.context.create_block(vec![]);
+        let exit = tir::BlockHandle::create(self.context, vec![]);
         self.exit_block = Some(exit.clone());
 
         for &statement in statements {
@@ -160,15 +160,16 @@ impl FnCodegen<'_> {
     }
 
     pub(super) fn new_block(&mut self) -> tir::BlockHandle {
-        let block = self.context.create_block(vec![]);
+        let block = tir::BlockHandle::create(self.context, vec![]);
         self.context.get_region(self.region).add_block(block.id());
         block
     }
 
     pub(super) fn new_block_with_arg(&mut self, ty: tir::TypeId) -> (tir::BlockHandle, ValueId) {
-        let value = self.context.create_value(ty, None);
+        let builder = self.context.builder();
+        let value = builder.create_value(ty, None);
         let id = value.id();
-        let block = self.context.create_block(vec![value]);
+        let block = tir::BlockHandle::create(self.context, vec![value]);
         self.context.get_region(self.region).add_block(block.id());
         (block, id)
     }
@@ -479,8 +480,8 @@ impl FnCodegen<'_> {
         &mut self,
         lower: impl FnOnce(&mut Self) -> Result<(), Diagnostic>,
     ) -> Result<tir::RegionId, Diagnostic> {
-        let region = self.context.create_region();
-        let entry = self.context.create_block(vec![]);
+        let region = tir::RegionHandle::create(self.context);
+        let entry = tir::BlockHandle::create(self.context, vec![]);
         region.add_block(entry.id());
         let enclosing = (
             std::mem::replace(&mut self.region, region.id()),
@@ -506,7 +507,7 @@ impl FnCodegen<'_> {
     fn lower_switch(&mut self, stmt: NodeId) -> Result<(), Diagnostic> {
         let mut children = self.ast.children(stmt);
         let value = self.lower_expr(children.next().unwrap())?;
-        let value_ty = self.context.get_value(value).ty();
+        let value_ty = self.context.view().get_value(value).ty();
         let body = children.next().unwrap();
         let mut items = Vec::new();
         self.flatten_switch_items(body, &mut items)?;
@@ -753,7 +754,7 @@ impl FnCodegen<'_> {
     }
 
     pub(super) fn truth_value(&mut self, value: ValueId) -> ValueId {
-        let ty = self.context.get_value(value).ty();
+        let ty = self.context.view().get_value(value).ty();
         if ty == IntegerType::new(self.context, 1) {
             return value;
         }
@@ -761,7 +762,7 @@ impl FnCodegen<'_> {
     }
 
     pub(super) fn promote_boolean_result(&mut self, value: ValueId, target: TypeId) -> ValueId {
-        if self.context.get_value(value).ty() != IntegerType::new(self.context, 1) {
+        if self.context.view().get_value(value).ty() != IntegerType::new(self.context, 1) {
             return value;
         }
         b::extui(self.context, value, target)
@@ -784,7 +785,7 @@ impl FnCodegen<'_> {
     }
 
     pub(super) fn compare_against_zero(&mut self, value: ValueId, predicate: Predicate) -> ValueId {
-        let ty = self.context.get_value(value).ty();
+        let ty = self.context.view().get_value(value).ty();
         if FloatType::view(&self.context, ty).is_some() {
             let zero = self.float_zero(ty);
             let predicate = match predicate {

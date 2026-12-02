@@ -35,9 +35,9 @@ impl VarArgsType {
         VARARGS.is(terms, ty).then_some(Self)
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: VARARGS.id(context),
+            ctor: VARARGS.id(terms),
             keys: &["varargs"],
             parse: |_, _, context| Ok(Self::new(context)),
             print: |_, _, fmt| fmt.write("varargs"),
@@ -62,7 +62,7 @@ static FN: Ctor = Ctor::new(TypeCtor {
 ///
 /// A λ node produces one of these, and a call consumes it, so "which function
 /// runs here" is a def-use question. A variadic signature ends in a
-/// variadic-tail parameter type (see [`Context::is_variadic_tail`]) rather
+/// variadic-tail parameter type (see [`crate::Registry::is_variadic_tail`]) rather
 /// than carrying a separate flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnType {
@@ -101,13 +101,13 @@ impl FnType {
 
     /// The parameter and return types of `value`, when it is a function value.
     pub fn signature_of(context: &Context, value: crate::ValueId) -> Option<(Vec<TypeId>, TypeId)> {
-        let signature = Self::view(context, context.get_value(value).ty())?;
+        let signature = Self::view(context, context.view().get_value(value).ty())?;
         Some((signature.params, signature.ret))
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: FN.id(context),
+            ctor: FN.id(terms),
             keys: &["fn"],
             parse: |_, parser, context| {
                 if !parser.parse_token("<") {

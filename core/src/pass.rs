@@ -284,9 +284,8 @@ pub trait Pass: Send {
         PassTarget::Any
     }
 
-    /// Run on `op`, selecting relevant operation IDs through egglog queries on
-    /// the IR database rather than traversing the operation graph.
-    fn run(&mut self, op: OpId, context: &Context) -> Result<(), PassError>;
+    /// Build a self-contained egglog executable bound to `root`.
+    fn schedule(&self, root: OpId) -> Result<tir_egglog::Executable, PassError>;
 }
 
 enum PipelineStep {
@@ -344,7 +343,7 @@ impl PassManager {
 
     pub fn run_on_op_id(&mut self, context: &Context, root: OpId) -> Result<OpId, PassError> {
         for step in &mut self.steps {
-            if !context.has_operation(root) {
+            if !context.view().has_operation(root) {
                 break;
             }
             match step {
@@ -369,11 +368,20 @@ impl PassManager {
                             });
                         }
                     }
-                    pass.run(root, context)?;
+                    let executable = pass.schedule(root)?;
+                    executable
+                        .run(&mut context.database_mut())
+                        .map_err(|error| match error {
+                            tir_egglog::Error::Diagnostic(message) => PassError::InvalidIR {
+                                pass: pass.name(),
+                                error: crate::Error::VerificationError(message),
+                            },
+                            other => PassError::InvalidRuleSet(other.to_string()),
+                        })?;
                 }
                 PipelineStep::Nest(name, pipeline) => {
-                    for id in context.subtree_ops(&[root]) {
-                        if id == root || !context.has_operation(id) {
+                    for id in crate::analysis::subtree_ops(context, &[root]) {
+                        if id == root || !context.view().has_operation(id) {
                             continue;
                         }
                         let op = context.get_op(id);
@@ -391,7 +399,8 @@ impl PassManager {
                     for _ in 0..*cap {
                         let previous = context.ir_revision();
                         pipeline.run_on_op_id(context, root)?;
-                        if context.ir_revision() == previous || !context.has_operation(root) {
+                        if context.ir_revision() == previous || !context.view().has_operation(root)
+                        {
                             break;
                         }
                     }

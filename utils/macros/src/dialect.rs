@@ -23,14 +23,12 @@ pub fn construct_dialect(item: TokenStream) -> TokenStream {
 
     quote! {
         pub struct #struct_name {
-            dyn_converters: std::collections::HashMap<tir::OperationName, fn(tir::OpHandle) -> Box<dyn tir::Operation>>,
             parsers: std::collections::HashMap<&'static str, fn(&mut tir::parse::text::Parser<'_>, &tir::Context) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)>>,
         }
 
         impl tir::Dialect for #struct_name {
             fn new() -> std::sync::Arc<dyn tir::Dialect> {
                 std::sync::Arc::new(#struct_name {
-                    dyn_converters: std::collections::HashMap::new(),
                     parsers: std::collections::HashMap::new(),
                 })
             }
@@ -41,12 +39,6 @@ pub fn construct_dialect(item: TokenStream) -> TokenStream {
 
             #register_operations
             #register_types
-
-            fn get_dyn_op(&self, op: tir::OpHandle) -> Box<dyn tir::Operation> {
-               assert_eq!(op.dialect(), tir::DialectName::of::<Self>());
-               let converter = self.dyn_converters.get(&op.name()).unwrap();
-               converter(op)
-            }
 
             fn get_parser(&self, name: &str)
             -> Result<fn(&mut tir::parse::text::Parser<'_>, &tir::Context) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)>, tir::Error> {
@@ -200,14 +192,13 @@ fn make_register_operations(dialect: &Ident, operations: &[Ident]) -> proc_macro
         .map(|name| {
             quote! {
                 assert_eq!(tir::DialectName::of_operation::<#name>(), tir::DialectName::of::<#dialect>());
-                self.dyn_converters.insert(tir::OperationName::of::<#name>(), #name::from_op_instance_dyn);
                 self.parsers.insert(<#name as tir::Operation>::name(), #name::parse);
-                #name::register_interfaces(context);
+                #name::register_interfaces(registry);
             }
         })
         .collect::<Vec<_>>();
     quote! {
-        fn register_operations(&mut self, context: &tir::Context) {
+        fn register_operations(&mut self, registry: &mut tir::Registry) {
             use tir::Operation;
             #(#op)*
         }
@@ -219,30 +210,33 @@ fn make_register_types(
     types: &[Expr],
     type_parsers: Option<&Expr>,
 ) -> proc_macro2::TokenStream {
-    // `X` registers `X::spelling(context)`; `X(args)` one of the spellings
-    // `X` hosts, `X::spelling(context, args)`.
+    // `X` registers `X::spelling(registry.terms())`; `X(args)` one of the
+    // spellings `X` hosts, `X::spelling(registry.terms(), args)`.
     let ty = types
         .iter()
         .map(|ty| {
             let spelling = match ty {
                 Expr::Call(call) => {
                     let (host, args) = (&call.func, &call.args);
-                    quote! { #host::spelling(context, #args) }
+                    quote! { #host::spelling(registry.terms(), #args) }
                 }
-                host => quote! { #host::spelling(context) },
+                host => quote! { #host::spelling(registry.terms()) },
             };
-            quote! { context.register_type(#dialect_name, &#spelling); }
+            quote! {
+                let spelling = #spelling;
+                registry.register_type(#dialect_name, &spelling);
+            }
         })
         .collect::<Vec<_>>();
     let extra = type_parsers.map(|expr| {
         quote! {
             for (key, parser) in #expr {
-                context.register_type_parser(#dialect_name, key, parser);
+                registry.register_type_parser(#dialect_name, key, parser);
             }
         }
     });
     quote! {
-        fn register_types(&mut self, context: &tir::Context) {
+        fn register_types(&mut self, registry: &mut tir::Registry) {
             #(#ty)*
             #extra
         }

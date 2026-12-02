@@ -33,12 +33,3 @@ pub use promote_nodes::PromoteNodesPass;
 pub use restructure::RestructureNodesPass;
 pub use symbol_uniqueness::CheckUniqueSymbolsPass;
 pub use verify_deps::VerifyDepsPass;
-
-/// Append the standard mid-end simplification sequence (`eqsat`, `memopt`,
-/// `control-simplify`, `dce`) to `pm`.
-pub fn add_simplify_pipeline(pm: &mut crate::PassManager) {
-    pm.add_pass(EqSatPass::new())
-        .add_pass(MemoryOptPass::new())
-        .add_pass(ControlSimplifyPass::new())
-        .add_pass(DeadCodeEliminationPass::new());
-}

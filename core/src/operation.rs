@@ -1,11 +1,12 @@
+use std::any::Any;
+
 use crate::{
-    BlockId, Context, ContextIterator, Error, GetFromContext,
+    BlockId, Context, Error,
     ir_formatter::IRFormatter,
     parse::{Span, text::Parser as IRParser},
     region::RegionId,
     value::ValueId,
 };
-use std::any::Any;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OperationName(&'static str);
@@ -63,33 +64,8 @@ impl std::fmt::Debug for DialectName {
     }
 }
 
-pub type ErasedOpInterface = Box<dyn Any>;
-pub type OpInterfaceConverter = fn(OpHandle) -> ErasedOpInterface;
-
-struct InterfaceValue<I: ?Sized + 'static>(Box<I>);
-
 pub trait ImplementsOpInterface<I: ?Sized + 'static>: Operation {
     fn into_interface(self: Box<Self>) -> Box<I>;
-}
-
-pub fn erase_op_interface<I: ?Sized + 'static>(value: Box<I>) -> ErasedOpInterface {
-    Box::new(InterfaceValue::<I>(value))
-}
-
-pub fn downcast_op_interface<I: ?Sized + 'static>(erased: ErasedOpInterface) -> Option<Box<I>> {
-    erased
-        .downcast::<InterfaceValue<I>>()
-        .ok()
-        .map(|boxed| boxed.0)
-}
-
-pub fn op_interface_converter<Op, I>(instance: OpHandle) -> ErasedOpInterface
-where
-    Op: ImplementsOpInterface<I>,
-    I: ?Sized + 'static,
-{
-    let op = Box::new(Op::from_op_instance(instance));
-    erase_op_interface(ImplementsOpInterface::<I>::into_interface(op))
 }
 
 id_newtype!(OpId);
@@ -159,11 +135,6 @@ pub trait Operation: 'static + Any {
     where
         Self: Sized;
 
-    fn regions(&self) -> ContextIterator<RegionId> {
-        let handle = self.handle();
-        ContextIterator::new(handle.context.clone(), handle.regions().to_vec())
-    }
-
     fn operands(&self) -> ValueIds {
         self.handle().operands()
     }
@@ -197,7 +168,7 @@ pub trait Operation: 'static + Any {
         self.handle().attr(name)
     }
 
-    fn register_interfaces(_context: &Context)
+    fn register_interfaces(_registry: &mut crate::Registry)
     where
         Self: Sized,
     {
@@ -320,7 +291,7 @@ pub enum InsertionPoint {
 }
 
 /// An operation as it is described before the context stores it: the parts a
-/// builder assembles, handed to [`crate::Context::add_operation`] in one go.
+/// builder assembles, handed to [`NewOp::insert`] in one go.
 pub struct NewOp {
     pub(crate) declaration: tir_egglog::NativeIdentity,
     pub(crate) operands: Vec<ValueId>,
@@ -330,15 +301,27 @@ pub struct NewOp {
 }
 
 impl NewOp {
+    /// Store this operation and its structural facts at the insertion point.
+    pub fn insert(self, context: &Context, insertion: InsertionPoint) -> OpHandle {
+        let builder = context.builder();
+        let id = builder.add_operation(insertion, self);
+        let op = OpHandle {
+            context: context.clone(),
+            id,
+        };
+        builder.normalize_op(&op);
+        op
+    }
+
     /// The op a builder assembled: its ports, and in `parts` the attributes.
     pub fn new<T: Operation>(
-        context: Context,
+        _context: Context,
         operands: Vec<ValueId>,
         results: Vec<ValueId>,
         regions: Vec<RegionId>,
         parts: NewOpParts,
     ) -> Self {
-        context.register_operation::<T>();
+        crate::registry::check_registered_operation::<T>();
         Self::from_declaration(
             T::native_identity(),
             operands,
@@ -367,14 +350,13 @@ impl NewOp {
     /// Resolve a textual operation at a parser or encoding boundary.
     pub fn new_dynamic(
         identity: (&'static str, &'static str),
-        context: Context,
+        _context: Context,
         operands: Vec<ValueId>,
         results: Vec<ValueId>,
         regions: Vec<RegionId>,
         attributes: Vec<crate::attributes::NamedAttribute>,
     ) -> Self {
-        let kind = context
-            .resolve_native_operation(identity)
+        let kind = crate::registry::resolve_native_operation(identity)
             .unwrap_or_else(|| panic!("unregistered operation {}.{}", identity.0, identity.1));
         Self::from_declaration(kind, operands, results, regions, attributes)
     }
@@ -387,8 +369,8 @@ pub type RegionIds = smallvec::SmallVec<[RegionId; 2]>;
 ///
 /// Reads go to the context's storage as they are asked for, so a handle always
 /// answers with the operation as it stands now. Ids are never reused, so
-/// [`OpHandle::is_live`] answers whether the op was erased, and debug builds
-/// additionally panic on any read through a handle to an erased op.
+/// [`crate::IrView::has_operation`] answers whether the op is still live, and debug
+/// builds additionally panic on any read through a handle to an erased op.
 #[derive(Clone)]
 pub struct OpHandle {
     pub context: Context,
@@ -405,64 +387,59 @@ impl OpHandle {
     fn context(&self) -> crate::Context {
         let context = self.context.clone();
         debug_assert!(
-            context.has_operation(self.id),
+            context.view().has_operation(self.id),
             "handle to erased operation {:?}",
             self.id
         );
         context
     }
 
-    /// Whether the operation this handle names still exists.
-    pub fn is_live(&self) -> bool {
-        self.context.has_operation(self.id)
-    }
-
     pub fn operands(&self) -> ValueIds {
-        self.context().op_operands(self.id)
+        self.context().view().op_operands(self.id)
     }
 
     pub fn results(&self) -> ValueIds {
-        self.context().op_results(self.id)
+        self.context().view().op_results(self.id)
     }
 
     /// The operands that are not memory states.
     pub fn value_operands(&self) -> ValueIds {
-        self.context().values_among(&self.operands())
+        self.context().view().values_among(&self.operands())
     }
 
     /// The operands that are memory states: the chains this op observes.
     pub fn state_operands(&self) -> ValueIds {
-        self.context().states_among(&self.operands())
+        self.context().view().states_among(&self.operands())
     }
 
     /// The results that are not memory states.
     pub fn value_results(&self) -> ValueIds {
-        self.context().values_among(&self.results())
+        self.context().view().values_among(&self.results())
     }
 
     /// The results that are memory states: the chains this op leaves behind.
     pub fn state_results(&self) -> ValueIds {
-        self.context().states_among(&self.results())
+        self.context().view().states_among(&self.results())
     }
 
     pub fn regions(&self) -> RegionIds {
-        self.context().op_regions(self.id)
+        self.context().view().op_regions(self.id)
     }
 
     pub fn attributes(&self) -> Vec<crate::attributes::NamedAttribute> {
-        self.context().op_attributes(self.id)
+        self.context().view().op_attributes(self.id)
     }
 
     /// The value of the attribute called `name`, resolving the name through the
     /// owning context's interner.
     pub fn attr(&self, name: &str) -> Option<crate::attributes::AttributeValue> {
-        self.context().with_attr(self.id, name, Clone::clone)
+        self.context().view().with_attr(self.id, name, Clone::clone)
     }
 
     /// [`OpHandle::attr`] for a name already interned, which is the form a
     /// repeated lookup wants: the comparison is on `u32`s.
     pub fn attr_sym(&self, name: tir_adt::Sym) -> Option<crate::attributes::AttributeValue> {
-        self.context().op_attr_sym(self.id, name)
+        self.context().view().op_attr_sym(self.id, name)
     }
 
     /// Returns an opaque name for textual output, not operation identity.
@@ -481,17 +458,24 @@ impl OpHandle {
     }
 
     fn identity(&self) -> (&'static str, &'static str) {
-        self.context().op_identity(self.id)
+        let kind = self
+            .context()
+            .view()
+            .operation_kind(self.id)
+            .unwrap_or_else(|| std::panic::panic_any(self.id.number().to_string()));
+        let schema = crate::registry::schema_for_kind(kind)
+            .unwrap_or_else(|| std::panic::panic_any(kind.as_str()));
+        (schema.dialect, schema.name)
     }
 
     /// The block that holds this operation, or `None` if it is detached or the root.
     pub fn parent_block(&self) -> Option<crate::BlockId> {
-        self.context().parent_block(self.id)
+        self.context().view().parent_block(self.id)
     }
 
     /// Returns whether this operation has type `T`.
     pub fn is<T: Operation>(&self) -> bool {
-        self.context().operation_kind(self.id) == Some(T::native_identity())
+        self.context().view().operation_kind(self.id) == Some(T::native_identity())
     }
 
     pub fn as_op<T: Operation + Sized>(self) -> Option<T> {
@@ -503,20 +487,27 @@ impl OpHandle {
     }
 
     pub fn as_dyn_op(self) -> Box<dyn Operation> {
-        let context = self.context();
-        context.get_dyn_op(self)
+        let kind = self
+            .context()
+            .view()
+            .operation_kind(self.id)
+            .expect("live operation");
+        crate::registry::operation_factory(kind).expect("registered operation constructor")(self)
     }
 
     pub fn as_interface<I: ?Sized + 'static>(self) -> Option<Box<I>> {
         let context = self.context();
-        context.get_op_interface::<I>(self)
+        let kind = context.view().operation_kind(self.id)?;
+        let converter = context.registry().find_op_interface::<I>(&kind)?;
+        Some(converter(self))
     }
 
     pub fn has_interface<I: ?Sized + 'static>(&self) -> bool {
         let context = self.context();
         context
+            .view()
             .operation_kind(self.id)
-            .is_some_and(|kind| context.kind_has_interface::<I>(&kind))
+            .is_some_and(|kind| context.registry().find_op_interface::<I>(&kind).is_some())
     }
 }
 
@@ -530,18 +521,6 @@ impl OpId {
     /// The def site of a value no operation defines: a block or region
     /// argument. See [`crate::Value::defining_op`].
     pub const ARGUMENT: OpId = OpId(u32::MAX);
-
-    pub fn invalid() -> Self {
-        Self::default()
-    }
-}
-
-impl GetFromContext for OpId {
-    type Item = OpHandle;
-
-    fn get_from_context(&self, context: &crate::Context) -> Self::Item {
-        context.get_op(*self)
-    }
 }
 
 pub(crate) fn operand_fields(
@@ -630,7 +609,7 @@ fn infer_operand_segments(
                 .collect());
         }
     }
-    let edges = instance.context.op_successors(instance.id);
+    let edges = instance.context.view().op_successors(instance.id);
     if !edges.is_empty() && fields.len() == edges.len() + 1 && !fields[0].variadic {
         let mut sizes = Vec::with_capacity(fields.len());
         sizes.push(1);

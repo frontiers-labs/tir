@@ -1,5 +1,4 @@
-use crate::backend::PhysReg;
-use tir::{Context, OpId, Pass, PassError};
+use tir::{Executable, OpId, Pass, PassError};
 
 /// Architectural metadata for one register class.
 #[derive(Debug, Clone)]
@@ -91,23 +90,6 @@ impl RegClassId {
         self.0.registers.contains(&index)
     }
 
-    /// Whether both classes name the same physical registers at equal indices: one
-    /// file, one view offset (an x86 high-byte class views its file at bit 8 and
-    /// shares no register with an offset-0 class) and one group width. Only then
-    /// can a value be constrained by both at once.
-    pub fn shares_view_with(self, other: RegClassId) -> bool {
-        self.file() == other.file()
-            && self.view.bit_offset == other.view.bit_offset
-            && self.group_width == other.group_width
-    }
-
-    /// Whether every register this class can encode is also encodable by `other`
-    /// through the same architectural view — so a value constrained to both must
-    /// come from this, the narrower, class.
-    pub fn is_subclass_of(self, other: RegClassId) -> bool {
-        self.shares_view_with(other) && self.registers.iter().all(|index| other.contains(*index))
-    }
-
     /// The span of file indices a register of this class at `index` covers: its
     /// file, start index, and group width (RVV LMUL>1 groups cover 2/4/8).
     pub fn span(self, index: u16) -> (&'static str, u16, u16) {
@@ -190,32 +172,6 @@ impl RegisterInfo {
             .find(|c| c.name == name)
             .map(RegClassId::new)
     }
-
-    /// Whether two physical registers overlap: same file and intersecting index
-    /// spans. A group register (RVV `VRM2` v8..v9) overlaps every register it
-    /// covers; aliasing classes over one file (`GPR`/`GPRsp` index 7) overlap at
-    /// equal indices. Delegates to [`RegClassId::overlaps`].
-    pub fn phys_overlap(&self, a: &PhysReg, b: &PhysReg) -> bool {
-        a.0.overlaps(a.1, b.0, b.1)
-    }
-
-    pub fn default_integer_class(&self, abi: &crate::backend::abi::AbiInfo) -> Option<RegClassId> {
-        self.default_class(abi, crate::backend::abi::ValueKind::Int)
-    }
-
-    /// The class a value of `kind` lives in when no instruction naming it has
-    /// pinned a narrower one: the file the ABI passes such values through.
-    pub fn default_class(
-        &self,
-        abi: &crate::backend::abi::AbiInfo,
-        kind: crate::backend::abi::ValueKind,
-    ) -> Option<RegClassId> {
-        abi.args
-            .iter()
-            .find(|sequence| sequence.kind == kind)
-            .and_then(|sequence| sequence.regs.first())
-            .map(|register| register.0)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -231,7 +187,7 @@ impl Pass for RegisterAllocationPass {
     fn name(&self) -> &'static str {
         "register-allocation"
     }
-    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
-        Ok(())
+    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }

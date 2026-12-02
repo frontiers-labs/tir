@@ -1,0 +1,8 @@
+id: pass-private-collection-use
+valid:
+  - 'use std::vec::Vec;'
+  - 'use tir_egglog::{Executable, SeedValue};'
+invalid:
+  - 'use std::collections::HashMap;'
+  - 'use std::collections::{HashSet, VecDeque};'
+  - 'use tir_adt::IndexMap;'

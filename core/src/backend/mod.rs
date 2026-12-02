@@ -33,14 +33,10 @@ pub use target::{
 };
 pub use target_boilerplate::{apply_mattr, normalize_name};
 
-// Re-exported so the `register_target!` macro can reference linkme from the
-// backend crates without each of them depending on it directly.
-pub use linkme;
-
 pub use registers::{
     ASSIGNMENT_ATTR, CLOBBERS_ATTR, OpRegs, PINS_ATTR, PhysReg, RegAssignment, RegClassType,
-    USES_ATTR, assigned_register, execution_regs, op_regs, phys_attr, reg_class_type_parser,
-    register_attr, slot_pin, type_class, value_class,
+    USES_ATTR, execution_regs, op_regs, phys_attr, reg_class_type_parser, register_attr, slot_pin,
+    type_class, value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;
@@ -346,13 +342,6 @@ impl MemoryEffects {
     };
 }
 
-/// Named source and destination ports of a producer-emitted full-register copy.
-/// The producer guarantees that the instruction copies the entire physical
-/// register without other effects. Narrow writes must not carry this marker.
-/// Its array contains the source port name followed by the destination name;
-/// values are resolved after allocation and spill splitting.
-pub const FULL_REGISTER_COPY_ATTR: &str = "full_register_copy";
-
 #[derive(Debug, Clone, Copy)]
 pub struct CopyPorts {
     pub src: &'static str,
@@ -553,7 +542,9 @@ pub fn print_machine_op<T: tir::Operation + MachineInstruction>(
     }
     for (index, result) in handle.value_results().iter().enumerate() {
         fmt.write(if index == 0 { " : " } else { ", " })?;
-        context.print_type(context.get_value(*result).ty(), fmt)?;
+        context
+            .registry()
+            .print_type(context.view().get_value(*result).ty(), fmt)?;
     }
     fmt.write("\n")
 }
@@ -628,22 +619,22 @@ pub fn parse_machine_op<T: tir::Operation>(
             let ty = parser
                 .parse_type(context)?
                 .ok_or((parser.span(), tir::Error::ExpectedType))?;
-            results.push(context.create_value(ty, None).id());
+            results.push(context.builder().create_value(ty, None).id());
             if !parser.parse_token(",") {
                 break;
             }
         }
     }
-    Ok(T::from_op_instance_dyn(context.add_operation(
-        tir::InsertionPoint::Root,
+    Ok(T::from_op_instance_dyn(
         tir::NewOp::new::<T>(
             context.clone(),
             operands,
             results,
             Vec::new(),
             tir::NewOpParts { attributes },
-        ),
-    )))
+        )
+        .insert(context, tir::InsertionPoint::Root),
+    ))
 }
 
 /// Whether the operation exists only to name a memory state: the root of a
@@ -727,11 +718,6 @@ pub(crate) fn fallthrough_branch(
     None
 }
 
-/// The IEEE-754 bit pattern of an `fp.constant` f64.
-pub fn int_attr(op: &impl tir::Operation, name: &str) -> Option<i64> {
-    as_int_attr(op.attr(name))
-}
-
 /// The integer an attribute holds. Reading through an [`tir::OpHandle`], which
 /// is not a [`tir::Operation`], goes through here.
 pub fn as_int_attr(attribute: Option<AttributeValue>) -> Option<i64> {
@@ -795,15 +781,7 @@ pub fn symbol_body_blocks(context: &tir::Context, op: &tir::OpHandle) -> Vec<tir
     let Some(&region_id) = op.regions().first() else {
         return Vec::new();
     };
-    context
-        .get_region(region_id)
-        .iter(context.clone())
-        .map(|block| block.id())
-        .collect()
-}
-
-pub mod ops {
-    pub use crate::backend::operations::*;
+    context.get_region(region_id).block_ids()
 }
 
 dialect! {
@@ -825,17 +803,4 @@ dialect! {
             VirtualIndirectCallOp,
         ],
     }
-}
-
-pub fn emit_uncond_branch(
-    context: &tir::Context,
-    dest: tir::BlockId,
-    args: &[tir::ValueId],
-) -> Box<dyn tir::Operation> {
-    Box::new(
-        VirtualBranchOpBuilder::new(context)
-            .dest_args(args.to_vec())
-            .dest(dest)
-            .build(),
-    )
 }

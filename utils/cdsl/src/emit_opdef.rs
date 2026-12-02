@@ -338,7 +338,6 @@ fn interface_trait_info(iface: &MlInterface) -> Option<(&'static str, &'static s
         MlInterface::Gamma => Some(("Gamma", "tir::Gamma", false)),
         MlInterface::Global => Some(("Global", "tir::Global", false)),
         MlInterface::NonLocalExit => Some(("NonLocalExit", "tir::NonLocalExit", false)),
-        MlInterface::RegionBinding => Some(("RegionBinding", "tir::RegionBinding", false)),
         MlInterface::Theta => Some(("Theta", "tir::Theta", false)),
         MlInterface::FloatingPoint => None,
         MlInterface::Custom(_) => None,
@@ -596,16 +595,16 @@ fn emit_op_body(
 
     let _ = writeln!(
         out,
-        "    fn register_interfaces(_context: &tir::Context) {{"
+        "    fn register_interfaces(_registry: &mut tir::Registry) {{"
     );
     for (_, tpath, _, _) in &iface_entries {
         let _ = writeln!(
             out,
-            "        _context.register_operation_interface::<Self, dyn {tpath}>();"
+            "        _registry.register_operation_interface::<Self, dyn {tpath}>();"
         );
     }
     if in_macro {
-        out.push_str("        $(_context.register_operation_interface::<Self, dyn $host>();)*\n");
+        out.push_str("        $(_registry.register_operation_interface::<Self, dyn $host>();)*\n");
     }
     out.push_str("    }\n}\n\n");
 
@@ -1392,7 +1391,7 @@ fn emit_builder_and_ctor(
             let m = escape_rust_ident(&r.name);
             let _ = writeln!(
                 out,
-                "        let ty = self.res_{m}.expect(\"result type for '{}' must be set\");\n        results.push(self.context.create_value(ty, None).id());",
+                "        let ty = self.res_{m}.expect(\"result type for '{}' must be set\");\n        results.push(self.context.builder().create_value(ty, None).id());",
                 r.name
             );
         }
@@ -1400,19 +1399,19 @@ fn emit_builder_and_ctor(
         if matches!(r.arity, PortArity::Variadic) {
             let _ = writeln!(
                 out,
-                "        if self.result_values.is_empty() {{ results.extend(self.result_types.into_iter().map(|ty| self.context.create_value(ty, None).id())); }} else {{ results.extend(self.result_values); }}"
+                "        if self.result_values.is_empty() {{ results.extend(self.result_types.into_iter().map(|ty| self.context.builder().create_value(ty, None).id())); }} else {{ results.extend(self.result_values); }}"
             );
         } else {
             let _ = writeln!(
                 out,
-                "        let ty = self.result_type.expect(\"result_type must be set for ops with results\");\n        results.push(self.context.create_value(ty, None).id());"
+                "        let ty = self.result_type.expect(\"result_type must be set for ops with results\");\n        results.push(self.context.builder().create_value(ty, None).id());"
             );
         }
     }
     if has_state_out {
         let _ = writeln!(
             out,
-            "        results.extend(self.state_result_types.into_iter().map(|ty| self.context.create_value(ty, None).id()));"
+            "        results.extend(self.state_result_types.into_iter().map(|ty| self.context.builder().create_value(ty, None).id()));"
         );
     }
     let _ = writeln!(out, "        let mut regions = Vec::new();");
@@ -1423,7 +1422,7 @@ fn emit_builder_and_ctor(
         } else {
             let _ = writeln!(
                 out,
-                "        if let Some(region) = self.reg_{m} {{ regions.push(region); }} else {{ let region = self.context.create_region(); let block = self.context.create_block(Vec::new()); region.add_block(block.id()); regions.push(region.id()); }}"
+                "        if let Some(region) = self.reg_{m} {{ regions.push(region); }} else {{ let region = tir::RegionHandle::create(&self.context); let block = tir::BlockHandle::create(&self.context, Vec::new()); region.add_block(block.id()); regions.push(region.id()); }}"
             );
         }
     }
@@ -1434,7 +1433,7 @@ fn emit_builder_and_ctor(
     if op.machine {
         let _ = writeln!(
             out,
-            "        Ok({rname}(self.context.add_operation(self.insertion, op)))"
+            "        Ok({rname}(op.insert(&self.context, self.insertion)))"
         );
         out.push_str("    }\n");
         let _ = writeln!(
@@ -1444,7 +1443,7 @@ fn emit_builder_and_ctor(
     } else {
         let _ = writeln!(
             out,
-            "        {rname}(self.context.add_operation(self.insertion, op))"
+            "        {rname}(op.insert(&self.context, self.insertion))"
         );
         out.push_str("    }\n");
     }
@@ -1591,7 +1590,6 @@ pub trait NonLocalExit {\n    fn target(&self) -> ::tir::ExitTarget;\n    fn val
 pub trait OpCost {\n    fn cost(&self) -> u32 { 1 }\n}\n\
 pub trait PromotableAllocation {\n    fn promoted_location(&self) -> ::tir::ValueId;\n}\n\
 pub trait PureInterface {}\n\
-pub trait RegionBinding {\n    fn region(&self) -> ::tir::RegionId;\n    fn binding(&self) -> ::tir::Binding;\n}\n\
 pub trait ResourceEffects {\n    fn resource_effects(&self) -> Vec<::tir::ResourceEffect>;\n}\n\
 pub trait SameOperandAndResultType {}\n\
 pub trait Speculatable {\n    fn is_speculatable(&self) -> bool { true }\n}\n\

@@ -13,8 +13,8 @@ use tir_adt::{APFloat, APInt};
 fn canonical_nan_arithmetic_folds_to_the_canonical_payload() {
     let context = Context::with_default_dialects();
     let ty = FloatType::f64(&context);
-    let lhs = context.create_value(ty, None);
-    let rhs = context.create_value(ty, None);
+    let lhs = context.builder().create_value(ty, None);
+    let rhs = context.builder().create_value(ty, None);
     let op = ops::AddOp::new(
         &context,
         lhs.id(),
@@ -55,7 +55,7 @@ fn canonical_nan_arithmetic_folds_to_the_canonical_payload() {
 fn rounded_float_conversion_folds_to_its_numeric_value() {
     let context = Context::with_default_dialects();
     let input_type = FloatType::f64(&context);
-    let input = context.create_value(input_type, None);
+    let input = context.builder().create_value(input_type, None);
     let op = ops::ConvertOp::new(
         &context,
         input.id(),
@@ -91,7 +91,7 @@ fn rounded_float_conversion_folds_to_its_numeric_value() {
 fn canonical_nan_float_conversion_folds_to_the_canonical_payload() {
     let context = Context::with_default_dialects();
     let input_type = FloatType::f64(&context);
-    let input = context.create_value(input_type, None);
+    let input = context.builder().create_value(input_type, None);
     let op = ops::ConvertOp::new(
         &context,
         input.id(),
@@ -133,7 +133,7 @@ fn canonical_nan_float_conversion_folds_to_the_canonical_payload() {
 fn rounded_integer_conversion_folds_to_its_numeric_value() {
     let context = Context::with_default_dialects();
     let input_type = FloatType::f64(&context);
-    let input = context.create_value(input_type, None);
+    let input = context.builder().create_value(input_type, None);
     let op = ops::ToSiOp::new(
         &context,
         input.id(),
@@ -171,8 +171,8 @@ fn rounded_integer_conversion_folds_to_its_numeric_value() {
 fn fixed_fp_ops_fold_via_exact_semantics() {
     let context = Context::with_default_dialects();
     let f32_ty = FloatType::f32(&context);
-    let lhs = context.create_value(f32_ty, None);
-    let rhs = context.create_value(f32_ty, None);
+    let lhs = context.builder().create_value(f32_ty, None);
+    let rhs = context.builder().create_value(f32_ty, None);
     let op = ops::MulOp::new(
         &context,
         lhs.id(),
@@ -207,8 +207,8 @@ fn fixed_fp_ops_fold_via_exact_semantics() {
 fn preserve_payload_arithmetic_exposes_an_exact_bit_observation() {
     let context = Context::with_default_dialects();
     let ty = FloatType::f64(&context);
-    let lhs = context.create_value(ty, None);
-    let rhs = context.create_value(ty, None);
+    let lhs = context.builder().create_value(ty, None);
+    let rhs = context.builder().create_value(ty, None);
     let op = ops::AddOp::new(
         &context,
         lhs.id(),

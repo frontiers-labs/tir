@@ -28,7 +28,7 @@ impl Terminator for BranchOp {
 
 impl BranchTerminator for BranchOp {
     fn successor_operand_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        let edges = self.0.context.op_successors(self.0.id);
+        let edges = self.0.context.view().op_successors(self.0.id);
         if !edges.is_empty() {
             return edges;
         }
@@ -43,6 +43,7 @@ impl BranchOp {
     fn target(&self) -> BlockId {
         self.0
             .context
+            .view()
             .op_successors(self.0.id)
             .first()
             .map_or_else(|| self.dest(), |(dest, _)| *dest)
@@ -51,7 +52,14 @@ impl BranchOp {
     /// The values forwarded to the destination block's arguments.
     pub fn dest_args(&self) -> Vec<ValueId> {
         let operands = self.operands();
-        if let Some((_, slots)) = self.0.context.op_successors(self.0.id).into_iter().next() {
+        if let Some((_, slots)) = self
+            .0
+            .context
+            .view()
+            .op_successors(self.0.id)
+            .into_iter()
+            .next()
+        {
             return slots.into_iter().map(|slot| operands[slot]).collect();
         }
         operands.to_vec()
@@ -110,7 +118,7 @@ impl BranchGuard for CondBranchOp {
 
 impl CondBranchOp {
     fn edges(&self) -> Vec<(BlockId, Vec<usize>)> {
-        let edges = self.0.context.op_successors(self.0.id);
+        let edges = self.0.context.view().op_successors(self.0.id);
         if edges.len() == 2 {
             return edges;
         }
@@ -243,7 +251,7 @@ impl SwitchOp {
     }
 
     fn edge_slots(&self) -> Vec<(BlockId, Vec<usize>)> {
-        let edges = self.0.context.op_successors(self.0.id);
+        let edges = self.0.context.view().op_successors(self.0.id);
         if !edges.is_empty() {
             return edges;
         }
@@ -282,8 +290,9 @@ impl SwitchOp {
     fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
         let context = self.0.context.clone();
         let selector = self.selector();
+        let selector_ty = context.view().get_value(selector).ty();
         fmt.write(format!("cfg.switch %{} : ", fmt.value_number(selector)))?;
-        context.print_type(context.get_value(selector).ty(), fmt)?;
+        context.registry().print_type(selector_ty, fmt)?;
         fmt.write(", [\n")?;
         fmt.push();
         let mut edges = self.edges();
@@ -294,7 +303,7 @@ impl SwitchOp {
         }
         let width = context
             .terms()
-            .bit_width(context.get_value(selector).ty())
+            .bit_width(selector_ty)
             .map_or(64, |width| width as u32);
         for (case, (dest, args)) in self.cases().into_iter().zip(edges) {
             fmt.write(",\n")?;
@@ -384,7 +393,9 @@ fn print_successor(
         if i > 0 {
             fmt.write(", ")?;
         }
-        context.print_type(context.get_value(*arg).ty(), fmt)?;
+        context
+            .registry()
+            .print_type(context.view().get_value(*arg).ty(), fmt)?;
     }
     fmt.write(")")
 }

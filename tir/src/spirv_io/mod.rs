@@ -31,7 +31,9 @@ pub struct ImportArgs {
 pub fn export(args: ExportArgs) -> Result<(), Box<dyn Error>> {
     let input = read_input(args.input.as_ref())?;
     let context = Context::with_default_dialects();
-    context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_gpu::spirv::SpirvDialect>();
     let module = crate::common::parse_declared_tir(&context, &input)?;
     let binary = tir_gpu::spirv::write_binary(&context, &module)
         .map_err(|error| format!("SPIR-V export failed: {error}"))?;
@@ -42,7 +44,9 @@ pub fn export(args: ExportArgs) -> Result<(), Box<dyn Error>> {
 pub fn import(args: ImportArgs) -> Result<(), Box<dyn Error>> {
     let binary = read_bytes(args.input.as_ref())?;
     let context = Context::with_default_dialects();
-    context.register_dialect::<tir_gpu::spirv::SpirvDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir_gpu::spirv::SpirvDialect>();
     let module = tir_gpu::spirv::read_binary(&context, &binary)
         .map_err(|error| format!("SPIR-V import failed: {error}"))?;
     if args.restructure {

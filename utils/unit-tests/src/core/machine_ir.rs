@@ -27,6 +27,7 @@ instr_info!(AddTestOp, "add", &ADD_IMPLICIT);
 
 fn value_of(context: &Context, class: RegClassId) -> ValueId {
     context
+        .builder()
         .create_value(RegClassType::new(context, class), None)
         .id()
 }
@@ -41,7 +42,7 @@ struct Function {
 
 fn function(build: impl FnOnce(&Context, AddTestOpBuilder) -> AddTestOpBuilder) -> Function {
     let context = Context::with_default_dialects();
-    AddTestOp::register_interfaces(&context);
+    AddTestOp::register_interfaces(&mut context.registry_mut());
     let add = build(&context, AddTestOpBuilder::new(&context)).build();
     let handle = add.handle().clone();
     let (symbol, _) = asm_symbol(&context, &[add.id()]);
@@ -90,13 +91,14 @@ fn function_with_assignment(
     assign: impl FnOnce(&tir::OpHandle) -> RegAssignment,
 ) -> Function {
     let context = Context::with_default_dialects();
-    AddTestOp::register_interfaces(&context);
+    AddTestOp::register_interfaces(&mut context.registry_mut());
     let add = build(&context, AddTestOpBuilder::new(&context)).build();
     let handle = add.handle().clone();
     let assignment = assign(&handle);
-    let block = context.create_block(vec![]);
-    context.insert(block.end(), add.id());
-    let region = context.create_region();
+    let builder = context.builder();
+    let block = tir::BlockHandle::create(&context, vec![]);
+    builder.insert(block.end(), add.id());
+    let region = tir::RegionHandle::create(&context);
     region.add_block(block.id());
     let symbol = SymbolOpBuilder::new(&context)
         .body(region.id())
@@ -137,6 +139,7 @@ fn cross_view_assignment_is_rejected() {
 fn operand_without_a_register_class_is_rejected() {
     let f = function(|context, builder| {
         let source = context
+            .builder()
             .create_value(tir::builtin::IntegerType::new(context, 32), None)
             .id();
         builder
@@ -158,7 +161,7 @@ fn operand_without_a_register_class_is_rejected() {
 #[test]
 fn a_result_without_a_port_is_rejected() {
     let context = Context::with_default_dialects();
-    AddTestOp::register_interfaces(&context);
+    AddTestOp::register_interfaces(&mut context.registry_mut());
     let (symbol, block) = asm_symbol(&context, &[]);
     let invalid = NewOp::new_dynamic(
         ("test", "add"),
@@ -168,7 +171,7 @@ fn a_result_without_a_port_is_rejected() {
         vec![],
         vec![],
     );
-    context.add_operation(block.end(), invalid);
+    invalid.insert(&context, block.end());
     let error = verify_machine_ir(&context, symbol.id()).expect_err("surplus result");
     assert!(
         format!("{error:?}").contains("expects 1 results, got 2"),
@@ -251,7 +254,9 @@ fn the_assignment_round_trips_through_the_text_form() {
         .expect("prints");
     assert_eq!(printed, "[%3:R[1], %7:R[2]]");
 
-    context.register_reg_classes(&super::fixtures::R_CLASSES);
+    context
+        .registry_mut()
+        .register_reg_classes(&super::fixtures::R_CLASSES);
     let mut parser = tir::parse::text::Parser::new(&printed);
     let parsed = parser
         .parse_attribute_value(&context)

@@ -6,9 +6,9 @@ use std::{
 use tir_egglog::{Database, DatabaseId, Error, TableId, Value};
 
 use super::{
-    Context, ir_program,
+    ir_program,
     keys::Keys,
-    records::{Defines, OperationRow, Place},
+    records::{BlockRow, Defines, OperationRow, Place, Record, RegionRow, ValueRow},
 };
 use crate::{BlockId, OpId, RegionId, ValueId};
 
@@ -48,7 +48,7 @@ const TABLES: &[(ResolveTable, Fact)] = &[
     (ir_program::table_symbol, Fact::Registry),
 ];
 
-pub(super) struct Revisions {
+pub(crate) struct Revisions {
     tables: Box<[(TableId, Fact)]>,
     observed: RefCell<Observed>,
 }
@@ -85,13 +85,15 @@ impl Owner {
         }
     }
 
-    fn parent(self, context: &Context) -> Option<Self> {
+    fn parent(self, db: &Database, keys: &Keys) -> Option<Self> {
         match self {
-            Self::Operation(op) => {
-                Self::from_place(context.record::<OperationRow>(op.raw())?.place)
-            }
-            Self::Block(block) => context.parent_region(block).map(Self::Region),
-            Self::Region(region) => context.region_parent_op(region).map(Self::Operation),
+            Self::Operation(op) => Self::from_place(OperationRow::read(db, keys, op.raw())?.place),
+            Self::Block(block) => BlockRow::read(db, keys, block.raw())?
+                .region
+                .map(Self::Region),
+            Self::Region(region) => RegionRow::read(db, keys, region.raw())?
+                .owner
+                .map(Self::Operation),
         }
     }
 }
@@ -116,12 +118,16 @@ impl Changed {
             Fact::Block => {
                 let id = BlockId::new(db.find(cells[0]).raw());
                 self.owners.insert(Owner::Block(id));
-                keys.decode_opt_region(db, cells[1]).map(Owner::Region)
+                keys.opt_region
+                    .decode(db, cells[1])
+                    .map(|r| Owner::Region(RegionId::new(r)))
             }
             Fact::Region => {
                 let id = RegionId::new(db.find(cells[0]).raw());
                 self.owners.insert(Owner::Region(id));
-                keys.decode_opt_op(db, cells[2]).map(Owner::Operation)
+                keys.opt_op
+                    .decode(db, cells[2])
+                    .map(|op| Owner::Operation(OpId::new(op)))
             }
             Fact::Value => {
                 if let Some((raw, _, _)) = keys.decode_value_spec(db, cells[2]) {
@@ -147,9 +153,14 @@ impl Changed {
                 Some(Owner::Region(RegionId::new(db.find(cells[0]).raw())))
             }
             Fact::Attribute => keys
-                .decode_attr_op(db, cells[0])
-                .map(Owner::Operation)
-                .or_else(|| keys.decode_attr_block(db, cells[0]).map(Owner::Block)),
+                .attr_owner_op
+                .decode(db, cells[0])
+                .map(|op| Owner::Operation(OpId::new(op)))
+                .or_else(|| {
+                    keys.attr_owner_block
+                        .decode(db, cells[0])
+                        .map(|b| Owner::Block(BlockId::new(b)))
+                }),
             Fact::Type => {
                 self.types.insert(cells[0]);
                 None
@@ -163,11 +174,8 @@ impl Changed {
         self.owners.extend(owner);
     }
 
-    fn include_value_dependencies(&mut self, context: &Context) {
+    fn include_value_dependencies(&mut self, db: &Database, keys: &Keys) {
         if !self.types.is_empty() {
-            let engine = context.0.engine.borrow();
-            let db = engine.database();
-            let keys = &context.0.keys;
             let changed_types = std::mem::take(&mut self.types);
             for spec_row in db.rows(keys.value_spec) {
                 if changed_types.contains(&spec_row[1]) || changed_types.contains(&spec_row[2]) {
@@ -181,23 +189,21 @@ impl Changed {
             }
         }
         for value in self.used_values.drain() {
-            if let Some(row) = context.value_record(value) {
+            if let Some(row) = ValueRow::read(db, keys, value) {
                 self.owners.extend(Owner::from_defines(row.def));
             }
         }
         for value in self.values.drain() {
-            self.owners.extend(
-                context
-                    .uses_of(value)
-                    .into_iter()
-                    .map(|site| Owner::Operation(site.op)),
-            );
-            self.owners.extend(
-                context
-                    .result_uses(value)
-                    .into_iter()
-                    .map(|(region, _)| Owner::Region(region)),
-            );
+            for class in keys.operand.classes(db, value) {
+                for row in db.listed(keys.operand_by_expr, &[class]) {
+                    self.owners
+                        .insert(Owner::Operation(OpId::new(db.find(row[0]).raw())));
+                }
+                for row in db.listed(keys.yield_by_expr, &[class]) {
+                    self.owners
+                        .insert(Owner::Region(RegionId::new(db.find(row[0]).raw())));
+                }
+            }
         }
     }
 }
@@ -213,7 +219,7 @@ impl Revisions {
         }
     }
 
-    pub(super) fn all(&self, db: &Database) -> (DatabaseId, u64) {
+    pub(crate) fn all(&self, db: &Database) -> (DatabaseId, u64) {
         (
             db.id(),
             self.tables
@@ -223,7 +229,7 @@ impl Revisions {
         )
     }
 
-    pub(super) fn subtree(&self, context: &Context, root: OpId) -> u64 {
+    pub(crate) fn subtree(&self, db: &mut Database, keys: &Keys, root: OpId) -> u64 {
         let mut observed = self.observed.borrow_mut();
         let mut changed = Changed::default();
         let watched = || {
@@ -232,24 +238,20 @@ impl Revisions {
                 .copied()
                 .filter(|(_, fact)| !matches!(fact, Fact::Registry))
         };
-        {
-            let mut engine = context.engine();
-            let db = engine.database_mut();
-            if observed.database != Some(db.id()) {
-                for (table, _) in watched() {
-                    db.watch_rows(table);
-                }
-                observed.database = Some(db.id());
-                observed.revision += 1;
-                observed.roots.clear();
+        if observed.database != Some(db.id()) {
+            for (table, _) in watched() {
+                db.watch_rows(table);
             }
-            for (table, fact) in watched() {
-                for change in db.take_row_changes(table) {
-                    changed.record(db, &context.0.keys, fact, &change);
-                }
+            observed.database = Some(db.id());
+            observed.revision += 1;
+            observed.roots.clear();
+        }
+        for (table, fact) in watched() {
+            for change in db.take_row_changes(table) {
+                changed.record(db, keys, fact, &change);
             }
         }
-        changed.include_value_dependencies(context);
+        changed.include_value_dependencies(db, keys);
         if changed.constructors || !changed.owners.is_empty() {
             observed.revision += 1;
             let revision = observed.revision;
@@ -267,7 +269,7 @@ impl Revisions {
                         {
                             *stamp = revision;
                         }
-                        next = owner.parent(context);
+                        next = owner.parent(db, keys);
                     }
                 }
             }

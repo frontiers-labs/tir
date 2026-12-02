@@ -2,12 +2,14 @@
 
 pub(crate) mod code;
 mod exec;
+mod executable;
 mod file;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub use executable::{AnalysisSpec, Executable, RootSpec, SeedValue};
 pub use file::LoadError;
 pub(crate) use file::{
     Const, ConstDecl, ExternDecl, GroupDecl, IndexDecl, ProgramFile, RulesetDecl, SortClass,

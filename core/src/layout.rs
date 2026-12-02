@@ -197,18 +197,6 @@ impl DataLayout {
         u32::try_from(self.layout_of(ty)?.preferred).ok()
     }
 
-    /// The offset in bits of field `field` of `ty`, a named or aggregate type.
-    pub fn offset_in_bits(&self, ty: TypeId, field: &str) -> Option<u64> {
-        let terms = self.context.terms();
-        let aggregate = AggregateType::view(terms, ty).or_else(|| {
-            let named = NamedType::view(terms, ty)?;
-            let definition = self.definition(named.name())?;
-            AggregateType::view(terms, definition.expand(named.args())?)
-        })?;
-        let index = aggregate.field_index(field)?;
-        self.layout_of(ty)?.fields.get(index).copied()
-    }
-
     /// A spec option outside the predefined set, for metadata a dialect defines
     /// itself (e.g. a GPU address-space mapping).
     pub fn get(&self, key: &str) -> Option<&AttributeValue> {
@@ -230,7 +218,8 @@ struct Scopes {
 // A detached instance — an op type probed with no IR home to ask what it is
 // — belongs to no scope, so it reads no metadata.
 fn enclosing_scopes(context: &Context, op: OpId) -> Option<Scopes> {
-    if !context.has_operation(op) {
+    let view = context.view();
+    if !view.has_operation(op) {
         return None;
     }
     let mut scopes = Scopes {
@@ -249,7 +238,7 @@ fn enclosing_scopes(context: &Context, op: OpId) -> Option<Scopes> {
         if scopes.module.is_some() && scopes.spec.is_some() {
             break;
         }
-        current = context.parent_op(id);
+        current = view.parent_op(id);
     }
     Some(scopes)
 }
@@ -263,13 +252,14 @@ fn spec_of(value: &AttributeValue) -> Option<Arc<LayoutSpec>> {
 
 // The spec in force at `scope`: every enclosing spec, inner over outer.
 fn scoped_spec(context: &Context, scope: OpId) -> LayoutSpec {
+    let view = context.view();
     let mut scopes = vec![];
     let mut current = Some(scope);
     while let Some(id) = current {
         if let Some(AttributeValue::LayoutSpec(spec)) = context.get_op(id).attr(LAYOUT_SPEC) {
             scopes.push(spec);
         }
-        current = context.parent_op(id);
+        current = view.parent_op(id);
     }
     let mut resolved = LayoutSpec::new();
     while let Some(inner) = scopes.pop() {
@@ -314,4 +304,113 @@ pub fn data_layout_spec(
         spec = spec.with_type(ty, u64::from(*size), u64::from(*abi));
     }
     spec.into()
+}
+
+struct PrimTerms<'a>(&'a tir_egglog::PrimCtx<'a>);
+
+impl crate::dialects::layout::TermLookup for PrimTerms<'_> {
+    fn term_of(&self, id: TypeId) -> Option<crate::ty::TypeTerm> {
+        tir_symbolic::term::type_term_in_prim(self.0, id)
+    }
+
+    fn ctor_of(&self, dialect: &str, name: &str) -> Option<crate::ty::CtorId> {
+        tir_symbolic::term::type_ctor_in_prim(self.0, dialect, name)
+    }
+}
+
+fn parent_op_in_prim(
+    p: &tir_egglog::PrimCtx<'_>,
+    op: tir_egglog::Value,
+) -> Option<tir_egglog::Value> {
+    let op_table = p.table("Operation")?;
+    let place = p
+        .rows(op_table)
+        .find(|row| p.find(row[0]) == op)
+        .map(|row| p.find(row[2]))?;
+    let region = if let Some(in_graph) = p.table("Place::InGraph")
+        && let Some(row) = p.rows(in_graph).find(|row| p.find(row[1]) == place)
+    {
+        p.find(row[0])
+    } else if let Some(in_block) = p.table("Place::InBlock")
+        && let Some(row) = p.rows(in_block).find(|row| p.find(row[1]) == place)
+    {
+        let block = p.find(row[0]);
+        let opt_region = p
+            .rows(p.table("Block")?)
+            .find(|row| p.find(row[0]) == block)
+            .map(|row| p.find(row[1]))?;
+        p.rows(p.table("OptRegion::Some")?)
+            .find(|row| p.find(row[1]) == opt_region)
+            .map(|row| p.find(row[0]))?
+    } else {
+        return None;
+    };
+    let opt_op = p
+        .rows(p.table("Region")?)
+        .find(|row| p.find(row[0]) == region)
+        .map(|row| p.find(row[2]))?;
+    p.rows(p.table("OptOp::Some")?)
+        .find(|row| p.find(row[1]) == opt_op)
+        .map(|row| p.find(row[0]))
+}
+
+fn byte_exact_layout_in_prim(
+    p: &tir_egglog::PrimCtx<'_>,
+    op_raw: u32,
+    ty_raw: i64,
+) -> Option<(i64, i64)> {
+    let ty = TypeId::from_number(u32::try_from(ty_raw).ok()?);
+    let attr_owner_op = p.table("AttrOwner::Op")?;
+    let attribute = p.table("Attribute")?;
+    let key_name = p.base(LAYOUT_SPEC.to_owned());
+
+    let mut specs = Vec::new();
+    let mut current = Some(p.find(tir_egglog::Value::new(op_raw)));
+    while let Some(op) = current {
+        if let Some(owner) = p.lookup(attr_owner_op, &[op])
+            && let Some(handle) = p.lookup(attribute, &[owner, key_name])
+            && let Some(spec) = crate::db::layout_spec_from_prim(p, p.base_value::<i64>(handle))
+        {
+            specs.push(spec);
+        }
+        current = parent_op_in_prim(p, op);
+    }
+
+    let (size_bits, align_bits) = if !specs.is_empty() {
+        let mut resolved = LayoutSpec::new();
+        while let Some(inner) = specs.pop() {
+            resolved.merge(&inner);
+        }
+        let (size, align, _) = resolved.entry_layout_in(&PrimTerms(p), ty)?;
+        (size, align)
+    } else {
+        let term = tir_symbolic::term::type_term_in_prim(p, ty)?;
+        match (term.ctor(), term.args()) {
+            (tir_symbolic::term::ctor::INT, [crate::TypeArg::Nat(w)]) => (*w, *w),
+            (
+                tir_symbolic::term::ctor::FLOAT,
+                [crate::TypeArg::Nat(exp), crate::TypeArg::Nat(man)],
+            ) => {
+                let w = exp.checked_add(*man)?.checked_add(1)?;
+                (w, w)
+            }
+            _ => return None,
+        }
+    };
+
+    if size_bits == 0 || size_bits % 8 != 0 || align_bits == 0 || align_bits % 8 != 0 {
+        return None;
+    }
+    Some((
+        i64::try_from(size_bits / 8).ok()?,
+        i64::try_from(align_bits / 8).ok()?,
+    ))
+}
+
+pub(crate) fn type_size_bytes(p: &tir_egglog::PrimCtx<'_>, op: u32, ty: i64) -> Option<i64> {
+    byte_exact_layout_in_prim(p, op, ty).map(|(size, _)| size)
+}
+
+pub(crate) fn type_align_bytes(p: &tir_egglog::PrimCtx<'_>, op: u32, ty: i64) -> Option<i64> {
+    byte_exact_layout_in_prim(p, op, ty).map(|(_, align)| align)
 }

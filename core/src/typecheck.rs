@@ -97,7 +97,7 @@ impl fmt::Display for TypeCheckError {
 impl std::error::Error for TypeCheckError {}
 
 pub(crate) fn bind(db: &mut tir_egglog::Database) -> Result<(), tir_egglog::Error> {
-    use crate::context::attribute_store::{
+    use crate::db::attribute_store::{
         signature_attribute_matches, signature_segment_size, signature_segments_length,
     };
     generated::bind_signature_attribute_matches(db, signature_attribute_matches)?;
@@ -154,6 +154,7 @@ pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
     }
     invalid.sort_by_key(|item| {
         let span = context
+            .view()
             .op_location(item.operation)
             .map_or(u32::MAX, |span| span.0);
         let site = match item.site {
@@ -187,7 +188,7 @@ fn diagnostic(
     let actual = type_id(actual);
     let spelling = |ty: crate::TypeId| {
         if context.terms().has_type(ty) {
-            context.type_to_string(ty)
+            context.registry().type_to_string(ty)
         } else {
             format!("unresolved type {}", ty.number())
         }
@@ -201,7 +202,7 @@ fn diagnostic(
         };
         let _ = write!(explanation, ", {description} {}", spelling(expected));
     } else if matches!(failure, TypeFailure::Port(_))
-        && let Some(identity) = context.operation_kind(operation)
+        && let Some(identity) = context.view().operation_kind(operation)
         && let Some(schema) = crate::OP_SCHEMAS
             .iter()
             .find(|schema| (schema.declaration)() == identity)
@@ -211,7 +212,7 @@ fn diagnostic(
     if let Some(actual) = actual {
         let _ = write!(explanation, ", got {}", spelling(actual));
     }
-    if let Some(span) = context.op_location(operation) {
+    if let Some(span) = context.view().op_location(operation) {
         let _ = write!(explanation, " at byte {}", span.0);
     }
     TypeDiagnostic {

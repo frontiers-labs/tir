@@ -60,7 +60,7 @@ fn a_theta_port_must_have_its_init_type() {
     let i32_ty = builtin::IntegerType::new(&context, 32);
     let i64_ty = builtin::IntegerType::new(&context, 64);
     let init = builtin::ops::constant(&context, 7, i32_ty).build().result();
-    let port = context.create_value(i64_ty, None);
+    let port = context.builder().create_value(i64_ty, None);
     let body_src = r#"{
   %cond = constant {value = 1} : !i1
   %next = constant {value = 2} : !i32
@@ -174,8 +174,8 @@ fn counted_body_error(predicate: &str, yields: &str) -> String {
     let ub = builtin::ops::constant(&context, 10, i32).build().result();
     let step = builtin::ops::constant(&context, 1, i32).build().result();
     let init = builtin::ops::constant(&context, 7, i32).build().result();
-    let counter = context.create_value(i32, None);
-    let carried = context.create_value(i32, None);
+    let counter = context.builder().create_value(i32, None);
+    let carried = context.builder().create_value(i32, None);
     let body_src = format!(
         r#"{{
   %cmp = cmpi %c, %ub {{predicate = "{predicate}"}} : !i1

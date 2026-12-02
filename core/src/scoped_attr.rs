@@ -18,7 +18,7 @@ pub type AttributeDict = BTreeMap<String, AttributeValue>;
 pub fn scoped_dict(context: &Context, op: OpId, key: &str) -> Option<AttributeDict> {
     // A detached instance — an op type probed with no IR home to ask what it is
     // — belongs to no scope, so it reads no metadata.
-    if !context.has_operation(op) {
+    if !context.view().has_operation(op) {
         return None;
     }
     // Innermost first, so popping walks from the outermost scope inward.
@@ -46,7 +46,7 @@ fn own_dict(context: &Context, op: OpId, key: &str) -> Option<AttributeDict> {
 }
 
 fn parent_op(context: &Context, op: OpId) -> Option<OpId> {
-    context.parent_op(op)
+    context.view().parent_op(op)
 }
 
 pub(crate) fn merge_into(base: &mut AttributeDict, overlay: AttributeDict) {

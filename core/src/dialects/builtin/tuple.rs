@@ -29,7 +29,7 @@ impl TupleType {
         self.0.clone()
     }
 
-    pub fn spelling(_context: &Context) -> TypeSpelling {
+    pub fn spelling(_terms: &Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: ctor::TUPLE,
             keys: &["tuple"],

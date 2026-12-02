@@ -2,7 +2,7 @@ use tir::{
     builtin::{ops, ModuleOp},
     func::FuncOp,
     passes::EqSatPass,
-    Context, OpId, Operation, Pass, PassError, PassManager, Symbol,
+    Context, Executable, OpId, Operation, Pass, PassError, PassManager, Symbol,
 };
 
 use super::fixtures::{module_ops, parse_in};
@@ -45,16 +45,6 @@ fn replace_uses(context: &Context, old: tir::ValueId, new: tir::ValueId) {
     program.rebuild().unwrap();
 }
 
-pub(super) fn erase_op(context: &Context, op: OpId) {
-    let mut db = context.database_mut();
-    let mut program = replace_rules::Program::load_local(&mut db, &[]).unwrap();
-    program
-        .insert_erase_op((replace_rules::OperationId::from_raw(op.number()),))
-        .unwrap();
-    program.erase_ops().unwrap();
-    program.rebuild().unwrap();
-}
-
 struct LowerTestArithmetic;
 
 impl Pass for LowerTestArithmetic {
@@ -62,38 +52,18 @@ impl Pass for LowerTestArithmetic {
         "lower-test-arithmetic"
     }
 
-    fn run(&mut self, root: OpId, context: &Context) -> Result<(), PassError> {
-        let function = context.get_op(root).as_op::<FuncOp>().unwrap();
-        let region = function.body_region().id();
-        for id in function.body_region().op_ids() {
-            let op = context.get_op(id);
-            let is_add = op.is::<DeferredAddOp>();
-            if !is_add && !op.is::<DeferredXOrOp>() {
-                continue;
-            }
-            let operands = op.operands();
-            let old_result = op.results()[0];
-            let ty = context.get_value(old_result).ty();
-            let replacement: Box<dyn Operation> = if is_add {
-                Box::new(ops::addi(context, operands[0], operands[1], ty).build())
-            } else {
-                Box::new(ops::xori(context, operands[0], operands[1], ty).build())
-            };
-            context.insert(tir::InsertionPoint::Region(region), replacement.id());
-            replace_uses(
-                context,
-                old_result,
-                context.get_op(replacement.id()).results()[0],
-            );
-            erase_op(context, id);
-        }
-        Ok(())
+    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
+        Ok(replace_rules::lower(replace_rules::OperationId::from_raw(
+            root.number(),
+        )))
     }
 }
 
 fn fixture() -> (Context, ModuleOp) {
     let context = Context::with_default_dialects();
-    context.register_dialect::<RewriteTestDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<RewriteTestDialect>();
     let module = parse_in(
         &context,
         r#"module {
@@ -169,6 +139,7 @@ fn lowering_exposes_only_the_checked_catalog_to_eqsat() {
     baseline.run(&context, module.id()).unwrap();
     assert_eq!(returned_value(&context, &early), opaque);
     let producer = context
+        .view()
         .get_value(returned_value(&context, &late))
         .defining_op()
         .unwrap();
@@ -212,8 +183,11 @@ fn saturation_reads_edits_to_extracted_operations() {
         .find_map(|id| context.get_op(id).as_op::<ops::ConstantOp>())
         .unwrap()
         .result();
-    let mut pass = EqSatPass::new();
-    pass.run(factor.id(), &context).unwrap();
+    let pass = EqSatPass::new();
+    pass.schedule(factor.id())
+        .unwrap()
+        .run(&mut context.database_mut())
+        .unwrap();
     let tables_after_first = {
         let db = context.database();
         db.schema()
@@ -224,11 +198,12 @@ fn saturation_reads_edits_to_extracted_operations() {
 
     let multiply = || {
         let value = returned_value(&context, &factor);
-        let id = context.get_value(value).defining_op().unwrap();
+        let id = context.view().get_value(value).defining_op().unwrap();
         context.get_op(id).as_op::<ops::MulIOp>().unwrap()
     };
     let product = multiply();
     let sum = context
+        .view()
         .get_value(product.operands()[0])
         .defining_op()
         .unwrap();
@@ -240,7 +215,10 @@ fn saturation_reads_edits_to_extracted_operations() {
     assert_eq!(product.operands()[1], args[2].id());
 
     replace_uses(&context, args[1].id(), zero);
-    pass.run(factor.id(), &context).unwrap();
+    pass.schedule(factor.id())
+        .unwrap()
+        .run(&mut context.database_mut())
+        .unwrap();
     assert_eq!(
         multiply().operands().as_slice(),
         &[args[0].id(), args[2].id()]
@@ -274,20 +252,24 @@ fn nested_extraction_preserves_uses_outside_the_pass_scope() {
         .into_iter()
         .find_map(|id| context.get_op(id).as_op::<tir::scf::ForOp>())
         .unwrap();
-    let mut pass = EqSatPass::new();
-    pass.run(loop_op.id(), &context).unwrap();
-    let addition = loop_op
-        .regions()
-        .next()
+    let pass = EqSatPass::new();
+    pass.schedule(loop_op.id())
         .unwrap()
+        .run(&mut context.database_mut())
+        .unwrap();
+    let addition = context
+        .get_region(loop_op.handle().regions()[0])
         .op_ids()
         .into_iter()
         .find_map(|id| context.get_op(id).as_op::<ops::AddIOp>())
         .unwrap();
     replace_uses(&context, addition.operands()[1], low);
-    pass.run(loop_op.id(), &context).unwrap();
+    pass.schedule(loop_op.id())
+        .unwrap()
+        .run(&mut context.database_mut())
+        .unwrap();
     assert_eq!(returned_value(&context, &capture), high);
-    assert!(context.has_value(high));
+    assert!(context.view().has_value(high));
     tir::check_types(&context).unwrap();
 }
 
@@ -363,7 +345,7 @@ fn typechecking_observes_replaced_call_arguments_in_the_same_context() {
         }"#,
     );
     let region = context.get_region(body);
-    let block = region.iter(context.clone()).next().expect("entry block");
+    let block = region.iter().next().expect("entry block");
     let call = block
         .op_ids()
         .into_iter()

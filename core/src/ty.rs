@@ -50,9 +50,9 @@ impl Ctor {
 
     /// What registers `ctor` with no short spelling: its terms are written
     /// `!dialect.name<args>`.
-    pub fn spelling(context: &Context, ctor: &'static Ctor) -> TypeSpelling {
+    pub fn spelling(terms: &Terms, ctor: &'static Ctor) -> TypeSpelling {
         TypeSpelling {
-            ctor: ctor.id(context),
+            ctor: ctor.id(terms),
             keys: &[],
             parse: |_, parser, _| {
                 Err((

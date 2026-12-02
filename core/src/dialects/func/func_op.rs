@@ -80,8 +80,7 @@ impl FuncOp {
     /// The region holding the body, whichever kind it is. [`FuncOp::body`]
     /// answers with the entry block, which only an ordered body has.
     pub fn body_region(&self) -> tir::RegionHandle {
-        use tir::Operation;
-        self.regions().next().expect("a function owns its body")
+        self.0.context.get_region(self.0.regions()[0])
     }
 
     /// The function's parameters: the body region's arguments.
@@ -157,7 +156,7 @@ impl FuncOp {
                 fmt.write(", ")?;
             }
             fmt.write(format!("%{}: ", arg.id().number()))?;
-            context.print_type(arg.ty(), fmt)?;
+            context.registry().print_type(arg.ty(), fmt)?;
         }
         fmt.write(")")?;
 
@@ -165,7 +164,7 @@ impl FuncOp {
 
         if ret_type != UnitType::new(&context) {
             fmt.write(" -> ")?;
-            context.print_type(ret_type, fmt)?;
+            context.registry().print_type(ret_type, fmt)?;
         }
         if self.has_result_address() {
             fmt.write(" result_address")?;
@@ -208,7 +207,7 @@ impl FuncOp {
                     .parse_type(context)?
                     .ok_or_else(|| (parser.span(), tir::Error::ExpectedType))?;
 
-                let value = context.create_value(ty, None);
+                let value = context.builder().create_value(ty, None);
                 parser.define_value(&val_name, value.id());
                 Ok(value)
             })?

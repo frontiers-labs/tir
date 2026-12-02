@@ -1,0 +1,15 @@
+id: pass-no-egraph
+language: rust
+severity: error
+message: Pass references the Egglog engine or constructs an unchecked program
+note: Use a checked CDSL entry point to construct the Executable.
+files:
+  - core/src/passes/**
+  - fcc/src/passes/**
+  - backends/riscv/src/vsetvli.rs
+rule:
+  any:
+    - kind: type_identifier
+    - kind: identifier
+    - kind: field_identifier
+  regex: '^(EGraph|Database|Program|AnalysisSpec|RootSpec|SeedValue|from_static_local|reject_non_empty|run_schedule|seed)$'

@@ -144,7 +144,7 @@ fn width(ctx: &Context, ty: TypeId) -> Result<u32> {
         .ok_or_else(|| {
             BuildError::Unsupported(format!(
                 "expected a VM integer, found {}",
-                ctx.type_to_string(ty)
+                ctx.registry().type_to_string(ty)
             ))
         })
 }
@@ -170,7 +170,7 @@ struct Slots<'a> {
 
 impl Slots<'_> {
     fn value_width(&self, id: ValueId) -> Result<u32> {
-        let ty = self.ctx.get_value(id).ty();
+        let ty = self.ctx.view().get_value(id).ty();
         if crate::ptr::PtrType::view(self.ctx, ty).is_some() {
             self.pointer_width.ok_or_else(|| {
                 BuildError::Unsupported(
@@ -365,7 +365,7 @@ fn materialize(
                     let output_val = *slots.slot_values.get(&output).ok_or_else(|| {
                         BuildError::Unsupported("load output is not an IR value".into())
                     })?;
-                    let result_ty = ctx.get_value(output_val).ty();
+                    let result_ty = ctx.view().get_value(output_val).ty();
                     if layout.pointer_size() != Some(slots.widths[address.0 as usize])
                         || layout
                             .layout_of(result_ty)

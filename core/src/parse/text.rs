@@ -108,6 +108,7 @@ impl<'src> Parser<'src> {
 
     fn placeholder(&mut self, context: &crate::Context, name: &str) -> ValueId {
         let placeholder = context
+            .builder()
             .create_value(crate::builtin::UnitType::new(context), None)
             .id();
         self.forward.insert(name.to_string(), placeholder);
@@ -356,7 +357,7 @@ impl<'src> Parser<'src> {
         let mark = self.position;
         let class = self
             .parse_ident()
-            .and_then(|name| context.resolve_reg_class(name));
+            .and_then(|name| context.registry().resolve_reg_class(name));
         let Some(class) = class else {
             self.position = mark;
             return None;
@@ -535,7 +536,8 @@ impl<'src> Parser<'src> {
             ("builtin", dialect_or_name)
         };
 
-        let parsed = match context.get_type_parser(dialect, name) {
+        let type_parser = context.registry().get_type_parser(dialect, name);
+        let parsed = match type_parser {
             // A spelling's own form failing on `<`, as `!i<W>`, is the
             // constructor's generic form.
             Ok(type_parser) => {

@@ -102,6 +102,9 @@ pub struct Database {
     // (group, id) of each group whose base rows a write changed since the
     // last rebuild, which unites the keyed ones that became equal.
     pub(crate) written_groups: Vec<(usize, u32)>,
+    // Monotonic counter and bound arguments for the active executable invocation.
+    pub(crate) invocation_counter: u64,
+    pub(crate) active_invocation: Option<(u64, Vec<Value>)>,
 }
 
 impl Clone for Database {
@@ -139,6 +142,8 @@ impl Database {
             groups: self.groups.clone(),
             group_of_table: self.group_of_table.clone(),
             written_groups: self.written_groups.clone(),
+            invocation_counter: self.invocation_counter,
+            active_invocation: None,
         }
     }
 
@@ -164,6 +169,8 @@ impl Database {
             groups: Vec::new(),
             group_of_table: Vec::new(),
             written_groups: Vec::new(),
+            invocation_counter: 0,
+            active_invocation: None,
         };
         db.add_arcsort(I64Sort.to_arcsort());
         db.add_arcsort(F64Sort.to_arcsort());
@@ -683,7 +690,24 @@ impl Database {
         (ctx, indexes)
     }
 
+    pub(crate) fn begin_invocation(&mut self, args: Vec<Value>) -> Option<(u64, Vec<Value>)> {
+        self.invocation_counter = self
+            .invocation_counter
+            .checked_add(1)
+            .expect("invocation counter exhausted");
+        self.active_invocation
+            .replace((self.invocation_counter, args))
+    }
+
+    pub(crate) fn end_invocation(&mut self, previous: Option<(u64, Vec<Value>)>) {
+        self.active_invocation = previous;
+    }
+
     pub(crate) fn parts(&mut self) -> (PrimCtx<'_>, &[(TableId, usize)], &mut Colors) {
+        let invocation = self
+            .active_invocation
+            .as_ref()
+            .map(|(id, args)| (*id, args.as_slice()));
         let ctx = PrimCtx {
             tables: &self.tables,
             names: &self.table_names,
@@ -695,6 +719,7 @@ impl Database {
             pending: &mut self.pending,
             predicted: &mut self.predicted,
             groups: &self.groups,
+            invocation,
             stop: Cell::new(false),
             panicked: Cell::new(false),
             equality: None,
@@ -757,6 +782,7 @@ pub struct PrimCtx<'a> {
     pub(crate) pending: &'a mut Vec<Write>,
     pub(crate) predicted: &'a mut HashMap<(TableId, Vec<u32>), Value, FxBuildHasher>,
     pub(crate) groups: &'a [Group],
+    invocation: Option<(u64, &'a [Value])>,
     equality: Option<(&'a Colors, u32)>,
     // Set to end the search early; with `panicked`, the search fails.
     pub(crate) stop: Cell<bool>,
@@ -775,6 +801,16 @@ impl<'a> PrimCtx<'a> {
 
     pub fn base_values(&self) -> &BaseValues {
         self.base
+    }
+
+    /// Monotonic id of the active executable invocation, if any.
+    pub fn invocation_id(&self) -> Option<u64> {
+        self.invocation.map(|(id, _)| id)
+    }
+
+    /// Bound argument at `index` for the active executable invocation, if any.
+    pub fn invocation_arg(&self, index: usize) -> Option<Value> {
+        self.invocation?.1.get(index).copied()
     }
 
     pub fn container_values(&self) -> &ContainerValues {

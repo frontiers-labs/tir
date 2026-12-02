@@ -1,9 +1,9 @@
 //! CFG memoization and def-use analysis.
 
 use tir::{
+    analysis::{cfg_scope, CfgScopeFacts},
     builtin::{ops, IntegerType, UnitType},
     func::ops as func_ops,
-    passes::restructure::{cfg_scope, CfgScopeFacts},
     Context, Operation,
 };
 
@@ -12,10 +12,11 @@ fn chains_over_ssa_ops() {
     let context = Context::with_default_dialects();
     let i32 = IntegerType::new(&context, 32);
 
-    let region = context.create_region();
-    let arg = context.create_value(i32, None);
+    let builder = context.builder();
+    let region = tir::RegionHandle::create(&context);
+    let arg = builder.create_value(i32, None);
     let arg_id = arg.id();
-    let block = context.create_block(vec![arg]);
+    let block = tir::BlockHandle::create(&context, vec![arg]);
     region.add_block(block.id());
     let _func = func_ops::lambda(&context, "f", UnitType::new(&context), &region).build();
 
@@ -34,23 +35,21 @@ fn chains_over_ssa_ops() {
         .at(b.end())
         .build();
 
+    let view = context.view();
     // The block argument is read twice by the add and defined by no op.
-    assert_eq!(context.users_of(arg_id), [sum.id(), sum.id()]);
-    assert_eq!(context.get_value(arg_id).defining_op(), None);
+    assert_eq!(view.users_of(arg_id), [sum.id(), sum.id()]);
+    assert_eq!(view.get_value(arg_id).defining_op(), None);
 
-    assert_eq!(context.get_value(sum_val).defining_op(), Some(sum.id()));
-    assert_eq!(context.users_of(sum_val), [call.id()]);
+    assert_eq!(view.get_value(sum_val).defining_op(), Some(sum.id()));
+    assert_eq!(view.users_of(sum_val), [call.id()]);
 
     // Call arguments count as uses, and its result chains on.
-    assert!(context.is_used(sum_val));
-    assert_eq!(
-        context.get_value(call_result).defining_op(),
-        Some(call.id())
-    );
-    assert_eq!(context.users_of(call_result), [ret.id()]);
+    assert!(view.is_used(sum_val));
+    assert_eq!(view.get_value(call_result).defining_op(), Some(call.id()));
+    assert_eq!(view.users_of(call_result), [ret.id()]);
 
-    assert!(!context.is_used(dead.result()));
-    assert_eq!(context.use_count(arg_id), 2);
+    assert!(!view.is_used(dead.result()));
+    assert_eq!(view.use_count(arg_id), 2);
 }
 
 #[test]
@@ -100,7 +99,7 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
     };
     let keys = |ids: &[tir::OpId]| ids.iter().map(|id| id.number()).collect::<BTreeSet<_>>();
 
-    context.insert(tir::InsertionPoint::Root, b_spare);
+    context.builder().insert(tir::InsertionPoint::Root, b_spare);
     let before_b = scope(b.id());
     let after_unrelated_edit = scope(a.id());
     {
@@ -114,7 +113,7 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
         assert_eq!(before_a.modules(db).unwrap().count(), 0);
     }
 
-    context.insert(
+    context.builder().insert(
         tir::InsertionPoint::Block {
             block: b.body().id(),
             position: 0,
@@ -131,7 +130,7 @@ fn cfg_scope_tracks_moved_operations_without_invalidating_unrelated_functions() 
         assert_eq!(ops(&before_b, db), keys(&[b.id(), b_return]));
     }
 
-    context.insert(
+    context.builder().insert(
         tir::InsertionPoint::Block {
             block: a.body().id(),
             position: 0,

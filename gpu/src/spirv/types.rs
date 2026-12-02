@@ -110,9 +110,9 @@ impl PointerType {
         self.storage_class
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: POINTER.id(context),
+            ctor: POINTER.id(terms),
             keys: &["ptr"],
             parse: |_, parser, context| {
                 use tir::parse::common::Cursor;
@@ -190,9 +190,9 @@ impl RuntimeArrayType {
         self.stride
     }
 
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: RUNTIME_ARRAY.id(context),
+            ctor: RUNTIME_ARRAY.id(terms),
             keys: &["rtarray"],
             parse: |_, parser, context| {
                 use tir::parse::common::Cursor;

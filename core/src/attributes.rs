@@ -68,14 +68,6 @@ pub enum RegisterAttr {
     },
 }
 
-impl RegisterAttr {
-    pub fn class(&self) -> RegClassId {
-        match self {
-            Self::Physical { class, .. } | Self::Assigned { class, .. } => *class,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamedAttribute {
     /// The name, interned in the context that owns the attribute (see
@@ -241,7 +233,7 @@ impl AttributeValue {
                     None => Ok(()),
                 }
             }
-            AttributeValue::Type(ty) => context.print_type(*ty, fmt),
+            AttributeValue::Type(ty) => context.registry().print_type(*ty, fmt),
             AttributeValue::Block(block) => {
                 fmt.write(format!("^bb{}", fmt.region_block_number(*block)))
             }

@@ -52,7 +52,7 @@ fn op_regs_with_info(op: &OpHandle, info: Option<&InstrInfo>) -> OpRegs {
         }
     }
     let physical = |attr: &str, into: &mut Vec<PhysReg>| {
-        op.context.with_attr(op.id, attr, |registers| {
+        op.context.view().with_attr(op.id, attr, |registers| {
             let AttributeValue::Array(registers) = registers else {
                 return;
             };
@@ -128,7 +128,7 @@ impl RegClassType {
         ];
         // A term holds the class's names; its register table is reachable
         // only through the context's registry.
-        context.note_reg_class(class);
+        context.registry_mut().note_reg_class(class);
         terms.intern(REG.id(terms), args).expect("a register class")
     }
 
@@ -142,7 +142,7 @@ impl RegClassType {
             Some(TypeArg::Sym(name)) => Some(name),
             _ => None,
         };
-        context.reg_class(name(0)?, name(1)?).map(Self)
+        context.registry().reg_class(name(0)?, name(1)?).map(Self)
     }
 
     pub fn class(&self) -> RegClassId {
@@ -151,9 +151,9 @@ impl RegClassType {
 
     /// Prints `target.class`; a target parses its classes through
     /// [`reg_class_type_parser`], so the spelling lists no keys.
-    pub fn spelling(context: &Context) -> TypeSpelling {
+    pub fn spelling(terms: &crate::ty::Terms) -> TypeSpelling {
         TypeSpelling {
-            ctor: REG.id(context),
+            ctor: REG.id(terms),
             keys: &[],
             parse: |mnemonic, parser, _| {
                 Err((
@@ -201,15 +201,15 @@ pub fn reg_class_type_parser(
 /// The register class `value` holds, or `None` if it is not a register — or no
 /// longer exists, which printing a stale reference must survive.
 pub fn value_class(context: &Context, value: ValueId) -> Option<RegClassId> {
-    context
-        .has_value(value)
-        .then(|| type_class(context, context.get_value(value).ty()))
+    let view = context.view();
+    view.has_value(value)
+        .then(|| type_class(context, view.get_value(value).ty()))
         .flatten()
 }
 
 /// The register class `ty` denotes, or `None` if it is not a register class type.
 pub fn type_class(context: &Context, ty: TypeId) -> Option<RegClassId> {
-    if context.is_state_type(ty) {
+    if crate::builtin::StateType::view(ty).is_some() {
         return None;
     }
     RegClassType::view(context, ty).map(|reg| reg.class())
@@ -321,34 +321,4 @@ pub fn phys_attr(register: PhysReg) -> AttributeValue {
         class: register.0,
         index: register.1,
     })
-}
-
-/// The register allocation gave `value` in the function `op` belongs to.
-pub fn assigned_register(context: &Context, op: &OpHandle, value: ValueId) -> Option<PhysReg> {
-    let mut current = context.parent_op(op.id);
-    while let Some(symbol) = current {
-        if let Some(found) = context.with_attr(symbol, ASSIGNMENT_ATTR, |entries| {
-            let AttributeValue::Array(entries) = entries else {
-                return None;
-            };
-            let index = entries
-                .binary_search_by_key(&value.number(), |entry| match entry {
-                    AttributeValue::Register(RegisterAttr::Assigned { value, .. }) => {
-                        value.number()
-                    }
-                    _ => u32::MAX,
-                })
-                .ok()?;
-            match &entries[index] {
-                AttributeValue::Register(RegisterAttr::Assigned { class, index, .. }) => {
-                    Some((*class, *index))
-                }
-                _ => None,
-            }
-        }) {
-            return found;
-        }
-        current = context.parent_op(symbol);
-    }
-    None
 }

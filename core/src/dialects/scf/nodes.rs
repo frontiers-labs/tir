@@ -81,10 +81,11 @@ impl ForOp {
         ))?;
         binding::print_port_bindings(fmt, &ports[1..], &inits[1..])?;
         let shown = &results[binding.continue_.start + 1..binding.continue_.end];
+        let view = context.view();
         let hidden: Vec<tir::OpId> = [results[0], results[binding.continue_.start]]
             .iter()
-            .filter(|&&value| !context.is_used(value) && !shown.contains(&value))
-            .filter_map(|&value| context.get_value(value).defining_op())
+            .filter(|&&value| !view.is_used(value) && !shown.contains(&value))
+            .filter_map(|&value| view.get_value(value).defining_op())
             .collect();
         tir::region_format::print_nodes_region_with(fmt, &context, &body, &hidden, shown)
     }
@@ -105,8 +106,8 @@ impl ForOp {
         let step = binding::value(parser, context)?;
         let bound = binding::parse_port_bindings(parser, context)?;
 
-        let counter_type = context.get_value(lb).ty();
-        let counter = context.create_value(counter_type, None);
+        let counter_type = context.view().get_value(lb).ty();
+        let counter = context.builder().create_value(counter_type, None);
         parser.define_value(&counter_name, counter.id());
         let mut ports = vec![counter.clone()];
         ports.extend(bound.ports.iter().cloned());
@@ -184,7 +185,7 @@ fn materialize_counted_shape(
         let advance = AddIOpBuilder::new(context)
             .lhs(counter)
             .rhs(step)
-            .result_type(context.get_value(counter).ty())
+            .result_type(context.view().get_value(counter).ty())
             .build();
         ops.push(advance.id());
         advance.result()

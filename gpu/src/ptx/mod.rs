@@ -23,8 +23,10 @@ impl tir::backend::TargetMachine for PtxTarget {
     }
 
     fn register_dialects(&self, context: &tir::Context) {
-        context.register_dialect::<tir::backend::AsmDialect>();
-        context.register_dialect::<PtxDialect>();
+        context
+            .registry_mut()
+            .register_dialect::<tir::backend::AsmDialect>();
+        context.registry_mut().register_dialect::<PtxDialect>();
     }
 
     fn isel_pass(&self, _context: &tir::Context) -> tir::backend::isel::InstructionSelectPass {

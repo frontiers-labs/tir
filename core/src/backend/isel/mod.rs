@@ -1,4 +1,4 @@
-use tir::{Context, OpId, Pass, PassError};
+use tir::{Executable, OpId, Pass, PassError};
 
 #[derive(Default)]
 pub struct InstructionSelectPass;
@@ -12,7 +12,7 @@ impl Pass for InstructionSelectPass {
     fn name(&self) -> &'static str {
         "instruction-select"
     }
-    fn run(&mut self, _op: OpId, _context: &Context) -> Result<(), PassError> {
-        Ok(())
+    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
+        Ok(Executable::empty())
     }
 }

@@ -387,6 +387,7 @@ impl Terms {
                 .intern(ctor::INT, vec![TypeArg::Nat(width)])
                 .expect("an integer type");
         }
+        terms.intern(ctor::UNIT, vec![]).expect("the unit type");
         terms
     }
 
@@ -997,4 +998,67 @@ pub fn ctor_variadic_tail(context: &tir_egglog::PrimCtx<'_>, declaration: i64) -
     let handle = tir_egglog::Value::new(u32::try_from(declaration).ok()?);
     let declaration = context.base_values().try_read::<Declaration>(handle)?;
     Some(declaration.variadic_tail)
+}
+
+/// Read an interned type term directly from a primitive context.
+pub fn type_term_in_prim(p: &tir_egglog::PrimCtx<'_>, ty: TypeId) -> Option<TypeTerm> {
+    let row = p
+        .rows(p.table("TypeTerm")?)
+        .find(|row| p.base_value::<i64>(row[2]) == i64::from(ty.number()))?;
+    Some(TypeTerm {
+        ctor: CtorId(u32::try_from(p.base_value::<i64>(row[0])).ok()?),
+        args: type_args_in_prim(p, row[1])?.into(),
+    })
+}
+
+fn type_args_in_prim(
+    p: &tir_egglog::PrimCtx<'_>,
+    value: tir_egglog::Value,
+) -> Option<Vec<TypeArg>> {
+    p.container_value::<tir_egglog::sort::VecContainer>(value)?
+        .data
+        .iter()
+        .map(|&arg| decode_type_arg_in_prim(p, arg))
+        .collect()
+}
+
+fn decode_type_arg_in_prim(p: &tir_egglog::PrimCtx<'_>, arg: tir_egglog::Value) -> Option<TypeArg> {
+    let arg = p.find(arg);
+    let row = |name: &str, output: usize| {
+        p.rows(p.table(name)?)
+            .find(|row| p.find(row[output]) == arg)
+    };
+    let raw = |value| u32::try_from(p.base_value::<i64>(value)).ok();
+    if let Some(fields) = row("TypeArgument::Nat", 1) {
+        Some(TypeArg::Nat(
+            p.base_value::<tir_egglog::sort::BigInt>(fields[0])
+                .to_u64()?,
+        ))
+    } else if let Some(fields) = row("TypeArgument::Symbol", 1) {
+        Some(TypeArg::Sym(Name::from_number(raw(fields[0])?)))
+    } else if let Some(fields) = row("TypeArgument::Child", 1) {
+        Some(TypeArg::Type(TypeId::from_number(raw(fields[0])?)))
+    } else if let Some(fields) = row("TypeArgument::Bound", 1) {
+        Some(TypeArg::Var(raw(fields[0])?))
+    } else if let Some(fields) = row("TypeArgument::Lambda", 2) {
+        Some(TypeArg::Lam(
+            raw(fields[0])?,
+            Box::new(decode_type_arg_in_prim(p, fields[1])?),
+        ))
+    } else {
+        Some(TypeArg::List(
+            type_args_in_prim(p, row("TypeArgument::List", 1)?[0])?.into(),
+        ))
+    }
+}
+
+/// Resolve a registered type constructor directly from a primitive context.
+pub fn type_ctor_in_prim(p: &tir_egglog::PrimCtx<'_>, dialect: &str, name: &str) -> Option<CtorId> {
+    let table = p.table("TypeCtor")?;
+    for row in p.rows(table) {
+        if p.base_value::<String>(row[1]) == dialect && p.base_value::<String>(row[2]) == name {
+            return Some(CtorId(u32::try_from(p.base_value::<i64>(row[0])).ok()?));
+        }
+    }
+    None
 }

@@ -351,7 +351,6 @@ pub enum Interface {
     Gamma,
     Global,
     NonLocalExit,
-    RegionBinding,
     Theta,
     FloatingPoint,
     Custom(String),
@@ -482,15 +481,47 @@ extract rust op_decl_atom      => "@ct";
 extract rust has_commutative   => "@ct";
 extract rust op_is_commutative => "@ct";
 
-// ── Equality Saturation Pass Combinators ─────────────────────────────────────
+// ── Executable schedules ──────────────────────────────────────────────────
 
+pub type Executable;
+pub type Step;
+pub type ExtractionRoot;
+pub type CarriedTable;
 pub type CostModel;
-pub let saturate: List<Rewrite> -> ();
-pub let extract: CostModel -> ();
 
-extract rust CostModel => "@cost_model";
-extract rust saturate  => "@eqsat_saturate";
-extract rust extract   => "@eqsat_extract";
+pub let executable: List<Step> -> Executable;
+pub let bind_invocation<T>: T -> Step;
+pub let seed_relation<Args>: (Relation<Args>, Args) -> Step;
+pub let run_schedule: Schedule -> Step;
+pub let reject_rows<Args>: (Relation<Args>, String) -> Step;
+pub let saturate: List<Rule> -> Step;
+pub let extract: (List<ExtractionRoot>, List<CarriedTable>, CostModel) -> Step;
+
+pub let relation_rows<Args>: Relation<Args> -> ExtractionRoot;
+pub let table_rows<K, V, M: Merge<V>>: Table<K, V, M> -> ExtractionRoot;
+pub let table_keys<K, V, M: Merge<V>>: Table<K, V, M> -> ExtractionRoot;
+pub let carry_relation<Args>: Relation<Args> -> CarriedTable;
+pub let carry_table<K, V, M: Merge<V>>: Table<K, V, M> -> CarriedTable;
+pub let default_cost: CostModel;
+
+extract rust Executable       => "@executable";
+extract rust Step             => "@ct";
+extract rust ExtractionRoot   => "@ct";
+extract rust CarriedTable     => "@ct";
+extract rust CostModel        => "@ct";
+extract rust executable       => "@executable";
+extract rust bind_invocation  => "@exec_invocation";
+extract rust seed_relation    => "@exec_seed";
+extract rust run_schedule     => "@exec_run";
+extract rust reject_rows      => "@exec_reject";
+extract rust saturate         => "@exec_saturate";
+extract rust extract          => "@exec_extract";
+extract rust relation_rows    => "@exec_relation_rows";
+extract rust table_rows       => "@exec_table_rows";
+extract rust table_keys       => "@exec_table_keys";
+extract rust carry_relation   => "@exec_carry_relation";
+extract rust carry_table      => "@exec_carry_table";
+extract rust default_cost     => "::tir_egglog::extract::DEFAULT_COST_MODEL";
 
 // ── Memoization combinator (`memo |root| ...`) ───────────────────────────────
 

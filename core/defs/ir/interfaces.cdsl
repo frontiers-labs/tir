@@ -28,7 +28,6 @@ pub type NonLocalExit;
 pub type OpCost;
 pub type PromotableAllocation;
 pub type PureInterface;
-pub type RegionBinding;
 pub type ResourceEffects;
 pub type SameOperandAndResultType;
 pub type Speculatable;

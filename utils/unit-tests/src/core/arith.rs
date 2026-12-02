@@ -11,8 +11,8 @@ fn op_cost_read_through_interface() {
 
     let context = Context::with_default_dialects();
     let i32_ty = IntegerType::new(&context, 32);
-    let a = context.create_value(i32_ty, None);
-    let b = context.create_value(i32_ty, None);
+    let a = context.builder().create_value(i32_ty, None);
+    let b = context.builder().create_value(i32_ty, None);
 
     let mul = ops::muli(&context, a.id(), b.id(), i32_ty).build();
     let cost = context
@@ -64,7 +64,7 @@ mod predicate {
         let body = |op| {
             context
                 .get_region(context.get_op(op).regions()[0])
-                .iter(context.clone())
+                .iter()
                 .next()
                 .expect("a single-block body")
         };

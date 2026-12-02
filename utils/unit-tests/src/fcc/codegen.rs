@@ -35,8 +35,8 @@ fn global_and_function_cannot_share_a_name() {
     tir::builtin::ops::global_zero(&context, "x", 4, 4)
         .at(module.body().end())
         .build();
-    let region = context.create_region();
-    region.add_block(context.create_block(vec![]).id());
+    let region = tir::RegionHandle::create(&context);
+    region.add_block(tir::BlockHandle::create(&context, vec![]).id());
     let func = tir::func::ops::lambda(
         &context,
         "x",
@@ -113,7 +113,9 @@ int zero;
 const char *msg = "hi";
 int read(void) { return ext + init + zero + msg[0]; }"#,
     );
-    context.register_dialect::<tir::backend::AsmDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<tir::backend::AsmDialect>();
     fcc::codegen::lower_data(&context, &module);
     let ir = print_ir(&module);
     assert!(ir.contains("global external @ext"), "{ir}");

@@ -334,6 +334,8 @@ pub enum Error {
     Shadowing(String, Span, Span),
     /// A rule subsumes a row of a function, which only constructors allow.
     SubsumeMergeError(String, Span),
+    /// A declarative assertion rejected a non-empty diagnostic table.
+    Diagnostic(String),
 }
 
 impl fmt::Display for Error {
@@ -400,6 +402,7 @@ impl fmt::Display for Error {
             Self::SubsumeMergeError(name, span) => {
                 write!(f, "{span}\nCannot subsume function with merge: {name}")
             }
+            Self::Diagnostic(message) => write!(f, "{message}"),
         }
     }
 }

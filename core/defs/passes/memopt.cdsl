@@ -9,13 +9,13 @@ use ir::types::{BlockId, RegionId, TypeId, ValueId};
 use ir::{
     AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
     OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
-    Yield, bool_attribute, int_aligned, int_attr_value,
+    Yield, bool_attribute, int_aligned, int_attr_value, type_align_bytes, type_size_bytes,
 };
 use values::{Expr, Node};
 
-pub let MemRoot: Relation<OperationId>;
-// Seeded for byte-exact types: (ty, size_bytes, align_bytes).
-pub let TypeLayout: Relation<(TypeId, Int, Int)>;
+let MemRoot: Relation<OperationId>;
+let NeededLayoutType: Relation<TypeId>;
+let TypeLayout: Relation<(TypeId, Int, Int)>;
 
 let StateTypeId: Relation<TypeId>;
 let PureNonMemKind: Relation<OperationKind>;
@@ -258,8 +258,19 @@ let phase_facts = || -> Schedule {
         Operation(op, ptr::ptradd.kind, pl, pos, d, loc),
         Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
     ) -> IsPtrAddRes(v));
+    let load_ty<op, pl, pos, d, loc, res, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::load.kind, pl, pos, d, loc),
+        Value(Def::Result(op), 0, ValueSpec::Of(res, ty, decl))
+    ) -> NeededLayoutType(ty));
+    let store_ty<op, pl, pos, d, loc, val, n, o, s, e, def, dsl, ty, decl>: Rule((
+        ScopeOp(op),
+        Operation(op, ptr::store.kind, pl, pos, d, loc),
+        Operand(op, 0, Expr::At(val, n, o, s, e)),
+        Value(def, dsl, ValueSpec::Of(val, ty, decl))
+    ) -> NeededLayoutType(ty));
     Schedule::Once(List(
-        const_i, nsw, nuw, vol, st_in, st_out, alloca_info, ptradd_res
+        const_i, nsw, nuw, vol, st_in, st_out, alloca_info, ptradd_res, load_ty, store_ty
     ))
 };
 
@@ -432,7 +443,13 @@ let phase_ptrs_fallback = || -> Schedule {
         PtrOrigin(derived, alloc_v),
         Yield(reg, sl, Expr::At(derived, n, o, s, e))
     ) -> AllocEscapes(alloc_v));
-    Schedule::Once(List(dyn_self, esc_op, esc_yield))
+    let ty_layout<root, ty, sz, al>: Rule((
+        MemRoot(root),
+        NeededLayoutType(ty),
+        type_size_bytes(root, ty) == sz,
+        type_align_bytes(root, ty) == al
+    ) -> TypeLayout(ty, sz, al));
+    Schedule::Once(List(dyn_self, esc_op, esc_yield, ty_layout))
 };
 
 let phase_accesses = || -> Schedule {
@@ -1030,7 +1047,7 @@ let phase_cleanup_ptrs = || -> Schedule {
     ))
 };
 
-pub let transform = || -> Schedule {
+let transform = || -> Schedule {
     Schedule::Seq(List(
         phase_setup(),
         phase_scope(),
@@ -1072,3 +1089,9 @@ extract rust phase_state_joins => "@ct";
 extract rust phase_state_fwd => "@ct";
 extract rust phase_apply => "@ct";
 extract rust phase_cleanup_ptrs => "@ct";
+
+pub let run = |root: OperationId| executable(List(
+    seed_relation(MemRoot, root),
+    run_schedule(transform())
+));
+extract rust transform => "@ct";

@@ -49,7 +49,7 @@ pub fn parse_function(source: &str) -> (Context, ModuleOp, FuncOp, RegionId) {
 pub fn module_ops(context: &Context, module: OpId) -> Vec<OpId> {
     context
         .get_region(context.get_op(module).regions()[0])
-        .iter(context.clone())
+        .iter()
         .next()
         .expect("module body")
         .op_ids()
@@ -98,11 +98,12 @@ pub const fn r_high() -> RegClassId {
 /// order. Machine instructions have no textual form, so the machine-IR tests
 /// build the function around them rather than parsing one.
 pub fn asm_symbol(context: &Context, ops: &[OpId]) -> (SymbolOp, BlockHandle) {
-    let block = context.create_block(vec![]);
+    let builder = context.builder();
+    let block = tir::BlockHandle::create(context, vec![]);
     for &op in ops {
-        context.insert(block.end(), op);
+        builder.insert(block.end(), op);
     }
-    let region = context.create_region();
+    let region = tir::RegionHandle::create(context);
     region.add_block(block.id());
     let symbol = SymbolOpBuilder::new(context)
         .body(region.id())

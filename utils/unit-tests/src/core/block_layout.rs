@@ -39,7 +39,9 @@ impl Assembly {
 
     fn layout(&self) {
         MachineBlockLayoutPass::new(self.format)
-            .run(self.symbol.id(), &self.context)
+            .schedule(self.symbol.id())
+            .unwrap()
+            .run(&mut self.context.database_mut())
             .unwrap();
     }
 

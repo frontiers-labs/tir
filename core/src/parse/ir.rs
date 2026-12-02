@@ -48,9 +48,9 @@ where
     let mut parser = TextParser::new(src);
     parse_attribute_aliases(&mut parser, context)?;
     parser.skip_trivia();
-    let origin = context.set_origin(Some(parser.span()));
+    let origin = context.builder().set_origin(Some(parser.span()));
     let module = parse_module_op(&mut parser, context, resolve_default);
-    context.set_origin(origin);
+    context.builder().set_origin(origin);
     let module = module?;
     finish_parse(&mut parser, context)?;
     Ok(module)
@@ -59,7 +59,7 @@ where
 fn finish_parse(parser: &mut TextParser<'_>, context: &Context) -> ParseResult<()> {
     bind_forward_references(parser, context)?;
     // Core types such as `!array` are declared for every module.
-    if let Some(core) = context.core_type_names() {
+    if let Some(core) = context.registry().core_type_names() {
         parser
             .type_defs
             .extend(core.iter().map(|name| name.to_string()));
@@ -180,7 +180,7 @@ fn bind_forward_references(parser: &mut TextParser<'_>, context: &Context) -> Pa
     if bindings.is_empty() {
         return Ok(());
     }
-    context.bind_forward_values(&bindings);
+    context.builder().bind_forward_values(&bindings);
     Ok(())
 }
 
@@ -212,9 +212,9 @@ pub(crate) fn parse_single_op<'src>(
 ) -> Result<Box<dyn Operation>, (Span, Error)> {
     parser.skip_trivia();
     // Every op the op's parser adds, nested ones aside, is located at its text.
-    let origin = context.set_origin(Some(parser.span()));
+    let origin = context.builder().set_origin(Some(parser.span()));
     let op = parse_located_op(parser, context);
-    context.set_origin(origin);
+    context.builder().set_origin(origin);
     op
 }
 
@@ -240,6 +240,7 @@ fn parse_located_op<'src>(
 
         parser.skip_trivia();
         let op_parser = context
+            .registry()
             .get_parser(dialect, name)
             .map_err(|e| (parser.span(), e))?;
 
@@ -252,7 +253,7 @@ fn parse_located_op<'src>(
             .get_op(op.id())
             .results()
             .into_iter()
-            .filter(|&result| !hides_unit_result || context.get_value(result).ty() != unit)
+            .filter(|&result| !hides_unit_result || context.view().get_value(result).ty() != unit)
             .collect();
         if !result_names.is_empty() && result_names.len() < results.len() {
             return Err((
@@ -273,7 +274,10 @@ fn parse_located_op<'src>(
                 let mut resources: Vec<_> = handle
                     .state_operands()
                     .into_iter()
-                    .filter_map(|state| context.state_resource(context.get_value(state).ty()))
+                    .filter_map(|state| {
+                        crate::builtin::StateType::view(context.view().get_value(state).ty())
+                            .map(|s| s.resource())
+                    })
                     .collect();
                 if let Some(effects) = handle.clone().as_interface::<dyn crate::ResourceEffects>() {
                     for effect in effects.resource_effects() {
@@ -304,7 +308,9 @@ fn parse_located_op<'src>(
                             )),
                         )
                     })?;
-                context.append_result(op.id(), crate::builtin::StateType::new(context, resource))
+                context
+                    .builder()
+                    .append_result(op.id(), crate::builtin::StateType::new(context, resource))
             };
             parser.define_value(result_name, result);
         }
@@ -361,7 +367,7 @@ impl<'src> TextParser<'src> {
             return Err((self.span(), Error::ExpectedToken("{")));
         }
 
-        let region = context.create_region();
+        let region = crate::RegionHandle::create(context);
         let enclosing = self.region_parse.take();
         self.region_parse = Some(super::text::RegionParseState {
             region: region.id(),
@@ -391,13 +397,15 @@ impl<'src> TextParser<'src> {
             Some((mut ops, results)) => {
                 let results = transform(&state.arguments, &mut ops, results)
                     .map_err(|error| (self.span(), error))?;
-                context.set_region_nodes(region.id(), state.arguments, ops, results);
+                context
+                    .builder()
+                    .set_region_nodes(region.id(), state.arguments, ops, results);
             }
             None => {
                 // A body with no statements at all still owns the block its
                 // arguments belong to.
                 if state.entry.is_none() {
-                    let block = context.create_block(state.arguments);
+                    let block = crate::BlockHandle::create(context, state.arguments);
                     region.add_block(block.id());
                 }
             }
@@ -449,7 +457,11 @@ impl<'src> TextParser<'src> {
                 }
                 let block = self.block_at_label(context, region, &label, block_args)?;
                 for attr in attrs {
-                    context.set_block_attr(block.id(), &context.resolve(attr.name), attr.value);
+                    context.builder().set_block_attr(
+                        block.id(),
+                        &context.resolve(attr.name),
+                        attr.value,
+                    );
                 }
                 current = Some(block);
                 continue;
@@ -457,7 +469,7 @@ impl<'src> TextParser<'src> {
 
             let op = parse_single_op(self, context)?;
             match &current {
-                Some(block) => context.insert(block.end(), op.id()),
+                Some(block) => context.builder().insert(block.end(), op.id()),
                 None => loose.push(op.id()),
             }
         }
@@ -476,7 +488,7 @@ impl<'src> TextParser<'src> {
         let entry = self.entry_block(context, region);
         let block = context.get_block(entry);
         for op in loose {
-            context.insert(block.end(), *op);
+            context.builder().insert(block.end(), *op);
         }
         *current = Some(block);
     }
@@ -489,7 +501,7 @@ impl<'src> TextParser<'src> {
         if let Some(entry) = state.entry {
             return entry;
         }
-        let block = context.create_block(std::mem::take(&mut state.arguments));
+        let block = crate::BlockHandle::create(context, std::mem::take(&mut state.arguments));
         region.add_block(block.id());
         let state = self.region_parse.as_mut().expect("scope checked above");
         state.entry = Some(block.id());
@@ -555,11 +567,12 @@ impl<'src> TextParser<'src> {
             return Ok(*id);
         }
 
+        let builder = context.builder();
         let block_args = block_arg_types
             .iter()
-            .map(|ty| context.create_value(*ty, None))
+            .map(|ty| builder.create_value(*ty, None))
             .collect();
-        let block = context.create_block(block_args);
+        let block = crate::BlockHandle::create(context, block_args);
         state.labels.insert(name.to_string(), block.id());
         Ok(block.id())
     }
@@ -695,7 +708,7 @@ impl<'src> TextParser<'src> {
             }
             for (index, ((name, ty), arg)) in named_args.iter().zip(arguments).enumerate() {
                 if arg.ty() != *ty {
-                    context.retype_block_argument(id, index, *ty);
+                    context.builder().retype_block_argument(id, index, *ty);
                 }
                 self.define_value(name, arg.id());
             }
@@ -706,14 +719,15 @@ impl<'src> TextParser<'src> {
             return Ok(block);
         }
 
+        let builder = context.builder();
         let block_args: Vec<Value> = named_args
             .iter()
-            .map(|(_, ty)| context.create_value(*ty, None))
+            .map(|(_, ty)| builder.create_value(*ty, None))
             .collect();
         for ((name, _), arg) in named_args.iter().zip(&block_args) {
             self.define_value(name, arg.id());
         }
-        let block = context.create_block(block_args);
+        let block = crate::BlockHandle::create(context, block_args);
         region.add_block(block.id());
         let state = self.region_parse.as_mut().expect("scope checked above");
         state.labels.insert(label.to_string(), block.id());

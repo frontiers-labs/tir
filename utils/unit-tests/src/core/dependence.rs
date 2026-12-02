@@ -41,9 +41,12 @@ instr_info!(ReadFlagsOp, "read_flags", &READS_FLAGS);
 
 fn context() -> Context {
     let context = Context::with_default_dialects();
-    DefOp::register_interfaces(&context);
-    SetFlagsOp::register_interfaces(&context);
-    ReadFlagsOp::register_interfaces(&context);
+    {
+        let mut registry = context.registry_mut();
+        DefOp::register_interfaces(&mut registry);
+        SetFlagsOp::register_interfaces(&mut registry);
+        ReadFlagsOp::register_interfaces(&mut registry);
+    }
     context
 }
 

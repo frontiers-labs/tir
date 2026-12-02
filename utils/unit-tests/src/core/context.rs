@@ -9,15 +9,15 @@ fn classifies_types_interned_after_earlier_queries() {
     let context = Context::new();
     let memory = builtin::StateType::memory(&context);
     assert_eq!(
-        context.state_resource(memory),
+        builtin::StateType::view(memory).map(|s| s.resource()),
         Some(builtin::StateResource::Memory)
     );
 
     let shared = context.clone();
     let integer = builtin::IntegerType::new(&shared, 32);
-    assert_eq!(context.state_resource(integer), None);
+    assert_eq!(builtin::StateType::view(integer), None);
     assert_eq!(
-        context.state_resource(memory),
+        builtin::StateType::view(memory).map(|s| s.resource()),
         Some(builtin::StateResource::Memory)
     );
 }
@@ -127,31 +127,32 @@ fn module_with_function(context: &Context) -> (OpId, OpId, BlockHandle) {
 fn parent_block_tracks_membership() {
     let context = Context::with_default_dialects();
     let i32 = builtin::IntegerType::new(&context, 32);
-    let a = context.create_value(i32, None);
-    let b = context.create_value(i32, None);
+    let builder = context.builder();
+    let a = builder.create_value(i32, None);
+    let b = builder.create_value(i32, None);
 
-    let block = context.create_block(vec![]);
+    let block = tir::BlockHandle::create(&context, vec![]);
     let add = builtin::ops::addi(&context, a.id(), b.id(), i32)
         .at(block.end())
         .build();
 
     // Inserting into a block records the parent, reachable from just the op.
-    assert_eq!(context.parent_block(add.id()), Some(block.id()));
+    assert_eq!(context.view().parent_block(add.id()), Some(block.id()));
     assert_eq!(context.get_op(add.id()).parent_block(), Some(block.id()));
 
     // Moving back to root clears it.
-    context.insert(tir::InsertionPoint::Root, add.id());
-    assert_eq!(context.parent_block(add.id()), None);
+    builder.insert(tir::InsertionPoint::Root, add.id());
+    assert_eq!(context.view().parent_block(add.id()), None);
 }
 
 #[test]
 fn parent_region_tracks_membership() {
     let context = Context::with_default_dialects();
-    let region = context.create_region();
-    let block = context.create_block(vec![]);
+    let region = tir::RegionHandle::create(&context);
+    let block = tir::BlockHandle::create(&context, vec![]);
 
     region.add_block(block.id());
-    assert_eq!(context.parent_region(block.id()), Some(region.id()));
+    assert_eq!(context.view().parent_region(block.id()), Some(region.id()));
 }
 
 #[test]
@@ -198,8 +199,12 @@ fn forward_references_bind_across_nested_regions() {
 fn custom_interface_for_existing_op() {
     let context = Context::with_default_dialects();
 
-    let lhs = context.create_value(builtin::IntegerType::new(&context, 32), None);
-    let rhs = context.create_value(builtin::IntegerType::new(&context, 32), None);
+    let lhs = context
+        .builder()
+        .create_value(builtin::IntegerType::new(&context, 32), None);
+    let rhs = context
+        .builder()
+        .create_value(builtin::IntegerType::new(&context, 32), None);
     let add = builtin::ops::addi(
         &context,
         lhs.id(),
@@ -237,18 +242,19 @@ fn uses_of_lists_each_operand_slot() {
     let (_, _, body) = module_with_function(&context);
     let i32_ty = builtin::IntegerType::new(&context, 32);
     let c = builtin::ops::constant(&context, 1, i32_ty).build();
-    context.insert(body.end(), c.id());
+    context.builder().insert(body.end(), c.id());
     let add = builtin::ops::addi(&context, c.result(), c.result(), i32_ty).build();
-    context.insert(body.end(), add.id());
+    context.builder().insert(body.end(), add.id());
 
+    let view = context.view();
     assert_eq!(
-        context.uses_of(c.result()),
+        view.uses_of(c.result()),
         [Use::new(add.id(), 0), Use::new(add.id(), 1)]
     );
-    assert_eq!(context.users_of(c.result()), [add.id(); 2]);
-    assert_eq!(context.use_count(c.result()), 2);
-    assert!(context.is_used(c.result()));
-    assert!(!context.is_used(add.result()));
+    assert_eq!(view.users_of(c.result()), [add.id(); 2]);
+    assert_eq!(view.use_count(c.result()), 2);
+    assert!(view.is_used(c.result()));
+    assert!(!view.is_used(add.result()));
 }
 
 #[test]
@@ -264,7 +270,9 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
 
     let context = Context::with_default_dialects();
     let ty = builtin::IntegerType::new(&context, 32);
-    let block = context.create_block(vec![]);
+    let builder = context.builder();
+    let view = context.view();
+    let block = tir::BlockHandle::create(&context, vec![]);
     let graph_module =
         fixtures::parse_in(&context, "module {\nfunc.func @g() {\n->\n}\nmodule_end\n}");
     let graph = context.get_region(
@@ -275,7 +283,7 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
     let root = builtin::ops::constant(&context, 0, ty)
         .at(InsertionPoint::Root)
         .build();
-    assert_eq!(context.insertion_point(root.id()), InsertionPoint::Root);
+    assert_eq!(view.insertion_point(root.id()), InsertionPoint::Root);
 
     let tail = builtin::ops::constant(&context, 1, ty)
         .at(block.end())
@@ -287,23 +295,23 @@ fn insertion_points_place_and_move_operations_without_duplicate_membership() {
         })
         .build();
     let middle = builtin::ops::constant(&context, 3, ty)
-        .at(context.insertion_point(tail.id()))
+        .at(view.insertion_point(tail.id()))
         .build();
     assert_eq!(block.op_ids(), vec![head.id(), middle.id(), tail.id()]);
 
-    context.insert(block.end(), head.id());
+    builder.insert(block.end(), head.id());
     assert_eq!(block.op_ids(), vec![middle.id(), tail.id(), head.id()]);
     let node = builtin::ops::constant(&context, 4, ty)
         .at(InsertionPoint::Region(graph.id()))
         .build();
-    context.insert(InsertionPoint::Region(graph.id()), middle.id());
-    assert_eq!(context.parent_nodes_region(node.id()), Some(graph.id()));
-    assert_eq!(context.parent_nodes_region(middle.id()), Some(graph.id()));
+    builder.insert(InsertionPoint::Region(graph.id()), middle.id());
+    assert_eq!(view.parent_nodes_region(node.id()), Some(graph.id()));
+    assert_eq!(view.parent_nodes_region(middle.id()), Some(graph.id()));
     assert_eq!(block.op_ids(), vec![tail.id(), head.id()]);
 
-    context.insert(InsertionPoint::Root, tail.id());
+    builder.insert(InsertionPoint::Root, tail.id());
     assert_eq!(block.op_ids(), vec![head.id()]);
-    assert_eq!(context.insertion_point(tail.id()), InsertionPoint::Root);
+    assert_eq!(view.insertion_point(tail.id()), InsertionPoint::Root);
 }
 
 #[test]

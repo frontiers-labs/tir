@@ -7,10 +7,14 @@ files:
   - core/src/passes/**
   - core/src/backend/**
   - fcc/src/passes/**
+  - backends/**
 rule:
   any:
     - kind: type_identifier
     - kind: identifier
   regex: '^(Fx)?(HashMap|HashSet)$|^BTree(Map|Set)$|^VecDeque$|^Index(Map|Set)$|^BinaryHeap$'
   not:
-    inside: { kind: use_declaration, stopBy: end }
+    all:
+      - inside: { kind: use_declaration, stopBy: end }
+      - not:
+          inside: { kind: use_as_clause, stopBy: end }

@@ -569,7 +569,7 @@ impl FnCodegen<'_> {
             self.typed,
             converted_node_type(self.typed, node),
         );
-        if self.context.get_value(value).ty() == target {
+        if self.context.view().get_value(value).ty() == target {
             return value;
         }
         b::extui(self.context, value, target)

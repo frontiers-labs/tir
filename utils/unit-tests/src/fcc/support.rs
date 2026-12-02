@@ -28,7 +28,9 @@ pub fn typed_for(source: &str, march: &str) -> fcc::sema::TypedAst {
 
 pub fn fcc_context() -> tir::Context {
     let context = tir::Context::with_default_dialects();
-    context.register_dialect::<fcc::cir::CirDialect>();
+    context
+        .registry_mut()
+        .register_dialect::<fcc::cir::CirDialect>();
     context
 }
 

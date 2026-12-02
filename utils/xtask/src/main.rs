@@ -1,5 +1,6 @@
 mod ast_grep;
 mod bench;
+mod bylaw;
 mod dupehound;
 mod fcc_fuzz;
 mod formal_test;

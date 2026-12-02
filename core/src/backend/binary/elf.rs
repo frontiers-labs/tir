@@ -130,14 +130,10 @@ pub fn write_elf(obj: &ObjectFile, fmt: &ObjectFormatInfo) -> Vec<u8> {
     // .rela section (if any), then .symtab, .strtab, .shstrtab.
     let mut section_index: Vec<u32> = Vec::new(); // ObjSection idx -> ELF idx
     let mut next = 1u32;
-    let mut rela_index: Vec<Option<u32>> = Vec::new();
     for section in &obj.sections {
         section_index.push(next);
         next += 1;
-        if section.relocs.is_empty() {
-            rela_index.push(None);
-        } else {
-            rela_index.push(Some(next));
+        if !section.relocs.is_empty() {
             next += 1;
         }
     }

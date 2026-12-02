@@ -582,7 +582,7 @@ pub fn parse(context: &Context, text: &str) -> Result<ModuleOp, String> {
                         vec![],
                         attrs,
                     );
-                    context.add_operation(body.end(), instance);
+                    instance.insert(context, body.end());
                 }
             }
         }
@@ -717,7 +717,7 @@ fn region_ops(context: &Context, op: &OpHandle) -> Vec<OpId> {
     };
     context
         .get_region(region)
-        .iter(context.clone())
+        .iter()
         .next()
         .map(|block| block.op_ids())
         .unwrap_or_default()
