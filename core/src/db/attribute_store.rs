@@ -34,9 +34,12 @@ enum Key {
     Segments(Vec<u64>),
     SignedInt(i64),
     BlockRef(u32),
+    Child(u32, u32),
     Array1(u32),
     Dict1(String, u32),
     DictInsert(u32, String, u32),
+    Assignment(Vec<(u32, crate::backend::regalloc::RegClassId, u16)>),
+    SpillSlots(Vec<(u32, i64)>),
 }
 
 impl PartialEq for Payload {
@@ -314,6 +317,53 @@ pub(super) fn segments_4(context: &PrimCtx<'_>, a: i64, b: i64, c: i64, d: i64) 
     segments(context, &[a, b, c, d])
 }
 
+pub(super) fn attr_dict_len(context: &PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let value = payload(context, handle)?;
+    let AttributeValue::Dict(dict) = value.as_ref() else {
+        return None;
+    };
+    i64::try_from(dict.len()).ok()
+}
+
+pub(super) fn attr_dict_key(context: &PrimCtx<'_>, handle: i64, idx: i64) -> Option<String> {
+    let idx = usize::try_from(idx).ok()?;
+    let value = payload(context, handle)?;
+    let AttributeValue::Dict(dict) = value.as_ref() else {
+        return None;
+    };
+    Some(dict.keys().nth(idx)?.clone())
+}
+
+pub(super) fn attr_dict_val(context: &PrimCtx<'_>, handle: i64, idx: i64) -> Option<i64> {
+    let parent = u32::try_from(handle).ok()?;
+    let slot = u32::try_from(idx).ok()?;
+    let value = payload(context, handle)?;
+    let AttributeValue::Dict(dict) = value.as_ref() else {
+        return None;
+    };
+    let entry = dict.values().nth(slot as usize)?.clone();
+    Some(intern_payload(context, Key::Child(parent, slot), entry))
+}
+
+pub(super) fn attr_array_len(context: &PrimCtx<'_>, handle: i64) -> Option<i64> {
+    let value = payload(context, handle)?;
+    let AttributeValue::Array(items) = value.as_ref() else {
+        return None;
+    };
+    i64::try_from(items.len()).ok()
+}
+
+pub(super) fn attr_array_get(context: &PrimCtx<'_>, handle: i64, idx: i64) -> Option<i64> {
+    let parent = u32::try_from(handle).ok()?;
+    let slot = u32::try_from(idx).ok()?;
+    let value = payload(context, handle)?;
+    let AttributeValue::Array(items) = value.as_ref() else {
+        return None;
+    };
+    let entry = items.get(slot as usize)?.clone();
+    Some(intern_payload(context, Key::Child(parent, slot), entry))
+}
+
 pub(super) fn attr_array_1(context: &PrimCtx<'_>, item: i64) -> Option<i64> {
     let val = payload(context, item)?.as_ref().clone();
     Some(intern_payload(
@@ -350,6 +400,76 @@ pub(super) fn attr_dict_insert(
         context,
         Key::DictInsert(u32::try_from(dict).ok()?, key, u32::try_from(val).ok()?),
         AttributeValue::Dict(entries.into()),
+    ))
+}
+
+fn phys_reg_entry(
+    context: &PrimCtx<'_>,
+    handle: i64,
+) -> Option<(crate::backend::regalloc::RegClassId, u16)> {
+    match payload(context, handle)?.as_ref() {
+        AttributeValue::Register(crate::attributes::RegisterAttr::Physical { class, index }) => {
+            Some((*class, *index))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn phys_reg_class(context: &PrimCtx<'_>, handle: i64) -> Option<String> {
+    Some(phys_reg_entry(context, handle)?.0.name().to_owned())
+}
+
+pub(super) fn phys_reg_index(context: &PrimCtx<'_>, handle: i64) -> Option<i64> {
+    Some(i64::from(phys_reg_entry(context, handle)?.1))
+}
+
+pub(super) fn assignment_attr(context: &PrimCtx<'_>, entries: Vec<(u32, i64)>) -> Option<i64> {
+    let mut resolved = Vec::with_capacity(entries.len());
+    for (val_raw, reg_handle) in entries {
+        let value = payload(context, reg_handle)?;
+        let AttributeValue::Register(crate::attributes::RegisterAttr::Physical { class, index }) =
+            value.as_ref()
+        else {
+            return None;
+        };
+        resolved.push((val_raw, *class, *index));
+    }
+    resolved.sort_unstable_by_key(|&(v, _, _)| v);
+    let attr_items: Vec<AttributeValue> = resolved
+        .iter()
+        .map(|&(v, class, index)| {
+            AttributeValue::Register(crate::attributes::RegisterAttr::Assigned {
+                value: crate::ValueId::from_number(v),
+                class,
+                index,
+            })
+        })
+        .collect();
+    Some(intern_payload(
+        context,
+        Key::Assignment(resolved),
+        AttributeValue::Array(attr_items.into()),
+    ))
+}
+
+pub(super) fn spill_slots_attr(context: &PrimCtx<'_>, mut entries: Vec<(u32, i64)>) -> Option<i64> {
+    entries.sort_unstable_by_key(|&(v, _)| v);
+    let items: Vec<AttributeValue> = entries
+        .iter()
+        .map(|&(v, slot)| {
+            AttributeValue::Array(
+                vec![
+                    AttributeValue::Value(crate::ValueId::from_number(v)),
+                    AttributeValue::Int(slot),
+                ]
+                .into(),
+            )
+        })
+        .collect();
+    Some(intern_payload(
+        context,
+        Key::SpillSlots(entries),
+        AttributeValue::Array(items.into()),
     ))
 }
 

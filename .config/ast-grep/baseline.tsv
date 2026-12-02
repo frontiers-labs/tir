@@ -15,6 +15,4 @@ pass-private-collection	core/src/backend/parser.rs	let mut labels: HashMap<Strin
 pass-private-collection	core/src/backend/parser.rs	let mut labels: HashMap<String, BlockId> = HashMap::new();
 pass-private-collection	core/src/backend/parser.rs	pub fn new(instruction_parsers: HashMap<String, Vec<AsmInstructionParser>>) -> Self {
 pass-private-collection	core/src/backend/registers.rs	pub struct RegAssignment(HashMap<ValueId, PhysReg>);
-pass-private-collection	core/src/backend/verify.rs	let mut seen = HashSet::new();
-pass-private-collection	core/src/backend/verify.rs	let record = |value: ValueId, seen: &mut HashSet<ValueId>, values: &mut Vec<ValueId>| {
 pass-worklist	core/src/backend/verify.rs	while let Some(op_id) = stack.pop() {

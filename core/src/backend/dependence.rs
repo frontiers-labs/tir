@@ -30,16 +30,18 @@ use tir::{BlockHandle, Context, Error, OpHandle, OpId, Terminator, ValueId, util
 
 use crate::backend::{PhysReg, RegAssignment, execution_regs};
 
-/// A register resource: the physical register file and the index in it. Two
-/// classes over one file at one index — `GPR`, `GPR32`, `GPR8` — name the same
-/// register, so the class a slot happens to be typed through is not part of the
-/// identity. A narrower architectural view of the same index (an x86 high byte)
-/// counts as the whole register: conservative, and the only cost is an order no
-/// scheduler was going to need.
-type Resource = (&'static str, u16);
+/// A machine resource tracked in place: either one physical register unit
+/// `(file, index)` or a stack spill slot index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Resource {
+    Reg(&'static str, u16),
+    SpillSlot(i64),
+}
 
-fn resource((class, index): PhysReg) -> Resource {
-    (class.file(), index)
+fn reg_resources((class, index): PhysReg) -> impl Iterator<Item = Resource> {
+    let file = class.file();
+    let width = class.group_width.max(1);
+    (0..width).map(move |offset| Resource::Reg(file, index + offset))
 }
 
 /// The operations of one block and, for each, the ones it must follow.
@@ -56,6 +58,17 @@ impl Dependences {
     /// `assignment` is empty before register allocation, where a value is its
     /// own resource and the SSA edges are the whole story.
     pub fn of_ops(context: &Context, ops: &[OpId], assignment: &RegAssignment) -> Self {
+        Self::of_ops_with_spills(context, ops, assignment, &[])
+    }
+
+    /// Like [`Self::of_ops`], also tracking reused stack spill slots so
+    /// scheduling preserves order across spilled values sharing a slot.
+    pub fn of_ops_with_spills(
+        context: &Context,
+        ops: &[OpId],
+        assignment: &RegAssignment,
+        spills: &[(ValueId, i64)],
+    ) -> Self {
         let mut graph = Self {
             ops: ops.to_vec(),
             predecessors: Vec::new(),
@@ -64,7 +77,7 @@ impl Dependences {
         // `(operation, predecessor)`: the one column the graph is sorted from.
         let mut edges = Vec::new();
         value_edges(context, ops, &mut edges);
-        graph.add_register_edges(context, assignment, &mut edges);
+        graph.add_register_edges(context, assignment, spills, &mut edges);
         terminator_barriers(context, ops, &mut edges);
         edges.sort_unstable();
         edges.dedup();
@@ -74,24 +87,43 @@ impl Dependences {
         graph
     }
 
-    // A register a definition and a use share orders them; see
+    // A register or spill slot a definition and a use share orders them; see
     // [`in_place_edges`].
     fn add_register_edges(
         &self,
         context: &Context,
         assignment: &RegAssignment,
+        spills: &[(ValueId, i64)],
         edges: &mut Vec<(usize, usize)>,
     ) {
+        let mut sorted_spills: Vec<(ValueId, i64)> = spills.to_vec();
+        sorted_spills.sort_unstable_by_key(|&(v, _)| v);
         let mut accesses: Vec<(Resource, usize, bool)> = Vec::new();
+        let record_value =
+            |value: ValueId,
+             index: usize,
+             writes: bool,
+             accesses: &mut Vec<(Resource, usize, bool)>| {
+                if let Some(reg) = assignment.get(value) {
+                    accesses.extend(reg_resources(reg).map(|res| (res, index, writes)));
+                } else if let Ok(pos) = sorted_spills.binary_search_by_key(&value, |&(v, _)| v) {
+                    accesses.push((Resource::SpillSlot(sorted_spills[pos].1), index, writes));
+                }
+            };
         for (index, &op) in self.ops.iter().enumerate() {
             let regs = execution_regs(&context.get_op(op));
-            let placed = |value: &ValueId| assignment.get(*value).map(resource);
-            let uses = regs.phys_uses.iter().copied().map(resource);
-            let uses = uses.chain(regs.uses.iter().filter_map(placed));
-            accesses.extend(uses.map(|register| (register, index, false)));
-            let defs = regs.phys_defs.iter().copied().map(resource);
-            let defs = defs.chain(regs.defs.iter().filter_map(placed));
-            accesses.extend(defs.map(|register| (register, index, true)));
+            for reg in regs.phys_uses.iter().copied() {
+                accesses.extend(reg_resources(reg).map(|res| (res, index, false)));
+            }
+            for &value in &regs.uses {
+                record_value(value, index, false, &mut accesses);
+            }
+            for reg in regs.phys_defs.iter().copied() {
+                accesses.extend(reg_resources(reg).map(|res| (res, index, true)));
+            }
+            for &value in &regs.defs {
+                record_value(value, index, true, &mut accesses);
+            }
         }
         in_place_edges(accesses, edges);
     }

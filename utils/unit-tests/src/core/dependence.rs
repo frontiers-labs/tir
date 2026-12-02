@@ -231,3 +231,24 @@ fn clobbers_are_edges() {
         "the reader follows the clobber"
     );
 }
+
+#[test]
+fn reused_spill_slots_are_dependence_edges() {
+    let context = context();
+    let (first, a) = def_reg(&context);
+    let read = flag_def(&context, a);
+    let (second, b) = def_reg(&context);
+    let (_, block) = asm_symbol(&context, &[first, read, second]);
+
+    let graph = Dependences::of_ops_with_spills(
+        &context,
+        &block.op_ids(),
+        &RegAssignment::default(),
+        &[(a, 0), (b, 0)],
+    );
+    assert_eq!(
+        graph.predecessors(2),
+        [0, 1],
+        "reusing stack slot 0 orders the second definition after the first and its reader",
+    );
+}

@@ -169,6 +169,14 @@ macro_rules! impl_target_machine {
                 register_info()
             }
 
+            fn hardwired_zero_registers(&self) -> &'static [(&'static str, u16)] {
+                hardwired_zero_registers()
+            }
+
+            fn instruction_infos(&self) -> &'static [&'static $crate::backend::InstrInfo] {
+                instruction_infos()
+            }
+
             fn abis(&self) -> &'static [$crate::backend::abi::AbiInfo] {
                 $abis()
             }

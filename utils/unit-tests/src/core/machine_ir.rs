@@ -269,3 +269,193 @@ fn the_assignment_round_trips_through_the_text_form() {
     let read_back = RegAssignment::of_op(symbol.handle(), ASSIGNMENT_ATTR);
     assert_eq!(read_back, assignment);
 }
+
+fn riscv_context() -> (Context, Box<dyn tir::backend::TargetMachine>) {
+    let target = tir::backend::select_target("riscv64", None, None).expect("riscv64 target");
+    let context = Context::with_default_dialects();
+    target.register_dialects(&context);
+    (context, target)
+}
+
+fn print_module(module: &tir::builtin::ModuleOp) -> String {
+    let mut out = String::new();
+    let mut fmt = tir::IRFormatter::new(&mut out);
+    module.print(&mut fmt).expect("prints module");
+    out
+}
+
+fn riscv_pass_with_gprs(
+    context: &Context,
+    target: &dyn tir::backend::TargetMachine,
+    allowed_gprs: &[u16],
+) -> tir::backend::regalloc::RegisterAllocationPass {
+    let info = target.register_info();
+    let gpr = info.class("GPR").expect("GPR class");
+    let reserved: Vec<tir::backend::PhysReg> = gpr
+        .registers
+        .iter()
+        .copied()
+        .filter(|idx| !allowed_gprs.contains(idx))
+        .map(|idx| (gpr, idx))
+        .collect();
+    tir::backend::regalloc::RegisterAllocationPass::from_parts(
+        context,
+        info.classes,
+        &reserved,
+        &[],
+        target.hardwired_zero_registers(),
+        Some("riscv"),
+        target.instruction_infos(),
+    )
+}
+
+#[test]
+fn invalid_spill_slot_and_group_alignment_are_rejected() {
+    for (src, expected) in [
+        (
+            r#"
+module {
+  %f = func.func @bad(%0: !riscv.GPR) -> !riscv.GPR spill_slots [[%0:GPR, -1]] {
+    func.return %0
+  }
+  module_end
+}
+"#,
+            "negative or non-integer spill slot",
+        ),
+        (
+            r#"
+module {
+  %f = func.func @bad_vrm2(%0: !riscv.VRM2) -> !riscv.VRM2 assignment [%0:VRM2[1]] {
+    func.return %0
+  }
+  module_end
+}
+"#,
+            "incompatible with class VRM2",
+        ),
+    ] {
+        let (context, _) = riscv_context();
+        let module =
+            tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&context, src).expect("parses");
+        let err = verify_machine_ir(&context, module.id()).expect_err("must reject invalid IR");
+        assert!(format!("{err:?}").contains(expected), "{err:?}");
+    }
+}
+
+#[test]
+fn unconfigured_regalloc_pass_returns_error() {
+    let (context, _) = riscv_context();
+    let src = r#"
+module {
+  %f = func.func @id(%0: !riscv.GPR) -> !riscv.GPR {
+    func.return %0
+  }
+  module_end
+}
+"#;
+    let module = tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&context, src).expect("parses");
+    let mut pm = tir::PassManager::new();
+    pm.add_pass(tir::backend::regalloc::RegisterAllocationPass::new());
+    let err = pm
+        .run(&context, module.id())
+        .expect_err("unconfigured pass must fail");
+    assert!(
+        matches!(err, tir::PassError::InvalidRuleSet(_)),
+        "expected InvalidRuleSet, got {err:?}"
+    );
+}
+
+#[test]
+fn unsatisfiable_regalloc_leaves_ir_untouched() {
+    let (context, target) = riscv_context();
+    let src = r#"
+module {
+  %f = func.func @two_live(%0: !riscv.GPR, %1: !riscv.GPR) -> !riscv.GPR {
+    %2 = riscv.add %0, %1 : !riscv.GPR
+    func.return %2
+  }
+  module_end
+}
+"#;
+    let module = tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&context, src).expect("parses");
+    let before = print_module(&module);
+    let mut pm = tir::PassManager::new();
+    pm.add_pass(riscv_pass_with_gprs(&context, target.as_ref(), &[10]));
+    pm.run(&context, module.id())
+        .expect_err("1 register cannot satisfy a 2-operand instruction");
+    assert_eq!(print_module(&module), before);
+}
+
+#[test]
+fn tiny_register_file_spills_and_reuses_slots() {
+    let (context, target) = riscv_context();
+    let src = r#"
+module {
+  %f = func.func @two_reg_spill(%a: !riscv.GPR, %b: !riscv.GPR, %c: !riscv.GPR) -> !riscv.GPR {
+    %s1 = riscv.add %a, %b : !riscv.GPR
+    %s2 = riscv.add %s1, %c : !riscv.GPR
+    %d = riscv.add %s2, %s2 : !riscv.GPR
+    %e = riscv.add %d, %s2 : !riscv.GPR
+    %f1 = riscv.add %e, %d : !riscv.GPR
+    %out = riscv.add %f1, %s2 : !riscv.GPR
+    func.return %out
+  }
+  module_end
+}
+"#;
+    let module = tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&context, src).expect("parses");
+    let mut pm = tir::PassManager::new();
+    pm.add_pass(riscv_pass_with_gprs(&context, target.as_ref(), &[10, 11]));
+    pm.run(&context, module.id())
+        .expect("2 registers suffice with spilling");
+    verify_machine_ir(&context, module.id()).expect("allocated IR verifies");
+    let func_op = super::fixtures::module_ops(&context, module.id())
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<tir::func::FuncOp>())
+        .expect("func");
+    let spills = tir::backend::spill_slots_of(func_op.handle()).expect("valid spill slots");
+    assert!(
+        spills.len() >= 2,
+        "expected multiple spills, got {spills:?}"
+    );
+    let max_slot = spills.iter().map(|&(_, s)| s).max().unwrap_or(0) as usize;
+    assert!(
+        max_slot + 1 < spills.len(),
+        "non-overlapping spills should reuse a stack slot: {spills:?}"
+    );
+
+    let printed = print_module(&module);
+    let (rt_ctx, _) = riscv_context();
+    let rt_mod =
+        tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&rt_ctx, &printed).expect("round-trips");
+    verify_machine_ir(&rt_ctx, rt_mod.id()).expect("round-tripped module verifies");
+}
+
+#[test]
+fn explicit_physical_reg_def_blocks_overlapping_live_value() {
+    let (context, target) = riscv_context();
+    let src = r#"
+module {
+  %f = func.func @explicit_def(%x: !riscv.GPR) -> !riscv.GPR {
+    riscv.addi {rd = GPR[10], rs1 = GPR[0], imm = 1}
+    %y = riscv.add %x, %x : !riscv.GPR
+    func.return %y
+  }
+  module_end
+}
+"#;
+    let module = tir::parse::ir::parse_ir::<tir::builtin::ModuleOp>(&context, src).expect("parses");
+    let mut pm = tir::PassManager::new();
+    pm.add_pass(riscv_pass_with_gprs(&context, target.as_ref(), &[10, 11]));
+    pm.run(&context, module.id()).expect("allocates");
+    verify_machine_ir(&context, module.id()).expect("verifies");
+    let func_op = super::fixtures::module_ops(&context, module.id())
+        .into_iter()
+        .find_map(|id| context.get_op(id).as_op::<tir::func::FuncOp>())
+        .expect("func");
+    let x_val = func_op.parameters()[0].id();
+    let asgn = RegAssignment::of_op(func_op.handle(), ASSIGNMENT_ATTR);
+    let (_, idx) = asgn.get(x_val).expect("%x assigned a register");
+    assert_ne!(idx, 10, "%x live across rd = GPR[10] must not use GPR[10]");
+}

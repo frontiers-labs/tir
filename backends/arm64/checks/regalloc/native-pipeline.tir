@@ -1,0 +1,35 @@
+// RUN: tir mc --march=armv8 --stage=regalloc %s | filecheck %s
+
+module {
+  %fn_choose = func.func @choose(%0: !i1, %1: !i64) -> !i64 {
+    %c = constant {value = 7} : !i64
+    cfg.cond_br %0, ^bb1, ^bb2
+  ^bb1:
+    %a = addi %1, %c : !i64
+    cfg.br ^bb3(%a : !i64)
+  ^bb2:
+    %b = subi %1, %c : !i64
+    cfg.br ^bb3(%b : !i64)
+  ^bb3(%r: !i64):
+    func.return %r
+  }
+
+  %fn_clobber = func.func @callee_saved_across_clobber(%x: !arm64.GPR) -> !arm64.GPR {
+    %k = arm64.movz {imm = 3, clobbers = [GPR[0], GPR[1], GPR[2], GPR[3], GPR[4], GPR[5], GPR[6], GPR[7], GPR[8], GPR[9], GPR[10], GPR[11], GPR[12], GPR[13], GPR[14], GPR[15], GPR[16], GPR[17], GPR[30]]} : !arm64.GPR
+    %r = arm64.add %x, %k : !arm64.GPR
+    func.return %r
+  }
+
+  module_end
+}
+
+// CHECK-LABEL: func.func @choose(
+// CHECK-SAME: assignment [
+// CHECK: arm64.movz_w
+// CHECK: arm64.and_w
+// CHECK: arm64.add_imm
+// CHECK: arm64.sub_imm
+// CHECK-LABEL: func.func @callee_saved_across_clobber(%[[X:[0-9]+]]: !arm64.GPR) -> !arm64.GPR
+// CHECK-SAME: assignment [%[[X]]:GPR[19]
+// CHECK: arm64.movz
+// CHECK: arm64.add

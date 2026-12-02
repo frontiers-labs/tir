@@ -35,8 +35,8 @@ pub use target_boilerplate::{apply_mattr, normalize_name};
 
 pub use registers::{
     ASSIGNMENT_ATTR, CLOBBERS_ATTR, OpRegs, PINS_ATTR, PhysReg, RegAssignment, RegClassType,
-    USES_ATTR, execution_regs, op_regs, phys_attr, reg_class_type_parser, register_attr, slot_pin,
-    type_class, value_class,
+    SPILL_SLOTS_ATTR, USES_ATTR, execution_regs, op_regs, phys_attr, reg_class_type_parser,
+    register_attr, slot_pin, spill_slots_of, type_class, value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;

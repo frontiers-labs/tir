@@ -284,6 +284,7 @@ pub let analyze = memo |root: OperationId| {
         let step<r, h, p, b>: Rule((NatLoop(r, h, b), CfgEdgeTarget(r, p, b), b != h, CfgDom(r, h, p)) -> NatLoop(r, h, p));
         {
             rules: List(header, step),
+            NatLoop: output_table(header, 0),
             NatLoopHeader: output_table(header, 2),
         }
     };
@@ -880,6 +881,7 @@ pub let analyze = memo |root: OperationId| {
             LoopExit: loop_exits.LoopExit,
             LoopExitOnly: demand_loop_ports.LoopExitOnly,
             LoopMultiExit: loop_shape.LoopMultiExit,
+            NatLoop: cfg_nat_loops.NatLoop,
             NatLoopHeader: cfg_nat_loops.NatLoopHeader,
             OrderedForInRegion: cfg_regions.OrderedForInRegion,
             RegionChain: cfg_mem_ops.RegionChain,

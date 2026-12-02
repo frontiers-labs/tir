@@ -448,6 +448,14 @@ pub enum MlStep {
         refines: Option<String>,
         cost: MlCostModel,
     },
+    SolveWcsp {
+        domain: String,
+        conflict: String,
+        val_conflict: String,
+        equal: String,
+        affinity: String,
+        output: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -3793,6 +3801,32 @@ fn decode_executable(
             }
             ("@exec_extract_refined", [_, roots, carries, refines, cost]) => {
                 decode_extraction(sig, roots, carries, Some(refines), cost, prefix, sink)?
+            }
+            (
+                "@exec_solve_wcsp",
+                [
+                    _,
+                    _,
+                    domain,
+                    conflict,
+                    val_conflict,
+                    equal,
+                    affinity,
+                    output,
+                ],
+            ) => {
+                let rel = |term: &Term, s: &mut DriverSink<'_>| {
+                    executable_table(sig, term, prefix, TableKind::Relation, s)
+                        .map(|t| t.engine_name)
+                };
+                MlStep::SolveWcsp {
+                    domain: rel(domain, sink)?,
+                    conflict: rel(conflict, sink)?,
+                    val_conflict: rel(val_conflict, sink)?,
+                    equal: rel(equal, sink)?,
+                    affinity: rel(affinity, sink)?,
+                    output: rel(output, sink)?,
+                }
             }
             _ => {
                 return Err(Error(format!(

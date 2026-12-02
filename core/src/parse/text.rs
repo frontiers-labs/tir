@@ -84,6 +84,48 @@ impl<'src> Parser<'src> {
         self.value_names.insert(name.to_string(), id);
     }
 
+    /// Remap `%N` value references embedded inside an attribute (such as
+    /// `assignment` or `spill_slots`) to the concrete `ValueId`s bound while
+    /// parsing the enclosing operation's region.
+    pub fn resolve_attribute_values(&self, value: AttributeValue) -> AttributeValue {
+        match value {
+            AttributeValue::Value(v) => AttributeValue::Value(
+                self.value_names
+                    .get(&v.number().to_string())
+                    .copied()
+                    .unwrap_or(v),
+            ),
+            AttributeValue::Register(RegisterAttr::Assigned {
+                value: v,
+                class,
+                index,
+            }) => AttributeValue::Register(RegisterAttr::Assigned {
+                value: self
+                    .value_names
+                    .get(&v.number().to_string())
+                    .copied()
+                    .unwrap_or(v),
+                class,
+                index,
+            }),
+            AttributeValue::Array(items) => AttributeValue::Array(
+                items
+                    .iter()
+                    .cloned()
+                    .map(|item| self.resolve_attribute_values(item))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            AttributeValue::Dict(entries) => AttributeValue::Dict(Box::new(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, self.resolve_attribute_values(v)))
+                    .collect(),
+            )),
+            other => other,
+        }
+    }
+
     /// Resolve a textual SSA name to its value id, creating a placeholder for a
     /// name this parse has not bound yet. `Parser::forward_bindings` pairs
     /// each placeholder with the value its name ends up naming.

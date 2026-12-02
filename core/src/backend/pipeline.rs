@@ -1,4 +1,6 @@
-use crate::backend::{TargetMachine, isel::InstructionSelectPass};
+use crate::backend::{
+    TargetMachine, isel::InstructionSelectPass, regalloc::RegisterAllocationPass,
+};
 use crate::passes::{DeadCodeEliminationPass, DestructurePass};
 use tir::{Context, PassError, PassManager, builtin::ModuleOp};
 
@@ -35,7 +37,9 @@ pub fn build_pipeline(
     pm.add_pass(DeadCodeEliminationPass::new());
     pm.add_pass(target.isel_pass(context));
     pm.add_pass(DeadCodeEliminationPass::new());
-    let _ = stop;
+    if stop != StopAfter::ISel {
+        pm.add_pass(RegisterAllocationPass::for_target(target, context));
+    }
     pm
 }
 

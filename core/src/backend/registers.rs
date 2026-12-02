@@ -231,8 +231,64 @@ pub fn register_attr(op: &OpHandle, name: &str) -> Option<PhysReg> {
 pub struct RegAssignment(HashMap<ValueId, PhysReg>);
 
 /// The attribute the total assignment is carried in, written by register
-/// allocation onto the function's `asm.symbol`.
+/// allocation onto the function's `asm.symbol` or `func.func`.
 pub const ASSIGNMENT_ATTR: &str = "assignment";
+
+/// The stack slots assigned to spilled values, written by register allocation
+/// onto the enclosing `asm.symbol` or `func.func` as `[[%v, slot], ...]`.
+pub const SPILL_SLOTS_ATTR: &str = "spill_slots";
+
+/// Parse `spill_slots` from `op`, validating that each entry is `[%v, slot]`
+/// with a nonnegative slot index.
+pub fn spill_slots_of(op: &OpHandle) -> Result<Vec<(ValueId, i64)>, Error> {
+    let Some(attr) = op.attr(SPILL_SLOTS_ATTR) else {
+        return Ok(Vec::new());
+    };
+    let AttributeValue::Array(entries) = attr else {
+        return Err(Error::VerificationError(format!(
+            "{} has malformed '{SPILL_SLOTS_ATTR}' attribute",
+            op.name().as_str()
+        )));
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let AttributeValue::Array(pair) = entry else {
+            return Err(Error::VerificationError(format!(
+                "{} has malformed entry in '{SPILL_SLOTS_ATTR}'",
+                op.name().as_str()
+            )));
+        };
+        if pair.len() != 2 {
+            return Err(Error::VerificationError(format!(
+                "{} has malformed pair in '{SPILL_SLOTS_ATTR}'",
+                op.name().as_str()
+            )));
+        }
+        let AttributeValue::Value(value) = pair[0] else {
+            return Err(Error::VerificationError(format!(
+                "{} has non-value key in '{SPILL_SLOTS_ATTR}'",
+                op.name().as_str()
+            )));
+        };
+        let slot = match pair[1] {
+            AttributeValue::Int(slot) if slot >= 0 => slot,
+            AttributeValue::UInt(slot) => i64::try_from(slot).map_err(|_| {
+                Error::VerificationError(format!(
+                    "%{} has out-of-range spill slot in '{SPILL_SLOTS_ATTR}'",
+                    value.number()
+                ))
+            })?,
+            _ => {
+                return Err(Error::VerificationError(format!(
+                    "%{} has negative or non-integer spill slot in '{SPILL_SLOTS_ATTR}'",
+                    value.number()
+                )));
+            }
+        };
+        out.push((value, slot));
+    }
+    Ok(out)
+}
 
 /// The attribute an instruction carries its pre-coloring constraints in: the
 /// physical register each named register slot must hold. A pin belongs to the
