@@ -124,7 +124,36 @@ impl IrPat {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SourceOp(pub String, pub IrPat, pub Sem);
+pub(crate) struct SourceOp {
+    pub id: String,
+    pub pat: IrPat,
+    pub sem: Sem,
+    pub has_state_in: bool,
+    pub has_state_out: bool,
+    pub num_successors: usize,
+    pub is_pure: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TypeCtors {
+    pub ptr: Option<(String, String)>,
+    pub vector: Option<(String, String)>,
+    pub fp_comp: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceCatalog {
+    pub ops: Vec<SourceOp>,
+    pub reg_consumers: BTreeSet<(String, String)>,
+    pub passthroughs: BTreeSet<(String, String)>,
+    pub const_ops: BTreeSet<(String, String, String)>,
+    pub comm_ops: BTreeSet<(String, String)>,
+    pub vec_comm_ops: BTreeSet<(String, String)>,
+    pub comm_attr_ops: BTreeSet<(String, String, String, String)>,
+    pub jump_op: Option<(String, String)>,
+    pub type_ctors: TypeCtors,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RegOp(pub String, pub String, pub Domain);
 #[derive(Clone, Debug)]
@@ -163,21 +192,25 @@ pub(crate) struct TmdlInstr {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RegClass(
-    pub u32,
-    pub bool,
-    pub bool,
-    pub Option<u32>,
-    pub u32,
-    pub BTreeMap<u32, i64>,
-);
+pub(crate) struct RegClass {
+    pub bits: u32,
+    pub is_float: bool,
+    pub is_poly: bool,
+    pub is_pc: bool,
+    pub is_status_flag: bool,
+    pub is_fp_effect: bool,
+    pub is_gpr: bool,
+    pub lanes: Option<u32>,
+    pub elem_bits: u32,
+    pub const_regs: BTreeMap<u32, i64>,
+}
 impl RegClass {
     pub(crate) fn domain(&self) -> Domain {
-        match (self.3, self.4, self.2, self.1) {
+        match (self.lanes, self.elem_bits, self.is_poly, self.is_float) {
             (Some(l), eb, _, f) if eb > 0 => Domain::Vec(Some(l), eb, f),
             (_, eb, true, f) => Domain::Vec(None, eb, f),
-            (_, _, _, true) => Domain::Float(self.0),
-            _ => Domain::Bits(self.0),
+            (_, _, _, true) => Domain::Float(self.bits),
+            _ => Domain::Bits(self.bits),
         }
     }
 }
@@ -186,6 +219,8 @@ pub(crate) struct TargetIsa {
     pub dialect: String,
     pub ptr_bits: u32,
     pub ptr_widths: Vec<u32>,
+    pub float_widths: Vec<u32>,
+    pub vec_shapes: Vec<(Option<u32>, u32, bool)>,
     pub max_vec_bits: Option<u32>,
     pub rcs: BTreeMap<String, RegClass>,
     pub instrs: Vec<TmdlInstr>,
@@ -222,20 +257,20 @@ pub fn synthesize_isel_cdsl(
     op_globs: &[String],
 ) -> Result<(String, SynthReport), TMDLError> {
     let isa = tmdl_isa::reflect_target_isa(files, dialect)?;
-    let sources = cdsl_ops::reflect_source_ops(cdsl_root, op_globs, &isa.ptr_widths)?;
-    let rules = sat::synthesize_rules(&isa, &sources)?;
+    let catalog = cdsl_ops::reflect_source_ops(cdsl_root, op_globs, &isa)?;
+    let rules = sat::synthesize_rules(&isa, &catalog.ops)?;
     let covered = rules
         .iter()
-        .map(|r| r.0.0.as_str())
+        .map(|r| r.0.id.as_str())
         .collect::<BTreeSet<_>>()
         .len();
     let report = SynthReport {
         target_instrs: isa.instrs.len(),
-        source_ops: sources.len(),
+        source_ops: catalog.ops.len(),
         covered_sources: covered,
         synthesized_rules: rules.len(),
     };
-    Ok((emit_cdsl::emit_isel_cdsl(&isa, &rules), report))
+    Ok((emit_cdsl::emit_isel_cdsl(&isa, &catalog, &rules), report))
 }
 
 pub fn compile_isel_cdsl(

@@ -106,16 +106,19 @@ pub(crate) fn synthesize_rules(
     let (mut all, mut cov) = (Vec::new(), BTreeSet::new());
     for s in sources {
         if let Some(r) = passthrough(s, isa) {
-            cov.insert(s.0.clone());
+            cov.insert(s.id.clone());
             all.push(r);
         }
     }
     let mut batches: BTreeMap<String, Vec<&SourceOp>> = BTreeMap::new();
-    for s in sources.iter().filter(|s| !cov.contains(&s.0)) {
-        let k = match &s.1 {
-            IrPat::Op(d, n, ..) if d == "cfg" && n == "cond_br" => "cfg_cond_br".into(),
-            IrPat::Op(d, ..) => d.clone(),
-            _ => "other".into(),
+    for s in sources.iter().filter(|s| !cov.contains(&s.id)) {
+        let k = match &s.sem {
+            Sem::Branch(_) => "branch".into(),
+            Sem::Load(..) | Sem::Store(..) => "mem".into(),
+            _ => match &s.pat {
+                IrPat::Op(d, ..) => d.clone(),
+                _ => "other".into(),
+            },
         };
         batches.entry(k).or_default().push(s);
     }
@@ -129,8 +132,8 @@ pub(crate) fn synthesize_rules(
             let mut p = SynthProg::load(db).map_err(ce)?;
             let nb = p.entry_sem_no_bind(0).map_err(ce)?;
             for s in batch {
-                let r = ins_sem(&mut p, &s.2)?;
-                p.insert_source_root((s.0.clone(), r)).map_err(ce)?;
+                let r = ins_sem(&mut p, &s.sem)?;
+                p.insert_source_root((s.id.clone(), r)).map_err(ce)?;
             }
             nb.value().raw()
         };
@@ -140,7 +143,7 @@ pub(crate) fn synthesize_rules(
             db.rebuild().map_err(ce)?;
         }
         for r in extract_covers(db, nb, batch, isa, &comp)? {
-            cov.insert(r.0.0.clone());
+            cov.insert(r.0.id.clone());
             all.push(r);
         }
     }
@@ -173,21 +176,15 @@ fn subst_flags(s: &Sem, res: &str, flags: &BTreeMap<String, Sem>) -> Option<Sem>
 }
 
 fn passthrough(s: &SourceOp, isa: &TargetIsa) -> Option<SynthRule> {
-    let (Sem::Param(0, _), IrPat::Op(d, n, _, _, res, ..)) = (&s.2, &s.1) else {
+    let Sem::Param(0, _) = &s.sem else {
         return None;
     };
-    if !matches!(
-        (d.as_str(), n.as_str()),
-        ("fp", "capture" | "materialize") | ("builtin", "refine")
-    ) {
-        return None;
-    }
-    if d == "fp"
-        && matches!(res, Domain::Float(_))
+    let res = s.pat.res_dom();
+    if matches!(res, Domain::Float(_))
         && !isa
             .instrs
             .iter()
-            .any(|i| matches!(i.effect, InstrEffect::Value(_, rd, _) if rd == *res))
+            .any(|i| matches!(i.effect, InstrEffect::Value(_, rd, _) if rd == res))
     {
         return None;
     }
@@ -224,11 +221,18 @@ fn ins_sem(p: &mut SynthProg<'_>, s: &Sem) -> Result<Class<CSem>, TMDLError> {
         Sem::Dynamic(n) => p.entry_sem_dynamic(n.clone()).map_err(ce),
         Sem::Arg(k) => p.entry_sem_arg(i64::from(*k)).map_err(ce),
         Sem::Op(k, args) => {
-            let strip = args.len() == 4
-                && matches!(args[3], Sem::Const(0, _))
-                && matches!(k.as_str(), "SIToFPRound" | "UIToFPRound" | "FCvtRound");
+            // IEEE-754 floating-point ops default to nearest-even (0), except
+            // float-to-integer conversions (`FPToSIRound`/`FPToUIRound`), which
+            // default to toward-zero (1) via `c_fptosi_rtz` / `c_fptoui_rtz`.
+            let strip = k.ends_with("Round")
+                && !matches!(k.as_str(), "FPToSIRound" | "FPToUIRound")
+                && args.len() >= 2
+                && matches!(args.last(), Some(Sem::Const(0, _)));
             let (kind, sl) = if strip {
-                (k.strip_suffix("Round").unwrap_or(k).into(), &args[..3])
+                (
+                    k.strip_suffix("Round").unwrap_or(k).into(),
+                    &args[..args.len() - 1],
+                )
             } else {
                 (k.clone(), args.as_slice())
             };
@@ -571,8 +575,8 @@ fn extract_covers(
     let mut gset: BTreeSet<u32> = isa
         .rcs
         .values()
-        .filter(|rc| !rc.1 && !rc.2 && rc.3.is_none() && rc.0 >= 8)
-        .map(|rc| rc.0)
+        .filter(|rc| rc.is_gpr && rc.bits >= 8)
+        .map(|rc| rc.bits)
         .collect();
     if gset.is_empty() {
         gset.insert(isa.ptr_bits);
@@ -625,13 +629,11 @@ fn extract_covers(
     type Par = (Cnf, u64, Vec<String>, SynthRule);
     let mut out = Vec::new();
     for &src in sources {
-        let Some(&rc) = sroots.get(&src.0) else {
+        let Some(&rc) = sroots.get(&src.id) else {
             continue;
         };
-        let cdom = match &src.1 {
-            IrPat::Op(d, n, _, _, Domain::Bits(w), ..)
-                if d == "builtin" && n == "constant" && *w < 64 =>
-            {
+        let cdom = match (&src.sem, src.pat.res_dom()) {
+            (Sem::ConstParam(_), Domain::Bits(w)) if w < 64 => {
                 Some((-(1_i128 << (w - 1)), (1_i128 << w) - 1))
             }
             _ => None,
@@ -642,22 +644,21 @@ fn extract_covers(
                 && guards_subsume(&a.3.2, &b.3.2, cdom)
                 && cnf_entails(&a.0, &b.0)
         };
-        let trunc = matches!(&src.1, IrPat::Op(_, n, ..) if n == "trunci");
+        let trunc = matches!(&src.sem, Sem::Op(k, _) if k == "Extract");
         let mut par: Vec<Par> = Vec::new();
         for m in matches
             .iter()
             .filter(|m| m.0 == rc && dom_compat(src, m.1, isa, comp))
         {
-            let wp = match (res_dom(m.1, isa, comp), src.1.res_dom()) {
+            let wp = match (res_dom(m.1, isa, comp), src.pat.res_dom()) {
                 (Some(Domain::Bits(tw)), Domain::Bits(sw)) if tw > sw && sw >= 8 => 2,
                 _ => 0,
             };
             for it in build_covers(m, isa, comp, &fr, &leaves, trunc) {
                 let cost = it.cost + wp;
-                if let IrPat::Op(d, n, _, _, Domain::Bits(w), ..) = &src.1
-                    && d == "builtin"
-                    && n == "constant"
-                    && *w < 64
+                if matches!(src.sem, Sem::ConstParam(_))
+                    && let Domain::Bits(w) = src.pat.res_dom()
+                    && w < 64
                     && let [g] = it.guards.as_slice()
                     && g.0 == 0
                     && g.4 == 0
@@ -1040,16 +1041,24 @@ fn dom_compat(src: &SourceOp, iid: usize, isa: &TargetIsa, comp: &[(usize, usize
         comp[iid - isa.instrs.len()]
     };
     let (ins, dins) = (&isa.instrs[i], &isa.instrs[di]);
-    if let IrPat::Op(_, n, _, _, _, args, _) = &src.1
-        && matches!(n.as_str(), "from_si" | "from_ui")
+    if matches!(
+        &src.sem,
+        Sem::Op(k, _) if matches!(k.as_str(), "SIToFP" | "UIToFP" | "SIToFPRound" | "UIToFPRound")
+    ) && let IrPat::Op(_, _, _, _, _, args, _) = &src.pat
         && let (Some(u0), Some(a0)) = (dins.uses.first(), args.first())
         && let Domain::Bits(iw) = a0.res_dom()
         && dins.eff_bits.or_else(|| u0.2.bit_width()).unwrap_or(iw) != iw
     {
         return false;
     }
-    let exp = src.1.res_dom();
-    let narrow = matches!(&src.1, IrPat::Op(d, n, ..) if (d == "builtin" && matches!(n.as_str(), "constant" | "andi" | "ori" | "xori" | "cmpi" | "extsi" | "extui" | "trunci")) || (d == "ptr" && n == "load"));
+    let exp = src.pat.res_dom();
+    let narrow = matches!(&src.sem, Sem::ConstParam(_) | Sem::Load(..))
+        || matches!(
+            &src.sem,
+            Sem::Op(k, _)
+                if matches!(k.as_str(), "And" | "Or" | "Xor" | "SExt" | "ZExt" | "Extract")
+                    || is_cmp_op(k)
+        );
     match (&ins.effect, exp) {
         (InstrEffect::Value(_, rd, _) | InstrEffect::FlagSet(_, _, _, rd), exp) => {
             if let (Some(ew), Domain::Bits(sw)) = (ins.eff_bits, exp) {
@@ -1064,7 +1073,7 @@ fn dom_compat(src: &SourceOp, iid: usize, isa: &TargetIsa, comp: &[(usize, usize
                 _ => false,
             })
         }
-        (InstrEffect::Store(tv, _), Domain::Mem) => match &src.1 {
+        (InstrEffect::Store(tv, _), Domain::Mem) => match &src.pat {
             IrPat::Op(_, _, _, _, _, args, _) => args
                 .first()
                 .map(IrPat::res_dom)

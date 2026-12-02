@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{CoverNode, Domain, InstrEffect, IrPat, SynthRule, TargetIsa, TmdlInstr};
+use super::{
+    CoverNode, Domain, InstrEffect, IrPat, Sem, SourceCatalog, SynthRule, TargetIsa, TmdlInstr,
+};
 
 const RUNTIME_CDSL: &str = include_str!("runtime.cdsl");
 
@@ -14,34 +16,15 @@ macro_rules! act {
     ($c:expr, $($t:tt)*) => { $c.acts.push(format!($($t)*)) };
 }
 
-pub(crate) fn emit_isel_cdsl(isa: &TargetIsa, rules: &[SynthRule]) -> String {
-    let mut used_i = BTreeSet::new();
-    let mut used_d: BTreeSet<String> = ["builtin", "cfg", "func", "ptr"].map(str::to_owned).into();
-    for r in rules {
-        collect_instrs(&r.1, &mut used_i);
-        collect_dialects(&r.0.1, &mut used_d);
-    }
-
+pub(crate) fn emit_isel_cdsl(
+    isa: &TargetIsa,
+    catalog: &SourceCatalog,
+    rules: &[SynthRule],
+) -> String {
+    let (used_i, used_d, mut costs) = seed_catalog_facts(catalog, rules);
     let (mut ops_s, mut rules_s) = (String::new(), String::new());
     let (mut emitted, mut pure_t, mut uncond) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let mut costs = vec![
-        "CustomProjOp(ptr::load.kind)".into(),
-        "CustomProjOp(ptr::store.kind)".into(),
-        "RegConsumerOp(func::r#return.kind)".into(),
-        "RegConsumerOp(cfg::br.kind)".into(),
-        "RegConsumerOp(builtin::freeze.kind)".into(),
-        "CommOp2(builtin::addi.kind)".into(),
-        "CommOp2(builtin::muli.kind)".into(),
-        "CommOp2(builtin::andi.kind)".into(),
-        "CommOp2(builtin::ori.kind)".into(),
-        "CommOp2(builtin::xori.kind)".into(),
-        "CommPred(\"eq\")".into(),
-        "CommPred(\"ne\")".into(),
-    ];
-    if used_d.contains("vector") {
-        costs.push("VecCommOp2(vector::add.kind)".into());
-        costs.push("VecCommOp2(vector::mul.kind)".into());
-    }
+
     let mut by_feat: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for &idx in &used_i {
         let ins = &isa.instrs[idx];
@@ -69,27 +52,25 @@ pub(crate) fn emit_isel_cdsl(isa: &TargetIsa, rules: &[SynthRule]) -> String {
                 .insert(format!("OpEnabled({id}.kind)"));
         }
     }
-    let mut pure_s: Vec<String> = rules
+
+    let mut pure_s: BTreeSet<String> = rules
         .iter()
-        .filter_map(|r| match &r.0.1 {
-            IrPat::Op(d, n, _, _, _, _, false) => Some(format!("PureSourceOp({})", op_kind(d, n))),
+        .filter_map(|r| match &r.0.pat {
+            IrPat::Op(d, n, ..) if r.0.is_pure => Some(format!("PureSourceOp({})", op_kind(d, n))),
             _ => None,
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
-    pure_s.push("PureSourceOp(builtin::freeze.kind)".into());
+    for (d, n) in &catalog.passthroughs {
+        pure_s.insert(format!("PureSourceOp({})", op_kind(d, n)));
+    }
+    let pure_s: Vec<String> = pure_s.into_iter().collect();
     costs.extend(uncond);
     costs.extend(pure_s.iter().cloned());
+
     let mut post: Vec<String> = pure_t.into_iter().collect();
     post.extend(pure_s);
-    if used_d.contains("fp") {
-        for n in [
-            "add", "sub", "mul", "div", "cmp", "from_si", "from_ui", "to_si", "to_ui", "convert",
-        ] {
-            post.push(format!("MustSelectOp(fp::{n}.kind)"));
-        }
-    }
+    let feat_rs = emit_feature_gates(isa, rules, &by_feat, &mut post, &mut rules_s);
+
     let _ = writeln!(
         rules_s,
         "let seed_pure_kinds: Rule(() -> ({}));",
@@ -101,24 +82,18 @@ pub(crate) fn emit_isel_cdsl(isa: &TargetIsa, rules: &[SynthRule]) -> String {
         costs.join(", ")
     );
 
-    let mut feat_rs = Vec::new();
-    for (fi, (f, ops)) in by_feat.iter().enumerate() {
-        let rn = format!("r_enable_feat_{fi}");
-        let body = ops.iter().cloned().collect::<Vec<_>>().join(", ");
-        let _ = writeln!(rules_s, "let {rn}: Rule((Feature({f:?})) -> ({body}));");
-        feat_rs.push(rn);
-    }
+    let (type_rules_s, type_rule_names) = emit_type_rules(&catalog.type_ctors);
 
     let (mut sels, mut seen) = (Vec::new(), BTreeSet::new());
     for (i, r) in rules.iter().enumerate() {
-        let mem = matches!(&r.0.1, IrPat::Op(d, n, ..) if d == "ptr" && matches!(n.as_str(), "load" | "store"));
-        for &(suf, st) in if mem {
+        let stateful = r.0.has_state_in || r.0.has_state_out;
+        for &(suf, st) in if stateful {
             &[("", false), ("_st", true)][..]
         } else {
             &[("", false)][..]
         } {
             let rn = format!("sel_{i}{suf}");
-            if let Some((sig, code)) = emit_rule(&rn, i * 2 + usize::from(st), r, isa, st)
+            if let Some((sig, code)) = emit_rule(&rn, i * 2 + usize::from(st), r, isa, catalog, st)
                 && seen.insert(sig)
             {
                 let _ = writeln!(rules_s, "{code}");
@@ -128,6 +103,11 @@ pub(crate) fn emit_isel_cdsl(isa: &TargetIsa, rules: &[SynthRule]) -> String {
     }
 
     let imports = used_d.into_iter().collect::<Vec<_>>().join(", ");
+    let ttail = if type_rule_names.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", type_rule_names.join(", "))
+    };
     let ftail = if feat_rs.is_empty() {
         String::new()
     } else {
@@ -142,9 +122,170 @@ pub(crate) fn emit_isel_cdsl(isa: &TargetIsa, rules: &[SynthRule]) -> String {
         .replace("__DIALECT__", &isa.dialect)
         .replace("__IMPORTS__", &imports)
         .replace("__OPS__", &ops_s)
+        .replace("__TYPE_RULES__", type_rules_s.trim_end())
+        .replace("__TYPE_RULE_NAMES__", &ttail)
         .replace("__RULES__", &rules_s)
         .replace("__FEATS__", &ftail)
         .replace("__SELS__", &stail)
+}
+
+fn seed_catalog_facts(
+    catalog: &SourceCatalog,
+    rules: &[SynthRule],
+) -> (BTreeSet<usize>, BTreeSet<String>, Vec<String>) {
+    let (mut used_i, mut used_d, mut selectable_ops) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for r in rules {
+        collect_instrs(&r.1, &mut used_i);
+        collect_dialects_and_ops(&r.0.pat, &mut used_d, &mut selectable_ops);
+    }
+    for (d, _) in &catalog.reg_consumers {
+        used_d.insert(d.clone());
+    }
+    for (d, n) in &catalog.passthroughs {
+        used_d.insert(d.clone());
+        selectable_ops.insert((d.clone(), n.clone()));
+    }
+    for (d, _, _) in &catalog.const_ops {
+        used_d.insert(d.clone());
+    }
+    for (d, _) in catalog.comm_ops.iter().chain(catalog.vec_comm_ops.iter()) {
+        used_d.insert(d.clone());
+    }
+    for (d, _, _, _) in &catalog.comm_attr_ops {
+        used_d.insert(d.clone());
+    }
+    if let Some((d, _)) = &catalog.jump_op {
+        used_d.insert(d.clone());
+    }
+
+    let mut costs = Vec::new();
+    for (d, n) in &selectable_ops {
+        costs.push(format!("SelectableOp({})", op_kind(d, n)));
+    }
+    for (d, n) in &catalog.reg_consumers {
+        costs.push(format!("RegConsumerOp({})", op_kind(d, n)));
+    }
+    for (d, n) in &catalog.passthroughs {
+        costs.push(format!("PassthroughOp({})", op_kind(d, n)));
+    }
+    for (d, n, attr) in &catalog.const_ops {
+        costs.push(format!("ConstOpAttr({}, {attr:?})", op_kind(d, n)));
+    }
+    for (d, n) in &catalog.comm_ops {
+        costs.push(format!("CommOp2({})", op_kind(d, n)));
+    }
+    for (d, n) in &catalog.vec_comm_ops {
+        costs.push(format!("VecCommOp2({})", op_kind(d, n)));
+    }
+    for (d, n, ak, av) in &catalog.comm_attr_ops {
+        costs.push(format!("CommAttrOp({}, {ak:?}, {av:?})", op_kind(d, n)));
+    }
+    (used_i, used_d, costs)
+}
+
+fn emit_feature_gates(
+    isa: &TargetIsa,
+    rules: &[SynthRule],
+    by_feat: &BTreeMap<String, BTreeSet<String>>,
+    post: &mut Vec<String>,
+    rules_s: &mut String,
+) -> Vec<String> {
+    let mut src_has_uncond: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut src_gated_targets: BTreeMap<(String, String), BTreeSet<Vec<usize>>> = BTreeMap::new();
+    for r in rules {
+        let IrPat::Op(d, n, ..) = &r.0.pat else {
+            continue;
+        };
+        let mut ci = BTreeSet::new();
+        collect_instrs(&r.1, &mut ci);
+        if ci.is_empty() {
+            continue;
+        }
+        let key = (d.clone(), n.clone());
+        let all_uncond = ci
+            .iter()
+            .all(|&idx| isa.instrs[idx].features.is_empty() && isa.instrs[idx].base.is_none());
+        if all_uncond {
+            src_has_uncond.insert(key);
+        } else {
+            src_gated_targets
+                .entry(key)
+                .or_default()
+                .insert(ci.into_iter().collect());
+        }
+    }
+
+    let mut feat_rs = Vec::new();
+    for (fi, (f, ops)) in by_feat.iter().enumerate() {
+        let rn = format!("r_enable_feat_{fi}");
+        let body = ops.iter().cloned().collect::<Vec<_>>().join(", ");
+        let _ = writeln!(rules_s, "let {rn}: Rule((Feature({f:?})) -> ({body}));");
+        feat_rs.push(rn);
+    }
+
+    let mut gate_idx = 0usize;
+    for (key, combos) in &src_gated_targets {
+        if src_has_uncond.contains(key) {
+            continue;
+        }
+        let sk = op_kind(&key.0, &key.1);
+        post.push(format!("FeatureGatedOp({sk})"));
+        let mut seen_conds: BTreeSet<String> = BTreeSet::new();
+        for combo in combos {
+            let mut conds = BTreeSet::new();
+            for &idx in combo {
+                let ins = &isa.instrs[idx];
+                conds.insert(format!("OpEnabled({}.kind)", op_id(ins)));
+                if let Some(b) = &ins.base {
+                    conds.insert(format!("Feature({b:?})"));
+                }
+            }
+            let lhs = conds.into_iter().collect::<Vec<_>>().join(", ");
+            if seen_conds.insert(lhs.clone()) {
+                let rn = format!("r_src_enabled_{gate_idx}");
+                gate_idx += 1;
+                let _ = writeln!(
+                    rules_s,
+                    "let {rn}: Rule(({lhs}) -> SourceHasEnabledTarget({sk}));"
+                );
+                feat_rs.push(rn);
+            }
+        }
+    }
+    feat_rs
+}
+
+fn emit_type_rules(type_ctors: &super::TypeCtors) -> (String, Vec<&'static str>) {
+    let mut type_rules_s = String::new();
+    let mut type_rule_names = Vec::new();
+    if let Some((d, n)) = &type_ctors.ptr {
+        let _ = writeln!(
+            type_rules_s,
+            "let r_type_ptr<c, decl, def, tk, ty, args>: Rule((TypeCtor(c, {d:?}, {n:?}, decl, def, tk), TypeTerm(c, args, ty)) -> PtrTy(ty));"
+        );
+        type_rule_names.push("r_type_ptr");
+    }
+    if let Some((d, n)) = &type_ctors.fp_comp {
+        let _ = writeln!(
+            type_rules_s,
+            "let r_type_fp_comp<c, decl, def, tk, ty, args, fty, fw, sid, rm, rmsym, sk>: Rule((TypeCtor(c, {d:?}, {n:?}, decl, def, tk), TypeTerm(c, args, ty), vec_get(args, 0) == TypeArgument::Child(fty), FloatWidth(fty, fw), vec_get(args, 1) == TypeArgument::Symbol(rmsym), Symbol(sid, rm, rmsym, sk)) -> (FpCompInfo(ty, fw, rm), FloatWidth(ty, fw)));"
+        );
+        type_rule_names.push("r_type_fp_comp");
+    }
+    if let Some((d, n)) = &type_ctors.vector {
+        let _ = writeln!(
+            type_rules_s,
+            "let r_type_vec_int<c, decl, def, tk, ty, args, ln, lanes, ety, ew>: Rule((TypeCtor(c, {d:?}, {n:?}, decl, def, tk), TypeTerm(c, args, ty), vec_get(args, 0) == TypeArgument::Nat(ln), integer_width(ln) == lanes, vec_get(args, 1) == TypeArgument::Child(ety), IntWidth(ety, ew)) -> VecInfo(ty, lanes, ew, 0));"
+        );
+        let _ = writeln!(
+            type_rules_s,
+            "let r_type_vec_float<c, decl, def, tk, ty, args, ln, lanes, ety, ew>: Rule((TypeCtor(c, {d:?}, {n:?}, decl, def, tk), TypeTerm(c, args, ty), vec_get(args, 0) == TypeArgument::Nat(ln), integer_width(ln) == lanes, vec_get(args, 1) == TypeArgument::Child(ety), FloatWidth(ety, ew)) -> VecInfo(ty, lanes, ew, 1));"
+        );
+        type_rule_names.push("r_type_vec_int");
+        type_rule_names.push("r_type_vec_float");
+    }
+    (type_rules_s, type_rule_names)
 }
 
 fn op_id(ins: &TmdlInstr) -> String {
@@ -171,10 +312,16 @@ fn collect_instrs(n: &CoverNode, out: &mut BTreeSet<usize>) {
         _ => {}
     }
 }
-fn collect_dialects(p: &IrPat, out: &mut BTreeSet<String>) {
-    if let IrPat::Op(d, _, _, _, _, a, _) = p {
-        out.insert(d.clone());
-        a.iter().for_each(|x| collect_dialects(x, out));
+fn collect_dialects_and_ops(
+    p: &IrPat,
+    dialects: &mut BTreeSet<String>,
+    ops: &mut BTreeSet<(String, String)>,
+) {
+    if let IrPat::Op(d, n, _, _, _, a, _) = p {
+        dialects.insert(d.clone());
+        ops.insert((d.clone(), n.clone()));
+        a.iter()
+            .for_each(|x| collect_dialects_and_ops(x, dialects, ops));
     }
 }
 
@@ -226,15 +373,31 @@ impl Ctx {
     }
 }
 
-type MemSt = (bool, Option<(String, Option<String>)>);
+struct StateBinding {
+    has_data_result: bool,
+    src_state_base: usize,
+    out_state: Option<(String, Option<String>)>,
+}
 
 fn emit_rule(
     rn: &str,
     ridx: usize,
     rule: &SynthRule,
     isa: &TargetIsa,
+    catalog: &SourceCatalog,
     st: bool,
 ) -> Option<(String, String)> {
+    // Pure passthrough rules on non-float domains are handled by `r_sel_passthrough`
+    // only when their input refines to a target, preventing unselected ops from
+    // being prematurely eliminated. Float computation wrappers (which change IR
+    // type without a target instruction) still emit direct `Refines(e, a0)` rules.
+    if matches!(rule.1, CoverNode::Input(0))
+        && !matches!(rule.0.pat.res_dom(), Domain::Float(_))
+        && matches!(&rule.0.pat, IrPat::Op(_, _, _, _, _, args, _) if args.len() == 1)
+    {
+        return None;
+    }
+
     let mut ctx = Ctx::default();
     for v in ["e", "r", "run", "b", "pos", "op_src"] {
         ctx.var(v);
@@ -258,20 +421,31 @@ fn emit_rule(
             fact!(ctx, "Feature({b:?})");
         }
     }
-    emit_pat(&rule.0.1, "e", Some("op_src"), None, &mut ctx);
 
-    let mst = if let IrPat::Op(d, n, ..) = &rule.0.1
-        && d == "ptr"
-        && matches!(n.as_str(), "load" | "store")
-    {
-        let ld = n == "load";
+    let root_is_const = matches!(rule.0.sem, Sem::ConstParam(_));
+    emit_pat(
+        &rule.0.pat,
+        "e",
+        Some("op_src"),
+        root_is_const,
+        rule.0.num_successors,
+        None,
+        &mut ctx,
+    );
+
+    let mst = if rule.0.has_state_in || rule.0.has_state_out {
+        let has_data_result = !matches!(rule.0.pat.res_dom(), Domain::Ctrl | Domain::Mem);
+        let src_state_base = match &rule.0.pat {
+            IrPat::Op(_, _, _, _, _, args, _) => args.len(),
+            _ => 0,
+        };
         ctx.var("st_cnt");
         fact!(ctx, "OpStateCount(op_src) == st_cnt");
-        let ost = if st {
+        let out_state = if st {
             ctx.var("v_st_src");
             ctx.var("sty_src");
             fact!(ctx, "OpStateOut(op_src, v_st_src, sty_src)");
-            let oe = ld.then(|| {
+            let oe = has_data_result.then(|| {
                 ctx.var("e_st_src");
                 fact!(ctx, "OpStateOutExpr(op_src) == e_st_src");
                 "e_st_src".into()
@@ -281,7 +455,11 @@ fn emit_rule(
             fact!(ctx, "!HasStateOut(op_src)");
             None
         };
-        Some((ld, ost))
+        Some(StateBinding {
+            has_data_result,
+            src_state_base,
+            out_state,
+        })
     } else {
         None
     };
@@ -308,13 +486,17 @@ fn emit_rule(
     let k1 = ctx.inputs.get(&1).map_or("e", String::as_str).to_owned();
     let k2 = ctx.inputs.get(&2).map_or("e", String::as_str).to_owned();
     let mut extra = Vec::new();
-    if let Some(fbb) = ctx.fbb.clone() {
+    if let Some(fbb) = ctx.fbb.clone()
+        && let Some((jd, jn)) = &catalog.jump_op
+    {
         let br = format!("SelOp(run, op_src, {ridx}, 0 - 1, {k0}, {k1}, {k2})");
+        let jk = op_kind(jd, jn);
         act!(
             ctx,
-            "Operation({br}, cfg::br.kind, Place::InBlock(b), pos + 1, 0 - 1, pair_of(0 - 1, vec1({br})))"
+            "Operation({br}, {jk}, Place::InBlock(b), pos + 1, 0 - 1, pair_of(0 - 1, vec1({br})))"
         );
         act!(ctx, "Successor({br}, 0, {fbb})");
+        act!(ctx, "FallthroughCopy({br}, op_src)");
         extra.push(br);
     }
     let mut nc = 0;
@@ -352,16 +534,18 @@ fn emit_pat(
     pat: &IrPat,
     ev: &str,
     known: Option<&str>,
-    par: Option<(&str, &str, Domain, Option<Domain>)>,
+    is_const_root: bool,
+    num_successors: usize,
+    par: Option<(Domain, Option<Domain>)>,
     ctx: &mut Ctx,
 ) {
     match pat {
         IrPat::Var(i, dm) => {
             ctx.inputs.insert(*i, ev.into());
-            if let Some((pd, pn, pres, prev)) = par
+            if let Some((pres, prev)) = par
                 && *dm != pres
                 && !matches!(dm, Domain::Ctrl | Domain::Mem)
-                && !(pd == "cfg" && pn == "cond_br" && *dm == Domain::Bits(1))
+                && !(pres == Domain::Ctrl && *dm == Domain::Bits(1))
                 && prev != Some(*dm)
             {
                 let (vv, vn, vo, vd) = (
@@ -395,11 +579,9 @@ fn emit_pat(
                 "Expr::At({v}, Node::Apply({}, {ty}, {av}, {iv}), {own}, r, run) == {ev}",
                 op_kind(d, n)
             );
-            if !(d == "builtin" && n == "refine") {
-                fact!(ctx, "vec_length({av}) == {}", args.len());
-            }
+            fact!(ctx, "vec_length({av}) == {}", args.len());
             let opv = known.map(str::to_owned).or_else(|| {
-                (af.is_some() || (d == "builtin" && n == "constant")).then(|| {
+                (af.is_some() || is_const_root || num_successors > 0).then(|| {
                     let o = ctx.fresh("op");
                     fact!(ctx, "ExprOp({ev}, {o})");
                     o
@@ -408,10 +590,7 @@ fn emit_pat(
             if let (Some((ak, av)), Some(o)) = (af, &opv) {
                 fact!(ctx, "OpCaseAttr({o}, {ak:?}, {av:?})");
             }
-            if d == "builtin"
-                && n == "constant"
-                && let Some(o) = &opv
-            {
+            if is_const_root && let Some(o) = &opv {
                 ctx.var("cval");
                 fact!(
                     ctx,
@@ -420,13 +599,13 @@ fn emit_pat(
                 );
                 ctx.imm = Some("cval".into());
             }
-            if d == "cfg"
+            if num_successors >= 1
                 && let Some(o) = &opv
             {
                 let tbb = ctx.fresh("tbb");
                 fact!(ctx, "Successor({o}, 0, {tbb})");
                 ctx.tbb = Some(tbb);
-                if n == "cond_br" {
+                if num_successors >= 2 {
                     let fbb = ctx.fresh("fbb");
                     fact!(ctx, "Successor({o}, 1, {fbb})");
                     ctx.fbb = Some(fbb);
@@ -434,14 +613,14 @@ fn emit_pat(
             }
             if let (Some(r), Domain::Float(fw)) = (rm, *res) {
                 fact!(ctx, "FpCompInfo({ty}, {fw}, {r:?})");
-            } else if !(d == "fp" && n == "capture") {
+            } else {
                 emit_dom(*res, &ty, ctx);
             }
             let mut prev = None;
             for (ci, c) in args.iter().enumerate() {
                 let cv = ctx.fresh("a");
                 fact!(ctx, "vec_get({av}, {ci}) == {cv}");
-                emit_pat(c, &cv, None, Some((d, n, *res, prev)), ctx);
+                emit_pat(c, &cv, None, false, 0, Some((*res, prev)), ctx);
                 if let IrPat::Var(_, dm) = c {
                     prev = Some(*dm);
                 }
@@ -507,7 +686,7 @@ fn emit_cover(
     node: &CoverNode,
     isa: &TargetIsa,
     ridx: usize,
-    mst: Option<&MemSt>,
+    mst: Option<&StateBinding>,
     extra: &[String],
     fdep: Option<&str>,
     depth: usize,
@@ -536,7 +715,7 @@ fn emit_cover(
             let rty = match &ins.effect {
                 InstrEffect::Value(rc, ..) | InstrEffect::FlagSet(_, _, rc, _) => ctx.rc(rc),
                 InstrEffect::Store(..) => rst
-                    .and_then(|(_, o)| o.as_ref().map(|(t, _)| t.clone()))
+                    .and_then(|sb| sb.out_state.as_ref().map(|(t, _)| t.clone()))
                     .unwrap_or_else(|| "0".into()),
                 _ => "0".into(),
             };
@@ -574,15 +753,15 @@ fn emit_cover(
             for (s, c) in ch.iter().enumerate() {
                 act!(ctx, "Operand({nop}, {s}, {c})");
             }
-            let st_cnt = if let Some((ld, ost)) = rst {
+            let st_cnt = if let Some(sb) = rst {
                 act!(
                     ctx,
                     "StateCopy({nop}, op_src, {}, {})",
                     ch.len(),
-                    if *ld { 1 } else { 2 }
+                    sb.src_state_base
                 );
-                if let Some((sty, oe)) = ost {
-                    if *ld {
+                if let Some((sty, oe)) = &sb.out_state {
+                    if sb.has_data_result {
                         let stv = format!("SelVal(run, op_src, {ridx}, 0 - 2, {k0}, {k1}, {k2})");
                         act!(
                             ctx,
