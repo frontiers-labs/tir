@@ -16,6 +16,7 @@ schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tir-cdsl = { workspace = true, optional = true }
+tir-egglog = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tir-adt.workspace = true
 tir-symbolic.workspace = true
@@ -24,7 +25,7 @@ tir-symbolic.workspace = true
 # backend build scripts compile tmdl without them.
 [features]
 default = ["json", "rust-cli"]
-rust-cli = ["dep:tir-cdsl", "dep:toml"]
+rust-cli = ["dep:tir-cdsl", "dep:tir-egglog", "dep:toml"]
 json = ["dep:schemars"]
 
 [lib]
@@ -37,6 +38,9 @@ bench = false
 name = "tmdl"
 path = "bin.rs"
 required-features = ["rust-cli"]
+
+[build-dependencies]
+tir-cdsl.workspace = true
 
 [dev-dependencies]
 tir-bench.workspace = true

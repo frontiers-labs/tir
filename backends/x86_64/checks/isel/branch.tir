@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // Conditional branches select through the TMDL-derived flag-branch rules: the
@@ -17,10 +15,10 @@ module {
     %4 = constant {value = 0} : !i64
     func.return %4
   }
-  // CHECK: asm.symbol {name = "slt_branch"
-  // CHECK: x86_64.cmp {dst = %[[V35:[0-9]+]]:GPR, src = %[[V36:[0-9]+]]:GPR}
-  // CHECK-NEXT: x86_64.jl {imm = ^bb2}
-  // CHECK-NEXT: asm.vbr ^bb1
+  // CHECK-LABEL: func.func @slt_branch(%[[A0:[0-9]+]]: !i64, %[[A1:[0-9]+]]: !i64) -> !i64
+  // CHECK: x86_64.cmp %[[A0]], %[[A1]]
+  // CHECK-NEXT: x86_64.jl {imm = ^bb1}
+  // CHECK-NEXT: cfg.br ^bb2
 
   %fn_sle_branch = func.func @sle_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "sle"} : !i1
@@ -33,9 +31,9 @@ module {
     func.return %4
   }
   // a <= b canonicalizes to b >= a: cmp with swapped operands, then jge.
-  // CHECK: asm.symbol {name = "sle_branch"
-  // CHECK: x86_64.cmp {dst = %[[V39:[0-9]+]]:GPR, src = %[[V38:[0-9]+]]:GPR}
-  // CHECK-NEXT: x86_64.jge {imm = ^bb2}
+  // CHECK-LABEL: func.func @sle_branch(%[[B0:[0-9]+]]: !i64, %[[B1:[0-9]+]]: !i64) -> !i64
+  // CHECK: x86_64.cmp %[[B1]], %[[B0]]
+  // CHECK-NEXT: x86_64.jge {imm = ^bb1}
 
   %fn_ult_branch = func.func @ult_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "ult"} : !i1
@@ -48,9 +46,9 @@ module {
     func.return %4
   }
   // Unsigned below reads the carry flag: jb.
-  // CHECK: asm.symbol {name = "ult_branch"
+  // CHECK-LABEL: func.func @ult_branch(
   // CHECK: x86_64.cmp
-  // CHECK-NEXT: x86_64.jb {imm = ^bb2}
+  // CHECK-NEXT: x86_64.jb {imm = ^bb1}
 
   %fn_eq_branch = func.func @eq_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "eq"} : !i1
@@ -62,9 +60,9 @@ module {
     %4 = constant {value = 0} : !i64
     func.return %4
   }
-  // CHECK: asm.symbol {name = "eq_branch"
+  // CHECK-LABEL: func.func @eq_branch(
   // CHECK: x86_64.cmp
-  // CHECK-NEXT: x86_64.je {imm = ^bb2}
+  // CHECK-NEXT: x86_64.je {imm = ^bb1}
 
   %fn_fallback = func.func @fallback(%0: !i1) -> !i64 {
     cfg.cond_br %0, ^bb1, ^bb2
@@ -78,10 +76,10 @@ module {
   // A bare i1 condition has no comparison to fuse, and a width-1 value only
   // defines the low bit of its register, so the branch must read that bit
   // alone: `test c, 1` + `jne`, never a whole-register compare.
-  // CHECK: asm.symbol {name = "fallback"
-  // CHECK: x86_64.test_imm32 {dst = %{{[0-9]+}}:GPR, imm = 1}
-  // CHECK-NEXT: x86_64.jne {imm = ^bb2}
-  // CHECK-NEXT: asm.vbr ^bb1
+  // CHECK-LABEL: func.func @fallback(%[[C0:[0-9]+]]: !i1) -> !i64
+  // CHECK: x86_64.test_imm{{8|32}} %[[C0]] {imm = 1}
+  // CHECK-NEXT: x86_64.jne {imm = ^bb1}
+  // CHECK-NEXT: cfg.br ^bb2
 
   %fn_constant_operand_branch = func.func @constant_operand_branch(%0: !i64) -> !i64 {
     %1 = constant {value = 0} : !i32
@@ -95,14 +93,54 @@ module {
     %5 = subi %4, %0 : !i64
     func.return %5
   }
-  // The zero is proven constant, so the ops computing it are erased and cannot
-  // satisfy a register operand: the branch reads a register that is defined
-  // again in this block by materializing the zero.
-  // CHECK: asm.symbol {name = "constant_operand_branch"
-  // CHECK: x86_64.mov_imm32 {dst = %[[Z:[0-9]+]]:GPR32, imm = 0}
-  // CHECK-NEXT: x86_64.movsxd {dst = %[[S:[0-9]+]]:GPR, src = %[[Z]]:GPR32}
-  // CHECK-NEXT: x86_64.cmp {dst = %{{[0-9]+}}:GPR, src = %[[S]]:GPR}
+  // CHECK-LABEL: func.func @constant_operand_branch(%[[D0:[0-9]+]]: !i64) -> !i64
+  // CHECK: %[[Z:[0-9]+]] = x86_64.mov_imm32 {imm = 0} : !x86_64.GPR32
+  // CHECK-NEXT: %[[S:[0-9]+]] = x86_64.movsxd %[[Z]] : !x86_64.GPR
+  // CHECK-NEXT: x86_64.cmp %[[D0]], %[[S]]
   // CHECK-NEXT: x86_64.jge {imm = ^bb{{[0-9]+}}}
+
+  %fn_uncond_jump = func.func @uncond_jump(%0: !i64) -> !i64 {
+    cfg.br ^bb1
+  ^bb1:
+    func.return %0
+  }
+  // CHECK-LABEL: func.func @uncond_jump(
+  // CHECK-NOT: x86_64.ret
+  // CHECK: x86_64.jmp {imm = ^bb1}
+
+  %fn_cmp_extui_width = func.func @cmp_extui_width(%0: !i64, %1: !i64) -> !i64 {
+    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
+    %3 = extui %2 : !i64
+    func.return %3
+  }
+  // CHECK-LABEL: func.func @cmp_extui_width(
+  // CHECK-NOT: x86_64.movzxd
+  // CHECK: x86_64.cmp
+  // CHECK-NEXT: %[[B:[0-9]+]] = x86_64.setl : !x86_64.GPR8
+  // CHECK-NEXT: %[[M:[0-9]+]] = x86_64.and_imm8 %[[B]] {imm = 1} : !x86_64.GPR8
+  // CHECK-NEXT: %[[R:[0-9]+]] = x86_64.movzx8 %[[M]] : !x86_64.GPR
+  // CHECK-NEXT: func.return %[[R]]
+
+  %fn_fp_olt = func.func @fp_cmp_f64_olt(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
+    func.return %2
+  }
+  // CHECK-LABEL: func.func @fp_cmp_f64_olt(%[[FA:[0-9]+]]: !f64, %[[FB:[0-9]+]]: !f64) -> !i1
+  // CHECK: x86_64.ucomisd %[[FB]], %[[FA]]
+  // CHECK-NEXT: %[[FL:[0-9]+]] = x86_64.seta : !x86_64.GPR8
+  // CHECK-NEXT: func.return %[[FL]]
+
+  %fn_fp_oeq = func.func @fp_cmp_f64_oeq(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
+    func.return %2
+  }
+  // CHECK-LABEL: func.func @fp_cmp_f64_oeq(%[[EA:[0-9]+]]: !f64, %[[EB:[0-9]+]]: !f64) -> !i1
+  // CHECK: x86_64.ucomisd %[[EA]], %[[EB]]
+  // CHECK-NEXT: %[[E1:[0-9]+]] = x86_64.setae : !x86_64.GPR8
+  // CHECK-NEXT: x86_64.ucomisd %[[EB]], %[[EA]]
+  // CHECK-NEXT: %[[E2:[0-9]+]] = x86_64.setae : !x86_64.GPR8
+  // CHECK-NEXT: %[[EQ:[0-9]+]] = x86_64.and8 %[[E1]], %[[E2]] : !x86_64.GPR8
+  // CHECK-NEXT: func.return %[[EQ]]
 
   module_end
 }

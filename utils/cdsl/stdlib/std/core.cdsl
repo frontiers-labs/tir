@@ -496,6 +496,7 @@ pub let run_schedule: Schedule -> Step;
 pub let reject_rows<Args>: (Relation<Args>, String) -> Step;
 pub let saturate: List<Rule> -> Step;
 pub let extract: (List<ExtractionRoot>, List<CarriedTable>, CostModel) -> Step;
+pub let extract_refined<T>: (List<ExtractionRoot>, List<CarriedTable>, Relation<(T, T)>, CostModel) -> Step;
 
 pub let relation_rows<Args>: Relation<Args> -> ExtractionRoot;
 pub let table_rows<K, V, M: Merge<V>>: Table<K, V, M> -> ExtractionRoot;
@@ -503,6 +504,7 @@ pub let table_keys<K, V, M: Merge<V>>: Table<K, V, M> -> ExtractionRoot;
 pub let carry_relation<Args>: Relation<Args> -> CarriedTable;
 pub let carry_table<K, V, M: Merge<V>>: Table<K, V, M> -> CarriedTable;
 pub let default_cost: CostModel;
+pub let keyed_cost<K, M: Merge<Int>>: (String, Int, Table<K, Int, M>, Int) -> CostModel;
 
 extract rust Executable       => "@executable";
 extract rust Step             => "@ct";
@@ -516,12 +518,14 @@ extract rust run_schedule     => "@exec_run";
 extract rust reject_rows      => "@exec_reject";
 extract rust saturate         => "@exec_saturate";
 extract rust extract          => "@exec_extract";
+extract rust extract_refined  => "@exec_extract_refined";
 extract rust relation_rows    => "@exec_relation_rows";
 extract rust table_rows       => "@exec_table_rows";
 extract rust table_keys       => "@exec_table_keys";
 extract rust carry_relation   => "@exec_carry_relation";
 extract rust carry_table      => "@exec_carry_table";
 extract rust default_cost     => "::tir_egglog::extract::DEFAULT_COST_MODEL";
+extract rust keyed_cost       => "@exec_keyed_cost";
 
 // ── Memoization combinator (`memo |root| ...`) ───────────────────────────────
 

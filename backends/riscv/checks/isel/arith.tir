@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
@@ -11,14 +9,38 @@ module {
     %5 = ori %4, %1 : !i32
     func.return %5
   }
+  %fn_cmp_slt = func.func @cmp_i32_slt(%0: !i32, %1: !i32) -> !i1 {
+    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
+    func.return %2
+  }
+  %fn_cmp_ne = func.func @cmp_i32_ne(%0: !i32, %1: !i32) -> !i1 {
+    %2 = cmpi %0, %1 {predicate = "ne"} : !i1
+    func.return %2
+  }
   module_end
 }
 
-// CHECK: asm.symbol {name = "chain", arg_regs = [%[[V0:[0-9]+]]:GPR, %[[V1:[0-9]+]]:GPR]
-// RV64: riscv.addw {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0]]:GPR, rs2 = %[[V1]]:GPR}
-// RV64: riscv.subw {rd = %[[V3:[0-9]+]]:GPR, rs1 = %[[V2]]:GPR, rs2 = %[[V1]]:GPR}
-// RV32: riscv.add {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0]]:GPR, rs2 = %[[V1]]:GPR}
-// RV32: riscv.sub {rd = %[[V3:[0-9]+]]:GPR, rs1 = %[[V2]]:GPR, rs2 = %[[V1]]:GPR}
-// CHECK: riscv.and {rd = %[[V4:[0-9]+]]:GPR, rs1 = %[[V0]]:GPR, rs2 = %[[V3]]:GPR}
-// CHECK: riscv.or {rd = %[[V5:[0-9]+]]:GPR, rs1 = %[[V1]]:GPR, rs2 = %[[V4]]:GPR}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @chain(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
+// RV64: %[[V2:[0-9]+]] = riscv.addw %[[V0]], %[[V1]] : !riscv.GPR
+// RV64: %[[V3:[0-9]+]] = riscv.subw %[[V2]], %[[V1]] : !riscv.GPR
+// RV32: %[[V2:[0-9]+]] = riscv.add %[[V0]], %[[V1]] : !riscv.GPR
+// RV32: %[[V3:[0-9]+]] = riscv.sub %[[V2]], %[[V1]] : !riscv.GPR
+// CHECK: %[[V4:[0-9]+]] = riscv.and %[[V3]], %[[V0]] : !riscv.GPR
+// CHECK: %[[V5:[0-9]+]] = riscv.or %[[V4]], %[[V1]] : !riscv.GPR
+// CHECK: func.return %[[V5]]
+
+// CHECK-LABEL: func.func @cmp_i32_slt(%[[S0:[0-9]+]]: !i32, %[[S1:[0-9]+]]: !i32) -> !i1
+// RV64: %[[SL0:[0-9]+]] = riscv.slli %[[S0]] {imm = 32} : !riscv.GPR
+// RV64-NEXT: %[[SR0:[0-9]+]] = riscv.srai %[[SL0]] {imm = 32} : !riscv.GPR
+// RV64-NEXT: %[[SL1:[0-9]+]] = riscv.slli %[[S1]] {imm = 32} : !riscv.GPR
+// RV64-NEXT: %[[SR1:[0-9]+]] = riscv.srai %[[SL1]] {imm = 32} : !riscv.GPR
+// RV64-NEXT: %[[SC:[0-9]+]] = riscv.slt %[[SR0]], %[[SR1]] : !riscv.GPR
+// RV32: %[[SC:[0-9]+]] = riscv.slt %[[S0]], %[[S1]] : !riscv.GPR
+// CHECK-NEXT: func.return %[[SC]]
+
+// CHECK-LABEL: func.func @cmp_i32_ne(%[[N0:[0-9]+]]: !i32, %[[N1:[0-9]+]]: !i32) -> !i1
+// CHECK: %[[NZ:[0-9]+]] = riscv.addi {rs1 = x0, imm = 0} : !riscv.GPR
+// RV64-NEXT: %[[ND:[0-9]+]] = riscv.subw %[[N0]], %[[N1]] : !riscv.GPR
+// RV32-NEXT: %[[ND:[0-9]+]] = riscv.sub %[[N0]], %[[N1]] : !riscv.GPR
+// CHECK-NEXT: %[[NC:[0-9]+]] = riscv.sltu %[[NZ]], %[[ND]] : !riscv.GPR
+// CHECK-NEXT: func.return %[[NC]]

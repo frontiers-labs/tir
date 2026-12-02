@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // A subtraction and the subtraction of the same two values the other way
@@ -16,7 +14,7 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "both", arg_regs = [%[[A:[0-9]+]]:GPR, %[[B:[0-9]+]]:GPR]}
-// CHECK-DAG: x86_64.sub {dst = %{{[0-9]+}}:GPR, dst_tied = %[[A]]:GPR, src = %[[B]]:GPR}
-// CHECK-DAG: x86_64.sub {dst = %{{[0-9]+}}:GPR, dst_tied = %[[B]]:GPR, src = %[[A]]:GPR}
+// CHECK-LABEL: func.func @both(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64) -> !i64
+// CHECK-DAG: %{{[0-9]+}} = x86_64.sub %[[A]], %[[B]] : !x86_64.GPR
+// CHECK-DAG: %{{[0-9]+}} = x86_64.sub %[[B]], %[[A]] : !x86_64.GPR
 // CHECK: x86_64.imul

@@ -1,0 +1,186 @@
+// Semantic e-graph canonicalization, saturation, and target pattern matching.
+use std::core::*;
+pub enum Sem {
+    Param(Int, String), ConstParam(Int), Const(Int), Dynamic(String), Arg(Int),
+    Op1(String, Sem), Op2(String, Sem, Sem), Op3(String, Sem, Sem, Sem),
+    Load(Sem, Int, String), Store(Sem, Int, Sem), Branch(Sem), Jump(Int), NoBind(Int),
+}
+extract egglog Sem => "Sem" [
+    Param => "Param", ConstParam => "ConstParam", Const => "Const", Dynamic => "Dynamic",
+    Arg => "Arg", Op1 => "Op1", Op2 => "Op2", Op3 => "Op3", Load => "Load",
+    Store => "Store", Branch => "Branch", Jump => "Jump", NoBind => "NoBind",
+];
+pub let TargetRoot: Relation<(Int, Sem)>;
+pub let SourceRoot: Relation<(String, Sem)>;
+pub let TargetMatch: Relation<(Sem, Int, Sem, Sem, Sem)>;
+let Comm2: Relation<(String,)>;
+let Comm3: Relation<(String,)>;
+let NeutralR: Relation<(String,)>;
+let NeutralL: Relation<(String,)>;
+let CmpDual: Relation<(String, String)>;
+let CmpNeg: Relation<(String, String)>;
+let BoolOp: Relation<(String,)>;
+let IntCmpOp: Relation<(String,)>;
+let BoolVal: Relation<(Sem,)>;
+let FlagComb: Relation<(String, String, String, String)>;
+let ShiftOp: Relation<(String,)>;
+let ExtOp: Relation<(String,)>;
+let WrapBin: Relation<(String,)>;
+let DivOp: Relation<(String,)>;
+let QNaN: Relation<(Int,)>;
+let IeeeNaNProp: Relation<(Int, Int, Int, Int)>;
+let FpBinOp: Relation<(String,)>;
+let FpSatBound: Relation<(String, Int, String, String, Int, Int)>;
+let FpNanSat: Relation<(String, Int, Int)>;
+let WidthExt: Relation<(String, Int, Int, Int)>;
+let ExtHi: Relation<(String, Int)>;
+let SignBitTag: Relation<(String, Int)>;
+let SignBit: Relation<(Sem, Int)>;
+let SignBitOk: Relation<(Sem, Int)>;
+let TruncMask: Relation<(Int, Int)>;
+let ImmSem: Relation<(Sem,)>;
+let seed_tables: Rule(() -> (
+    Comm2("Add"), Comm2("Mul"), Comm2("And"), Comm2("Or"), Comm2("Xor"), Comm2("Eq"), Comm2("Ne"),
+    Comm2("FAdd"), Comm2("FMul"), Comm2("FEq"), Comm2("FNe"), Comm3("FAddRound"), Comm3("FMulRound"),
+    NeutralR("Add"), NeutralR("Or"), NeutralR("Xor"), NeutralR("Sub"), NeutralR("Shl"), NeutralR("LShr"), NeutralR("AShr"),
+    NeutralL("Add"), NeutralL("Or"), NeutralL("Xor"),
+    CmpDual("Lt", "Gt"), CmpDual("Gt", "Lt"), CmpDual("Le", "Ge"), CmpDual("Ge", "Le"),
+    CmpDual("ULt", "UGt"), CmpDual("UGt", "ULt"), CmpDual("ULe", "UGe"), CmpDual("UGe", "ULe"),
+    CmpDual("FLt", "FGt"), CmpDual("FGt", "FLt"), CmpDual("FLe", "FGe"), CmpDual("FGe", "FLe"),
+    CmpNeg("Eq", "Ne"), CmpNeg("Ne", "Eq"), CmpNeg("Lt", "Ge"), CmpNeg("Ge", "Lt"), CmpNeg("Le", "Gt"), CmpNeg("Gt", "Le"),
+    CmpNeg("ULt", "UGe"), CmpNeg("UGe", "ULt"), CmpNeg("ULe", "UGt"), CmpNeg("UGt", "ULe"), CmpNeg("FEq", "FNe"), CmpNeg("FNe", "FEq"),
+    BoolOp("Eq"), BoolOp("Ne"), BoolOp("Lt"), BoolOp("Le"), BoolOp("Gt"), BoolOp("Ge"), BoolOp("ULt"), BoolOp("ULe"),
+    BoolOp("UGt"), BoolOp("UGe"), BoolOp("FEq"), BoolOp("FNe"), BoolOp("FLt"), BoolOp("FLe"), BoolOp("FGt"), BoolOp("FGe"),
+    IntCmpOp("Eq"), IntCmpOp("Ne"), IntCmpOp("Lt"), IntCmpOp("Le"), IntCmpOp("Gt"), IntCmpOp("Ge"), IntCmpOp("ULt"), IntCmpOp("ULe"), IntCmpOp("UGt"), IntCmpOp("UGe"),
+    FlagComb("Le", "Or", "Eq", "Lt"), FlagComb("ULe", "Or", "Eq", "ULt"), FlagComb("FLe", "Or", "FEq", "FLt"), FlagComb("Gt", "And", "Ne", "Ge"), FlagComb("UGt", "And", "Ne", "UGe"),
+    ShiftOp("Shl"), ShiftOp("LShr"), ShiftOp("AShr"), ExtOp("SExt"), ExtOp("ZExt"),
+    WrapBin("Add"), WrapBin("Sub"), WrapBin("Mul"), WrapBin("Div"), WrapBin("UDiv"), WrapBin("SRem"), WrapBin("URem"), WrapBin("Shl"), WrapBin("LShr"), WrapBin("AShr"),
+    DivOp("Div"), DivOp("UDiv"), DivOp("SRem"), DivOp("URem"), QNaN(2143289344), QNaN(9221120237041090560),
+    IeeeNaNProp(2147483647, 2139095040, 22, 4194304), IeeeNaNProp(9223372036854775807, 9218868437227405312, 51, 2251799813685248),
+    FpBinOp("FAdd"), FpBinOp("FSub"), FpBinOp("FMul"), FpBinOp("FDiv"),
+    FpSatBound("FPToSI", 32, "f32", "FGe", 1325400064, 2147483647), FpSatBound("FPToSI", 32, "f32", "FLt", 3472883712, 2147483648),
+    FpSatBound("FPToSI", 32, "f64", "FGe", 4746794007244308480, 2147483647), FpSatBound("FPToSI", 32, "f64", "FLt", (0 - 4476578029606273024), 2147483648),
+    FpSatBound("FPToUI", 32, "f32", "FGe", 1333788672, 4294967295), FpSatBound("FPToUI", 32, "f32", "FLt", 2147483648, 0),
+    FpSatBound("FPToUI", 32, "f64", "FGe", 4751297606873776128, 4294967295), FpSatBound("FPToUI", 32, "f64", "FLt", ((0 - 9223372036854775807) - 1), 0),
+    FpSatBound("FPToSI", 64, "f32", "FGe", 1593835520, 9223372036854775807), FpSatBound("FPToSI", 64, "f32", "FLt", 3741319168, ((0 - 9223372036854775807) - 1)),
+    FpSatBound("FPToSI", 64, "f64", "FGe", 4890909195324358656, 9223372036854775807), FpSatBound("FPToSI", 64, "f64", "FLt", (0 - 4332462841530417152), ((0 - 9223372036854775807) - 1)),
+    FpSatBound("FPToUI", 64, "f32", "FGe", 1602224128, (0 - 1)), FpSatBound("FPToUI", 64, "f32", "FLt", 2147483648, 0),
+    FpSatBound("FPToUI", 64, "f64", "FGe", 4895412794951729152, (0 - 1)), FpSatBound("FPToUI", 64, "f64", "FLt", ((0 - 9223372036854775807) - 1), 0),
+    FpNanSat("FPToSI", 32, 2147483647), FpNanSat("FPToSI", 32, 0), FpNanSat("FPToUI", 32, 4294967295), FpNanSat("FPToUI", 32, 0),
+    FpNanSat("FPToSI", 64, 9223372036854775807), FpNanSat("FPToSI", 64, 0), FpNanSat("FPToUI", 64, (0 - 1)), FpNanSat("FPToUI", 64, 0),
+    WidthExt("i1", 32, 1, 31), WidthExt("i1", 64, 1, 63), WidthExt("i8", 32, 255, 24), WidthExt("i8", 64, 255, 56),
+    WidthExt("i16", 32, 65535, 16), WidthExt("i16", 64, 65535, 48), WidthExt("i32", 64, 4294967295, 32),
+    ExtHi("i8", 7), ExtHi("i16", 15), ExtHi("i32", 31),
+    SignBitTag("i8", 7), SignBitTag("i16", 15), SignBitTag("i32", 31), SignBitTag("i64", 63), SignBitTag("ptr32", 31), SignBitTag("ptr64", 63),
+    TruncMask(0, 1), TruncMask(7, 255), TruncMask(15, 65535)
+));
+// Target canonicalization axioms.
+let c_neutral_r<op, x, e>: Rule((NeutralR(op), Sem::Op2(op, x, Sem::Const(0)) == e) -> union(e, x));
+let c_neutral_l<op, x, e>: Rule((NeutralL(op), Sem::Op2(op, Sem::Const(0), x) == e) -> union(e, x));
+let c_not_not<x, e>: Rule(Sem::Op1("Not", Sem::Op1("Not", x)) == e -> union(e, x));
+let c_not_cmp<a, b, x, y, e>: Rule((CmpNeg(a, b), Sem::Op1("Not", Sem::Op2(a, x, y)) == e) -> union(e, Sem::Op2(b, x, y)));
+let c_if_bool<c, e>: Rule(Sem::Op3("If", c, Sem::Const(1), Sem::Const(0)) == e -> union(e, c));
+let c_if_bool_not<c, e>: Rule(Sem::Op3("If", c, Sem::Const(0), Sem::Const(1)) == e -> union(e, Sem::Op1("Not", c)));
+let c_mark_bool_cmp<op, x, y, b>: Rule((BoolOp(op), Sem::Op2(op, x, y) == b) -> BoolVal(b));
+let c_mark_bool_not<x, b>: Rule(Sem::Op1("Not", x) == b -> BoolVal(b));
+let c_mark_bool_or<a, b, e>: Rule((BoolVal(a), BoolVal(b), Sem::Op2("Or", a, b) == e) -> BoolVal(e));
+let c_mark_bool_xor<a, b, e>: Rule((BoolVal(a), BoolVal(b), Sem::Op2("Xor", a, b) == e) -> BoolVal(e));
+let c_if_or_bool<a, b, e>: Rule((BoolVal(a), BoolVal(b), Sem::Op3("If", a, Sem::Const(1), b) == e) -> union(e, Sem::Op2("Or", a, b)));
+let c_xor_bool1<b, e>: Rule((BoolVal(b), Sem::Op2("Xor", b, Sem::Const(1)) == e) -> union(e, Sem::Op1("Not", b)));
+let c_fp_unord_not_lt<a, b, u, nlt, e>: Rule((Sem::Op2("Or", Sem::Op2("FNe", a, a), Sem::Op2("FNe", b, b)) == u, Sem::Op1("Not", Sem::Op2("FLt", a, b)) == nlt, Sem::Op2("Or", u, nlt) == e) -> union(e, nlt));
+let c_fp_not_unord_lt<a, b, u, e>: Rule((Sem::Op2("Or", Sem::Op2("FNe", a, a), Sem::Op2("FNe", b, b)) == u, Sem::Op1("Not", Sem::Op2("Or", u, Sem::Op2("FLt", a, b))) == e) -> union(e, Sem::Op2("FGe", a, b)));
+let c_fp_not_unord_le<a, b, u, e>: Rule((Sem::Op2("Or", Sem::Op2("FNe", a, a), Sem::Op2("FNe", b, b)) == u, Sem::Op1("Not", Sem::Op2("Or", Sem::Op2("Or", u, Sem::Op2("FLt", a, b)), Sem::Op2("Or", u, Sem::Op2("FEq", a, b)))) == e) -> union(e, Sem::Op2("FGt", a, b)));
+let c_fp_arm_ge<a, b, u, e>: Rule((Sem::Op2("Or", Sem::Op2("FNe", a, a), Sem::Op2("FNe", b, b)) == u, Sem::Op2("Eq", Sem::Op2("FLt", a, b), u) == e) -> union(e, Sem::Op2("FGe", a, b)));
+let c_fp_arm_gt<a, b, u, e>: Rule((Sem::Op2("Or", Sem::Op2("FNe", a, a), Sem::Op2("FNe", b, b)) == u, Sem::Op1("Not", Sem::Op2("Or", Sem::Op2("FEq", a, b), Sem::Op2("Xor", Sem::Op2("FLt", a, b), u))) == e) -> union(e, Sem::Op2("FGt", a, b)));
+let c_bool_eq1_r<b, e>: Rule((BoolVal(b), Sem::Op2("Eq", b, Sem::Const(1)) == e) -> union(e, b));
+let c_bool_eq1_l<b, e>: Rule((BoolVal(b), Sem::Op2("Eq", Sem::Const(1), b) == e) -> union(e, b));
+let c_bool_ne0_r<b, e>: Rule((BoolVal(b), Sem::Op2("Ne", b, Sem::Const(0)) == e) -> union(e, b));
+let c_bool_ne0_l<b, e>: Rule((BoolVal(b), Sem::Op2("Ne", Sem::Const(0), b) == e) -> union(e, b));
+let c_bool_eq0_r<b, e>: Rule((BoolVal(b), Sem::Op2("Eq", b, Sem::Const(0)) == e) -> union(e, Sem::Op1("Not", b)));
+let c_bool_eq0_l<b, e>: Rule((BoolVal(b), Sem::Op2("Eq", Sem::Const(0), b) == e) -> union(e, Sem::Op1("Not", b)));
+let c_bool_ne1_r<b, e>: Rule((BoolVal(b), Sem::Op2("Ne", b, Sem::Const(1)) == e) -> union(e, Sem::Op1("Not", b)));
+let c_bool_ne1_l<b, e>: Rule((BoolVal(b), Sem::Op2("Ne", Sem::Const(1), b) == e) -> union(e, Sem::Op1("Not", b)));
+let c_sub_eq0<a, b, e>: Rule(Sem::Op2("Eq", Sem::Op2("Sub", a, b), Sem::Const(0)) == e -> union(e, Sem::Op2("Eq", a, b)));
+let c_sub_ne0<a, b, e>: Rule(Sem::Op2("Ne", Sem::Op2("Sub", a, b), Sem::Const(0)) == e -> union(e, Sem::Op2("Ne", a, b)));
+let c_flag_comb1<out, comb, c1, c2, a, b, e>: Rule((FlagComb(out, comb, c1, c2), Sem::Op2(comb, Sem::Op2(c1, a, b), Sem::Op2(c2, a, b)) == e) -> union(e, Sem::Op2(out, a, b)));
+let c_flag_comb2<out, comb, c1, c2, a, b, e>: Rule((FlagComb(out, comb, c1, c2), Sem::Op2(comb, Sem::Op2(c2, a, b), Sem::Op2(c1, a, b)) == e) -> union(e, Sem::Op2(out, a, b)));
+let c_xor_comm<a, b, e>: Rule(Sem::Op2("Xor", a, b) == e -> union(e, Sem::Op2("Xor", b, a)));
+let c_and_comm<a, b, e>: Rule(Sem::Op2("And", a, b) == e -> union(e, Sem::Op2("And", b, a)));
+let c_sb_param<i, tag, hi, e>: Rule((SignBitTag(tag, hi), Sem::Param(i, tag) == e) -> (SignBit(e, hi), SignBitOk(e, hi)));
+let c_sb_cp<w, e>: Rule(Sem::ConstParam(w) == e -> (SignBit(e, w - 1), SignBitOk(e, w - 1)));
+let c_sb_ext<ext, x, w, e>: Rule((ExtOp(ext), Sem::Op2(ext, x, Sem::Const(w)) == e) -> (SignBit(e, w - 1), SignBitOk(e, w - 1)));
+let c_sb_const<tag, hi, v, e>: Rule((SignBitTag(tag, hi), Sem::Const(v) == e) -> SignBitOk(e, hi));
+let c_nv_lt1<a, b, sub, hi, m, n, vf, e>: Rule((SignBit(a, hi), SignBitOk(b, hi), Sem::Const(hi) == m, Sem::Op2("Sub", a, b) == sub, Sem::Op3("Extract", sub, m, m) == n, Sem::Op3("Extract", Sem::Op2("And", Sem::Op2("Xor", a, b), Sem::Op2("Xor", a, sub)), m, m) == vf, Sem::Op2("Ne", n, vf) == e) -> union(e, Sem::Op2("Lt", a, b)));
+let c_nv_lt2<a, b, sub, hi, m, n, vf, e>: Rule((SignBit(a, hi), SignBitOk(b, hi), Sem::Const(hi) == m, Sem::Op2("Sub", a, b) == sub, Sem::Op3("Extract", sub, m, m) == n, Sem::Op3("Extract", Sem::Op2("And", Sem::Op2("Xor", a, b), Sem::Op2("Xor", a, sub)), m, m) == vf, Sem::Op2("Ne", vf, n) == e) -> union(e, Sem::Op2("Lt", a, b)));
+let c_nv_ge1<a, b, sub, hi, m, n, vf, e>: Rule((SignBit(a, hi), SignBitOk(b, hi), Sem::Const(hi) == m, Sem::Op2("Sub", a, b) == sub, Sem::Op3("Extract", sub, m, m) == n, Sem::Op3("Extract", Sem::Op2("And", Sem::Op2("Xor", a, b), Sem::Op2("Xor", a, sub)), m, m) == vf, Sem::Op2("Eq", n, vf) == e) -> union(e, Sem::Op2("Ge", a, b)));
+let c_nv_ge2<a, b, sub, hi, m, n, vf, e>: Rule((SignBit(a, hi), SignBitOk(b, hi), Sem::Const(hi) == m, Sem::Op2("Sub", a, b) == sub, Sem::Op3("Extract", sub, m, m) == n, Sem::Op3("Extract", Sem::Op2("And", Sem::Op2("Xor", a, b), Sem::Op2("Xor", a, sub)), m, m) == vf, Sem::Op2("Eq", vf, n) == e) -> union(e, Sem::Op2("Ge", a, b)));
+let c_sh32_p_ext<op, ai, s, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i32"), Sem::Op3("Extract", s, Sem::Const(4), Sem::Const(0))) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i32"), s)));
+let c_sh32_p_zext<op, ai, s, w, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i32"), Sem::Op2("ZExt", Sem::Op3("Extract", s, Sem::Const(4), Sem::Const(0)), w)) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i32"), s)));
+let c_sh32_p_and<op, ai, s, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i32"), Sem::Op2("And", s, Sem::Const(31))) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i32"), s)));
+let c_sh32_x_ext<op, ax, lhs, s, e>: Rule((ShiftOp(op), Sem::Op3("Extract", ax, Sem::Const(31), Sem::Const(0)) == lhs, Sem::Op2(op, lhs, Sem::Op3("Extract", s, Sem::Const(4), Sem::Const(0))) == e) -> union(e, Sem::Op2(op, lhs, s)));
+let c_sh32_x_zext<op, ax, lhs, s, w, e>: Rule((ShiftOp(op), Sem::Op3("Extract", ax, Sem::Const(31), Sem::Const(0)) == lhs, Sem::Op2(op, lhs, Sem::Op2("ZExt", Sem::Op3("Extract", s, Sem::Const(4), Sem::Const(0)), w)) == e) -> union(e, Sem::Op2(op, lhs, s)));
+let c_sh32_x_and<op, ax, lhs, s, e>: Rule((ShiftOp(op), Sem::Op3("Extract", ax, Sem::Const(31), Sem::Const(0)) == lhs, Sem::Op2(op, lhs, Sem::Op2("And", s, Sem::Const(31))) == e) -> union(e, Sem::Op2(op, lhs, s)));
+let c_sh64_ext<op, ai, s, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i64"), Sem::Op3("Extract", s, Sem::Const(5), Sem::Const(0))) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i64"), s)));
+let c_sh64_zext<op, ai, s, w, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i64"), Sem::Op2("ZExt", Sem::Op3("Extract", s, Sem::Const(5), Sem::Const(0)), w)) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i64"), s)));
+let c_sh64_and<op, ai, s, e>: Rule((ShiftOp(op), Sem::Op2(op, Sem::Param(ai, "i64"), Sem::Op2("And", s, Sem::Const(63))) == e) -> union(e, Sem::Op2(op, Sem::Param(ai, "i64"), s)));
+let c_ext_load<ext, a, b, d, w, ld, e>: Rule((ExtOp(ext), Sem::Load(a, b, d) == ld, Sem::Op2(ext, ld, w) == e) -> union(e, ld));
+let c_ext_extract<ext, op, a, b, w, inner, e>: Rule((ExtOp(ext), WrapBin(op), Sem::Op2(op, a, b) == inner, Sem::Op2(ext, Sem::Op3("Extract", inner, Sem::Const(31), Sem::Const(0)), w) == e) -> union(e, inner));
+let c_ext_bin<ext, op, a, b, w, inner, e>: Rule((ExtOp(ext), WrapBin(op), Sem::Op2(op, a, b) == inner, Sem::Op2(ext, inner, w) == e) -> union(e, inner));
+let c_ext_fptosi<ext, a, bw, w, inner, e>: Rule((ExtOp(ext), Sem::Op2("FPToSI", a, bw) == inner, Sem::Op2(ext, inner, w) == e) -> union(e, inner));
+let c_ext_fptoui<ext, a, bw, w, inner, e>: Rule((ExtOp(ext), Sem::Op2("FPToUI", a, bw) == inner, Sem::Op2(ext, inner, w) == e) -> union(e, inner));
+let c_ext_if_bool<ext, c, w, e>: Rule((ExtOp(ext), Sem::Op2(ext, Sem::Op3("If", c, Sem::Const(1), Sem::Const(0)), w) == e) -> union(e, c));
+let c_extract31_param<i, d, p, e>: Rule((Sem::Param(i, d) == p, Sem::Op3("Extract", p, Sem::Const(31), Sem::Const(0)) == e) -> union(e, p));
+let c_extract31_mul<a, b, m, e>: Rule((Sem::Op2("Mul", a, b) == m, Sem::Op3("Extract", m, Sem::Const(31), Sem::Const(0)) == e) -> union(e, m));
+let c_extract63_mul<a, b, m, e>: Rule((Sem::Op2("Mul", a, b) == m, Sem::Op3("Extract", m, Sem::Const(63), Sem::Const(0)) == e) -> union(e, m));
+let c_qnan_raw<q, x, e>: Rule((QNaN(q), Sem::Op3("If", Sem::Op2("FGe", x, x), x, Sem::Const(q)) == e) -> union(e, x));
+let c_qnan_asfloat<q, x, e>: Rule((QNaN(q), Sem::Op3("If", Sem::Op2("FGe", x, x), x, Sem::Op1("AsFloat", Sem::Const(q))) == e) -> union(e, x));
+let c_qnan_bitcast<q, x, e>: Rule((QNaN(q), Sem::Op3("If", Sem::Op2("FGe", x, x), x, Sem::Op1("Bitcast", Sem::Const(q))) == e) -> union(e, x));
+let c_ieee_nan_prop<mag, inf, qbit, qmask, fop, a, b, na, nb, sa, sb, fp_nan2, body, e>: Rule((IeeeNaNProp(mag, inf, qbit, qmask), FpBinOp(fop), Sem::Op2("UGt", Sem::Op2("And", a, Sem::Const(mag)), Sem::Const(inf)) == na, Sem::Op2("UGt", Sem::Op2("And", b, Sem::Const(mag)), Sem::Const(inf)) == nb, Sem::Op2("And", na, Sem::Op2("Eq", Sem::Op3("Extract", a, Sem::Const(qbit), Sem::Const(qbit)), Sem::Const(0))) == sa, Sem::Op2("And", nb, Sem::Op2("Eq", Sem::Op3("Extract", b, Sem::Const(qbit), Sem::Const(qbit)), Sem::Const(0))) == sb, Sem::Op3("If", sa, Sem::Op2("Or", a, Sem::Const(qmask)), Sem::Op3("If", sb, Sem::Op2("Or", b, Sem::Const(qmask)), Sem::Op3("If", na, a, b))) == fp_nan2, Sem::Op2(fop, a, b) == body, Sem::Op3("If", Sem::Op2("Or", na, nb), fp_nan2, body) == e) -> union(e, body));
+let c_div0_r<op, a, b, z, body, e>: Rule((DivOp(op), Sem::Op2(op, a, b) == body, Sem::Op3("If", Sem::Op2("Eq", b, Sem::Const(0)), z, body) == e) -> union(e, body));
+let c_div0_l<op, a, b, z, body, e>: Rule((DivOp(op), Sem::Op2(op, a, b) == body, Sem::Op3("If", Sem::Op2("Eq", Sem::Const(0), b), z, body) == e) -> union(e, body));
+let c_fptosi_rtz<a, w, e>: Rule(Sem::Op3("FPToSIRound", a, w, Sem::Const(1)) == e -> union(e, Sem::Op2("FPToSI", a, w)));
+let c_fptoui_rtz<a, w, e>: Rule(Sem::Op3("FPToUIRound", a, w, Sem::Const(1)) == e -> union(e, Sem::Op2("FPToUI", a, w)));
+let c_fp_nan_not<op, w, sat, a, body, e>: Rule((FpNanSat(op, w, sat), Sem::Op2(op, a, Sem::Const(w)) == body, Sem::Op3("If", Sem::Op1("Not", Sem::Op2("FGe", a, a)), Sem::Const(sat), body) == e) -> union(e, body));
+let c_fp_nan_eq0<op, w, sat, a, body, e>: Rule((FpNanSat(op, w, sat), Sem::Op2(op, a, Sem::Const(w)) == body, Sem::Op3("If", Sem::Op2("Eq", Sem::Op2("FGe", a, a), Sem::Const(0)), Sem::Const(sat), body) == e) -> union(e, body));
+let c_fp_sat_af<op, w, sdom, cmp, bnd, sat, pi, a, body, e>: Rule((FpSatBound(op, w, sdom, cmp, bnd, sat), Sem::Param(pi, sdom) == a, Sem::Op2(op, a, Sem::Const(w)) == body, Sem::Op3("If", Sem::Op2(cmp, a, Sem::Op1("AsFloat", Sem::Const(bnd))), Sem::Const(sat), body) == e) -> union(e, body));
+// Source saturation axioms.
+let s_zext<sid, tag, ow, m, sh, p, e>: Rule((SourceRoot(sid, e), WidthExt(tag, ow, m, sh), Sem::Param(0, tag) == p, Sem::Op2("ZExt", p, Sem::Const(ow)) == e) -> (union(e, Sem::Op2("And", p, Sem::Const(m))), union(e, Sem::Op2("ZExt", Sem::Op2("And", p, Sem::Const(m)), Sem::Const(ow))), union(e, Sem::Op2("LShr", Sem::Op2("Shl", p, Sem::Const(sh)), Sem::Const(sh)))));
+let s_sext<sid, tag, ow, m, sh, p, e>: Rule((SourceRoot(sid, e), WidthExt(tag, ow, m, sh), Sem::Param(0, tag) == p, Sem::Op2("SExt", p, Sem::Const(ow)) == e) -> union(e, Sem::Op2("AShr", Sem::Op2("Shl", p, Sem::Const(sh)), Sem::Const(sh))));
+let s_sext_i1<sid, ow, p, e>: Rule((SourceRoot(sid, e), Sem::Param(0, "i1") == p, Sem::Op2("SExt", p, Sem::Const(ow)) == e) -> union(e, Sem::Op2("SExt", Sem::Op2("AShr", Sem::Op2("Shl", p, Sem::Const(7)), Sem::Const(7)), Sem::Const(ow))));
+let s_sext_ext<sid, tag, hi, ow, p, e>: Rule((SourceRoot(sid, e), ExtHi(tag, hi), Sem::Param(0, tag) == p, Sem::Op2("SExt", p, Sem::Const(ow)) == e) -> union(e, Sem::Op2("SExt", Sem::Op3("Extract", p, Sem::Const(hi), Sem::Const(0)), Sem::Const(ow))));
+let s_trunc<sid, hi, m, tag, p, e>: Rule((SourceRoot(sid, e), TruncMask(hi, m), Sem::Param(0, tag) == p, Sem::Op3("Extract", p, Sem::Const(hi), Sem::Const(0)) == e) -> union(e, Sem::Op2("And", p, Sem::Const(m))));
+let s_trunc16<sid, p, e>: Rule((SourceRoot(sid, e), Sem::Param(0, "i64") == p, Sem::Op3("Extract", p, Sem::Const(15), Sem::Const(0)) == e) -> union(e, Sem::Op2("LShr", Sem::Op2("Shl", p, Sem::Const(48)), Sem::Const(48))));
+let s_trunc32<sid, p, e>: Rule((SourceRoot(sid, e), Sem::Param(0, "i64") == p, Sem::Op3("Extract", p, Sem::Const(31), Sem::Const(0)) == e) -> union(e, Sem::Op2("Add", p, Sem::Const(0))));
+let s_comm2<op, a, b, e>: Rule((Comm2(op), Sem::Op2(op, a, b) == e) -> union(e, Sem::Op2(op, b, a)));
+let s_comm3<op, a, b, rm, e>: Rule((Comm3(op), Sem::Op3(op, a, b, rm) == e) -> union(e, Sem::Op3(op, b, a, rm)));
+let s_sub0_neg<x, e>: Rule(Sem::Op2("Sub", Sem::Const(0), x) == e -> union(e, Sem::Op1("Neg", x)));
+let s_neg_sub0<x, e>: Rule(Sem::Op1("Neg", x) == e -> union(e, Sem::Op2("Sub", Sem::Const(0), x)));
+let s_xor_not<x, e>: Rule(Sem::Op2("Xor", x, Sem::Const(0 - 1)) == e -> union(e, Sem::Op1("Not", x)));
+let s_not_xor<x, e>: Rule(Sem::Op1("Not", x) == e -> union(e, Sem::Op2("Xor", x, Sem::Const(0 - 1))));
+let s_srem_euclid<a, b, e>: Rule(Sem::Op2("SRem", a, b) == e -> union(e, Sem::Op2("Sub", a, Sem::Op2("Mul", Sem::Op2("Div", a, b), b))));
+let s_urem_euclid<a, b, e>: Rule(Sem::Op2("URem", a, b) == e -> union(e, Sem::Op2("Sub", a, Sem::Op2("Mul", Sem::Op2("UDiv", a, b), b))));
+let s_const_forms<w, c>: Rule(Sem::ConstParam(w) == c -> (union(c, Sem::Op2("Add", Sem::Const(0), c)), union(c, Sem::Op2("Or", Sem::Const(0), c)), union(c, Sem::Op1("Not", Sem::Op1("Not", c)))));
+let s_add_neg_c<a, w, c, e>: Rule((Sem::Op2("Add", a, c) == e, Sem::ConstParam(w) == c) -> union(e, Sem::Op2("Sub", a, Sem::Op1("Neg", c))));
+let s_sub_neg_c<a, w, c, e>: Rule((Sem::Op2("Sub", a, c) == e, Sem::ConstParam(w) == c) -> union(e, Sem::Op2("Add", a, Sem::Op1("Neg", c))));
+let s_load_zoff<a, b, d, l>: Rule(Sem::Load(a, b, d) == l -> union(l, Sem::Load(Sem::Op2("Add", a, Sem::Const(0)), b, d)));
+let s_store_zoff<a, b, v, s>: Rule(Sem::Store(a, b, v) == s -> union(s, Sem::Store(Sem::Op2("Add", a, Sem::Const(0)), b, v)));
+let s_br_i1<i, p, br>: Rule((Sem::Param(i, "i1") == p, Sem::Branch(p) == br) -> union(br, Sem::Branch(Sem::Op2("Ne", Sem::Op2("And", p, Sem::Const(1)), Sem::Const(0)))));
+let s_cmp32_sext<op, a, b, e>: Rule((IntCmpOp(op), Sem::Param(0, "i32") == a, Sem::Param(1, "i32") == b, Sem::Op2(op, a, b) == e) -> union(e, Sem::Op2(op, Sem::Op2("AShr", Sem::Op2("Shl", a, Sem::Const(32)), Sem::Const(32)), Sem::Op2("AShr", Sem::Op2("Shl", b, Sem::Const(32)), Sem::Const(32)))));
+let s_cmp_dual<a, b, x, y, e>: Rule((CmpDual(a, b), Sem::Op2(a, x, y) == e) -> union(e, Sem::Op2(b, y, x)));
+let s_eq_ult<a, b, e>: Rule(Sem::Op2("Eq", a, b) == e -> union(e, Sem::Op2("ULt", Sem::Op2("Sub", a, b), Sem::Const(1))));
+let s_ne_ult<a, b, e>: Rule(Sem::Op2("Ne", a, b) == e -> union(e, Sem::Op2("ULt", Sem::Const(0), Sem::Op2("Sub", a, b))));
+let s_ge_xor<a, b, e>: Rule(Sem::Op2("Ge", a, b) == e -> union(e, Sem::Op2("Xor", Sem::Op2("Lt", a, b), Sem::Const(1))));
+let s_uge_xor<a, b, e>: Rule(Sem::Op2("UGe", a, b) == e -> union(e, Sem::Op2("Xor", Sem::Op2("ULt", a, b), Sem::Const(1))));
+let s_le_xor<a, b, e>: Rule(Sem::Op2("Le", a, b) == e -> union(e, Sem::Op2("Xor", Sem::Op2("Lt", b, a), Sem::Const(1))));
+let s_ule_xor<a, b, e>: Rule(Sem::Op2("ULe", a, b) == e -> union(e, Sem::Op2("Xor", Sem::Op2("ULt", b, a), Sem::Const(1))));
+let s_fne_xor<a, b, e>: Rule(Sem::Op2("FNe", a, b) == e -> union(e, Sem::Op2("Xor", Sem::Op2("FEq", a, b), Sem::Const(1))));
+let s_feq_def<a, b, c>: Rule(Sem::Op2("FEq", a, b) == c -> union(c, Sem::Op2("And", Sem::Op2("FGe", a, b), Sem::Op2("FGe", b, a))));
+let s_imm_cp<w, e>: Rule(Sem::ConstParam(w) == e -> ImmSem(e));
+let s_imm_c<v, e>: Rule(Sem::Const(v) == e -> ImmSem(e));
+let s_imm_neg<w, e>: Rule(Sem::Op1("Neg", Sem::ConstParam(w)) == e -> ImmSem(e));
+let s_imm_not<w, e>: Rule(Sem::Op1("Not", Sem::ConstParam(w)) == e -> ImmSem(e));
+let canon_rules = List(c_neutral_r, c_neutral_l, c_not_not, c_not_cmp, c_if_bool, c_if_bool_not, c_mark_bool_cmp, c_mark_bool_not, c_mark_bool_or, c_mark_bool_xor, c_if_or_bool, c_xor_bool1, c_fp_unord_not_lt, c_fp_not_unord_lt, c_fp_not_unord_le, c_fp_arm_ge, c_fp_arm_gt, c_bool_eq1_r, c_bool_eq1_l, c_bool_ne0_r, c_bool_ne0_l, c_bool_eq0_r, c_bool_eq0_l, c_bool_ne1_r, c_bool_ne1_l, c_sub_eq0, c_sub_ne0, c_flag_comb1, c_flag_comb2, c_xor_comm, c_and_comm, c_sb_param, c_sb_cp, c_sb_ext, c_sb_const, c_nv_lt1, c_nv_lt2, c_nv_ge1, c_nv_ge2, c_sh32_p_ext, c_sh32_p_zext, c_sh32_p_and, c_sh32_x_ext, c_sh32_x_zext, c_sh32_x_and, c_sh64_ext, c_sh64_zext, c_sh64_and, c_ext_load, c_ext_extract, c_ext_bin, c_ext_fptosi, c_ext_fptoui, c_ext_if_bool, c_extract31_param, c_extract31_mul, c_extract63_mul, c_qnan_raw, c_qnan_asfloat, c_qnan_bitcast, c_ieee_nan_prop, c_div0_r, c_div0_l, c_fptosi_rtz, c_fptoui_rtz, c_fp_nan_not, c_fp_nan_eq0, c_fp_sat_af);
+let search_rules = List(s_zext, s_sext, s_sext_i1, s_sext_ext, s_trunc, s_trunc16, s_trunc32, s_comm2, s_comm3, c_neutral_r, s_sub0_neg, s_neg_sub0, s_xor_not, s_not_xor, s_srem_euclid, s_urem_euclid, s_const_forms, s_add_neg_c, s_sub_neg_c, s_load_zoff, s_store_zoff, s_br_i1, s_cmp32_sext, s_cmp_dual, s_eq_ult, s_ne_ult, s_ge_xor, s_uge_xor, s_le_xor, s_ule_xor, s_fne_xor, s_feq_def, s_imm_cp, s_imm_c, s_imm_neg, s_imm_not);
+extract rust canon_rules => "@ct";
+extract rust search_rules => "@ct";
+pub let run_normalize = || executable(List(run_schedule(Schedule::Once(List(seed_tables))), run_schedule(Schedule::Saturate(canon_rules))));

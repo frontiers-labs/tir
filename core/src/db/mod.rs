@@ -80,6 +80,7 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_bool_attribute(db, attribute_store::boolean)?;
     ir_program::bind_case_attribute(db, attribute_store::case_name)?;
     ir_program::bind_int_attribute(db, attribute_store::int_literal)?;
+    ir_program::bind_signed_int_attribute(db, attribute_store::signed_int)?;
     ir_program::bind_predicate_attribute(db, attribute_store::predicate)?;
     ir_program::bind_type_attribute(db, attribute_store::type_value)?;
     ir_program::bind_case_at(db, attribute_store::case_at)?;
@@ -89,6 +90,7 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_fp_exceptions_observable(db, attribute_store::fp_exceptions_observable)?;
     ir_program::bind_int_aligned(db, attribute_store::int_aligned)?;
     ir_program::bind_inc_last_segment(db, attribute_store::inc_last_segment)?;
+    ir_program::bind_operand_segments(db, attribute_store::operand_segments)?;
     ir_program::bind_segments_1(db, attribute_store::segments_1)?;
     ir_program::bind_segments_2(db, attribute_store::segments_2)?;
     ir_program::bind_segments_4(db, attribute_store::segments_4)
@@ -103,6 +105,8 @@ fn bind_post_schema_primitives(db: &mut Database) {
         crate::layout::type_align_bytes(p, op.raw(), ty)
     })
     .unwrap_or_else(|error| panic!("IR type align bytes: {error}"));
+    ir_program::bind_block_ref_attribute(db, |p, block| attribute_store::block_ref(p, block.raw()))
+        .unwrap_or_else(|error| panic!("IR block ref attribute: {error}"));
 
     let i64_sort = db.sort("i64").expect("i64 sort");
     let bool_sort = db.sort("bool").expect("bool sort");

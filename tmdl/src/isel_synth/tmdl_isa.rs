@@ -1,0 +1,1117 @@
+//! Extract target ISA metadata and uniform `Sem` trees from checked TMDL files
+//! via `sem_expr_state::lower_behavior`, enforcing strict effect conservation.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use tir_adt::NodeId;
+use tir_symbolic::lang::{SymKind, SymPayload};
+
+use crate::Type;
+use crate::ast::{self, Item, RegisterDef, RegisterTrait};
+use crate::error::TMDLError;
+use crate::sem_expr_state::{
+    BehaviorGraph, BehaviorPayload, Destination, EffectPayload, UnifiedGraph, lower_behavior,
+};
+use crate::utils::{
+    OperandConstraint, behavior_memory_effects, behavior_uses_todo, parse_literal_value,
+    resolve_effective_schedule_for_instruction, resolve_isa_param_values,
+    resolve_operand_constraints_for_instruction, resolve_operand_widths,
+    resolve_operands_for_instruction, resolve_params_for_instruction,
+};
+
+use super::{Domain, ImmOp, InstrEffect, RegClass, RegOp, Sem, TargetIsa, TmdlInstr};
+
+const ALLOWED_SYMS: &str = "Add Sub Mul Div UDiv SRem URem Neg And Or Xor Not \
+    Eq Ne Lt Le Gt Ge ULt ULe UGt UGe FAdd FSub FMul FDiv FAddRound FSubRound \
+    FMulRound FDivRound Fma FmaRound Sqrt SqrtRound FCvt FCvtRound SIToFP \
+    SIToFPRound UIToFP UIToFPRound FPToSI FPToSIRound FPToUI FPToUIRound \
+    AsFloat Bitcast If Zip Map IterConcat";
+
+struct RCtx<'a> {
+    dialect: &'a str,
+    items: &'a HashMap<&'a str, &'a Item>,
+    rcs: &'a BTreeMap<String, RegClass>,
+    ridx: &'a HashMap<(String, String), u32>,
+    rconst: &'a HashMap<(String, u32), i64>,
+    lats: &'a HashMap<String, u64>,
+    ext: &'a HashSet<&'a str>,
+}
+
+pub(crate) fn reflect_target_isa(
+    files: &[ast::File],
+    dialect: &str,
+) -> Result<TargetIsa, TMDLError> {
+    let (mut items, mut rcs, mut ridx, mut rconst, mut lats) = (
+        HashMap::new(),
+        BTreeMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let (mut max_gpr, mut vlen, mut max_lmul, mut xlens, mut roots) =
+        (0u32, 0u32, 1u32, Vec::new(), HashSet::new());
+    for item in files.iter().flat_map(|f| &f.items) {
+        match item {
+            Item::Instruction(i) => {
+                items.insert(i.name.as_str(), item);
+            }
+            Item::Template(t) => {
+                items.insert(t.name.as_str(), item);
+            }
+            Item::Isa(isa) => {
+                items.insert(isa.name.as_str(), item);
+                if let Some((_, Some(ast::Expr::Lit(ast::Lit::Int(li))))) =
+                    isa.parameters.get("VLEN")
+                {
+                    vlen = vlen.max(parse_literal_value(li) as u32);
+                }
+                if isa.requires.is_none() {
+                    roots.insert(isa.name.as_str());
+                    if let Some((_, Some(ast::Expr::Lit(ast::Lit::Int(li))))) =
+                        isa.parameters.get("XLEN")
+                    {
+                        xlens.push((isa.name.clone(), parse_literal_value(li) as u32));
+                    }
+                }
+            }
+            Item::RegisterClass(rc) => {
+                items.insert(rc.name.as_str(), item);
+                if let Some((_, Some(ast::Expr::Lit(ast::Lit::Int(li))))) =
+                    rc.parameters.get("GROUP_SIZE")
+                {
+                    max_lmul = max_lmul.max(parse_literal_value(li) as u32);
+                }
+                let (m, gpr) = extract_rc(rc, &mut ridx, &mut rconst);
+                if gpr {
+                    max_gpr = max_gpr.max(m.0);
+                }
+                rcs.insert(rc.name.clone(), m);
+            }
+            Item::Unit(u) => {
+                items.insert(u.name.as_str(), item);
+                if let Some(l) = u.default_latency {
+                    lats.insert(u.name.clone(), u64::try_from(l.max(1)).unwrap_or(1));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ext: HashSet<&str> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|i| match i {
+            Item::Isa(isa) => match &isa.requires {
+                Some(ast::IsaRequirement::Single(p)) => Some(vec![p.as_str()]),
+                Some(ast::IsaRequirement::Any(ps) | ast::IsaRequirement::All(ps)) => {
+                    Some(ps.iter().map(String::as_str).collect())
+                }
+                None => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .filter(|n| roots.contains(n))
+        .collect();
+
+    let ptr_bits = if max_gpr >= 64 { 64 } else { 32 };
+    let xset: BTreeSet<u32> = xlens.iter().map(|(_, w)| *w).collect();
+    let multi = xset.len() > 1;
+    let ptr_widths = if multi {
+        xset.into_iter().collect()
+    } else {
+        vec![ptr_bits]
+    };
+    let ctx = RCtx {
+        dialect,
+        items: &items,
+        rcs: &rcs,
+        ridx: &ridx,
+        rconst: &rconst,
+        lats: &lats,
+        ext: &ext,
+    };
+
+    let mut instrs = Vec::new();
+    for item in files.iter().flat_map(|f| &f.items) {
+        let Item::Instruction(inst) = item else {
+            continue;
+        };
+        if behavior_uses_todo(&inst.behavior) {
+            continue;
+        }
+        let bases: Vec<_> = if multi {
+            xlens
+                .iter()
+                .filter(|(b, _)| crate::utils::item_supports_isa(&inst.for_isas, b, &items))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if bases.len() > 1 {
+            for (b, xl) in bases {
+                instrs.extend(lower_instr(&ctx, inst, Some((b.as_str(), *xl))).unwrap_or_default());
+            }
+        } else {
+            instrs.extend(lower_instr(&ctx, inst, None).unwrap_or_default());
+        }
+    }
+    Ok(TargetIsa {
+        dialect: dialect.to_owned(),
+        ptr_bits,
+        ptr_widths,
+        max_vec_bits: (vlen > 0).then_some(vlen.saturating_mul(max_lmul)),
+        rcs,
+        instrs,
+    })
+}
+
+fn extract_rc(
+    rc: &ast::RegisterClass,
+    ridx: &mut HashMap<(String, String), u32>,
+    rconst: &mut HashMap<(String, u32), i64>,
+) -> (RegClass, bool) {
+    let (mut w, mut dw) = (64u32, false);
+    if let Some((_, Some(e))) = rc.parameters.get("WIDTH") {
+        match e {
+            ast::Expr::Lit(ast::Lit::Int(li)) => w = parse_literal_value(li) as u32,
+            ast::Expr::Path(_) => dw = true,
+            _ => {}
+        }
+    }
+    let (mut fp, mut poly, mut pc, mut eff) = (
+        false,
+        false,
+        false,
+        matches!(rc.name.as_str(), "VCSR" | "VCFG" | "CSR"),
+    );
+    let (mut cregs, mut next) = (BTreeMap::new(), 0u32);
+    let mut scan = |trs: &[RegisterTrait]| {
+        let mut z = false;
+        for tr in trs {
+            match tr {
+                RegisterTrait::Float => fp = true,
+                RegisterTrait::Polymorphic => poly = true,
+                RegisterTrait::ProgramCounter => pc = true,
+                RegisterTrait::HardwiredZero => z = true,
+                _ => eff = true,
+            }
+        }
+        z
+    };
+    let mut reg_one = |nm: String, i: u32, z: bool| {
+        ridx.insert((rc.name.clone(), nm), i);
+        if z {
+            cregs.insert(i, 0);
+            rconst.insert((rc.name.clone(), i), 0);
+        }
+    };
+    for r in &rc.registers {
+        match r {
+            RegisterDef::Single(s) => {
+                let i = s.encoding_index().map_or(next, u32::from);
+                next = next.max(i + 1);
+                let z = scan(&s.traits);
+                reg_one(s.name.clone(), i, z);
+                if let Some(a) = &s.alias {
+                    reg_one(a.clone(), i, false);
+                }
+            }
+            RegisterDef::Range(rr) => {
+                let pos = |s: &str| s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+                let (si, ei) = (pos(&rr.start), pos(&rr.end));
+                let s: u32 = rr.start[si..].parse().unwrap_or(0);
+                let e: u32 = rr.end[ei..].parse().unwrap_or(s);
+                let z = scan(&rr.traits);
+                for n in s..=e {
+                    reg_one(format!("{}{n}", &rr.start[..si]), next, z);
+                    next += 1;
+                }
+            }
+        }
+    }
+    let (lanes, eb) = rc
+        .suffix
+        .as_deref()
+        .and_then(|suf| {
+            let s = suf.strip_prefix('.')?;
+            let i = s.find(|c: char| c.is_ascii_alphabetic())?;
+            let eb = match &s[i..] {
+                "b" | "B" => 8,
+                "h" | "H" => 16,
+                "s" | "S" => 32,
+                "d" | "D" => 64,
+                _ => return None,
+            };
+            Some((s[..i].parse().ok()?, eb))
+        })
+        .map_or((None, 0), |(l, e)| (Some(l), e));
+    (
+        RegClass(w, fp, poly || dw, lanes, eb, cregs),
+        !fp && !poly && !dw && !pc && !eff && lanes.is_none(),
+    )
+}
+
+#[derive(Default)]
+struct EffSum {
+    reg_assigns: Vec<(String, NodeId)>,
+    flag_assigns: BTreeMap<(String, String), NodeId>,
+    stores: Vec<NodeId>,
+    cond_pc: Option<(NodeId, bool, NodeId)>,
+    uncond_pc: Option<NodeId>,
+    other_fixed: bool,
+    clobbers: BTreeSet<String>,
+    defined: HashSet<String>,
+}
+
+fn lower_instr(
+    ctx: &RCtx<'_>,
+    inst: &ast::Instruction,
+    base_ov: Option<(&str, u32)>,
+) -> Option<Vec<TmdlInstr>> {
+    let rp = resolve_params_for_instruction(inst, ctx.items);
+    let op_name = match rp
+        .get("OPNAME")
+        .or_else(|| rp.get("MNEMONIC"))
+        .and_then(|(_, v)| v.as_ref())?
+    {
+        ast::Expr::Lit(ast::Lit::Str(s)) => s.value().to_owned(),
+        _ => return None,
+    };
+    let mut isap = resolve_isa_param_values(inst, ctx.items);
+    if let Some((_, xl)) = base_ov {
+        isap.insert("XLEN".into(), i64::from(xl));
+    }
+    let ops = resolve_operand_widths(resolve_operands_for_instruction(inst, ctx.items), &isap);
+    let cstrs = resolve_operand_constraints_for_instruction(inst, ctx.items);
+    let mut nump = isap.clone();
+    nump.extend(rp.iter().filter_map(|(k, (_, v))| match v {
+        Some(ast::Expr::Lit(ast::Lit::Int(li))) => {
+            Some((k.clone(), parse_literal_value(li) as i64))
+        }
+        _ => None,
+    }));
+    let bg = lower_behavior(&inst.behavior, None, &nump, &isap, ctx.ridx)?;
+    let s2v: HashMap<u32, String> = bg
+        .variable_symbols
+        .iter()
+        .map(|(n, &s)| (s, n.clone()))
+        .collect();
+    let s2r: HashMap<u32, (String, u32)> = bg
+        .register_symbols
+        .iter()
+        .map(|((c, i), &s)| (s, (c.clone(), *i)))
+        .collect();
+    let omap: HashMap<&str, &Type> = ops.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let (mread, mwrite) = behavior_memory_effects(&inst.behavior);
+
+    let mut eff = EffSum::default();
+    collect_eff(&bg, bg.root, &omap, ctx.ridx, &mut eff);
+    if eff.other_fixed {
+        return None;
+    }
+
+    let (uses, mut defs, imms, uidx) =
+        classify_ops(&ops, &cstrs, &eff.defined, &bg, &s2v, ctx.rcs, base_ov);
+    let sctx = SemCtx {
+        g: &bg.graph,
+        s2v: &s2v,
+        s2r: &s2r,
+        rconst: ctx.rconst,
+        uidx: &uidx,
+        uses: &uses,
+        imms: &imms,
+        rcs: ctx.rcs,
+    };
+    let mut pin_defs = Vec::new();
+    let is_term = eff.uncond_pc.is_some() || eff.cond_pc.is_some();
+    let effect = classify_effect(&eff, &sctx, &bg, &mut defs, &mut pin_defs, mread, base_ov)?;
+
+    let lat = resolve_effective_schedule_for_instruction(inst, ctx.items)
+        .and_then(|s| s.classes.first())
+        .and_then(|u| ctx.lats.get(u.as_str()).copied())
+        .unwrap_or(1);
+    let enc = u64::from(
+        crate::utils::get_encoding_shapes(inst, ctx.items)
+            .iter()
+            .map(|s| s.width_bits)
+            .filter(|&b| b > 0)
+            .min()
+            .unwrap_or(32)
+            .div_ceil(8),
+    );
+    let br_p = if is_term {
+        imms.first()
+            .map_or(0, |im| u64::from(32u32.saturating_sub(im.1)) * 2)
+    } else {
+        0
+    };
+    let lg_p = if !inst.for_isas.is_empty()
+        && inst.for_isas.iter().all(|f| ctx.ext.contains(f.as_str()))
+    {
+        8
+    } else {
+        0
+    };
+    let has_def = !defs.is_empty();
+    let pure_def = !mread
+        && !mwrite
+        && !is_term
+        && has_def
+        && matches!(effect, InstrEffect::Value(..) | InstrEffect::FlagSet(..));
+    let eff_bits = match &effect {
+        InstrEffect::Value(_, _, s) => infer_eff(s),
+        _ => None,
+    };
+    let demands = collect_demands(&bg, &s2r);
+
+    let primary = TmdlInstr {
+        dialect: ctx.dialect.into(),
+        op_name,
+        rust_name: inst.name.clone(),
+        features: inst.for_isas.clone(),
+        base: base_ov.map(|(b, _)| b.into()),
+        eff_bits,
+        cost: lat * 16 + enc + br_p + lg_p,
+        orig_uses: uses.len(),
+        uses,
+        has_def,
+        pure_def,
+        pin_uses: Vec::new(),
+        pin_defs,
+        imms,
+        clobbers: eff.clobbers.into_iter().collect(),
+        demands,
+        effect,
+    };
+    let mut out = vec![primary.clone()];
+    let mut pin = |slot: usize, mk: &dyn Fn(Sem) -> InstrEffect, sem: &Sem| {
+        if let Some(zi) = zero_reg(ctx.rcs, &primary.uses[slot].1) {
+            let u = &primary.uses[slot];
+            let mut p = primary.clone();
+            p.pin_uses.push((slot, u.0.clone(), u.1.clone(), zi as u16));
+            p.uses.remove(slot);
+            p.effect = mk(sem.subst_param(slot, &Sem::Const(0, u.2.bit_width().unwrap_or(64))));
+            out.push(p);
+        }
+    };
+    if let InstrEffect::Value(rc, rd, s) = &primary.effect
+        && primary.uses.len() == 1
+        && !primary.imms.is_empty()
+    {
+        pin(0, &|ns| InstrEffect::Value(rc.clone(), *rd, ns), s);
+    }
+    if let InstrEffect::Branch(c, ta) = &primary.effect
+        && primary.uses.len() == 2
+    {
+        pin(1, &|nc| InstrEffect::Branch(nc, ta.clone()), c);
+    }
+    Some(out)
+}
+
+fn classify_effect(
+    eff: &EffSum,
+    sctx: &SemCtx<'_>,
+    bg: &BehaviorGraph,
+    defs: &mut Vec<RegOp>,
+    pin_defs: &mut Vec<(String, String, u16)>,
+    mread: bool,
+    base_ov: Option<(&str, u32)>,
+) -> Option<InstrEffect> {
+    if let Some((cn, neg, prhs)) = eff.cond_pc {
+        if eff.uncond_pc.is_some()
+            || mread
+            || !eff.stores.is_empty()
+            || !defs.is_empty()
+            || !is_pc_rel(&bg.graph, prhs, sctx.s2r, sctx.s2v, sctx.imms)
+        {
+            return None;
+        }
+        let [im] = sctx.imms else {
+            return None;
+        };
+        let ta = im.0.clone();
+        let rc = lower_sem(sctx, cn, Domain::Bits(1))?;
+        let cond = if neg { Sem::op("Not", vec![rc]) } else { rc };
+        if has_const_param(&cond) {
+            return None;
+        }
+        return Some(match reads_flag(&cond) {
+            Some(r) => InstrEffect::FlagBranch(r, cond, ta),
+            None => InstrEffect::Branch(cond, ta),
+        });
+    }
+    if let Some(prhs) = eff.uncond_pc {
+        if mread
+            || !eff.stores.is_empty()
+            || !is_pc_rel(&bg.graph, prhs, sctx.s2r, sctx.s2v, sctx.imms)
+        {
+            return None;
+        }
+        let [im] = sctx.imms else {
+            return None;
+        };
+        let ta = im.0.clone();
+        if defs.len() == 1 {
+            let d = defs.remove(0);
+            pin_defs.push((d.0, d.1.clone(), zero_reg(sctx.rcs, &d.1)? as u16));
+        } else if !defs.is_empty() {
+            return None;
+        }
+        return Some(InstrEffect::Jump(ta));
+    }
+    if eff.stores.len() == 1 && defs.is_empty() {
+        let ch: Vec<_> = bg
+            .graph
+            .children(bg.graph.children(eff.stores[0]).next()?)
+            .collect();
+        if ch.len() < 3
+            || ch
+                .get(3)
+                .is_some_and(|&m| eval_u64(&bg.graph, m).is_some_and(|v| (v >> 1) != 0))
+        {
+            return None;
+        }
+        let addr = lower_sem(sctx, ch[0], Domain::Bits(base_ov.map_or(64, |(_, x)| x)))?;
+        let bytes = eval_u64(&bg.graph, ch[1])? as u32;
+        let val = lower_sem(sctx, ch[2], Domain::Bits(bytes * 8))?;
+        let vd = if sctx.uses.iter().any(|u| matches!(u.2, Domain::Float(_))) {
+            Domain::Float(bytes * 8)
+        } else {
+            Domain::Bits(bytes * 8)
+        };
+        return Some(InstrEffect::Store(
+            vd,
+            Sem::Store(Box::new(addr), bytes, Box::new(val)),
+        ));
+    }
+    if eff.stores.is_empty() && eff.reg_assigns.len() == 1 && defs.len() == 1 {
+        let (dn, vn) = &eff.reg_assigns[0];
+        let d = defs.iter().find(|d| &d.0 == dn)?;
+        let sem = lower_sem(sctx, *vn, d.2)?;
+        return match (sctx.uses.is_empty(), reads_flag(&sem)) {
+            (true, Some(r)) => Some(InstrEffect::FlagSet(r, sem, d.1.clone(), d.2)),
+            (false, Some(_)) => None,
+            _ => Some(InstrEffect::Value(d.1.clone(), d.2, sem)),
+        };
+    }
+    if eff.stores.is_empty() && eff.reg_assigns.is_empty() && !eff.flag_assigns.is_empty() {
+        let res = eff.flag_assigns.keys().next()?.0.clone();
+        let flags: BTreeMap<_, _> = eff
+            .flag_assigns
+            .iter()
+            .filter(|((r, _), _)| r == &res)
+            .filter_map(|((_, f), &n)| Some((f.clone(), lower_sem(sctx, n, Domain::Bits(1))?)))
+            .collect();
+        return (!flags.is_empty()).then_some(InstrEffect::FlagDef(res, flags));
+    }
+    None
+}
+
+fn zero_reg(rcs: &BTreeMap<String, RegClass>, cls: &str) -> Option<u32> {
+    rcs.get(cls)?
+        .5
+        .iter()
+        .find(|(_, v)| **v == 0)
+        .map(|(&i, _)| i)
+}
+
+fn classify_ops(
+    ops: &[(String, Type)],
+    cstrs: &HashMap<String, OperandConstraint>,
+    defd: &HashSet<String>,
+    bg: &BehaviorGraph,
+    s2v: &HashMap<u32, String>,
+    rcs: &BTreeMap<String, RegClass>,
+    base_ov: Option<(&str, u32)>,
+) -> (Vec<RegOp>, Vec<RegOp>, Vec<ImmOp>, HashMap<String, usize>) {
+    let rvars: HashSet<String> = (0..bg.graph.len())
+        .filter_map(|i| {
+            let n = NodeId::from_index(i);
+            (*bg.graph.get_node(n) == SymKind::Symbol)
+                .then(|| bg.graph.get_leaf_data(n))
+                .flatten()
+                .and_then(|p| match p {
+                    BehaviorPayload::Value(SymPayload::SymbolId(s)) => s2v.get(s).cloned(),
+                    _ => None,
+                })
+        })
+        .collect();
+    let (mut uses, mut defs, mut imms, mut uidx) =
+        (Vec::new(), Vec::new(), Vec::new(), HashMap::new());
+    for (nm, ty) in ops {
+        match ty {
+            Type::Struct(cls) => {
+                let mut dm = rcs.get(cls).map_or(Domain::Bits(64), RegClass::domain);
+                if let (Some((_, xl)), Domain::Bits(64)) = (base_ov, dm)
+                    && rcs.get(cls).is_some_and(|rc| !rc.1 && !rc.2)
+                {
+                    dm = Domain::Bits(xl);
+                }
+                let is_d = defd.contains(nm);
+                if is_d {
+                    defs.push(RegOp(nm.clone(), cls.clone(), dm));
+                }
+                if !is_d || rvars.contains(nm) {
+                    uidx.insert(nm.clone(), uses.len());
+                    uses.push(RegOp(
+                        if is_d {
+                            format!("{nm}_tied")
+                        } else {
+                            nm.clone()
+                        },
+                        cls.clone(),
+                        dm,
+                    ));
+                }
+            }
+            Type::Bits(b) => {
+                let c = cstrs.get(nm).copied().unwrap_or_default();
+                imms.push(ImmOp(
+                    nm.clone(),
+                    u32::from(*b),
+                    !is_uns_imm(bg, s2v, nm),
+                    u64::from(c.align),
+                    c.nonzero,
+                ));
+            }
+            _ => {}
+        }
+    }
+    (uses, defs, imms, uidx)
+}
+
+fn is_pc_rel(
+    g: &UnifiedGraph,
+    mut r: NodeId,
+    s2r: &HashMap<u32, (String, u32)>,
+    s2v: &HashMap<u32, String>,
+    imms: &[ImmOp],
+) -> bool {
+    while matches!(*g.get_node(r), SymKind::SExt | SymKind::ZExt) {
+        let Some(c) = g.children(r).next() else {
+            return false;
+        };
+        r = c;
+    }
+    if *g.get_node(r) != SymKind::Add {
+        return false;
+    }
+    let (mut pcs, mut ims) = (0, 0);
+    for n in g.preorder(r) {
+        match *g.get_node(n) {
+            SymKind::Add
+            | SymKind::Sub
+            | SymKind::SExt
+            | SymKind::ZExt
+            | SymKind::Extract
+            | SymKind::ShiftLeft
+            | SymKind::Constant => {}
+            SymKind::Symbol => {
+                let Some(BehaviorPayload::Value(SymPayload::SymbolId(s))) = g.get_leaf_data(n)
+                else {
+                    return false;
+                };
+                if s2r.get(s).is_some_and(|(c, _)| c == "PC" || c == "RIP") {
+                    pcs += 1;
+                } else if s2v.get(s).is_some_and(|v| imms.iter().any(|im| &im.0 == v)) {
+                    ims += 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    pcs == 1 && ims == 1
+}
+
+fn collect_eff(
+    bg: &BehaviorGraph,
+    node: NodeId,
+    omap: &HashMap<&str, &Type>,
+    ridx: &HashMap<(String, String), u32>,
+    eff: &mut EffSum,
+) {
+    let ch: Vec<_> = bg.graph.children(node).collect();
+    let rec = |res: &str, f: Option<String>, val, e: &mut EffSum| {
+        if res == "PC" || res == "RIP" {
+            e.uncond_pc = Some(val);
+        } else if matches!(res, "EFLAGS" | "PSTATE" | "FFLAGS") {
+            e.clobbers.insert(res.into());
+            if let Some(k) = f {
+                e.flag_assigns.insert((res.into(), k), val);
+            }
+        } else {
+            e.other_fixed = true;
+        }
+    };
+    match *bg.graph.get_node(node) {
+        SymKind::StateBlock => ch
+            .into_iter()
+            .for_each(|c| collect_eff(bg, c, omap, ridx, eff)),
+        SymKind::StateTry => {
+            if let Some(&b) = ch.first() {
+                collect_eff(bg, b, omap, ridx, eff);
+            }
+        }
+        SymKind::StateStore => eff.stores.push(node),
+        SymKind::StateAssign => {
+            let (Some(EffectPayload::Assign { destination }), Some(&val)) =
+                (bg.effect_payload(node), ch.first())
+            else {
+                return;
+            };
+            match destination {
+                Destination::Ident(n) if omap.contains_key(n.as_str()) => {
+                    eff.defined.insert(n.clone());
+                    eff.reg_assigns.retain(|(x, _)| x != n);
+                    eff.reg_assigns.push((n.clone(), val));
+                }
+                Destination::Path { base, members } => rec(
+                    base,
+                    members.first().map(|f| {
+                        ridx.get(&(base.clone(), f.clone()))
+                            .map_or_else(|| f.clone(), u32::to_string)
+                    }),
+                    val,
+                    eff,
+                ),
+                Destination::FixedRegister { class, index, .. } => {
+                    rec(class, Some(index.to_string()), val, eff)
+                }
+                _ => {}
+            }
+        }
+        SymKind::StateIf if ch.len() >= 2 => {
+            let has = |r, ks: &[SymKind]| {
+                bg.graph
+                    .preorder(r)
+                    .any(|n| ks.contains(bg.graph.get_node(n)))
+            };
+            if has(ch[1], &[SymKind::StateTrap]) {
+                if let Some(&e) = ch.get(2) {
+                    collect_eff(bg, e, omap, ridx, eff);
+                }
+                return;
+            }
+            if ch.get(2).is_some_and(|&e| has(e, &[SymKind::StateTrap])) {
+                collect_eff(bg, ch[1], omap, ridx, eff);
+                return;
+            }
+            if let Some(&e) = ch.get(2)
+                && is_eq0(&bg.graph, ch[0])
+                && has(
+                    e,
+                    &[SymKind::Div, SymKind::UDiv, SymKind::SRem, SymKind::URem],
+                )
+            {
+                collect_eff(bg, e, omap, ridx, eff);
+                return;
+            }
+            let empty = |r| {
+                !has(
+                    r,
+                    &[
+                        SymKind::StateAssign,
+                        SymKind::StateStore,
+                        SymKind::StateTrap,
+                        SymKind::StateIf,
+                    ],
+                )
+            };
+            let (tpc, epc) = (only_pc(bg, ch[1]), ch.get(2).and_then(|&e| only_pc(bg, e)));
+            if eff.cond_pc.is_none()
+                && let Some(p) = tpc
+                && ch.get(2).is_none_or(|&e| empty(e))
+            {
+                eff.cond_pc = Some((ch[0], false, p));
+            } else if eff.cond_pc.is_none()
+                && let Some(p) = epc
+                && empty(ch[1])
+            {
+                eff.cond_pc = Some((ch[0], true, p));
+            } else {
+                eff.other_fixed = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_eq0(g: &UnifiedGraph, n: NodeId) -> bool {
+    *g.get_node(n) == SymKind::Eq
+        && g.children(n).any(|c| {
+            eval_u64(
+                g,
+                if matches!(*g.get_node(c), SymKind::ZExt | SymKind::SExt) {
+                    g.children(c).next().unwrap_or(c)
+                } else {
+                    c
+                },
+            ) == Some(0)
+        })
+}
+
+fn only_pc(bg: &BehaviorGraph, root: NodeId) -> Option<NodeId> {
+    let mut rhs = None;
+    for n in bg.graph.preorder(root) {
+        match *bg.graph.get_node(n) {
+            SymKind::StateStore | SymKind::StateTrap | SymKind::StateIf => return None,
+            SymKind::StateAssign => {
+                let pc = matches!(bg.effect_payload(n), Some(EffectPayload::Assign { destination: Destination::Path { base, .. } | Destination::FixedRegister { class: base, .. } }) if base == "PC" || base == "RIP");
+                if !pc || rhs.is_some() {
+                    return None;
+                }
+                rhs = bg.graph.children(n).next();
+            }
+            _ => {}
+        }
+    }
+    rhs
+}
+
+fn collect_demands(bg: &BehaviorGraph, s2r: &HashMap<u32, (String, u32)>) -> Vec<(String, String)> {
+    let mut set = BTreeSet::new();
+    for i in 0..bg.graph.len() {
+        let n = NodeId::from_index(i);
+        if *bg.graph.get_node(n) == SymKind::Symbol
+            && let Some(BehaviorPayload::Value(SymPayload::SymbolId(s))) = bg.graph.get_leaf_data(n)
+            && let Some((c, _)) = s2r.get(s)
+        {
+            if c == "VCSR" {
+                set.insert(("vl".into(), "vl".into()));
+            } else if c == "VCFG" {
+                set.insert(("sew".into(), "sew".into()));
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn is_uns_imm(bg: &BehaviorGraph, s2v: &HashMap<u32, String>, name: &str) -> bool {
+    let (mut u, mut sx) = (false, false);
+    for i in 0..bg.graph.len() {
+        let n = NodeId::from_index(i);
+        let k = *bg.graph.get_node(n);
+        let ch = match k {
+            SymKind::ShiftLeft | SymKind::ShiftRightLogic | SymKind::ShiftRightArithmetic => {
+                bg.graph.children(n).nth(1)
+            }
+            SymKind::ZExt | SymKind::SExt | SymKind::Extract => bg.graph.children(n).next(),
+            _ => None,
+        };
+        if let Some(c) = ch
+            && *bg.graph.get_node(c) == SymKind::Symbol
+            && let Some(BehaviorPayload::Value(SymPayload::SymbolId(s))) = bg.graph.get_leaf_data(c)
+            && s2v.get(s).map(String::as_str) == Some(name)
+        {
+            if k == SymKind::SExt {
+                sx = true;
+            } else {
+                u = true;
+            }
+        }
+    }
+    u && !sx
+}
+
+fn infer_eff(s: &Sem) -> Option<u32> {
+    let inner = match s {
+        Sem::Op(k, a) if matches!(k.as_str(), "SExt" | "ZExt") && a.len() == 2 => &a[0],
+        o => o,
+    };
+    match inner {
+        Sem::Op(k, a)
+            if k == "Extract"
+                && matches!(
+                    a.as_slice(),
+                    [sub, Sem::Const(_, _), Sem::Const(0, _)] if !matches!(sub, Sem::Param(..))
+                ) =>
+        {
+            if let Sem::Const(h, _) = a[1] {
+                Some((h + 1) as u32)
+            } else {
+                None
+            }
+        }
+        Sem::Load(_, b, _) => Some(*b * 8),
+        o => fp_w(o).or_else(|| has_e31(o).then_some(32)),
+    }
+}
+fn fp_w(s: &Sem) -> Option<u32> {
+    match s {
+        Sem::Op(k, a)
+            if matches!(
+                k.as_str(),
+                "FPToSI" | "FPToUI" | "FPToSIRound" | "FPToUIRound"
+            ) =>
+        {
+            match a.get(1) {
+                Some(Sem::Const(v, _)) => u32::try_from(*v).ok(),
+                _ => None,
+            }
+        }
+        Sem::Op(k, a) if k == "If" && a.len() == 3 => fp_w(&a[2]),
+        _ => None,
+    }
+}
+fn has_e31(s: &Sem) -> bool {
+    match s {
+        Sem::Op(k, a)
+            if k == "Extract"
+                && matches!(a.as_slice(), [_, Sem::Const(31, _), Sem::Const(0, _)]) =>
+        {
+            true
+        }
+        Sem::Op(_, a) => a.iter().any(has_e31),
+        _ => false,
+    }
+}
+fn has_const_param(s: &Sem) -> bool {
+    match s {
+        Sem::ConstParam(_) => true,
+        Sem::Op(_, a) => a.iter().any(has_const_param),
+        Sem::Load(a, _, _) | Sem::Branch(a) => has_const_param(a),
+        Sem::Store(a, _, v) => has_const_param(a) || has_const_param(v),
+        _ => false,
+    }
+}
+
+fn reads_flag(s: &Sem) -> Option<String> {
+    match s {
+        Sem::Dynamic(x) if x.starts_with("EFLAGS::") || x.starts_with("PSTATE::") => {
+            Some(x.split("::").next().unwrap_or("").into())
+        }
+        Sem::Op(_, a) => a.iter().find_map(reads_flag),
+        _ => None,
+    }
+}
+
+struct SemCtx<'a> {
+    g: &'a UnifiedGraph,
+    s2v: &'a HashMap<u32, String>,
+    s2r: &'a HashMap<u32, (String, u32)>,
+    rconst: &'a HashMap<(String, u32), i64>,
+    uidx: &'a HashMap<String, usize>,
+    uses: &'a [RegOp],
+    imms: &'a [ImmOp],
+    rcs: &'a BTreeMap<String, RegClass>,
+}
+
+fn lower_symbol(c: &SemCtx<'_>, node: NodeId) -> Option<Sem> {
+    let BehaviorPayload::Value(SymPayload::SymbolId(s)) = c.g.get_leaf_data(node)? else {
+        return None;
+    };
+    if let Some(n) = c.s2v.get(s) {
+        return Some(if let Some(&ui) = c.uidx.get(n) {
+            Sem::Param(ui, c.uses[ui].2)
+        } else if let [im] = c.imms
+            && im.0 == *n
+        {
+            Sem::ConstParam(im.1)
+        } else {
+            Sem::Dynamic(n.clone())
+        });
+    }
+    let (cls, ri) = c.s2r.get(s)?;
+    if let Some(&v) = c.rconst.get(&(cls.clone(), *ri)) {
+        return Some(Sem::Const(v, c.rcs.get(cls).map_or(64, |r| r.0)));
+    }
+    Some(Sem::Dynamic(match cls.as_str() {
+        "VCSR" => "vl".into(),
+        "VCFG" => "sew".into(),
+        _ => format!("{cls}::{ri}"),
+    }))
+}
+
+fn lower_sem(c: &SemCtx<'_>, node: NodeId, exp: Domain) -> Option<Sem> {
+    let k = *c.g.get_node(node);
+    let ch: Vec<_> = c.g.children(node).collect();
+    match k {
+        SymKind::Symbol => lower_symbol(c, node),
+        SymKind::Constant => match c.g.get_leaf_data(node)? {
+            BehaviorPayload::Value(SymPayload::Int(ap)) => Some(Sem::Const(
+                ap.to_u64() as i64,
+                u32::try_from(ap.width()).unwrap_or(64),
+            )),
+            _ => None,
+        },
+        SymKind::Arg => match c.g.get_leaf_data(node)? {
+            BehaviorPayload::Value(SymPayload::Int(ap)) => Some(Sem::Arg(ap.to_u64() as u32)),
+            _ => None,
+        },
+        SymKind::LoadMemory => {
+            if ch.len() < 2
+                || ch
+                    .get(2)
+                    .is_some_and(|&m| eval_u64(c.g, m).is_some_and(|v| (v >> 1) != 0))
+            {
+                return None;
+            }
+            let (a, bs) = (
+                lower_sem(c, ch[0], Domain::Bits(64))?,
+                eval_u64(c.g, ch[1])? as u32,
+            );
+            Some(Sem::Load(
+                Box::new(a),
+                bs,
+                match exp {
+                    Domain::Float(w) => Domain::Float(w),
+                    _ => Domain::Bits(bs * 8),
+                },
+            ))
+        }
+        SymKind::SExt | SymKind::ZExt => lower_ext(
+            c.imms,
+            k == SymKind::SExt,
+            lower_sem(c, *ch.first()?, exp)?,
+            eval_u64(c.g, *ch.get(1)?)? as u32,
+        ),
+        SymKind::Extract => Some(Sem::op(
+            "Extract",
+            vec![
+                lower_sem(c, *ch.first()?, exp)?,
+                Sem::Const(eval_u64(c.g, *ch.get(1)?)? as i64, 64),
+                Sem::Const(eval_u64(c.g, *ch.get(2)?)? as i64, 64),
+            ],
+        )),
+        SymKind::Split => {
+            let (v, ls) = (
+                lower_sem(c, *ch.first()?, exp)?,
+                lower_sem(c, *ch.get(1)?, Domain::Bits(32))?,
+            );
+            let es = if let Some(&c2) = ch.get(2) {
+                lower_sem(c, c2, Domain::Bits(32))?
+            } else if let Domain::Vec(_, eb, _) = exp
+                && eb > 0
+            {
+                Sem::Const(i64::from(eb), 32)
+            } else {
+                Sem::Dynamic("sew".into())
+            };
+            Some(Sem::op("Split", vec![v, ls, es]))
+        }
+        _ => {
+            let nm = sym_name(k)?;
+            let args: Vec<_> = ch
+                .iter()
+                .map(|&x| lower_sem(c, x, exp))
+                .collect::<Option<_>>()?;
+            if let Some(folded) = fold_const(&nm, &args) {
+                return Some(folded);
+            }
+            let fcmp = matches!(
+                k,
+                SymKind::Eq | SymKind::Ne | SymKind::Lt | SymKind::Le | SymKind::Gt | SymKind::Ge
+            ) && args.iter().any(is_fp);
+            Some(Sem::op(if fcmp { format!("F{nm}") } else { nm }, args))
+        }
+    }
+}
+
+fn lower_ext(imms: &[ImmOp], signed: bool, inn: Sem, tw: u32) -> Option<Sem> {
+    if matches!(inn, Sem::ConstParam(_))
+        && let [im] = imms
+        && im.2 == signed
+    {
+        return Some(Sem::ConstParam(tw));
+    }
+    if let Sem::Const(v, w) = inn {
+        let f = if w > 0 && w < 64 {
+            if signed {
+                v.wrapping_shl(64 - w) >> (64 - w)
+            } else {
+                ((v as u64) & ((1_u64 << w) - 1)) as i64
+            }
+        } else {
+            v
+        };
+        return Some(Sem::Const(f, tw));
+    }
+    Some(Sem::op(
+        if signed { "SExt" } else { "ZExt" },
+        vec![inn, Sem::Const(i64::from(tw), 64)],
+    ))
+}
+
+fn fold_const(nm: &str, args: &[Sem]) -> Option<Sem> {
+    let [Sem::Const(a, w), Sem::Const(b, _)] = args else {
+        return None;
+    };
+    let m = if *w >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << *w) - 1
+    };
+    let (au, bu) = ((*a as u64) & m, (*b as u64) & m);
+    let r = match nm {
+        "Add" => au.wrapping_add(bu),
+        "Sub" => au.wrapping_sub(bu),
+        "And" => au & bu,
+        "Or" => au | bu,
+        "Xor" => au ^ bu,
+        "Shl" if bu < 64 => au.wrapping_shl(bu as u32),
+        "LShr" if bu < 64 => au.wrapping_shr(bu as u32),
+        _ => return None,
+    };
+    Some(Sem::Const((r & m) as i64, *w))
+}
+
+fn is_fp(s: &Sem) -> bool {
+    match s {
+        Sem::Param(_, Domain::Float(_)) => true,
+        Sem::Op(k, _) => {
+            matches!(
+                k.as_str(),
+                "AsFloat" | "Sqrt" | "SqrtRound" | "Fma" | "FmaRound"
+            ) || k.starts_with("FAdd")
+                || k.starts_with("FSub")
+                || k.starts_with("FMul")
+                || k.starts_with("FDiv")
+                || k.starts_with("FCvt")
+                || k.starts_with("SIToFP")
+                || k.starts_with("UIToFP")
+        }
+        _ => false,
+    }
+}
+
+fn sym_name(k: SymKind) -> Option<String> {
+    let name = match k {
+        SymKind::ShiftLeft => return Some("Shl".into()),
+        SymKind::ShiftRightLogic => return Some("LShr".into()),
+        SymKind::ShiftRightArithmetic => return Some("AShr".into()),
+        _ => format!("{k:?}"),
+    };
+    ALLOWED_SYMS
+        .split_whitespace()
+        .any(|a| a == name)
+        .then_some(name)
+}
+
+fn eval_u64(g: &UnifiedGraph, n: NodeId) -> Option<u64> {
+    match g.get_node(n) {
+        SymKind::Constant => match g.get_leaf_data(n)? {
+            BehaviorPayload::Value(SymPayload::Int(ap)) => Some(ap.to_u64()),
+            _ => None,
+        },
+        SymKind::Add | SymKind::Sub | SymKind::Mul => {
+            let mut ch = g.children(n);
+            let (a, b) = (eval_u64(g, ch.next()?)?, eval_u64(g, ch.next()?)?);
+            Some(match g.get_node(n) {
+                SymKind::Add => a.wrapping_add(b),
+                SymKind::Sub => a.wrapping_sub(b),
+                _ => a.wrapping_mul(b),
+            })
+        }
+        SymKind::ZExt | SymKind::SExt => eval_u64(g, g.children(n).next()?),
+        SymKind::Log2Ceil => eval_u64(g, g.children(n).next()?).map(|v| {
+            if v <= 1 {
+                0
+            } else {
+                u64::from((v - 1).ilog2() + 1)
+            }
+        }),
+        _ => None,
+    }
+}

@@ -1,4 +1,6 @@
 use std::core::*;
+use std::bits;
+use std::fp;
 
 pub enum Format {
     Binary16,
@@ -33,6 +35,7 @@ pub type Computation<F: Format, R: Rounding, C: Contraction>;
 
 pub let capture<format: Format, rounding: Rounding, contraction: Contraction> = op {
     signature: (input: Float<format>) -> (result: Computation<format, rounding, contraction>),
+    exec: |input| fp::capture(input),
 };
 
 pub let add<format: Format, rounding: Rounding, contraction: Contraction> = op {
@@ -40,6 +43,7 @@ pub let add<format: Format, rounding: Rounding, contraction: Contraction> = op {
         lhs: Computation<format, rounding, contraction>,
         rhs: Computation<format, rounding, contraction>,
     ) -> (result: Computation<format, rounding, contraction>),
+    exec: |lhs, rhs| fp::add_round(lhs, rhs, rounding),
 };
 
 pub let sub<format: Format, rounding: Rounding, contraction: Contraction> = op {
@@ -47,6 +51,7 @@ pub let sub<format: Format, rounding: Rounding, contraction: Contraction> = op {
         lhs: Computation<format, rounding, contraction>,
         rhs: Computation<format, rounding, contraction>,
     ) -> (result: Computation<format, rounding, contraction>),
+    exec: |lhs, rhs| fp::sub_round(lhs, rhs, rounding),
 };
 
 pub let mul<format: Format, rounding: Rounding, contraction: Contraction> = op {
@@ -54,6 +59,7 @@ pub let mul<format: Format, rounding: Rounding, contraction: Contraction> = op {
         lhs: Computation<format, rounding, contraction>,
         rhs: Computation<format, rounding, contraction>,
     ) -> (result: Computation<format, rounding, contraction>),
+    exec: |lhs, rhs| fp::mul_round(lhs, rhs, rounding),
 };
 
 pub let div<format: Format, rounding: Rounding, contraction: Contraction> = op {
@@ -61,39 +67,56 @@ pub let div<format: Format, rounding: Rounding, contraction: Contraction> = op {
         lhs: Computation<format, rounding, contraction>,
         rhs: Computation<format, rounding, contraction>,
     ) -> (result: Computation<format, rounding, contraction>),
+    exec: |lhs, rhs| fp::div_round(lhs, rhs, rounding),
 };
 
 pub let materialize<format: Format, rounding: Rounding, contraction: Contraction> = op {
     signature: (input: Computation<format, rounding, contraction>) -> (result: Float<format>),
+    exec: |input| fp::materialize(input),
 };
 
 pub let cmp<format: Format> = op {
     signature: (lhs: Float<format>, rhs: Float<format>) -> (result: Bits<1>),
     attributes: { predicate: FloatPredicate },
+    exec: |self, lhs, rhs| {
+        bits::from_bool(match self.predicate {
+            FloatPredicate::Oeq => fp::eq(lhs, rhs),
+            FloatPredicate::Ogt => fp::gt(lhs, rhs),
+            FloatPredicate::Oge => fp::ge(lhs, rhs),
+            FloatPredicate::Olt => fp::lt(lhs, rhs),
+            FloatPredicate::Ole => fp::le(lhs, rhs),
+            FloatPredicate::Une => fp::ne(lhs, rhs),
+        })
+    },
 };
 
 pub let from_si<format: Format, width: Nat> = op {
     rust_name: "FromSIOp",
     signature: (input: Bits<width>) -> (result: Float<format>),
+    exec: |input| fp::from_si(input),
 };
 
 pub let from_ui<format: Format, width: Nat> = op {
     rust_name: "FromUIOp",
     signature: (input: Bits<width>) -> (result: Float<format>),
+    exec: |input| fp::from_ui(input),
 };
 
 pub let to_si<format: Format, width: Nat> = op {
     rust_name: "ToSIOp",
     signature: (input: Float<format>) -> (result: Bits<width>),
+    exec: |input| fp::to_si(input),
 };
 
 pub let to_ui<format: Format, width: Nat> = op {
     rust_name: "ToUIOp",
     signature: (input: Float<format>) -> (result: Bits<width>),
+    exec: |input| fp::to_ui(input),
 };
 
 pub let convert<from: Format, to: Format> = op {
     signature: (input: Float<from>) -> (result: Float<to>),
+    exec: |input| fp::convert(input),
 };
 
 pub let all_ops: List<OpDef> = List(

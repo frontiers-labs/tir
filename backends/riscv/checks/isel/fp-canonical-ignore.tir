@@ -1,15 +1,16 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64ifd --stage=isel %s | filecheck %s
 
 module {
   %fn_main = func.func @main(%lhs: !f64, %rhs: !f64) -> !f64 {
-    %result = fp.div %lhs, %rhs {semantics = {nan = "canonical"}} : !f64
+    %c0 = fp.capture %lhs : !fp.computation<!f64, nearest_even, separate>
+    %c1 = fp.capture %rhs : !fp.computation<!f64, nearest_even, separate>
+    %r = fp.div %c0, %c1 : !fp.computation<!f64, nearest_even, separate>
+    %result = fp.materialize %r : !f64
     func.return %result
   }
   module_end
 }
 
-// CHECK-LABEL: asm.symbol {name = "main"
+// CHECK-LABEL: func.func @main(
 // CHECK: riscv.fdiv.d.rne
 // CHECK-NOT: riscv.fdiv.d

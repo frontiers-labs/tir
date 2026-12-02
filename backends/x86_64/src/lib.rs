@@ -13,6 +13,11 @@ mod isa {
 
     include!(concat!(env!("OUT_DIR"), "/x86_64.rs"));
 
+    #[allow(dead_code, unused_variables, unused_mut, clippy::all)]
+    mod isel_generated {
+        include!(concat!(env!("OUT_DIR"), "/x86_64_isel.rs"));
+    }
+
     dialect! {
         X86_64Dialect {
             name: "x86_64",
@@ -173,6 +178,7 @@ mod isa {
         pointer_bits: |_| 64,
         abis: x86_64_abis,
         sources: super::MODEL_CHECK_SOURCES,
+        isel: |root| isel_generated::run(isel_generated::OperationId::from_raw(root.number())),
 
         fn unaligned_scalar_bytes(&self) -> &'static [u32] {
             &[1, 2, 4, 8]

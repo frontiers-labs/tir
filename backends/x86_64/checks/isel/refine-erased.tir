@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // A refinement is a proved fact with no instruction: the backend pipeline
@@ -17,6 +15,6 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "f"
+// CHECK: func.func @f(
 // CHECK: x86_64.and
 // CHECK-NOT: refine

@@ -181,6 +181,49 @@ impl DagCostModel<DefaultCost> for AdditiveCostModel {
     }
 }
 
+/// Cost model pricing rows of one constructor from a keyed `Int` table.
+///
+/// Rows of `ctor_table` read their cost from `cost_table[enode.children[key_col]]`,
+/// falling back to `missing_cost` when absent. Other constructors cost `node_cost`,
+/// and base values cost `0` so immediate counts do not skew op costs.
+#[derive(Clone, Debug)]
+pub struct TableCostModel {
+    pub ctor_table: TableId,
+    pub key_col: usize,
+    pub cost_table: TableId,
+    pub color: Color,
+    pub missing_cost: DefaultCost,
+    pub node_cost: DefaultCost,
+}
+
+impl DagCostModel<DefaultCost> for TableCostModel {
+    fn base_value_cost(&self, _: &Database, _: &ArcSort, _: Value) -> DefaultCost {
+        0
+    }
+
+    fn enode_cost(&self, db: &Database, func: &TableSchema, enode: &Enode<'_>) -> DefaultCost {
+        let ctor_schema = db.schema().table(self.ctor_table);
+        if ctor_schema.name() == func.name()
+            && let Some(&raw_key) = enode.children.get(self.key_col)
+        {
+            let key_sort = ctor_schema.columns()[self.key_col];
+            let key = if db.schema().sort(key_sort).kind() == SortKind::Eq {
+                db.find_in(self.color, raw_key)
+            } else {
+                raw_key
+            };
+            return db.lookup_in(self.color, self.cost_table, &[key]).map_or(
+                self.missing_cost,
+                |val| {
+                    let cost: i64 = db.base_values().unwrap(val);
+                    u64::try_from(cost).unwrap_or(0)
+                },
+            );
+        }
+        func.cost().unwrap_or(self.node_cost)
+    }
+}
+
 /// One extracted root or variant: its cost and its term in the termdag of
 /// the result.
 #[derive(Clone, Debug)]
@@ -210,6 +253,9 @@ pub struct TreeExtractor<'g, C: Cost> {
     db: &'g Database,
     // The color whose e-classes and rows it reads.
     color: Color,
+    // Optional directed refinement relation `(spec, impl)`: `spec` may extract
+    // as `impl` without merging their e-classes.
+    refines: Option<TableId>,
     model: Box<dyn TotalCost<C> + 'g>,
     tables: Vec<TableId>,
     // The Eq sorts some constructor makes; e-classes of others are leaves.
@@ -229,7 +275,7 @@ impl<'g> TreeExtractor<'g, DefaultCost> {
 
     /// The cheapest terms of the e-classes of `color`, from its rows.
     pub fn new_in(db: &'g Database, color: Color) -> Self {
-        Self::build(db, color, DEFAULT_COST_MODEL)
+        Self::build(db, color, None, DEFAULT_COST_MODEL)
     }
 }
 
@@ -244,7 +290,18 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         color: Color,
         model: impl TreeCostModel<C> + 'g,
     ) -> Self {
-        Self::build(db, color, model)
+        Self::build(db, color, None, model)
+    }
+
+    /// The cheapest terms of the e-classes of `color` under `model`, allowing
+    /// directed extraction across `(spec, impl)` pairs in `refines`.
+    pub fn with_refines_in(
+        db: &'g Database,
+        color: Color,
+        refines: Option<TableId>,
+        model: impl TreeCostModel<C> + 'g,
+    ) -> Self {
+        Self::build(db, color, refines, model)
     }
 
     /// The best term of the e-class `value`.
@@ -297,7 +354,12 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         Some(self.term(termdag, class, sort, cache))
     }
 
-    fn build(db: &'g Database, color: Color, model: impl TreeCostModel<C> + 'g) -> Self {
+    fn build(
+        db: &'g Database,
+        color: Color,
+        refines: Option<TableId>,
+        model: impl TreeCostModel<C> + 'g,
+    ) -> Self {
         let schema = db.schema();
         let constructors = schema
             .tables()
@@ -316,6 +378,7 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         let mut extractor = Self {
             db,
             color,
+            refines,
             model: Box::new(model),
             tables,
             made,
@@ -439,6 +502,22 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
                     }
                 }
             }
+            if let Some(refines) = self.refines {
+                for found in self
+                    .db
+                    .rows_in(self.color, refines)
+                    .filter(|r| !r.is_subsumed())
+                {
+                    let spec = self.db.find_in(self.color, found[0]);
+                    let target = self.db.find_in(self.color, found[1]);
+                    if let Some(cost) = self.costs.get(&target).cloned()
+                        && self.costs.get(&spec).is_none_or(|old| cost < *old)
+                    {
+                        self.costs.insert(spec, cost);
+                        changed = true;
+                    }
+                }
+            }
         }
         changed = true;
         while changed {
@@ -458,6 +537,23 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
                         && self.children_have_terms(table, &row)
                     {
                         self.parent.insert(eclass, (table, row));
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(refines) = self.refines {
+                for found in self
+                    .db
+                    .rows_in(self.color, refines)
+                    .filter(|r| !r.is_subsumed())
+                {
+                    let spec = self.db.find_in(self.color, found[0]);
+                    let target = self.db.find_in(self.color, found[1]);
+                    if !self.parent.contains_key(&spec)
+                        && self.costs.get(&spec) == self.costs.get(&target)
+                        && let Some(witness) = self.parent.get(&target).cloned()
+                    {
+                        self.parent.insert(spec, witness);
                         changed = true;
                     }
                 }
@@ -738,6 +834,7 @@ enum ExtractedNode {
     Ctor {
         table: TableId,
         old: Value,
+        origin: Value,
         children: Vec<usize>,
     },
 }
@@ -805,6 +902,20 @@ impl Database {
         carried: &[TableId],
         model: M,
     ) -> Result<(), Error> {
+        self.commit_extracted_with_refines_in(color, mark, roots, carried, None, model)
+    }
+
+    /// Like [`Database::commit_extracted_in`], additionally allowing directed
+    /// extraction across `(spec, impl)` pairs in `refines`.
+    pub fn commit_extracted_with_refines_in<C: Cost, M: TreeCostModel<C>>(
+        &mut self,
+        color: Color,
+        mark: u32,
+        roots: &[ExtractRoot],
+        carried: &[TableId],
+        refines: Option<TableId>,
+        model: M,
+    ) -> Result<(), Error> {
         assert_ne!(color, Color::BASE, "the base is no color to commit");
         if !self.colors.contains(color) {
             return Err(Error::Unsupported(
@@ -817,7 +928,7 @@ impl Database {
         self.rebuild_colors()?;
         self.check_commit_bounds(color, mark);
 
-        let plan = self.build_commit_plan(color, mark, roots, carried, model)?;
+        let plan = self.build_commit_plan(color, mark, roots, carried, refines, model)?;
         let old_base_eclasses = self.collect_base_reachable(&plan.old_roots);
 
         self.drop_color(color);
@@ -852,9 +963,10 @@ impl Database {
         mark: u32,
         roots: &[ExtractRoot],
         carried: &[TableId],
+        refines: Option<TableId>,
         model: M,
     ) -> Result<CommitPlan, Error> {
-        let extractor = TreeExtractor::with_cost_model_in(self, color, model);
+        let extractor = TreeExtractor::with_refines_in(self, color, refines, model);
         let mut nodes = Vec::new();
         let mut memo = Map::default();
         let mut root_plans = Vec::with_capacity(roots.len());
@@ -971,8 +1083,12 @@ impl Database {
         let mut planned_eqs = IdSet::default();
         for node in &nodes {
             match node {
-                ExtractedNode::Leaf { old, .. } | ExtractedNode::Ctor { old, .. } => {
+                ExtractedNode::Leaf { old, .. } => {
                     planned_eqs.insert(old.raw());
+                }
+                ExtractedNode::Ctor { old, origin, .. } => {
+                    planned_eqs.insert(old.raw());
+                    planned_eqs.insert(origin.raw());
                 }
                 _ => {}
             }
@@ -1080,11 +1196,15 @@ impl Database {
                 ExtractedNode::Ctor {
                     table,
                     old,
+                    origin,
                     children,
                 } => {
                     let key: Vec<Value> = children.iter().map(|&idx| values[idx]).collect();
                     let v = self.entry(*table, &key)?;
                     color_to_base.insert(old.raw(), v);
+                    if origin != old {
+                        color_to_base.insert(origin.raw(), v);
+                    }
                     new_live.insert(v.raw());
                     v
                 }
@@ -1514,10 +1634,14 @@ fn plan_value<C: Cost>(
             {
                 children.push(plan_value(extractor, child_val, child_sort, nodes, memo)?);
             }
+            let origin = extractor
+                .db
+                .find_in(extractor.color, *row.last().expect("an output"));
             let idx = nodes.len();
             nodes.push(ExtractedNode::Ctor {
                 table: *table,
                 old: canon,
+                origin,
                 children,
             });
             memo.insert((canon, sort), idx);

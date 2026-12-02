@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64iv --stage=isel %s | filecheck %s
 
 // A target-independent vector.add lowers to the RVV vadd.vv: both the dialect op
@@ -7,9 +5,23 @@
 // instruction selection matches them structurally.
 
 module {
+  %fn_sink = func.declare @sink(!vector.vec<4xi32>) -> !vector.vec<4xi32>
   %fn_vadd = func.func @vadd(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
     %2 = vector.add %0, %1 : !vector.vec<4xi32>
     func.return %2
+  }
+  %fn_at_vlmax = func.func @vadd_at_vlmax(%0: !vector.vec<32xi32>, %1: !vector.vec<32xi32>) -> !vector.vec<32xi32> {
+    %2 = vector.add %0, %1 : !vector.vec<32xi32>
+    func.return %2
+  }
+  %fn_over = func.func @vadd_over_vlmax(%0: !vector.vec<33xi32>, %1: !vector.vec<33xi32>) -> !vector.vec<33xi32> {
+    %2 = vector.add %0, %1 : !vector.vec<33xi32>
+    func.return %2
+  }
+  %fn_call = func.func @vadd_call_keeps_vec(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
+    %2 = vector.add %0, %1 : !vector.vec<4xi32>
+    %3 = func.call %fn_sink(%2 : !vector.vec<4xi32>) -> !vector.vec<4xi32>
+    func.return %3
   }
   module_end
 }
@@ -19,7 +31,23 @@ module {
 // the selected op. The demands are satisfied later by vsetvli insertion (a
 // machine pass), not by selection itself -- like virtual registers awaiting
 // allocation.
-// CHECK: asm.symbol {name = "vadd"
+// CHECK-LABEL: func.func @vadd(%[[V0:[0-9]+]]: !vector.vec<4xi32>, %[[V1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
 // CHECK-NOT: riscv.vsetivli
-// CHECK: riscv.vadd.vv {vd = %[[V2:[0-9]+]]:VR, vs2 = %[[V0:[0-9]+]]:VR, vs1 = %[[V1:[0-9]+]]:VR, sew = 32, vl = 4}
-// CHECK: asm.vret
+// CHECK: %[[V2:[0-9]+]] = riscv.vadd.vv %[[V0]], %[[V1]] {sew = 32, vl = 4} : !riscv.VR
+// CHECK-NEXT: func.return %[[V2]]
+
+// CHECK-LABEL: func.func @vadd_at_vlmax(%[[M0:[0-9]+]]: !vector.vec<32xi32>, %[[M1:[0-9]+]]: !vector.vec<32xi32>) -> !vector.vec<32xi32>
+// CHECK-NOT: riscv.vsetivli
+// CHECK: %[[M2:[0-9]+]] = riscv.vadd.vv %[[M0]], %[[M1]] {sew = 32, vl = 32} : !riscv.VR
+// CHECK-NEXT: func.return %[[M2]]
+
+// CHECK-LABEL: func.func @vadd_over_vlmax(%[[O0:[0-9]+]]: !vector.vec<33xi32>, %[[O1:[0-9]+]]: !vector.vec<33xi32>) -> !vector.vec<33xi32>
+// CHECK-NOT: riscv.vadd.vv
+// CHECK: %[[O2:[0-9]+]] = vector.add %[[O0]], %[[O1]] : !vector.vec<33xi32>
+// CHECK-NEXT: func.return %[[O2]]
+
+// CHECK-LABEL: func.func @vadd_call_keeps_vec(%[[C0:[0-9]+]]: !vector.vec<4xi32>, %[[C1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
+// CHECK-NOT: riscv.vadd.vv
+// CHECK: %[[C2:[0-9]+]] = vector.add %[[C0]], %[[C1]] : !vector.vec<4xi32>
+// CHECK-NEXT: %[[C3:[0-9]+]] = func.call %{{[0-9]+}}(%[[C2]] : !vector.vec<4xi32>) -> !vector.vec<4xi32>
+// CHECK-NEXT: func.return %[[C3]]

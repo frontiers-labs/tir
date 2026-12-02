@@ -1,4 +1,4 @@
-// IR migration: instruction selection and backend lowering are unavailable.
+// IR migration: --shuffle-machine-order oracle is unavailable.
 // XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 // RUN: tir mc --march=x86_64 --stage=isel --shuffle-machine-order %s | filecheck %s
@@ -27,5 +27,5 @@ module {
   module_end
 }
 
-// CHECK: x86_64.cmp {dst = %{{[0-9]+}}:GPR, src = %{{[0-9]+}}:GPR}
-// CHECK-NEXT: x86_64.setl {dst = %{{[0-9]+}}:GPR8}
+// CHECK: x86_64.cmp %{{[0-9]+}}, %{{[0-9]+}}
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.setl : !x86_64.GPR8

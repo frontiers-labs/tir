@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
 // The scaled load stores its byte offset shifted down by the access size, so
@@ -25,9 +23,9 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "aligned"
-// CHECK: arm64.load_doubleword_unscaled {rt = %{{[0-9]+}}:GPR, rn = %{{[0-9]+}}:GPR, imm = 8}
+// CHECK: func.func @aligned(
+// CHECK: %{{[0-9]+}} = arm64.load_doubleword_unscaled %{{[0-9]+}} {imm = 8} : !arm64.GPR
 
-// CHECK: asm.symbol {name = "misaligned"
+// CHECK: func.func @misaligned(
 // CHECK-NOT: arm64.load_doubleword {
-// CHECK: arm64.load_doubleword_unscaled {rt = %{{[0-9]+}}:GPR, rn = %{{[0-9]+}}:GPR, imm = 6}
+// CHECK: %{{[0-9]+}} = arm64.load_doubleword_unscaled %{{[0-9]+}} {imm = 6} : !arm64.GPR

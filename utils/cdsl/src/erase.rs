@@ -445,7 +445,19 @@ pub enum MlStep {
     Extract {
         roots: Vec<MlExtractRoot>,
         carries: Vec<String>,
-        cost: String,
+        refines: Option<String>,
+        cost: MlCostModel,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum MlCostModel {
+    Expr(String),
+    KeyedTable {
+        ctor_table: String,
+        key_col: usize,
+        cost_table: String,
+        missing_cost: u64,
     },
 }
 
@@ -3776,8 +3788,11 @@ fn decode_executable(
                 let ruleset = sink.compile_saturation(sig, &rust_name, rules)?;
                 MlStep::Saturate(ruleset)
             }
-            ("@exec_extract", [roots, carries, Term::Global(cost)]) => {
-                decode_extraction(sig, roots, carries, *cost, prefix, sink)?
+            ("@exec_extract", [roots, carries, cost]) => {
+                decode_extraction(sig, roots, carries, None, cost, prefix, sink)?
+            }
+            ("@exec_extract_refined", [_, roots, carries, refines, cost]) => {
+                decode_extraction(sig, roots, carries, Some(refines), cost, prefix, sink)?
             }
             _ => {
                 return Err(Error(format!(
@@ -3799,13 +3814,55 @@ fn decode_extraction(
     sig: &Signature,
     roots: &Term,
     carries: &Term,
-    cost: Sym,
+    refines: Option<&Term>,
+    cost: &Term,
     prefix: Option<&str>,
     sink: &mut DriverSink<'_>,
 ) -> Result<MlStep, Error> {
-    let cost = rust_tag(sig, cost)
-        .ok_or_else(|| Error("expected an extracted cost model".into()))?
-        .to_owned();
+    let cost = match cost {
+        Term::Global(sym) => MlCostModel::Expr(
+            rust_tag(sig, *sym)
+                .ok_or_else(|| Error("expected an extracted cost model".into()))?
+                .to_owned(),
+        ),
+        other => {
+            let (tag, args) = executable_call(sig, other)?;
+            match (tag, args.as_slice()) {
+                ("@exec_keyed_cost", [_, _, ctor, key_col, cost_table, missing]) => {
+                    let ctor_table = decode_str(sig, ctor)?;
+                    let key_col = usize::try_from(decode_int(sig, key_col)?)
+                        .map_err(|_| Error("keyed_cost key_col must be non-negative".into()))?;
+                    let cost_tbl =
+                        executable_table(sig, cost_table, prefix, TableKind::Function, sink)?;
+                    if cost_tbl.cols.len() != 2 {
+                        return Err(Error(format!(
+                            "keyed_cost cost_table `{}` must have 1 key column and 1 Int value column (got {} columns)",
+                            cost_tbl.engine_name,
+                            cost_tbl.cols.len()
+                        )));
+                    }
+                    let cost_table = cost_tbl.engine_name;
+                    let missing_cost = u64::try_from(decode_int(sig, missing)?).map_err(|_| {
+                        Error("keyed_cost missing_cost must be non-negative".into())
+                    })?;
+                    MlCostModel::KeyedTable {
+                        ctor_table,
+                        key_col,
+                        cost_table,
+                        missing_cost,
+                    }
+                }
+                _ => return Err(Error("expected an extracted cost model".into())),
+            }
+        }
+    };
+    let refines = refines
+        .map(|rel| {
+            Ok::<_, Error>(
+                executable_table(sig, rel, prefix, TableKind::Relation, sink)?.engine_name,
+            )
+        })
+        .transpose()?;
     let roots = decode_list(sig, roots)?
         .into_iter()
         .map(|term| {
@@ -3839,6 +3896,7 @@ fn decode_extraction(
     Ok(MlStep::Extract {
         roots,
         carries,
+        refines,
         cost,
     })
 }

@@ -1,0 +1,10 @@
+// Lane-wise vector denotational primitives (isomorphic to TMDL split/zip/map/concat).
+
+pub type Lanes<T>;
+
+pub let split<V, L>: (V, L) -> Lanes<V>;
+pub let map2<V, T>: (Lanes<V>, Lanes<V>, (T, T) -> T) -> Lanes<V>;
+pub let concat<V>: Lanes<V> -> V;
+pub let lane_add<T>: (T, T) -> T;
+pub let lane_sub<T>: (T, T) -> T;
+pub let lane_mul<T>: (T, T) -> T;

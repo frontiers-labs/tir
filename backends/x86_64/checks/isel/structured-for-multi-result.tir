@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // Every carried port of a counted loop is threaded on its own: the header reads
@@ -29,15 +27,15 @@ module {layout.spec = #layout_spec} {
 
 // CHECK-NOT: scf.
 // The header reads the counter and one argument per port.
-// CHECK: ^[[HEAD:bb[0-9]+]](%{{[0-9]+}}: !x86_64.GPR, %{{[0-9]+}}: !x86_64.GPR, %{{[0-9]+}}: !x86_64.GPR):
-// The false outcome computes the final sum directly. The true outcome advances
-// both ports and the counter, then carries all three back to the header.
-// CHECK: asm.vbr ^[[EXIT:bb[0-9]+]]
+// CHECK: ^[[HEAD:bb[0-9]+]](%{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64):
+// CHECK: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]}
+// CHECK-NEXT: cfg.br ^[[EXIT:bb[0-9]+]]
+// CHECK: ^[[BODY]]:
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.add
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.sub
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.add
+// CHECK-NEXT: cfg.br ^[[HEAD]](%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} : !x86_64.GPR, !x86_64.GPR, !x86_64.GPR)
 // CHECK: ^[[EXIT]]:
-// CHECK-NEXT: x86_64.add
-// CHECK-NEXT: asm.vret
-// CHECK: x86_64.add
-// CHECK-NEXT: x86_64.sub
-// CHECK-NEXT: x86_64.add
-// CHECK-NEXT: asm.vbr %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} ^[[HEAD]]
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.add
+// CHECK-NEXT: func.return
 // CHECK-NOT: scf.

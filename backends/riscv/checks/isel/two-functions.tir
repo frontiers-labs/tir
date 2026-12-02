@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
@@ -15,9 +13,9 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "a"
+// CHECK: func.func @a(
 // RV64: riscv.addw
 // RV32: riscv.add
-// CHECK: asm.symbol {name = "b"
+// CHECK: func.func @b(
 // RV64: riscv.subw
 // RV32: riscv.sub

@@ -2286,24 +2286,10 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
             if !flat.pos.is_empty() || !flat.neg.is_empty() {
                 all_factless = false;
             }
-            // Seminaive variants for `roots`
-            if flat.pos.is_empty() {
-                let rc =
-                    RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
-                roots.push(rc.compile_variant(i, &r.name, &flat, &r.actions, &[], &mut nodes)?);
-            } else {
-                for v in 0..flat.pos.len() {
-                    let slices: Vec<usize> = (0..flat.pos.len())
-                        .map(|j| {
-                            if j < v {
-                                1
-                            } else if j == v {
-                                0
-                            } else {
-                                2
-                            }
-                        })
-                        .collect();
+            // Seminaive variants for `roots` (unused for non-colored `once` rulesets,
+            // which always run their naive `first` plan and never re-run incrementally).
+            if !(rs.once && !rs.colored) {
+                if flat.pos.is_empty() {
                     let rc = RuleCompiler::new(
                         &mut env,
                         &consts,
@@ -2311,9 +2297,38 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
                         &arg_sorts,
                         &mut used_idxs,
                     );
-                    roots.push(
-                        rc.compile_variant(i, &r.name, &flat, &r.actions, &slices, &mut nodes)?,
-                    );
+                    roots.push(rc.compile_variant(
+                        i,
+                        &r.name,
+                        &flat,
+                        &r.actions,
+                        &[],
+                        &mut nodes,
+                    )?);
+                } else {
+                    for v in 0..flat.pos.len() {
+                        let slices: Vec<usize> = (0..flat.pos.len())
+                            .map(|j| {
+                                if j < v {
+                                    1
+                                } else if j == v {
+                                    0
+                                } else {
+                                    2
+                                }
+                            })
+                            .collect();
+                        let rc = RuleCompiler::new(
+                            &mut env,
+                            &consts,
+                            &const_map,
+                            &arg_sorts,
+                            &mut used_idxs,
+                        );
+                        roots.push(
+                            rc.compile_variant(i, &r.name, &flat, &r.actions, &slices, &mut nodes)?,
+                        );
+                    }
                 }
             }
             // Naive variant (`Slice::All`) for `first`

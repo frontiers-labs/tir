@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64ifd --stage=isel %s | filecheck %s
 // RUN: tir mc --march=rv32ifd --stage=isel %s | filecheck %s
 
@@ -16,24 +14,33 @@ module {
     %4 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
     ptr.store %2, %4
     %5 = ptr.load %3 : !f32
-    %6 = fp.add %5, %0 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f32
+    %c5 = fp.capture %5 : !fp.computation<!f32, nearest_even, separate>
+    %c0 = fp.capture %0 : !fp.computation<!f32, nearest_even, separate>
+    %6c = fp.add %c5, %c0 : !fp.computation<!f32, nearest_even, separate>
+    %6 = fp.materialize %6c : !f32
     ptr.store %6, %3
     %7 = ptr.alloca {size = 8, align = 8} : !ptr.p<!f64>
     ptr.store %1, %7
     %8 = ptr.load %7 : !f64
-    %9 = fp.add %8, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
+    %c8 = fp.capture %8 : !fp.computation<!f64, nearest_even, separate>
+    %c1 = fp.capture %1 : !fp.computation<!f64, nearest_even, separate>
+    %9c = fp.add %c8, %c1 : !fp.computation<!f64, nearest_even, separate>
+    %9 = fp.materialize %9c : !f64
     func.return %9
   }
   module_end
 }
 
-// CHECK: asm.symbol {name = "roundtrip", arg_regs = [%[[V0:[0-9]+]]:FPR32, %[[V1:[0-9]+]]:FPR64, %[[V2:[0-9]+]]:GPR]
-// CHECK: riscv.fsw {rs1 = %[[V3:[0-9]+]]:GPR, fs2 = %[[V0]]:FPR32, imm = 0}
-// CHECK: riscv.sw {rs1 = %[[V4:[0-9]+]]:GPR, rs2 = %[[V2]]:GPR, imm = 0}
-// CHECK: riscv.flw {fd = %[[V5:[0-9]+]]:FPR32, rs1 = %[[V3]]:GPR, imm = 0}
-// CHECK: riscv.fadd.s.rne {fd = %[[V6:[0-9]+]]:FPR32, fs1 = %[[V5]]:FPR32, fs2 = %[[V0]]:FPR32}
-// CHECK: riscv.fsw {rs1 = %[[V3]]:GPR, fs2 = %[[V6]]:FPR32, imm = 0}
-// CHECK: riscv.fsd {rs1 = %[[V7:[0-9]+]]:GPR, fs2 = %[[V1]]:FPR64, imm = 0}
-// CHECK: riscv.fld {fd = %[[V8:[0-9]+]]:FPR64, rs1 = %[[V7]]:GPR, imm = 0}
-// CHECK: riscv.fadd.d.rne {fd = %[[V9:[0-9]+]]:FPR64, fs1 = %[[V8]]:FPR64, fs2 = %[[V1]]:FPR64}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @roundtrip(%[[V0:[0-9]+]]: !f32, %[[V1:[0-9]+]]: !f64, %[[V2:[0-9]+]]: !i32) -> !f64
+// CHECK: %[[V3:[0-9]+]] = ptr.alloca
+// CHECK: riscv.fsw %[[V3]], %[[V0]] {imm = 0}
+// CHECK: %[[V4:[0-9]+]] = ptr.alloca
+// CHECK: riscv.sw %[[V4]], %[[V2]] {imm = 0}
+// CHECK: %[[V5:[0-9]+]] = riscv.flw %[[V3]] {imm = 0} : !riscv.FPR32
+// CHECK: %[[V6:[0-9]+]] = riscv.fadd.s.rne %[[V5]], %[[V0]] : !riscv.FPR32
+// CHECK: riscv.fsw %[[V3]], %[[V6]] {imm = 0}
+// CHECK: %[[V7:[0-9]+]] = ptr.alloca
+// CHECK: riscv.fsd %[[V7]], %[[V1]] {imm = 0}
+// CHECK: %[[V8:[0-9]+]] = riscv.fld %[[V7]] {imm = 0} : !riscv.FPR64
+// CHECK: %[[V9:[0-9]+]] = riscv.fadd.d.rne %[[V8]], %[[V1]] : !riscv.FPR64
+// CHECK: func.return %[[V9]]

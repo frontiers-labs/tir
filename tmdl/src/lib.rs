@@ -5,6 +5,8 @@ mod encoding;
 mod error;
 mod expander;
 mod fninline;
+#[cfg(feature = "rust-cli")]
+pub mod isel_synth;
 #[cfg(feature = "json")]
 mod json;
 mod lexer;
@@ -34,7 +36,7 @@ pub type Spanned<T> = (T, Span);
 pub use compiler::build_backend;
 pub use compiler::{Action, Compiler, OutputKind};
 #[cfg(feature = "rust-cli")]
-pub use package::{build_backend_package, package_main};
+pub use package::{build_backend_package, build_backend_package_with_isel, package_main};
 pub use smtlibgen::{
     EncodingFieldMetadata, EncodingShapeMetadata, FlatStateFieldMetadata, InstructionMetadata,
     MemoryAccessMetadata, OperandMetadata, RegisterClassMetadata, SmtMetadata,

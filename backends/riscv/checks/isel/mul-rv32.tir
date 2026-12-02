@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv32im --stage=isel %s | filecheck %s
 
 module {
@@ -11,5 +9,5 @@ module {
 }
 
 // RV32 has no word multiply instruction; plain mul is the 32-bit operation.
-// CHECK: asm.symbol {name = "mul32", arg_regs = [%[[V0:[0-9]+]]:GPR, %[[V1:[0-9]+]]:GPR]
-// CHECK: riscv.mul {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0]]:GPR, rs2 = %[[V1]]:GPR}
+// CHECK-LABEL: func.func @mul32(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
+// CHECK: %[[V2:[0-9]+]] = riscv.mul %[[V0]], %[[V1]] : !riscv.GPR

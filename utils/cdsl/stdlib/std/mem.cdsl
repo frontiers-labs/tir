@@ -1,0 +1,10 @@
+// Memory and pointer denotational primitives.
+
+use std::core::{Bits, Nat};
+
+pub let load<P, S, T>: (P, S) -> T;
+pub let store<T, P, S>: (T, P, S) -> S;
+pub let ptradd<P0, W: Nat, P1>: (P0, Bits<W>) -> P1;
+pub let ptrdiff<P0, P1, W: Nat>: (P0, P1) -> Bits<W>;
+pub let null<P>: () -> P;
+pub let cmp<K, P0, P1>: (K, P0, P1) -> Bits<1>;

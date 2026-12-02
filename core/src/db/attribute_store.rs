@@ -32,6 +32,8 @@ enum Key {
     },
     Predicate(crate::attributes::Predicate),
     Segments(Vec<u64>),
+    SignedInt(i64),
+    BlockRef(u32),
 }
 
 impl PartialEq for Payload {
@@ -160,6 +162,39 @@ pub(super) fn literal(
 pub(super) fn int_literal(context: &PrimCtx<'_>, width: i64, value: i64) -> Option<i64> {
     let bits: tir_egglog::sort::BigInt = value.to_string().parse().ok()?;
     literal(context, width, bits)
+}
+
+pub(super) fn signed_int(context: &PrimCtx<'_>, value: i64) -> Option<i64> {
+    Some(intern_payload(
+        context,
+        Key::SignedInt(value),
+        AttributeValue::Int(value),
+    ))
+}
+
+pub(super) fn block_ref(context: &PrimCtx<'_>, block: u32) -> Option<i64> {
+    Some(intern_payload(
+        context,
+        Key::BlockRef(block),
+        AttributeValue::Block(crate::BlockId::new(block)),
+    ))
+}
+
+pub(super) fn operand_segments(
+    context: &PrimCtx<'_>,
+    value_count: i64,
+    pinned_mask: i64,
+    state_count: i64,
+) -> Option<i64> {
+    let values = usize::try_from(value_count).ok()?;
+    let states = u64::try_from(state_count).ok()?;
+    let mask = u64::try_from(pinned_mask).ok()?;
+    let mut sizes = Vec::with_capacity(values + 1);
+    for i in 0..values {
+        sizes.push(if (mask >> i) & 1 != 0 { 0 } else { 1 });
+    }
+    sizes.push(states);
+    Some(intern_segments(context, sizes))
 }
 
 pub(super) fn predicate(context: &PrimCtx<'_>, name: String) -> Option<i64> {

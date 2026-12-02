@@ -8,6 +8,11 @@ mod vsetvli;
 
 include!(concat!(env!("OUT_DIR"), "/riscv.rs"));
 
+#[allow(dead_code, unused_variables, unused_mut, clippy::all)]
+mod isel_generated {
+    include!(concat!(env!("OUT_DIR"), "/riscv_isel.rs"));
+}
+
 /// Parsed RISC-V target selection from `--march`/`--mcpu`/`--mattr`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TargetConfig {
@@ -402,6 +407,7 @@ tir::impl_target_machine! {
     pointer_bits: |config: &TargetConfig| config.xlen,
     abis: riscv_abis,
     sources: MODEL_CHECK_SOURCES,
+    isel: |root| isel_generated::run(isel_generated::OperationId::from_raw(root.number())),
 
     fn counter_registers(&self) -> Vec<(&'static str, u16, tir::backend::PerfCounter)> {
         use tir::backend::PerfCounter;

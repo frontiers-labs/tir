@@ -116,6 +116,12 @@ impl Context {
         )
     }
 
+    // Intern an [`AttributeValue`] into the IR database and return its handle.
+    pub(crate) fn encode_attribute(&self, value: crate::attributes::AttributeValue) -> i64 {
+        let engine = self.0.engine.borrow();
+        crate::db::attribute_store::encode_id(engine.database(), &self.0.next_id, value, None)
+    }
+
     /// Inspect the relations that own the live IR.
     pub fn database(&self) -> Ref<'_, Database> {
         Ref::map(self.0.engine.borrow(), EGraph::database)

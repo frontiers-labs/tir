@@ -1,4 +1,5 @@
 use crate::backend::{TargetMachine, isel::InstructionSelectPass};
+use crate::passes::{DeadCodeEliminationPass, DestructurePass};
 use tir::{Context, PassError, PassManager, builtin::ModuleOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +25,18 @@ pub fn structure(_context: &Context, _root: tir::OpHandle) -> Result<(), PassErr
 }
 
 pub fn build_pipeline(
-    _target: &dyn TargetMachine,
-    _context: &Context,
-    _stop: StopAfter,
+    target: &dyn TargetMachine,
+    context: &Context,
+    stop: StopAfter,
     _oracles: Oracles,
 ) -> PassManager {
-    PassManager::new()
+    let mut pm = PassManager::new();
+    pm.add_pass(DestructurePass::new());
+    pm.add_pass(DeadCodeEliminationPass::new());
+    pm.add_pass(target.isel_pass(context));
+    pm.add_pass(DeadCodeEliminationPass::new());
+    let _ = stop;
+    pm
 }
 
 pub fn lower_and_emit(

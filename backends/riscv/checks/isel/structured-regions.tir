@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64id --stage=isel %s | filecheck %s
 
 // Reading a gate's and a loop's regions puts their operations in the function's
@@ -34,8 +32,8 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "choose"
-// CHECK: riscv.addi {rd = %{{[0-9]+}}:GPR, rs1 = %[[V1:[0-9]+]]:GPR, imm = -7}
-// CHECK: riscv.addi {rd = %{{[0-9]+}}:GPR, rs1 = %[[V1]]:GPR, imm = 7}
-// CHECK: asm.symbol {name = "accumulate"
-// CHECK: riscv.addi {rd = %{{[0-9]+}}:GPR, rs1 = %{{[0-9]+}}:GPR, imm = 5}
+// CHECK-LABEL: func.func @choose(%{{[0-9]+}}: !i1, %[[V1:[0-9]+]]: !i64) -> !i64
+// CHECK: riscv.addi %[[V1]] {imm = 7} : !riscv.GPR
+// CHECK: riscv.addi %[[V1]] {imm = -7} : !riscv.GPR
+// CHECK-LABEL: func.func @accumulate(
+// CHECK: riscv.addi %{{[0-9]+}} {imm = 5} : !riscv.GPR
