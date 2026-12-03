@@ -82,15 +82,27 @@ pub fn import(
             parameters.push(ty);
             entry_args.push(context.builder().create_value(ty, None));
         }
-        let op = func_ops::func(
+        let defined_args = func
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(index, param)| param.noundef.then_some(index))
+            .collect::<Vec<_>>();
+        let mut op = func_ops::func(
             context,
             func.name.as_str(),
             ret_ty,
             FnType::new(context, &parameters, ret_ty),
             Some(region.id()),
         )
-        .at(builder.end())
-        .build();
+        .defined_arguments(&defined_args);
+        if let Some(signed) = func.signed_return_extension {
+            op = op.attr(
+                "return_extend_signed",
+                tir::attributes::AttributeValue::Bool(signed),
+            );
+        }
+        let op = op.at(builder.end()).build();
         callees.define(&func.name, op.fn_value());
         prepared.push((func, region, entry_args));
     }
@@ -806,9 +818,20 @@ fn lower_inst(
             if_false,
         } => {
             let cond = val!(cond, &Type::Int(1));
-            let t = val!(if_true, ty);
-            let f = val!(if_false, ty);
-            let selected_value = lower_select(context, body, cond, t, f, ty, layout)?;
+            let selected_value = if matches!(
+                (ty, if_true, if_false),
+                (
+                    Type::Int(_),
+                    ast::Operand::ConstInt(1),
+                    ast::Operand::ConstInt(0)
+                )
+            ) {
+                resize_unsigned(context, body, cond, lower_type(context, ty)?)
+            } else {
+                let selected = val!(if_true, ty);
+                let alternative = val!(if_false, ty);
+                lower_select(context, body, cond, selected, alternative, ty, layout)?
+            };
             values.insert(result.clone(), selected_value);
         }
         Inst::Br { dest } => {
@@ -881,8 +904,8 @@ fn lower_inst(
             args,
         } => {
             let mut arg_ids = Vec::with_capacity(args.len());
-            for (ty, op) in args {
-                arg_ids.push(val!(op, ty));
+            for arg in args {
+                arg_ids.push(val!(&arg.value, &arg.ty));
             }
             let ret_ty = lower_type(context, ret)?;
             match callee {
@@ -929,9 +952,25 @@ fn lower_inst(
                 }
                 _ => return Err(Error::Unsupported("invalid call target".into())),
             };
-            let o = func_ops::call(context, callee, arg_ids, ret_ty)
-                .at(body.end())
-                .build();
+            let mut call = func_ops::call(context, callee, arg_ids, ret_ty);
+            if args.iter().any(|arg| arg.signed_extension.is_some()) {
+                use tir::attributes::AttributeValue;
+                let extensions = args
+                    .iter()
+                    .map(|arg| {
+                        AttributeValue::Int(match arg.signed_extension {
+                            Some(true) => 1,
+                            Some(false) => 2,
+                            None => 0,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                call = call.attr(
+                    "abi_argument_extensions",
+                    AttributeValue::Array(extensions.into()),
+                );
+            }
+            let o = call.at(body.end()).build();
             if let Some(name) = result {
                 values.insert(name.clone(), o.result());
             }
@@ -1393,17 +1432,26 @@ fn lower_cast(
         CastOp::SIToFP | CastOp::UIToFP => {
             if cast == CastOp::SIToFP || non_negative {
                 append!(fp::from_si(context, input, result_ty))
+            } else if layout.pointer_width == 64
+                && IntegerType::view(context, context.view().get_value(input).ty())
+                    .is_some_and(|ty| ty.width() < 64)
+            {
+                let wide = append!(bops::extui(context, input, IntegerType::new(context, 64)));
+                append!(fp::from_si(context, wide, result_ty))
             } else {
                 append!(fp::from_ui(context, input, result_ty))
             }
         }
-        CastOp::FPToSI | CastOp::FPToUI => {
-            if cast == CastOp::FPToSI {
-                append!(fp::to_si(context, input, result_ty))
-            } else {
-                append!(fp::to_ui(context, input, result_ty))
-            }
+        CastOp::FPToSI => append!(fp::to_si(context, input, result_ty)),
+        CastOp::FPToUI
+            if layout.pointer_width == 64
+                && IntegerType::view(context, result_ty).is_some_and(|ty| ty.width() < 64) =>
+        {
+            // Every defined narrow unsigned result fits in the signed wide conversion.
+            let wide = append!(fp::to_si(context, input, IntegerType::new(context, 64)));
+            append!(bops::trunci(context, wide, result_ty))
         }
+        CastOp::FPToUI => append!(fp::to_ui(context, input, result_ty)),
         CastOp::FPExt | CastOp::FPTrunc => append!(fp::convert(context, input, result_ty)),
     }
 }

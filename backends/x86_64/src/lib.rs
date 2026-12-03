@@ -196,6 +196,160 @@ mod isa {
             register_views(self.config.features())
         }
 
+        fn native_return(&self) -> Option<tir::NativeIdentity> {
+            Some(<RetOp as tir::Operation>::native_identity())
+        }
+
+        fn native_call(&self) -> Option<tir::backend::target::NativeCall> {
+            use tir::Operation;
+            use tir::attributes::AttributeValue::Int;
+            use tir::backend::phys_attr;
+            use tir::backend::target::{
+                AbiInstruction, IndirectCallInstruction, NativeCall, SymbolInstruction, VectorCountInstruction,
+            };
+
+            let abi = self.selected_abi;
+            let adjustment = i64::from(abi.stack.align - abi.stack.slot_size);
+            let stack_adjust = |kind| AbiInstruction {
+                kind,
+                operands: vec![("dst", phys_attr(abi.sp)), ("imm", Int(adjustment))],
+            };
+            let integer_result = abi
+                .rets
+                .iter()
+                .find(|sequence| sequence.kind == tir::backend::abi::ValueKind::Int)?
+                .regs
+                .first()?;
+            Some(NativeCall {
+                call: SymbolInstruction {
+                    kind: CallOp::native_identity(),
+                    symbol_operand: "imm",
+                },
+                indirect: IndirectCallInstruction {
+                    kind: CallIndirectOp::native_identity(),
+                    target_operand: "target",
+                    register: (RegClass::GPR.id(), 11),
+                },
+                address: SymbolInstruction {
+                    kind: LeaRipOp::native_identity(),
+                    symbol_operand: "imm",
+                },
+                align_stack: stack_adjust(SubImmOp::native_identity()),
+                restore_stack: stack_adjust(AddImmOp::native_identity()),
+                vector_count: Some(VectorCountInstruction {
+                    instruction: AbiInstruction {
+                        kind: MovImm32Op::native_identity(),
+                        operands: vec![("dst", phys_attr((RegClass::GPR32.id(), integer_result.1)))],
+                    },
+                    count_operand: "imm",
+                }),
+                memset: Some("memset"),
+            })
+        }
+
+        fn native_branches(&self) -> Option<tir::backend::target::NativeBranches> {
+            use tir::Operation;
+            use tir::backend::target::{NativeBranches, SymbolInstruction};
+            Some(NativeBranches {
+                jump: SymbolInstruction { kind: JmpOp::native_identity(), symbol_operand: "imm" },
+                condition_class: RegClass::GPR8.id(),
+            })
+        }
+
+        fn stack_address(&self) -> Option<tir::backend::target::StackAddress> {
+            use tir::Operation;
+            Some(tir::backend::target::StackAddress {
+                kind: LeaBaseDispOp::native_identity(),
+                store: MovStoreDispOp::native_identity(),
+                load: MovLoadDispOp::native_identity(),
+                destination: "dst",
+                base: "base",
+                displacement: "imm",
+            })
+        }
+
+        fn return_extension(
+            &self,
+            class: tir::backend::regalloc::RegClassId,
+            signed: bool,
+        ) -> Option<(tir::backend::target::RegisterCopy, tir::backend::PhysReg)> {
+            use tir::Operation;
+            let kind = match (class, signed) {
+                (class, false) if class == RegClass::GPR8.id() => Movzx8To32Op::native_identity(),
+                (class, true) if class == RegClass::GPR8.id() => Movsx8To32Op::native_identity(),
+                (class, false) if class == RegClass::GPR16.id() => Movzx16To32Op::native_identity(),
+                (class, true) if class == RegClass::GPR16.id() => Movsx16To32Op::native_identity(),
+                _ => return None,
+            };
+            let &(_, index) = self.selected_abi.rets.iter()
+                .find(|sequence| sequence.kind == tir::backend::abi::ValueKind::Int)?
+                .regs.first()?;
+            Some((tir::backend::target::RegisterCopy {
+                kind,
+                source: "src",
+                destination: "dst",
+            }, (RegClass::GPR32.id(), index)))
+        }
+
+        fn parallel_copy_stack(&self) -> Option<tir::backend::target::ParallelCopyStack> {
+            use tir::Operation;
+            use tir::backend::target::{ParallelCopyStack, StackCopyAccess};
+
+            let access = |class, save, restore| StackCopyAccess {
+                class,
+                save,
+                restore,
+                source: "src",
+                destination: "dst",
+                base: "base",
+                displacement: "imm",
+            };
+            Some(ParallelCopyStack {
+                slot_size: 16,
+                accesses: vec![
+                    access(
+                        RegClass::GPR.id(),
+                        MovStoreDispOp::native_identity(),
+                        MovLoadDispOp::native_identity(),
+                    ),
+                    access(
+                        RegClass::XMM128.id(),
+                        MovupsStoreDispOp::native_identity(),
+                        MovupsLoadDispOp::native_identity(),
+                    ),
+                ],
+            })
+        }
+
+        fn register_copy(
+            &self,
+            class: tir::backend::regalloc::RegClassId,
+        ) -> Option<tir::backend::target::RegisterCopy> {
+            use tir::Operation;
+            let kind = if class == RegClass::GPR8.id() {
+                Mov8Op::native_identity()
+            } else if class == RegClass::GPR16.id() {
+                Mov16Op::native_identity()
+            } else if class == RegClass::GPR32.id() {
+                Mov32Op::native_identity()
+            } else if class == RegClass::GPR.id() {
+                MovOp::native_identity()
+            } else if class == RegClass::XMM.id() {
+                MovsdOp::native_identity()
+            } else if class == RegClass::XMM32.id() {
+                MovssOp::native_identity()
+            } else if class == RegClass::XMMzx.id() || class == RegClass::XMM32zx.id() {
+                MovapsOp::native_identity()
+            } else {
+                return None;
+            };
+            Some(tir::backend::target::RegisterCopy {
+                kind,
+                source: "src",
+                destination: "dst",
+            })
+        }
+
         fn object_format(&self) -> Option<tir::backend::binary::ObjectFormatInfo> {
             Some(object_format())
         }

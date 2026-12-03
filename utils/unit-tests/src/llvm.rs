@@ -10,9 +10,11 @@ fn import_rejects_unsupported_float_width() {
         functions: vec![Function {
             name: "unsupported_float".into(),
             ret: Type::Void,
+            signed_return_extension: None,
             params: vec![Param {
                 name: "%value".into(),
                 ty: Type::Float(128),
+                noundef: false,
             }],
             blocks: vec![Block {
                 label: None,

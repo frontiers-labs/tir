@@ -1,0 +1,70 @@
+use std::core::*;
+use analysis::cfg::CfgRegion;
+use dialects::{asm, func};
+use ir::types::{AttrHandle, ValueId};
+use ir::{AttrOwner, Attribute, Block, Def, Operand, Operation, OptRegion, Place, Value, ValueSpec, assigned_register, int_attr_value, phys_reg_class, phys_reg_index, signed_int_attribute, spill_slot};
+use values::Expr;
+
+pub let SpillMove: Relation<(String, OperationKind, OperationKind, String, String, String, String, AttrHandle, Int)>;
+pub let SpillRegisterView: Relation<(String, Int, String, AttrHandle)>;
+
+pub let HasSpillFrame: Relation<OperationId>;
+
+enum SpillKey { Move(OperationId, Int) }
+let SpillOp: Fresh<SpillKey, OperationId>;
+let Copy: Relation<(OperationId, Int, ValueId, ValueId, AttrHandle, AttrHandle, Int)>;
+let Move: Relation<(OperationId, Int, OperationKind, String, AttrHandle, String, String, AttrHandle, Int, Int)>;
+let Lowered: Relation<(OperationId, Int)>;
+let SpillOverlap: Relation<OperationId>;
+
+pub let schedule = {
+    let frame<f, base>: Rule(Attribute(AttrOwner::Op(f), "native_spill_base", base) -> HasSpillFrame(f));
+    let copy<f, r, en, fp, fi, fd, fl, b, order, op, slot, i, d, l, src, dst, n, o, site, e, ty, decl, regs, slots, base>: Rule((
+        CfgRegion(r, f, en), Operation(f, func::func.kind, fp, fi, fd, fl),
+        Block(b, OptRegion::Some(r), order), Operation(op, asm::pcopy.kind, Place::InBlock(b), i, d, l),
+        Attribute(AttrOwner::Op(f), "assignment", regs),
+        Attribute(AttrOwner::Op(f), "spill_slots", slots),
+        Attribute(AttrOwner::Op(f), "native_spill_base", base),
+        Operand(op, slot, Expr::At(src, n, o, site, e)),
+        Value(Def::Result(op), slot, ValueSpec::Of(dst, ty, decl))
+    ) -> Copy(op, slot, src, dst, regs, slots, int_attr_value(base)));
+    let store<op, port, src, dst, regs, slots, first, file, store, load, rs, rd, base, disp, sp, width, reg, wide, slot>: Rule((
+        Copy(op, port, src, dst, regs, slots, first), SpillMove(file, store, load, rs, rd, base, disp, sp, width),
+        reg == assigned_register(regs, src), slot == spill_slot(slots, dst),
+        SpillRegisterView(phys_reg_class(reg), phys_reg_index(reg), file, wide)
+    ) -> (Move(op, port, store, rs, wide, base, disp, sp, first + slot * width, -1), Lowered(op, port)));
+    let load<op, port, src, dst, regs, slots, first, file, store, load, rs, rd, base, disp, sp, width, reg, wide, slot>: Rule((
+        Copy(op, port, src, dst, regs, slots, first), SpillMove(file, store, load, rs, rd, base, disp, sp, width),
+        reg == assigned_register(regs, dst), slot == spill_slot(slots, src),
+        SpillRegisterView(phys_reg_class(reg), phys_reg_index(reg), file, wide)
+    ) -> (Move(op, port, load, rd, wide, base, disp, sp, first + slot * width, 4), Lowered(op, port)));
+    let same_slot<op, port, src, dst, regs, slots, first>: Rule((
+        Copy(op, port, src, dst, regs, slots, first), spill_slot(slots, src) == spill_slot(slots, dst)
+    ) -> Lowered(op, port));
+    let overlap<op, s, t, sk, lk, sf, lf, sr, lr, sb, lb, sd, ld, sp, offset>: Rule((
+        Move(op, s, sk, sf, sr, sb, sd, sp, offset, -1), Move(op, t, lk, lf, lr, lb, ld, sp, offset, 4)
+    ) -> SpillOverlap(op));
+    let operand<op, port, expr>: Rule((
+        Lowered(op, port), !SpillOverlap(op), Operand(op, port, expr)
+    ) -> delete(Operand(op, port)));
+    let result<op, port, spec>: Rule((
+        Lowered(op, port), !SpillOverlap(op), Value(Def::Result(op), port, spec)
+    ) -> delete(Value(Def::Result(op), port)));
+    // Read register sources before the parallel register copy. Load into
+    // register destinations after that copy has released its temporary stack.
+    let emit<op, port, k, field, reg, base, disp, sp, offset, step, p, i, d, l>: Rule((
+        Move(op, port, k, field, reg, base, disp, sp, offset, step), !SpillOverlap(op),
+        Operation(op, asm::pcopy.kind, p, i, d, l)
+    ) -> (
+        Operation(SpillOp(SpillKey::Move(op, port)), k, p, i + step, -1, l),
+        Attribute(AttrOwner::Op(SpillOp(SpillKey::Move(op, port))), field, reg),
+        Attribute(AttrOwner::Op(SpillOp(SpillKey::Move(op, port))), base, sp),
+        Attribute(AttrOwner::Op(SpillOp(SpillKey::Move(op, port))), disp, signed_int_attribute(offset))
+    ));
+    Schedule::Seq(List(
+        Schedule::Once(List(frame, copy)),
+        Schedule::Once(List(store, load, same_slot)),
+        Schedule::Once(List(overlap)),
+        Schedule::Once(List(operand, result, emit))
+    ))
+};

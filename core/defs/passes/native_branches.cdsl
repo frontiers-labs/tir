@@ -1,0 +1,266 @@
+use std::core::*;
+use analysis::cfg::CfgRegion;
+use dialects::{builtin, cfg, func};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::{AttrOwner, Attribute, Block, Def, Operand, Operation, OptRegion, Place, Successor,
+    SuccessorArgument, Value, ValueSpec, assigned_register, attr_array_get, attr_array_len,
+    block_ref_attribute, predicate_attribute, segments_3, spill_slot};
+use values::{Expr, Node};
+
+pub let BoolType: Relation<TypeId>;
+pub let BranchValueType: Relation<(TypeId, TypeId)>;
+pub let NativeJump: Relation<(OperationKind, String)>;
+pub let NativeBranchTarget: Relation<(OperationKind, String)>;
+pub let BadBranch: Relation<(OperationId, String)>;
+
+let NativeBlock: Relation<(OperationId, RegionId, BlockId, BlockId)>;
+let native_block<f, r, entry, fp, fi, fd, fl, b, order>: Rule((
+    CfgRegion(r, f, entry), Operation(f, func::func.kind, fp, fi, fd, fl),
+    Block(b, OptRegion::Some(r), order)
+) -> NativeBlock(f, r, entry, b));
+
+// Target-independent lowering of `cfg.switch` to `cmpi eq` + `cfg.cond_br` chains
+// so instruction selection lowers every comparison and branch through the e-graph.
+enum SwitchBlockKey { Case(OperationId, Int) }
+enum SwitchOpKey { Const(OperationId, Int), Cmp(OperationId, Int), Branch(OperationId, Int) }
+enum SwitchValKey { Const(OperationId, Int), Cmp(OperationId, Int) }
+
+let SwBlock: Fresh<SwitchBlockKey, BlockId>;
+let SwOp: Fresh<SwitchOpKey, OperationId>;
+let SwVal: Fresh<SwitchValKey, ValueId>;
+
+let SwitchInfo: Relation<(OperationId, RegionId, BlockId, Int, Int, ValueId, TypeId, AttrHandle, Int, Pair<Int, Vec<OperationId>>)>;
+let SwitchCase: Relation<(OperationId, Int)>;
+let SwitchEdgeArgs: Table<(OperationId, Int), Int, Merge::Max>;
+let SwitchCaseBlock: Relation<(OperationId, Int, BlockId, Int)>;
+let SwitchCaseNext: Relation<(OperationId, Int, BlockId, Int)>;
+
+pub let lower_switches = {
+    let find<f, r, entry, b, order, op, pos, disp, loc, cases, sel, n, own, site, ep, def, dsl, ty, decl>: Rule((
+        NativeBlock(f, r, entry, b), Block(b, OptRegion::Some(r), order),
+        Operation(op, cfg::r#switch.kind, Place::InBlock(b), pos, disp, loc),
+        Attribute(AttrOwner::Op(op), "cases", cases),
+        Operand(op, 0, Expr::At(sel, n, own, site, ep)),
+        Value(def, dsl, ValueSpec::Of(sel, ty, decl))
+    ) -> SwitchInfo(op, r, b, order, pos, sel, ty, cases, attr_array_len(cases), loc));
+    let case_init<op, r, b, ord, pos, sel, ty, cases, count, loc>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), count > 0
+    ) -> SwitchCase(op, 0));
+    let case_step<op, r, b, ord, pos, sel, ty, cases, count, loc, i>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc),
+        SwitchCase(op, i), i + 1 < count
+    ) -> SwitchCase(op, i + 1));
+    let edge_zero<op, r, b, ord, pos, sel, ty, cases, count, loc, edge, dst>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), Successor(op, edge, dst)
+    ) -> SwitchEdgeArgs(op, edge, 0));
+    let edge_count<op, r, b, ord, pos, sel, ty, cases, count, loc, edge, psl, oslot>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SuccessorArgument(op, edge, psl, oslot)
+    ) -> SwitchEdgeArgs(op, edge, psl + 1));
+    let blk_first<op, r, b, ord, pos, sel, ty, cases, count, loc>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, 0)
+    ) -> SwitchCaseBlock(op, 0, b, pos));
+    let blk_rest<op, r, b, ord, pos, sel, ty, cases, count, loc, i>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, i), i > 0
+    ) -> (
+        Block(SwBlock(SwitchBlockKey::Case(op, i)), OptRegion::Some(r), 50000 + ord * 64 + i),
+        SwitchCaseBlock(op, i, SwBlock(SwitchBlockKey::Case(op, i)), 0)
+    ));
+    let next_chain<op, r, b, ord, pos, sel, ty, cases, count, loc, i>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, i), i + 1 < count
+    ) -> SwitchCaseNext(op, i, SwBlock(SwitchBlockKey::Case(op, i + 1)), 0));
+    let next_default<op, r, b, ord, pos, sel, ty, cases, count, loc, i, def_dst, def_args>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, i), i + 1 == count,
+        Successor(op, count, def_dst), SwitchEdgeArgs(op, count, def_args)
+    ) -> SwitchCaseNext(op, i, def_dst, def_args));
+    let emit_empty<op, r, b, ord, pos, sel, ty, cases, loc, dst>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, 0, loc), Successor(op, 0, dst)
+    ) -> (
+        Operation(SwOp(SwitchOpKey::Branch(op, 0)), cfg::br.kind, Place::InBlock(b), pos, -1, loc),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Branch(op, 0))), "dest", block_ref_attribute(dst)),
+        Successor(SwOp(SwitchOpKey::Branch(op, 0)), 0, dst)
+    ));
+    let emit_empty_arg<op, r, b, ord, pos, sel, ty, cases, loc, psl, oslot, expr>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, 0, loc),
+        SuccessorArgument(op, 0, psl, oslot), Operand(op, oslot, expr)
+    ) -> (
+        Operand(SwOp(SwitchOpKey::Branch(op, 0)), psl, expr),
+        SuccessorArgument(SwOp(SwitchOpKey::Branch(op, 0)), 0, psl, psl)
+    ));
+    let emit_case<op, r, b, ord, pos, sel, ty, cases, count, loc, i, cblk, cpos, dst, nblk, targs, fargs, bty>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc),
+        SwitchCaseBlock(op, i, cblk, cpos), SwitchCaseNext(op, i, nblk, fargs),
+        Successor(op, i, dst), SwitchEdgeArgs(op, i, targs), BoolType(bty)
+    ) -> (
+        Operation(SwOp(SwitchOpKey::Const(op, i)), builtin::constant.kind, Place::InBlock(cblk), cpos, -1, loc),
+        Value(Def::Result(SwOp(SwitchOpKey::Const(op, i))), 0, ValueSpec::Of(SwVal(SwitchValKey::Const(op, i)), ty, ty)),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Const(op, i))), "value", attr_array_get(cases, i)),
+        Operation(SwOp(SwitchOpKey::Cmp(op, i)), builtin::cmpi.kind, Place::InBlock(cblk), cpos + 1, -1, loc),
+        Value(Def::Result(SwOp(SwitchOpKey::Cmp(op, i))), 0, ValueSpec::Of(SwVal(SwitchValKey::Cmp(op, i)), bty, bty)),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Cmp(op, i))), "predicate", predicate_attribute("eq")),
+        Operand(SwOp(SwitchOpKey::Cmp(op, i)), 0, Expr::At(sel, Node::Anchor(sel), vec_empty(), r, 0)),
+        Operand(SwOp(SwitchOpKey::Cmp(op, i)), 1, Expr::At(SwVal(SwitchValKey::Const(op, i)), Node::Anchor(SwVal(SwitchValKey::Const(op, i))), vec_empty(), r, 0)),
+        Operation(SwOp(SwitchOpKey::Branch(op, i)), cfg::cond_br.kind, Place::InBlock(cblk), cpos + 2, -1, loc),
+        Operand(SwOp(SwitchOpKey::Branch(op, i)), 0, Expr::At(SwVal(SwitchValKey::Cmp(op, i)), Node::Anchor(SwVal(SwitchValKey::Cmp(op, i))), vec_empty(), r, 0)),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Branch(op, i))), "true_dest", block_ref_attribute(dst)),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Branch(op, i))), "false_dest", block_ref_attribute(nblk)),
+        Attribute(AttrOwner::Op(SwOp(SwitchOpKey::Branch(op, i))), "operand_segment_sizes", segments_3(1, targs, fargs)),
+        Successor(SwOp(SwitchOpKey::Branch(op, i)), 0, dst),
+        Successor(SwOp(SwitchOpKey::Branch(op, i)), 1, nblk)
+    ));
+    let emit_true_arg<op, r, b, ord, pos, sel, ty, cases, count, loc, i, psl, oslot, expr>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, i),
+        SuccessorArgument(op, i, psl, oslot), Operand(op, oslot, expr)
+    ) -> (
+        Operand(SwOp(SwitchOpKey::Branch(op, i)), 1 + psl, expr),
+        SuccessorArgument(SwOp(SwitchOpKey::Branch(op, i)), 0, psl, 1 + psl)
+    ));
+    let emit_default_arg<op, r, b, ord, pos, sel, ty, cases, count, loc, i, targs, psl, oslot, expr>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SwitchCase(op, i), i + 1 == count,
+        SwitchEdgeArgs(op, i, targs), SuccessorArgument(op, count, psl, oslot), Operand(op, oslot, expr)
+    ) -> (
+        Operand(SwOp(SwitchOpKey::Branch(op, i)), 1 + targs + psl, expr),
+        SuccessorArgument(SwOp(SwitchOpKey::Branch(op, i)), 1, psl, 1 + targs + psl)
+    ));
+    let del_op<op, r, b, ord, pos, sel, ty, cases, count, loc, disp>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc),
+        Operation(op, cfg::r#switch.kind, Place::InBlock(b), pos, disp, loc)
+    ) -> delete(Operation(op, cfg::r#switch.kind, Place::InBlock(b), pos, disp, loc)));
+    let del_opnd<op, r, b, ord, pos, sel, ty, cases, count, loc, slot, expr>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), Operand(op, slot, expr)
+    ) -> delete(Operand(op, slot)));
+    let del_attr<op, r, b, ord, pos, sel, ty, cases, count, loc, name, attr>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), Attribute(AttrOwner::Op(op), name, attr)
+    ) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let del_succ<op, r, b, ord, pos, sel, ty, cases, count, loc, edge, dst>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), Successor(op, edge, dst)
+    ) -> delete(Successor(op, edge)));
+    let del_sarg<op, r, b, ord, pos, sel, ty, cases, count, loc, edge, psl, oslot>: Rule((
+        SwitchInfo(op, r, b, ord, pos, sel, ty, cases, count, loc), SuccessorArgument(op, edge, psl, oslot)
+    ) -> delete(SuccessorArgument(op, edge, psl)));
+    Schedule::Seq(List(
+        Schedule::Once(List(native_block)),
+        Schedule::Once(List(find)),
+        Schedule::Once(List(case_init, edge_zero, edge_count)),
+        Schedule::Saturate(List(case_step)),
+        Schedule::Once(List(blk_first, blk_rest, next_chain, next_default)),
+        Schedule::Once(List(emit_empty, emit_empty_arg, emit_case, emit_true_arg, emit_default_arg)),
+        Schedule::Once(List(del_op, del_opnd, del_attr, del_succ, del_sarg))
+    ))
+};
+
+pub let prepare = {
+    let retag<f, r, entry, b, slot, v, ty, decl, reg>: Rule((
+        NativeBlock(f, r, entry, b), b != entry,
+        Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl)), BranchValueType(ty, reg), ty != reg
+    ) -> (
+        delete(Value(Def::BlockArg(b), slot)),
+        Value(Def::BlockArg(b), slot, ValueSpec::Of(v, reg, reg))
+    ));
+    Schedule::Seq(List(Schedule::Once(List(native_block)), Schedule::Once(List(retag))))
+};
+
+enum BranchOpKey { Fallthrough(OperationId) }
+let BranchOp: Fresh<BranchOpKey, OperationId>;
+
+let CfgJump: Relation<(OperationId, OperationId)>;
+let MachineBranch: Relation<(OperationId, OperationId, OperationKind, String, BlockId)>;
+let MachineFallthrough: Relation<(OperationId, OperationKind, String, BlockId)>;
+let HasFallthrough: Relation<OperationId>;
+let Branch: Relation<(OperationId, OperationId)>;
+let DirectJump: Relation<(OperationId, OperationKind, String, BlockId)>;
+let LoweredJump: Relation<OperationId>;
+let EdgeOperand: Relation<(OperationId, Int)>;
+let EdgeBound: Relation<(OperationId, Int, Int)>;
+
+pub let plan = {
+    let direct<f, r, entry, b, op, i, d, l>: Rule((
+        NativeBlock(f, r, entry, b), Operation(op, cfg::br.kind, Place::InBlock(b), i, d, l)
+    ) -> (CfgJump(f, op), Branch(f, op)));
+    let machine<f, r, entry, b, op, k, i, d, l, field, dst>: Rule((
+        NativeBlock(f, r, entry, b), Operation(op, k, Place::InBlock(b), i, d, l),
+        NativeBranchTarget(k, field), Successor(op, 0, dst)
+    ) -> (MachineBranch(f, op, k, field, dst), Branch(f, op)));
+    let machine_fallthrough<f, op, k, field, taken, fallthrough, jump_kind, jump_field>: Rule((
+        MachineBranch(f, op, k, field, taken), Successor(op, 1, fallthrough),
+        NativeJump(jump_kind, jump_field)
+    ) -> (MachineFallthrough(op, jump_kind, jump_field, fallthrough), HasFallthrough(op)));
+    let unconditional_jump<f, op, dst, kind, field>: Rule((
+        CfgJump(f, op), Successor(op, 0, dst), NativeJump(kind, field)
+    ) -> (DirectJump(op, kind, field, dst), LoweredJump(op)));
+    let edge_operand<f, op, edge, slot, operand>: Rule((
+        Branch(f, op), SuccessorArgument(op, edge, slot, operand)
+    ) -> EdgeOperand(op, operand));
+    let edge_bound_reg<f, op, edge, dst, slot, operand, src, n, own, site, epoch, v, ty, decl, assignment, reg>: Rule((
+        Branch(f, op), Successor(op, edge, dst), SuccessorArgument(op, edge, slot, operand),
+        Operand(op, operand, Expr::At(src, n, own, site, epoch)),
+        Value(Def::BlockArg(dst), slot, ValueSpec::Of(v, ty, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        reg == assigned_register(assignment, src), reg == assigned_register(assignment, v)
+    ) -> EdgeBound(op, edge, slot));
+    let edge_bound_spill<f, op, edge, dst, slot, operand, src, n, own, site, epoch, v, ty, decl, slots, sp>: Rule((
+        Branch(f, op), Successor(op, edge, dst), SuccessorArgument(op, edge, slot, operand),
+        Operand(op, operand, Expr::At(src, n, own, site, epoch)),
+        Value(Def::BlockArg(dst), slot, ValueSpec::Of(v, ty, decl)),
+        Attribute(AttrOwner::Op(f), "spill_slots", slots),
+        sp == spill_slot(slots, src), sp == spill_slot(slots, v)
+    ) -> EdgeBound(op, edge, slot));
+    let unsupported<f, op>: Rule((
+        CfgJump(f, op), !LoweredJump(op)
+    ) -> BadBranch(op, "no native jump instruction"));
+    let unsupported_fallthrough<f, op, k, field, taken, fallthrough>: Rule((
+        MachineBranch(f, op, k, field, taken), Successor(op, 1, fallthrough), !HasFallthrough(op)
+    ) -> BadBranch(op, "no native jump instruction for branch fallthrough"));
+    let unexpected_operand<f, op, slot, expr>: Rule((
+        CfgJump(f, op), Operand(op, slot, expr), !EdgeOperand(op, slot)
+    ) -> BadBranch(op, "unexpected operand"));
+    let unmatched_argument<f, op, edge, slot, operand>: Rule((
+        Branch(f, op), SuccessorArgument(op, edge, slot, operand), !EdgeBound(op, edge, slot)
+    ) -> BadBranch(op, "edge argument has no matching register assignment"));
+    let unmatched_parameter<f, op, edge, dst, slot, spec>: Rule((
+        Branch(f, op), Successor(op, edge, dst), Value(Def::BlockArg(dst), slot, spec),
+        !EdgeBound(op, edge, slot)
+    ) -> BadBranch(op, "destination parameter has no matching edge argument"));
+    Schedule::Seq(List(
+        Schedule::Once(List(native_block)),
+        Schedule::Once(List(direct, machine)),
+        Schedule::Once(List(unconditional_jump, machine_fallthrough, edge_operand, edge_bound_reg, edge_bound_spill)),
+        Schedule::Once(List(unsupported, unsupported_fallthrough, unexpected_operand, unmatched_argument, unmatched_parameter))
+    ))
+};
+
+pub let publish = {
+    let clear_cfg_attr<f, op, field, attr>: Rule((
+        CfgJump(f, op), Attribute(AttrOwner::Op(op), field, attr)
+    ) -> delete(Attribute(AttrOwner::Op(op), field)));
+    let clear_machine_target<f, op, k, field, dst, attr>: Rule((
+        MachineBranch(f, op, k, field, dst), Attribute(AttrOwner::Op(op), field, attr)
+    ) -> delete(Attribute(AttrOwner::Op(op), field)));
+    let clear_arg<f, op, edge, slot, operand>: Rule((
+        Branch(f, op), SuccessorArgument(op, edge, slot, operand)
+    ) -> (delete(SuccessorArgument(op, edge, slot)), delete(Operand(op, operand))));
+    let clear_parameter<f, r, entry, b, slot, spec>: Rule((
+        NativeBlock(f, r, entry, b), b != entry, Value(Def::BlockArg(b), slot, spec)
+    ) -> delete(Value(Def::BlockArg(b), slot)));
+    let replace_cfg<f, op, place, i, d, l, kind, field, dst>: Rule((
+        CfgJump(f, op), Operation(op, cfg::br.kind, place, i, d, l), DirectJump(op, kind, field, dst)
+    ) -> (
+        delete(Operation(op, cfg::br.kind, place, i, d, l)), Operation(op, kind, place, i, d, l),
+        Attribute(AttrOwner::Op(op), field, block_ref_attribute(dst)), Successor(op, 0, dst)
+    ));
+    let retarget_machine<f, op, k, field, dst>: Rule(
+        MachineBranch(f, op, k, field, dst) -> Attribute(AttrOwner::Op(op), field, block_ref_attribute(dst))
+    );
+    let emit_fallthrough<op, k, b, pos, d, l, jump_kind, jump_field, fallthrough>: Rule((
+        MachineFallthrough(op, jump_kind, jump_field, fallthrough),
+        Operation(op, k, Place::InBlock(b), pos, d, l)
+    ) -> (
+        delete(Successor(op, 1)),
+        Operation(BranchOp(BranchOpKey::Fallthrough(op)), jump_kind, Place::InBlock(b), pos + 1, -1, l),
+        Attribute(AttrOwner::Op(BranchOp(BranchOpKey::Fallthrough(op))), jump_field, block_ref_attribute(fallthrough)),
+        Successor(BranchOp(BranchOpKey::Fallthrough(op)), 0, fallthrough)
+    ));
+    Schedule::Seq(List(
+        Schedule::Once(List(clear_cfg_attr, clear_machine_target, clear_arg, clear_parameter)),
+        Schedule::Once(List(replace_cfg, retarget_machine, emit_fallthrough))
+    ))
+};

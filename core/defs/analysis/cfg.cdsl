@@ -895,6 +895,42 @@ pub let analyze = memo |root: OperationId| {
     )
 };
 
+pub let basic = memo |root: OperationId| {
+    let seed: Rule(() -> ScopeOp(arg(0)));
+    let in_region<owner, region, mode, slot, entry, node, kind, pos, disp, loc>: Rule((
+        ScopeOp(owner), Region(region, mode, OptOp::Some(owner), slot, entry),
+        Operation(node, kind, Place::InGraph(region), pos, disp, loc)
+    ) -> ScopeOp(node));
+    let in_block<owner, region, mode, slot, entry, block, index, node, kind, pos, disp, loc>: Rule((
+        ScopeOp(owner), Region(region, mode, OptOp::Some(owner), slot, entry), Block(block, OptRegion::Some(region), index),
+        Operation(node, kind, Place::InBlock(block), pos, disp, loc)
+    ) -> ScopeOp(node));
+    let module_op<node, place, pos, disp, loc>: Rule((
+        ScopeOp(node),
+        Operation(node, dialects::builtin::module.kind, place, pos, disp, loc)
+    ) -> ModuleOp(node));
+    let region<owner, r, slot, entry>: Rule((
+        ScopeOp(owner), !ModuleOp(owner),
+        Region(r, "cfg", OptOp::Some(owner), slot, OptBlock::Some(entry))
+    ) -> CfgRegion(r, owner, entry));
+    let edge<r, owner, entry, src, l1, term, kind, pos, disp, loc, slot, dst, l2>: Rule((
+        CfgRegion(r, owner, entry), Block(src, OptRegion::Some(r), l1),
+        Operation(term, kind, Place::InBlock(src), pos, disp, loc),
+        Successor(term, slot, dst), Block(dst, OptRegion::Some(r), l2)
+    ) -> CfgEdge(r, src, slot, dst));
+    (
+        Schedule::Seq(List(
+            Schedule::Saturate(List(seed, in_region, in_block, module_op)),
+            Schedule::Once(List(region)),
+            Schedule::Once(List(edge)),
+        )),
+        {
+            CfgRegion: output_table(region, 0),
+            CfgEdge: output_table(edge, 0),
+        },
+    )
+};
+
 pub let loops = memo |root: OperationId| {
     let seed: Rule(() -> ScopeOp(arg(0)));
     let in_region<owner, region, mode, slot, entry, node, kind, pos, disp, loc>: Rule((

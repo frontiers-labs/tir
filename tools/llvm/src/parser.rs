@@ -255,6 +255,14 @@ where
     }
 }
 
+fn signed_abi_extension(token: &Token<'_>) -> Option<bool> {
+    match token {
+        Token::Ident("signext") => Some(true),
+        Token::Ident("zeroext") => Some(false),
+        _ => None,
+    }
+}
+
 fn module<'src, I>() -> impl Parser<'src, I, Result<Module, Error>, Extra<'src>>
 where
     I: ValueInput<'src, Token = Token<'src>, Span = Span>,
@@ -559,10 +567,10 @@ where
         let arg_attr = choice((
             any()
                 .filter(|t: &Token| matches!(t, Token::Ident(s) if SKIP.contains(s)))
-                .ignored(),
-            just(Token::Ident("align")).ignore_then(select! { Token::Int(_) => () }),
+                .map(|token| signed_abi_extension(&token)),
+            just(Token::Ident("align")).ignore_then(select! { Token::Int(_) => None }),
             just(Token::Ident("dereferenceable")).ignore_then(
-                select! { Token::Int(_) => () }
+                select! { Token::Int(_) => None }
                     .delimited_by(just(Token::LParen), just(Token::RParen)),
             ),
             just(Token::Ident("captures")).ignore_then(
@@ -570,11 +578,19 @@ where
                     .and_is(just(Token::RParen).not())
                     .repeated()
                     .delimited_by(just(Token::LParen), just(Token::RParen))
-                    .ignored(),
+                    .to(None),
             ),
         ))
         .repeated();
-        let arg = ty.clone().then_ignore(arg_attr).then(operand.clone());
+        let arg = ty
+            .clone()
+            .then(arg_attr.collect::<Vec<_>>())
+            .then(operand.clone())
+            .map(|((ty, attrs), value)| CallArgument {
+                ty,
+                value,
+                signed_extension: attrs.into_iter().flatten().next(),
+            });
         let args = arg
             .separated_by(just(Token::Comma))
             .collect::<Vec<_>>()
@@ -651,17 +667,21 @@ where
 
     let param = ty
         .clone()
-        .then_ignore(skip)
+        .then(skip.collect::<Vec<_>>())
         .then(local)
-        .map(|(ty, name)| Param { name, ty });
+        .map(|((ty, attrs), name)| Param {
+            name,
+            ty,
+            noundef: attrs.contains(&Token::Ident("noundef")),
+        });
     let params = param
         .separated_by(just(Token::Comma))
         .collect::<Vec<_>>()
         .delimited_by(just(Token::LParen), just(Token::RParen));
 
     let function = just(Token::Ident("define"))
-        .ignore_then(skip)
-        .ignore_then(ty.clone())
+        .ignore_then(skip.collect::<Vec<_>>())
+        .then(ty.clone())
         .then(select! { Token::Global(n) => n.to_string() })
         .then(params)
         // Skip anything between the signature and the opening brace: attribute
@@ -670,7 +690,10 @@ where
         .then_ignore(just(Token::LBrace))
         .then(body)
         .then_ignore(just(Token::RBrace))
-        .map(|(((ret, name), params), items)| build_function(name, ret, params, items));
+        .map(|((((attrs, ret), name), params), items)| {
+            let signed_return_extension = attrs.iter().find_map(signed_abi_extension);
+            build_function(name, ret, signed_return_extension, params, items)
+        });
 
     choice((
         function.map(|function| Ok(Some(TopItem::Function(function)))),
@@ -758,6 +781,7 @@ enum Item {
 fn build_function(
     name: String,
     ret: Type,
+    signed_return_extension: Option<bool>,
     params: Vec<Param>,
     items: Vec<Option<Item>>,
 ) -> Function {
@@ -785,6 +809,7 @@ fn build_function(
     Function {
         name,
         ret,
+        signed_return_extension,
         params,
         blocks,
     }

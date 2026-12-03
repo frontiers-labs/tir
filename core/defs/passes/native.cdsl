@@ -1,0 +1,832 @@
+use std::core::*;
+use analysis::cfg::{CfgEdge, CfgRegion};
+use dialects::{asm, builtin, func, ptr};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::{
+    AttrOwner, Attribute, Block, Def, Operand, Operation, OptRegion, Place, TypeArgument, TypeCtor, TypeTerm, Value, ValueSpec,
+    assigned_register, assignment_attr, attr_array_append, attr_array_get, attr_array_len, attr_dict_key, attr_dict_len, attr_dict_val, bool_attribute, int_attr_value, ctor_variadic_tail, phys_reg_class, phys_reg_index, segments_2, segments_3, signed_int_attribute,
+};
+use passes::native_branches;
+use passes::native_spills;
+use passes::native_spills::HasSpillFrame;
+use passes::regalloc::{OpRegAttrRole, OpSlotName};
+use values::{Expr, Node};
+
+pub let EntryRegister: Relation<(TypeId, Int, TypeId, AttrHandle)>;
+pub let RegisterCopy: Relation<(String, String, OperationKind, String, String)>;
+pub let ReturnRegisters: Relation<(TypeId, AttrHandle)>;
+pub let ReturnExtension: Relation<(String, Bool, OperationKind, String, String, AttrHandle)>;
+pub let NativeReturn: Relation<OperationKind>;
+pub let Encodable: Relation<OperationKind>;
+pub let CalleeSaved: Relation<(String, Int)>;
+
+pub let CopyStack: Relation<(OperationKind, String, String, String, Int, AttrHandle)>;
+pub let CopyStackAccess: Relation<(String, OperationKind, OperationKind, String, String, String, String)>;
+pub let CopyStackRegister: Relation<(String, Int, AttrHandle)>;
+
+pub let CallClobbers: Relation<AttrHandle>;
+pub let CallStackSize: Relation<AttrHandle>;
+pub let CallEmptyArray: Relation<AttrHandle>;
+pub let CallVoidType: Relation<TypeId>;
+pub let NativeMemorySet: Relation<AttrHandle>;
+pub let SymbolAddress: Relation<(OperationKind, String, TypeId)>;
+pub let IndirectTargetRegister: Relation<AttrHandle>;
+pub let CallFloatRegister: Relation<(TypeId, Int, TypeId, AttrHandle)>;
+pub let CallArgumentExtension: Relation<(TypeId, Int, OperationKind, TypeId)>;
+pub let NativeCallIndirect: Relation<(OperationKind, String)>;
+pub let NativeCall: Relation<(OperationKind, String)>;
+pub let CallAbiInstruction: Relation<(Int, OperationKind)>;
+pub let CallAbiOperand: Relation<(Int, String, AttrHandle)>;
+pub let CallVectorCountOperand: Relation<String>;
+
+enum NativeOpKey {
+    ExtendReturn(OperationId),
+    GlobalAddress(OperationId, Int),
+    EntryCopy(BlockId),
+    Move(OperationId, Int),
+    CopyStackStep(OperationId, Int, Int),
+    CallArgument(OperationId, Int),
+    CallStep(OperationId, Int),
+}
+
+let NativeOp: Fresh<NativeOpKey, OperationId>;
+let CallArgumentValue: Fresh<Pair<OperationId, Int>, ValueId>;
+let PlacedCallArgument: Relation<(OperationId, Int, Expr)>;
+enum IncomingKey { Argument(BlockId, Int) }
+
+let IncomingValue: Fresh<IncomingKey, ValueId>;
+
+let FunctionBody: Relation<(OperationId, OperationId)>;
+let HasOperand: Relation<OperationId>;
+
+let scope = {
+    let member<f, r, entry, fp, fi, fd, fl, b, order, op, k, p, d, l>: Rule((
+        CfgRegion(r, f, entry), Operation(f, func::func.kind, fp, fi, fd, fl),
+        Block(b, OptRegion::Some(r), order), Operation(op, k, Place::InBlock(b), p, d, l)
+    ) -> FunctionBody(f, op));
+    let has_operand<op, slot, expr>: Rule(Operand(op, slot, expr) -> HasOperand(op));
+    Schedule::Once(List(member, has_operand))
+};
+
+let prepare = {
+    let lower<f, op, place, pos, disp, loc>: Rule((
+        FunctionBody(f, op), Operation(op, func::r#return.kind, place, pos, disp, loc)
+    ) -> (
+        delete(Operation(op, func::r#return.kind, place, pos, disp, loc)),
+        Operation(op, asm::vret.kind, place, pos, disp, loc)
+    ));
+    let constrain<f, op, place, pos, disp, loc, value, n, o, s, e, def, slot, ty, decl, regs>: Rule((
+        FunctionBody(f, op), Operation(op, func::r#return.kind, place, pos, disp, loc),
+        Operand(op, 0, Expr::At(value, n, o, s, e)),
+        Value(def, slot, ValueSpec::Of(value, ty, decl)), ReturnRegisters(ty, regs)
+    ) -> Attribute(AttrOwner::Op(op), "passed_in", regs));
+    Schedule::Once(List(lower, constrain))
+};
+
+let DirectKind: Relation<OperationKind>;
+let SourceCall: Relation<(OperationId, OperationId, OperationKind, Int)>;
+let CallCallee: Relation<(OperationId, OperationId, TypeId)>;
+let DirectCallee: Relation<(OperationId, AttrHandle)>;
+let IndirectCallee: Relation<(OperationId, OperationId, ValueId, Expr)>;
+let VariadicType: Relation<TypeId>;
+let NeedsVectorCount: Relation<OperationId>;
+enum CallRegisterBank { Integer, Floating }
+let CallRegisterSlot: Relation<(TypeId, CallRegisterBank, Int, TypeId, AttrHandle)>;
+let CallArgument: Relation<(OperationId, Int, Expr, TypeId)>;
+let CallAddress: Relation<(OperationId, Int, AttrHandle)>;
+let HasCallAddress: Relation<(OperationId, Int)>;
+let CallExtensions: Relation<(OperationId, AttrHandle)>;
+let HasCallExtensions: Relation<OperationId>;
+let CallExtensionFlag: Relation<(OperationId, Int, Int)>;
+let CallArgumentReg: Relation<(OperationId, Int, CallRegisterBank, Int, AttrHandle)>;
+let ExtendCallArgument: Relation<(OperationId, Int, OperationKind, TypeId)>;
+let HasCallArgumentExtension: Relation<(OperationId, Int)>;
+let CallScan: Relation<(OperationId, Int, Int, Int, AttrHandle)>;
+let CallResult: Relation<(OperationId, ValueId, TypeId, AttrHandle)>;
+let CallResultCount: Relation<(OperationId, Int)>;
+let ExtraCallResult: Relation<OperationId>;
+let CallPlan: Relation<(OperationId, Int, Int, Int, AttrHandle)>;
+let Caller: Relation<OperationId>;
+let PlannedCall: Relation<OperationId>;
+let UnsupportedCall: Relation<OperationId>;
+let FunctionAddress: Relation<(OperationId, ValueId, AttrHandle)>;
+let CastUse: Relation<ValueId>;
+
+let plan_calls = {
+    let declare: Rule(() -> DirectKind(func::declare.kind));
+    let define: Rule(() -> DirectKind(func::func.kind));
+    let call<f, op, p, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, func::call.kind, p, i, d, l)
+    ) -> SourceCall(f, op, func::call.kind, 1));
+    let memory_set<f, op, p, i, d, l, name>: Rule((
+        FunctionBody(f, op), Operation(op, ptr::memset.kind, p, i, d, l), NativeMemorySet(name)
+    ) -> (
+        SourceCall(f, op, ptr::memset.kind, 0), DirectCallee(op, name), CallResultCount(op, 0), HasCallExtensions(op)
+    ));
+    let callee<f, call, callee, n, o, s, e, sym, ty, decl>: Rule((
+        SourceCall(f, call, func::call.kind, 1), Operand(call, 0, Expr::At(callee, n, o, s, e)),
+        Value(Def::Result(sym), 0, ValueSpec::Of(callee, ty, decl))
+    ) -> CallCallee(call, sym, ty));
+    let direct<call, sym, ty, k, sp, si, sd, sl, name>: Rule((
+        CallCallee(call, sym, ty), Operation(sym, k, sp, si, sd, sl),
+        DirectKind(k), Attribute(AttrOwner::Op(sym), "sym_name", name)
+    ) -> DirectCallee(call, name));
+    // SysV allows the vector count on every indirect call, including calls whose type omits varargs.
+    let indirect<call, sym, ty, p, i, d, l, v, decl, expr>: Rule((
+        CallCallee(call, sym, ty), Operation(sym, builtin::ptr_to_fn.kind, p, i, d, l),
+        Value(Def::Result(sym), 0, ValueSpec::Of(v, ty, decl)), Operand(sym, 0, expr)
+    ) -> (IndirectCallee(call, sym, v, expr), NeedsVectorCount(call)));
+    let function_address<f, op, p, i, d, l, v, ty, decl, callee, n, o, s, e, sym, st, sd, k, sp, si, dd, sl, name>: Rule((
+        FunctionBody(f, op), Operation(op, builtin::fn_to_ptr.kind, p, i, d, l),
+        Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl)),
+        Operand(op, 0, Expr::At(callee, n, o, s, e)), Value(Def::Result(sym), 0, ValueSpec::Of(callee, st, sd)),
+        Operation(sym, k, sp, si, dd, sl), DirectKind(k), Attribute(AttrOwner::Op(sym), "sym_name", name)
+    ) -> FunctionAddress(op, v, name));
+    let varargs<ty, c, args, dialect, name, decl, defs, kind>: Rule((
+        TypeTerm(c, args, ty), TypeCtor(c, dialect, name, decl, defs, kind), ctor_variadic_tail(decl) == true
+    ) -> VariadicType(ty));
+    let variadic<call, sym, ty, ctor, args, decl, defaults, kind, inputs, last>: Rule((
+        CallCallee(call, sym, ty),
+        TypeTerm(ctor, args, ty), TypeCtor(ctor, "builtin", "fn", decl, defaults, kind),
+        vec_get(args, 0) == TypeArgument::List(inputs),
+        vec_get(inputs, vec_length(inputs) - 1) == TypeArgument::Child(last), VariadicType(last)
+    ) -> NeedsVectorCount(call));
+    let integer_register<ty, slot, reg_ty, attr>: Rule(
+        EntryRegister(ty, slot, reg_ty, attr) -> (
+            CallRegisterSlot(ty, CallRegisterBank::Integer, slot, reg_ty, attr),
+            CallRegisterSlot(reg_ty, CallRegisterBank::Integer, slot, reg_ty, attr)
+        )
+    );
+    let float_register<ty, slot, reg_ty, attr>: Rule(
+        CallFloatRegister(ty, slot, reg_ty, attr) -> (
+            CallRegisterSlot(ty, CallRegisterBank::Floating, slot, reg_ty, attr),
+            CallRegisterSlot(reg_ty, CallRegisterBank::Floating, slot, reg_ty, attr)
+        )
+    );
+    let operand<f, call, k, prefix, slot, expr, v, n, o, s, e, def, ri, ty, decl>: Rule((
+        SourceCall(f, call, k, prefix), Operand(call, slot, expr), slot >= prefix,
+        Expr::At(v, n, o, s, e) == expr, Value(def, ri, ValueSpec::Of(v, ty, decl))
+    ) -> CallArgument(call, slot + 1 - prefix, expr, ty));
+    let address<call, slot, v, n, o, s, e, ty, sym, decl, p, i, d, l, name, k, field, reg_ty>: Rule((
+        CallArgument(call, slot, Expr::At(v, n, o, s, e), ty),
+        Value(Def::Result(sym), 0, ValueSpec::Of(v, ty, decl)),
+        Operation(sym, builtin::global.kind, p, i, d, l), Attribute(AttrOwner::Op(sym), "sym_name", name),
+        SymbolAddress(k, field, reg_ty)
+    ) -> (CallAddress(call, slot, name), HasCallAddress(call, slot)));
+    let extensions<f, call, attr>: Rule((
+        SourceCall(f, call, func::call.kind, 1), Attribute(AttrOwner::Op(call), "abi_argument_extensions", attr)
+    ) -> (CallExtensions(call, attr), HasCallExtensions(call)));
+    let extension_flag<call, slot, expr, ty, attr>: Rule((
+        CallArgument(call, slot, expr, ty), CallExtensions(call, attr)
+    ) -> CallExtensionFlag(call, slot, int_attr_value(attr_array_get(attr, slot - 1))));
+    let no_extensions<call, slot, expr, ty>: Rule((
+        CallArgument(call, slot, expr, ty), !HasCallExtensions(call)
+    ) -> CallExtensionFlag(call, slot, 0));
+    let memset_byte<f, call>: Rule(
+        SourceCall(f, call, ptr::memset.kind, 0) -> CallExtensionFlag(call, 2, 2)
+    );
+    let memset_arg<f, call, slot, expr, ty>: Rule((
+        SourceCall(f, call, ptr::memset.kind, 0), CallArgument(call, slot, expr, ty), slot != 2
+    ) -> CallExtensionFlag(call, slot, 0));
+    let ordinary_arg<call, slot, expr, ty, bank, index, reg_ty, attr>: Rule((
+        CallArgument(call, slot, expr, ty), CallExtensionFlag(call, slot, 0),
+        CallRegisterSlot(ty, bank, index, reg_ty, attr)
+    ) -> CallArgumentReg(call, slot, bank, index, attr));
+    let extend_arg<call, slot, expr, ty, index, reg_ty, attr, flag, kind, out_ty, out_attr>: Rule((
+        CallArgument(call, slot, expr, ty), CallExtensionFlag(call, slot, flag),
+        CallRegisterSlot(ty, CallRegisterBank::Integer, index, reg_ty, attr),
+        CallArgumentExtension(reg_ty, flag, kind, out_ty),
+        CallRegisterSlot(out_ty, CallRegisterBank::Integer, index, out_ty, out_attr)
+    ) -> (
+        CallArgumentReg(call, slot, CallRegisterBank::Integer, index, out_attr),
+        ExtendCallArgument(call, slot, kind, out_ty),
+        HasCallArgumentExtension(call, slot)
+    ));
+    let void_result<f, call, v, ty, decl>: Rule((
+        SourceCall(f, call, func::call.kind, 1), Value(Def::Result(call), 0, ValueSpec::Of(v, ty, decl)), CallVoidType(ty)
+    ) -> CallResultCount(call, 0));
+    let scalar_result<f, call, v, ty, decl, bank, reg_ty, reg, regs>: Rule((
+        SourceCall(f, call, func::call.kind, 1), Value(Def::Result(call), 0, ValueSpec::Of(v, ty, decl)),
+        CallRegisterSlot(ty, bank, 0, reg_ty, reg), ReturnRegisters(reg_ty, regs)
+    ) -> (CallResult(call, v, reg_ty, regs), CallResultCount(call, 1)));
+    let extra_result<f, call, k, prefix, slot, spec>: Rule((
+        SourceCall(f, call, k, prefix), Value(Def::Result(call), slot, spec), slot >= prefix
+    ) -> ExtraCallResult(call));
+    let scan_direct<call, name, empty>: Rule((
+        DirectCallee(call, name), CallEmptyArray(empty)
+    ) -> CallScan(call, 1, 0, 0, empty));
+    let scan_indirect<call, cast, v, expr, empty, reg>: Rule((
+        IndirectCallee(call, cast, v, expr), CallEmptyArray(empty), IndirectTargetRegister(reg)
+    ) -> CallScan(call, 1, 0, 0, attr_array_append(empty, reg)));
+    let scan_integer<call, slot, integers, floats, regs, reg>: Rule((
+        CallScan(call, slot, integers, floats, regs),
+        CallArgumentReg(call, slot, CallRegisterBank::Integer, integers, reg)
+    ) -> CallScan(call, slot + 1, integers + 1, floats, attr_array_append(regs, reg)));
+    let scan_float<call, slot, integers, floats, regs, reg>: Rule((
+        CallScan(call, slot, integers, floats, regs),
+        CallArgumentReg(call, slot, CallRegisterBank::Floating, floats, reg)
+    ) -> CallScan(call, slot + 1, integers, floats + 1, attr_array_append(regs, reg)));
+    let finish<f, call, k, prefix, slot, integers, floats, count, regs>: Rule((
+        SourceCall(f, call, k, prefix), CallScan(call, slot, integers, floats, regs), !Operand(call, slot + prefix - 1),
+        CallResultCount(call, count), !ExtraCallResult(call)
+    ) -> (CallPlan(call, slot - 1, count, floats, regs), PlannedCall(call), Caller(f)));
+    let unsupported<f, call, k, prefix>: Rule((
+        SourceCall(f, call, k, prefix), !PlannedCall(call)
+    ) -> UnsupportedCall(call));
+    Schedule::Seq(List(
+        Schedule::Once(List(declare, define, call, memory_set, varargs, integer_register, float_register)),
+        Schedule::Once(List(callee, operand, extensions, void_result, scalar_result, extra_result, function_address)),
+        Schedule::Once(List(direct, indirect, variadic, address, extension_flag, no_extensions, memset_byte, memset_arg)),
+        Schedule::Once(List(ordinary_arg, extend_arg, scan_direct, scan_indirect)),
+        Schedule::Saturate(List(scan_integer, scan_float)),
+        Schedule::Once(List(finish)),
+        Schedule::Once(List(unsupported))
+    ))
+};
+
+let prepare_calls = {
+    let make_room<f, op, k, p, i, d, l>: Rule((
+        Caller(f), FunctionBody(f, op), Operation(op, k, p, i, d, l)
+    ) -> (
+        delete(Operation(op, k, p, i, d, l)), Operation(op, k, p, i * 4 + 2, d, l)
+    ));
+    let drop_operand<call, slot, expr>: Rule((
+        PlannedCall(call), Operand(call, slot, expr)
+    ) -> delete(Operand(call, slot)));
+    let drop_result<call, spec>: Rule((
+        PlannedCall(call), Value(Def::Result(call), 0, spec)
+    ) -> delete(Value(Def::Result(call), 0)));
+    let drop_attr<call, field, attr>: Rule((
+        PlannedCall(call), Attribute(AttrOwner::Op(call), field, attr)
+    ) -> delete(Attribute(AttrOwner::Op(call), field)));
+    let direct_call<f, call, k, prefix, argc, count, floats, regs, name, p, i, d, l>: Rule((
+        CallPlan(call, argc, count, floats, regs), DirectCallee(call, name),
+        SourceCall(f, call, k, prefix), Operation(call, k, p, i, d, l)
+    ) -> (
+        delete(Operation(call, k, p, i, d, l)),
+        Operation(call, asm::vcall.kind, p, i, d, l),
+        Attribute(AttrOwner::Op(call), "callee", name),
+        Attribute(AttrOwner::Op(call), "operand_segment_sizes", segments_2(argc, 0))
+    ));
+    let indirect_call<call, argc, count, floats, regs, cast, v, expr, p, i, d, l>: Rule((
+        CallPlan(call, argc, count, floats, regs), IndirectCallee(call, cast, v, expr),
+        Operation(call, func::call.kind, p, i, d, l)
+    ) -> (
+        delete(Operation(call, func::call.kind, p, i, d, l)),
+        Operation(call, asm::vcall_indirect.kind, p, i, d, l),
+        Operand(call, 0, expr),
+        Attribute(AttrOwner::Op(call), "operand_segment_sizes", segments_3(1, argc, 0))
+    ));
+    let attrs<call, argc, count, floats, regs, clobbers, stack>: Rule((
+        CallPlan(call, argc, count, floats, regs), CallClobbers(clobbers), CallStackSize(stack)
+    ) -> (
+        Attribute(AttrOwner::Op(call), "passed_in", regs),
+        Attribute(AttrOwner::Op(call), "clobbers", clobbers),
+        Attribute(AttrOwner::Op(call), "outgoing_stack_size", stack),
+        Attribute(AttrOwner::Op(call), "result_segment_sizes", segments_2(count, 0))
+    ));
+    let result<call, v, ty, regs>: Rule((PlannedCall(call), CallResult(call, v, ty, regs)) -> (
+        Value(Def::Result(call), 0, ValueSpec::Of(v, ty, ty)),
+        Attribute(AttrOwner::Op(call), "returned_in", regs)
+    ));
+    let argument<call, slot, expr, ty>: Rule((
+        PlannedCall(call), CallArgument(call, slot, expr, ty),
+        !HasCallAddress(call, slot), !HasCallArgumentExtension(call, slot)
+    ) -> PlacedCallArgument(call, slot, expr));
+    let address_arg<f, region, entry, call, k, prefix, slot, symbol, kind, field, ty, block, i, d, l>: Rule((
+        PlannedCall(call), CallAddress(call, slot, symbol), SymbolAddress(kind, field, ty),
+        SourceCall(f, call, k, prefix), CfgRegion(region, f, entry),
+        Operation(call, k, Place::InBlock(block), i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::CallArgument(call, slot)), kind, Place::InBlock(block), i - 1, -1, l),
+        Value(Def::Result(NativeOp(NativeOpKey::CallArgument(call, slot))), 0, ValueSpec::Of(CallArgumentValue(pair_of(call, slot)), ty, ty)),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CallArgument(call, slot))), field, symbol),
+        PlacedCallArgument(call, slot, Expr::At(CallArgumentValue(pair_of(call, slot)), Node::Anchor(CallArgumentValue(pair_of(call, slot))), vec_empty(), region, 0))
+    ));
+    let extend_arg<f, region, entry, call, k, prefix, slot, expr, from_ty, kind, ty, block, i, d, l>: Rule((
+        PlannedCall(call), ExtendCallArgument(call, slot, kind, ty), CallArgument(call, slot, expr, from_ty),
+        SourceCall(f, call, k, prefix), CfgRegion(region, f, entry),
+        Operation(call, k, Place::InBlock(block), i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::CallArgument(call, slot)), kind, Place::InBlock(block), i - 1, -1, l),
+        Operand(NativeOp(NativeOpKey::CallArgument(call, slot)), 0, expr),
+        Value(Def::Result(NativeOp(NativeOpKey::CallArgument(call, slot))), 0, ValueSpec::Of(CallArgumentValue(pair_of(call, slot)), ty, ty)),
+        PlacedCallArgument(call, slot, Expr::At(CallArgumentValue(pair_of(call, slot)), Node::Anchor(CallArgumentValue(pair_of(call, slot))), vec_empty(), region, 0))
+    ));
+    let direct_operand<call, slot, expr, name>: Rule((
+        PlacedCallArgument(call, slot, expr), DirectCallee(call, name)
+    ) -> Operand(call, slot - 1, expr));
+    let indirect_operand<call, slot, expr, cast, v, target>: Rule((
+        PlacedCallArgument(call, slot, expr), IndirectCallee(call, cast, v, target)
+    ) -> Operand(call, slot, expr));
+    let variadic<call, argc, count, floats, regs>: Rule((
+        CallPlan(call, argc, count, floats, regs), NeedsVectorCount(call)
+    ) -> Attribute(AttrOwner::Op(call), "abi_vector_count", signed_int_attribute(floats)));
+    let function_address<op, v, name, kind, field, ty, p, i, d, l, expr, old>: Rule((
+        FunctionAddress(op, v, name), SymbolAddress(kind, field, ty),
+        Operation(op, builtin::fn_to_ptr.kind, p, i, d, l), Operand(op, 0, expr), Value(Def::Result(op), 0, old)
+    ) -> (
+        delete(Operation(op, builtin::fn_to_ptr.kind, p, i, d, l)), Operation(op, kind, p, i, d, l),
+        delete(Operand(op, 0)), delete(Value(Def::Result(op), 0)), Value(Def::Result(op), 0, ValueSpec::Of(v, ty, ty)),
+        Attribute(AttrOwner::Op(op), field, name)
+    ));
+    let cast_use<call, cast, v, addr, op, slot, n, o, s, e>: Rule((
+        IndirectCallee(call, cast, v, addr), Operand(op, slot, Expr::At(v, n, o, s, e))
+    ) -> CastUse(v));
+    let dead_cast<call, cast, v, addr, p, i, d, l>: Rule((
+        IndirectCallee(call, cast, v, addr), !CastUse(v),
+        Operation(cast, builtin::ptr_to_fn.kind, p, i, d, l)
+    ) -> (
+        delete(Operation(cast, builtin::ptr_to_fn.kind, p, i, d, l)),
+        delete(Operand(cast, 0)), delete(Value(Def::Result(cast), 0))
+    ));
+    Schedule::Seq(List(
+        Schedule::Once(List(make_room)),
+        Schedule::Once(List(drop_operand, drop_result, drop_attr)),
+        Schedule::Once(List(direct_call, indirect_call, attrs, result, argument, address_arg, extend_arg, variadic, function_address)),
+        Schedule::Once(List(direct_operand, indirect_operand)),
+        Schedule::Once(List(cast_use)),
+        Schedule::Once(List(dead_cast))
+    ))
+};
+
+let EntryFirstPos: Table<BlockId, Int, Merge::Min>;
+let EntryArg: Relation<(RegionId, BlockId, Int, ValueId, TypeId, TypeId)>;
+let EntryPort: Relation<(RegionId, BlockId, Int, ValueId, TypeId, AttrHandle)>;
+let HasEntryPort: Relation<(BlockId, Int)>;
+let EntryAssignments: Table<BlockId, Map<ValueId, AttrHandle>, Merge::With(map_merge)>;
+let BadEntry: Relation<(BlockId, Int)>;
+
+let plan_entry = {
+    let argument<f, r, b, fp, fi, fd, fl, slot, v, ty, decl>: Rule((
+        CfgRegion(r, f, b), Operation(f, func::func.kind, fp, fi, fd, fl),
+        Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl))
+    ) -> EntryArg(r, b, slot, v, ty, decl));
+    let first_pos<f, r, b, op, k, i, d, l>: Rule((
+        CfgRegion(r, f, b), Operation(op, k, Place::InBlock(b), i, d, l)
+    ) -> EntryFirstPos(b, i));
+    let port<r, b, slot, v, ty, decl, reg_ty, attr>: Rule((
+        EntryArg(r, b, slot, v, ty, decl), EntryRegister(ty, slot, reg_ty, attr)
+    ) -> (
+        EntryPort(r, b, slot, v, reg_ty, attr), HasEntryPort(b, slot),
+        EntryAssignments(b, map_insert(map_empty(), IncomingValue(IncomingKey::Argument(b, slot)), attr))
+    ));
+    let missing<r, b, slot, v, ty, decl>: Rule((
+        EntryArg(r, b, slot, v, ty, decl), !HasEntryPort(b, slot)
+    ) -> BadEntry(b, slot));
+    let incoming_edge<r, b, pred, edge, slot, v, ty, decl>: Rule((
+        EntryArg(r, b, slot, v, ty, decl), CfgEdge(r, pred, edge, b)
+    ) -> BadEntry(b, slot));
+    Schedule::Seq(List(
+        Schedule::Once(List(argument, first_pos)),
+        Schedule::Once(List(port)),
+        Schedule::Once(List(missing, incoming_edge))
+    ))
+};
+
+let prepare_entry = {
+    let clear<r, b, slot, v, ty, decl>: Rule((
+        EntryArg(r, b, slot, v, ty, decl), HasEntryPort(b, slot)
+    ) -> delete(Value(Def::BlockArg(b), slot)));
+    let copy<b, map, pos>: Rule((
+        EntryAssignments(b, map), EntryFirstPos(b, pos)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::EntryCopy(b)), asm::pcopy.kind, Place::InBlock(b), pos - 1, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Block(b), "abi_incoming", assignment_attr(map))
+    ));
+    let copy_args<r, b, slot, v, ty, attr>: Rule(EntryPort(r, b, slot, v, ty, attr) -> (
+        Value(Def::BlockArg(b), slot, ValueSpec::Of(IncomingValue(IncomingKey::Argument(b, slot)), ty, ty)),
+        Operand(NativeOp(NativeOpKey::EntryCopy(b)), slot, Expr::At(IncomingValue(IncomingKey::Argument(b, slot)), Node::Anchor(IncomingValue(IncomingKey::Argument(b, slot))), vec_empty(), r, 0)),
+        Value(Def::Result(NativeOp(NativeOpKey::EntryCopy(b))), slot, ValueSpec::Of(v, ty, ty))
+    ));
+    Schedule::Seq(List(Schedule::Once(List(clear)), Schedule::Once(List(copy, copy_args))))
+};
+
+let GlobalAddressValue: Fresh<NativeOpKey, ValueId>;
+let GlobalAddressWidth: Table<BlockId, Int, Merge::Max>;
+let GlobalAddressUse: Relation<(OperationId, Int, BlockId, RegionId, Int, AttrHandle, OperationKind, String, TypeId)>;
+
+let materialize_global_addresses = {
+    let use_global<f, op, k, b, order, pos, d, l, slot, v, n, o, r, e, sym, ty, decl, p, i, sd, sl, name, kind, field, reg>: Rule((
+        FunctionBody(f, op), Operation(op, k, Place::InBlock(b), pos, d, l),
+        Block(b, OptRegion::Some(r), order), Operand(op, slot, Expr::At(v, n, o, r, e)),
+        Value(Def::Result(sym), 0, ValueSpec::Of(v, ty, decl)),
+        Operation(sym, builtin::global.kind, p, i, sd, sl),
+        Attribute(AttrOwner::Op(sym), "sym_name", name),
+        SymbolAddress(kind, field, reg)
+    ) -> (
+        GlobalAddressUse(op, slot, b, r, e, name, kind, field, reg),
+        GlobalAddressWidth(b, slot + 2)
+    ));
+    let make_room<op, k, b, i, d, l, width>: Rule((
+        Operation(op, k, Place::InBlock(b), i, d, l), GlobalAddressWidth(b, width)
+    ) -> (
+        delete(Operation(op, k, Place::InBlock(b), i, d, l)),
+        Operation(op, k, Place::InBlock(b), i * width + width - 1, d, l)
+    ));
+    let clear<op, slot, b, r, e, name, kind, field, reg, expr>: Rule((
+        GlobalAddressUse(op, slot, b, r, e, name, kind, field, reg), Operand(op, slot, expr)
+    ) -> delete(Operand(op, slot)));
+    let emit<op, slot, b, r, e, name, kind, field, reg, k, i, d, l, width>: Rule((
+        GlobalAddressUse(op, slot, b, r, e, name, kind, field, reg),
+        Operation(op, k, Place::InBlock(b), i, d, l), GlobalAddressWidth(b, width)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::GlobalAddress(op, slot)), kind, Place::InBlock(b), i - width + 1 + slot, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::GlobalAddress(op, slot))), field, name),
+        Value(Def::Result(NativeOp(NativeOpKey::GlobalAddress(op, slot))), 0, ValueSpec::Of(GlobalAddressValue(NativeOpKey::GlobalAddress(op, slot)), reg, reg)),
+        Operand(op, slot, Expr::At(GlobalAddressValue(NativeOpKey::GlobalAddress(op, slot)), Node::Anchor(GlobalAddressValue(NativeOpKey::GlobalAddress(op, slot))), vec_empty(), r, e))
+    ));
+    Schedule::Seq(List(
+        Schedule::Once(List(use_global)),
+        Schedule::Once(List(make_room, clear)),
+        Schedule::Once(List(emit))
+    ))
+};
+
+pub let prepare_abi = executable(List(
+    run_schedule(scope),
+    run_schedule(plan_calls),
+    reject_rows(UnsupportedCall, "call {0} has no supported register ABI"),
+    run_schedule(prepare_calls),
+    run_schedule(materialize_global_addresses),
+    run_schedule(plan_entry),
+    reject_rows(BadEntry, "native function entry block {0} has no supported ABI register for parameter {1}"),
+    run_schedule(prepare_entry), run_schedule(native_branches::prepare), run_schedule(prepare)
+));
+
+let ReturnLowered: Relation<OperationId>;
+let VirtualCallKind: Relation<OperationKind>;
+let CallInstruction: Relation<(OperationId, OperationKind, String, AttrHandle)>;
+let CallLowered: Relation<OperationId>;
+let BoundCallArgument: Relation<(OperationId, Int)>;
+let BoundCallResult: Relation<(OperationId, Int)>;
+let BadCall: Relation<OperationId>;
+let EmitCallStep: Relation<(OperationId, Int, OperationKind)>;
+let Port: Relation<(OperationId, Int, Int, String, AttrHandle)>;
+let MappedPort: Relation<(OperationId, Int, Int)>;
+let BadOperation: Relation<(OperationId, OperationKind)>;
+let BadPort: Relation<(OperationId, Int, Int)>;
+let BadReturn: Relation<OperationId>;
+let BadFunction: Relation<(OperationId, String)>;
+let SavedRegisterDef: Relation<OperationId>;
+let EntryBound: Relation<(BlockId, Int)>;
+let CopyPair: Relation<(OperationId, Int, String, Int, Int, AttrHandle, AttrHandle)>;
+let CopyMove: Relation<(OperationId, Int, String, Int, Int, OperationKind, String, String, AttrHandle, AttrHandle)>;
+let CopyBound: Relation<(OperationId, Int)>;
+let OverlappingCopy: Relation<OperationId>;
+let CopyStackSlots: Table<OperationId, Int, Merge::Max>;
+let CopyStackMove: Relation<(OperationId, Int, OperationKind, OperationKind, String, String, String, String, AttrHandle, AttrHandle)>;
+let CopyStackMoved: Relation<(OperationId, Int)>;
+let BadCopy: Relation<OperationId>;
+
+let NativePinScan: Relation<(OperationId, AttrHandle, Int)>;
+let NativePinName: Relation<(OperationId, String, AttrHandle)>;
+let ImplicitDefAttr: Relation<(OperationId, AttrHandle)>;
+
+let select = {
+    let empty_return<f, op, p, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vret.kind, p, i, d, l), !HasOperand(op)
+    ) -> ReturnLowered(op));
+    let return_arg<f, op, p, i, d, l, v, n, o, s, e, assignment, expected, actual, reg>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vret.kind, p, i, d, l),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        Attribute(AttrOwner::Op(op), "passed_in", expected),
+        Operand(op, 0, Expr::At(v, n, o, s, e)),
+        actual == assigned_register(assignment, v), reg == attr_array_get(expected, 0),
+        phys_reg_class(actual) == phys_reg_class(reg), phys_reg_index(actual) == phys_reg_index(reg)
+    ) -> ReturnLowered(op));
+    let direct_kind: Rule(() -> VirtualCallKind(asm::vcall.kind));
+    let indirect_kind: Rule(() -> VirtualCallKind(asm::vcall_indirect.kind));
+    let direct_call<f, op, p, i, d, l, symbol, kind, field, size>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vcall.kind, p, i, d, l),
+        Attribute(AttrOwner::Op(op), "callee", symbol), NativeCall(kind, field),
+        Attribute(AttrOwner::Op(op), "outgoing_stack_size", size), int_attr_value(size) == 0
+    ) -> (CallInstruction(op, kind, field, symbol), CallLowered(op)));
+    let indirect_call<f, op, p, i, d, l, v, n, o, s, e, assignment, target, kind, field, size>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vcall_indirect.kind, p, i, d, l),
+        Operand(op, 0, Expr::At(v, n, o, s, e)), Attribute(AttrOwner::Op(f), "assignment", assignment),
+        target == assigned_register(assignment, v), NativeCallIndirect(kind, field),
+        Attribute(AttrOwner::Op(op), "outgoing_stack_size", size), int_attr_value(size) == 0
+    ) -> (CallInstruction(op, kind, field, target), CallLowered(op)));
+    let call_arg<f, op, k, p, i, d, l, slot, v, n, o, s, e, asgn, expected, actual, reg>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), VirtualCallKind(k),
+        Attribute(AttrOwner::Op(f), "assignment", asgn), Attribute(AttrOwner::Op(op), "passed_in", expected),
+        Operand(op, slot, Expr::At(v, n, o, s, e)),
+        actual == assigned_register(asgn, v), reg == attr_array_get(expected, slot),
+        phys_reg_class(actual) == phys_reg_class(reg), phys_reg_index(actual) == phys_reg_index(reg)
+    ) -> BoundCallArgument(op, slot));
+    let call_result<f, op, k, p, i, d, l, slot, v, ty, decl, asgn, expected, actual, reg>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), VirtualCallKind(k),
+        Attribute(AttrOwner::Op(f), "assignment", asgn), Attribute(AttrOwner::Op(op), "returned_in", expected),
+        Value(Def::Result(op), slot, ValueSpec::Of(v, ty, decl)),
+        actual == assigned_register(asgn, v), reg == attr_array_get(expected, slot),
+        phys_reg_class(actual) == phys_reg_class(reg), phys_reg_index(actual) == phys_reg_index(reg)
+    ) -> BoundCallResult(op, slot));
+    let stack_adjust<op, offset, kind>: Rule((
+        CallLowered(op), CallAbiInstruction(offset, kind), offset != -1
+    ) -> EmitCallStep(op, offset, kind));
+    let vector_count<op, kind, attr>: Rule((
+        CallLowered(op), CallAbiInstruction(-1, kind), Attribute(AttrOwner::Op(op), "abi_vector_count", attr)
+    ) -> EmitCallStep(op, -1, kind));
+    let entry_binding<f, r, b, slot, v, ty, decl, assignment, incoming, actual, expected>: Rule((
+        CfgRegion(r, f, b), Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        Attribute(AttrOwner::Block(b), "abi_incoming", incoming),
+        actual == assigned_register(assignment, v), expected == assigned_register(incoming, v),
+        phys_reg_class(actual) == phys_reg_class(expected), phys_reg_index(actual) == phys_reg_index(expected)
+    ) -> EntryBound(b, slot));
+    let copy_pair<f, op, p, i, d, l, slot, src, n, o, site, e, dst, ty, decl, assignment, from, to, cls>: Rule((
+        FunctionBody(f, op), Operation(op, asm::pcopy.kind, p, i, d, l),
+        Operand(op, slot, Expr::At(src, n, o, site, e)),
+        Value(Def::Result(op), slot, ValueSpec::Of(dst, ty, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        from == assigned_register(assignment, src), to == assigned_register(assignment, dst),
+        cls == phys_reg_class(from), cls == phys_reg_class(to)
+    ) -> CopyPair(op, slot, cls, phys_reg_index(from), phys_reg_index(to), from, to));
+    let copy_identity<op, slot, cls, index, from, to>: Rule(
+        CopyPair(op, slot, cls, index, index, from, to) -> CopyBound(op, slot)
+    );
+    let copy_move<op, slot, cls, from_index, to_index, from, to, file, kind, src, dst>: Rule((
+        CopyPair(op, slot, cls, from_index, to_index, from, to), from_index != to_index,
+        RegisterCopy(cls, file, kind, src, dst)
+    ) -> (
+        CopyBound(op, slot),
+        CopyMove(op, slot, file, from_index, to_index, kind, src, dst, from, to)
+    ));
+    let use_port<f, op, k, p, i, d, l, s, name, is_def, v, n, o, site, e, assignment>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k),
+        OpSlotName(k, 0, s, name), OpRegAttrRole(k, name, is_def, 1),
+        Operand(op, s, Expr::At(v, n, o, site, e)), Attribute(AttrOwner::Op(f), "assignment", assignment)
+    ) -> Port(op, 0, s, name, assigned_register(assignment, v)));
+    let def_port<f, op, k, p, i, d, l, s, name, is_use, v, ty, decl, assignment>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k),
+        OpSlotName(k, 1, s, name), OpRegAttrRole(k, name, 1, is_use),
+        Value(Def::Result(op), s, ValueSpec::Of(v, ty, decl)), Attribute(AttrOwner::Op(f), "assignment", assignment)
+    ) -> Port(op, 1, s, name, assigned_register(assignment, v)));
+    let pin_init<f, op, k, p, i, d, l, h>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k),
+        Attribute(AttrOwner::Op(op), "pins", h), attr_dict_len(h) > 0
+    ) -> NativePinScan(op, h, 0));
+    let pin_step<op, h, i>: Rule((
+        NativePinScan(op, h, i), i + 1 < attr_dict_len(h)
+    ) -> NativePinScan(op, h, i + 1));
+    let pin_entry<op, h, i>: Rule(
+        NativePinScan(op, h, i) -> NativePinName(op, attr_dict_key(h, i), attr_dict_val(h, i))
+    );
+    let implicit_use_port<f, op, k, p, i, d, l, s, name, pin, v, n, o, site, e, assignment, actual>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k),
+        OpSlotName(k, 0, s, name), NativePinName(op, name, pin),
+        Operand(op, s, Expr::At(v, n, o, site, e)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        actual == assigned_register(assignment, v),
+        phys_reg_index(actual) == phys_reg_index(pin)
+    ) -> MappedPort(op, 0, s));
+    let implicit_def_port<f, op, k, p, i, d, l, s, expected, pin, v, ty, decl, assignment, actual>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k),
+        Attribute(AttrOwner::Op(op), "returned_in", expected),
+        s < attr_array_len(expected), pin == attr_array_get(expected, s),
+        Value(Def::Result(op), s, ValueSpec::Of(v, ty, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment),
+        actual == assigned_register(assignment, v),
+        phys_reg_index(actual) == phys_reg_index(pin)
+    ) -> (MappedPort(op, 1, s), ImplicitDefAttr(op, actual)));
+    let mapped<op, role, s, name, attr>: Rule(Port(op, role, s, name, attr) -> MappedPort(op, role, s));
+    Schedule::Seq(List(
+        Schedule::Once(List(direct_kind, indirect_kind, pin_init)),
+        Schedule::Saturate(List(pin_step)),
+        Schedule::Once(List(pin_entry)),
+        Schedule::Once(List(empty_return, return_arg, direct_call, indirect_call, call_arg, call_result, use_port, def_port, implicit_use_port, implicit_def_port, entry_binding, copy_pair)),
+        Schedule::Once(List(mapped, stack_adjust, vector_count, copy_identity, copy_move))
+    ))
+};
+
+let ExtendReturn: Relation<(OperationId, OperationKind, String, String, AttrHandle, AttrHandle)>;
+let HasReturnExtension: Relation<OperationId>;
+
+let plan_return_extension = {
+    let extension<f, op, flag, expected, src, kind, src_field, dst_field, dst>: Rule((
+        FunctionBody(f, op), ReturnLowered(op),
+        Attribute(AttrOwner::Op(f), "return_extend_signed", flag),
+        Attribute(AttrOwner::Op(op), "passed_in", expected),
+        src == attr_array_get(expected, 0),
+        ReturnExtension(phys_reg_class(src), bool_attribute(flag), kind, src_field, dst_field, dst)
+    ) -> (ExtendReturn(op, kind, src_field, dst_field, src, dst), HasReturnExtension(op)));
+    Schedule::Once(List(extension))
+};
+
+let plan_copy_stack = {
+    let overlap<op, s, t, file, from, to, to2, k, k2, src, dst, src2, dst2, fa, ta, fa2, ta2>: Rule((
+        CopyMove(op, s, file, from, to, k, src, dst, fa, ta), s != t,
+        CopyMove(op, t, file, to, to2, k2, src2, dst2, fa2, ta2)
+    ) -> OverlappingCopy(op));
+    let stage<op, slot, file, from, to, kind, src, dst, fa, ta, save, restore, source, destination, base, disp, fr, tr,
+        adjust, stack_dst, stack_base, size_field, size, stack>: Rule((
+        OverlappingCopy(op), CopyMove(op, slot, file, from, to, kind, src, dst, fa, ta),
+        CopyStack(adjust, stack_dst, stack_base, size_field, size, stack),
+        CopyStackAccess(file, save, restore, source, destination, base, disp),
+        CopyStackRegister(file, from, fr), CopyStackRegister(file, to, tr)
+    ) -> (
+        CopyStackSlots(op, slot + 1),
+        CopyStackMoved(op, slot),
+        CopyStackMove(op, slot, save, restore, source, destination, base, disp, fr, tr)
+    ));
+    Schedule::Seq(List(Schedule::Once(List(overlap)), Schedule::Once(List(stage))))
+};
+
+let verify = {
+    let missing_return_extension<f, op, flag>: Rule((
+        FunctionBody(f, op), ReturnLowered(op),
+        Attribute(AttrOwner::Op(f), "return_extend_signed", flag), !HasReturnExtension(op)
+    ) -> BadReturn(op));
+    let unsupported_op<f, op, k, p, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), k != asm::vret.kind, k != asm::pcopy.kind, !VirtualCallKind(k), !Encodable(k)
+    ) -> BadOperation(op, k));
+    let bad_use<f, op, k, p, i, d, l, s, expr>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k), Operand(op, s, expr),
+        !MappedPort(op, 0, s)
+    ) -> BadPort(op, 0, s));
+    let bad_def<f, op, k, p, i, d, l, s, spec>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k), Value(Def::Result(op), s, spec),
+        !MappedPort(op, 1, s)
+    ) -> BadPort(op, 1, s));
+    let bad_return<f, op, p, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vret.kind, p, i, d, l), !ReturnLowered(op)
+    ) -> BadReturn(op));
+    let extra_return_arg<f, op, p, i, d, l, s, expr>: Rule((
+        FunctionBody(f, op), Operation(op, asm::vret.kind, p, i, d, l), Operand(op, s, expr), s != 0
+    ) -> BadReturn(op));
+    let bad_call<f, op, k, p, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), VirtualCallKind(k), !CallLowered(op)
+    ) -> BadCall(op));
+    let bad_call_arg<f, op, k, p, i, d, l, slot, expr>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), VirtualCallKind(k), Operand(op, slot, expr),
+        !BoundCallArgument(op, slot)
+    ) -> BadCall(op));
+    let entry_arg<f, r, entry, p, i, d, l, slot, spec>: Rule((
+        CfgRegion(r, f, entry), Operation(f, func::func.kind, p, i, d, l),
+        Value(Def::BlockArg(entry), slot, spec), !EntryBound(entry, slot)
+    ) -> BadFunction(f, "entry parameters require ABI assignments"));
+    let spills<f, r, entry, p, i, d, l, slots>: Rule((
+        CfgRegion(r, f, entry), Operation(f, func::func.kind, p, i, d, l),
+        Attribute(AttrOwner::Op(f), "spill_slots", slots), !HasSpillFrame(f)
+    ) -> BadFunction(f, "stack slots require a frame"));
+    let defines_saved<op, s, name, attr>: Rule((
+        Port(op, 1, s, name, attr), CalleeSaved(phys_reg_class(attr), phys_reg_index(attr))
+    ) -> SavedRegisterDef(op));
+    let implicit_defines_saved<op, attr>: Rule((
+        ImplicitDefAttr(op, attr), CalleeSaved(phys_reg_class(attr), phys_reg_index(attr))
+    ) -> SavedRegisterDef(op));
+    let physical_saved<f, op, k, p, i, d, l, name, is_use, attr>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), OpRegAttrRole(k, name, 1, is_use),
+        Attribute(AttrOwner::Op(op), name, attr), CalleeSaved(phys_reg_class(attr), phys_reg_index(attr))
+    ) -> SavedRegisterDef(op));
+    let bad_call_result<f, op, k, p, i, d, l, slot, spec>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), VirtualCallKind(k),
+        Value(Def::Result(op), slot, spec), !BoundCallResult(op, slot)
+    ) -> BadCall(op));
+    let copy_use<f, op, p, i, d, l, slot, expr>: Rule((
+        FunctionBody(f, op), Operation(op, asm::pcopy.kind, p, i, d, l),
+        Operand(op, slot, expr), !CopyBound(op, slot)
+    ) -> BadCopy(op));
+    let copy_def<f, op, p, i, d, l, slot, spec>: Rule((
+        FunctionBody(f, op), Operation(op, asm::pcopy.kind, p, i, d, l),
+        Value(Def::Result(op), slot, spec), !CopyBound(op, slot)
+    ) -> BadCopy(op));
+    let copy_unstaged<op, slot, file, from, to, kind, src, dst, fa, ta>: Rule((
+        OverlappingCopy(op), CopyMove(op, slot, file, from, to, kind, src, dst, fa, ta), !CopyStackMoved(op, slot)
+    ) -> BadCopy(op));
+    let copy_saved<op, slot, file, from, to, kind, src, dst, fa, ta>: Rule((
+        CopyMove(op, slot, file, from, to, kind, src, dst, fa, ta), CalleeSaved(phys_reg_class(ta), to)
+    ) -> SavedRegisterDef(op));
+    Schedule::Once(List(missing_return_extension, unsupported_op, bad_use, bad_def, bad_return, extra_return_arg, bad_call, bad_call_arg, entry_arg, spills, defines_saved, implicit_defines_saved, physical_saved, bad_call_result, copy_use, copy_def, copy_unstaged, copy_saved))
+};
+
+let publish = {
+    let extend_return<op, kind, src_field, dst_field, src, dst, place, i, d, l>: Rule((
+        ExtendReturn(op, kind, src_field, dst_field, src, dst),
+        Operation(op, asm::vret.kind, place, i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::ExtendReturn(op)), kind, place, i - 1, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::ExtendReturn(op))), src_field, src),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::ExtendReturn(op))), dst_field, dst)
+    ));
+    let reg<op, role, s, name, attr>: Rule(Port(op, role, s, name, attr) -> Attribute(AttrOwner::Op(op), name, attr));
+    let use_port<op, s, expr>: Rule((MappedPort(op, 0, s), Operand(op, s, expr)) -> delete(Operand(op, s)));
+    let def_port<op, s, spec>: Rule((MappedPort(op, 1, s), Value(Def::Result(op), s, spec)) -> delete(Value(Def::Result(op), s)));
+    let clear_pins<f, op, k, p, i, d, l, attr>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k), Attribute(AttrOwner::Op(op), "pins", attr)
+    ) -> delete(Attribute(AttrOwner::Op(op), "pins")));
+    let clear_returned_in<f, op, k, p, i, d, l, attr>: Rule((
+        FunctionBody(f, op), Operation(op, k, p, i, d, l), Encodable(k), Attribute(AttrOwner::Op(op), "returned_in", attr)
+    ) -> delete(Attribute(AttrOwner::Op(op), "returned_in")));
+    let ret_value<op, expr>: Rule((ReturnLowered(op), Operand(op, 0, expr)) -> delete(Operand(op, 0)));
+    let ret_attr<op, name, attr>: Rule((ReturnLowered(op), Attribute(AttrOwner::Op(op), name, attr)) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let ret<op, place, pos, disp, loc, kind>: Rule((
+        ReturnLowered(op), Operation(op, asm::vret.kind, place, pos, disp, loc), NativeReturn(kind)
+    ) -> (
+        delete(Operation(op, asm::vret.kind, place, pos, disp, loc)),
+        Operation(op, kind, place, pos, disp, loc)
+    ));
+    let call_operand<op, slot, expr>: Rule((CallLowered(op), Operand(op, slot, expr)) -> delete(Operand(op, slot)));
+    let call_result<op, slot, spec>: Rule((CallLowered(op), Value(Def::Result(op), slot, spec)) -> delete(Value(Def::Result(op), slot)));
+    let call_attr<op, name, attr>: Rule((CallLowered(op), Attribute(AttrOwner::Op(op), name, attr)) -> delete(Attribute(AttrOwner::Op(op), name)));
+    let call<op, virtual_kind, place, i, d, l, attr, kind, field>: Rule((
+        CallInstruction(op, kind, field, attr), Operation(op, virtual_kind, place, i, d, l), VirtualCallKind(virtual_kind)
+    ) -> (
+        delete(Operation(op, virtual_kind, place, i, d, l)),
+        Operation(op, kind, place, i, d, l),
+        Attribute(AttrOwner::Op(op), field, attr)
+    ));
+    let call_step<op, offset, kind, virtual_kind, place, i, d, l>: Rule((
+        EmitCallStep(op, offset, kind), Operation(op, virtual_kind, place, i, d, l), VirtualCallKind(virtual_kind)
+    ) -> Operation(NativeOp(NativeOpKey::CallStep(op, offset)), kind, place, i + offset, -1, l));
+    let call_step_operand<op, offset, kind, name, attr>: Rule((
+        EmitCallStep(op, offset, kind), CallAbiOperand(offset, name, attr)
+    ) -> Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CallStep(op, offset))), name, attr));
+    let call_vector_count<op, kind, name, attr>: Rule((
+        EmitCallStep(op, -1, kind), CallVectorCountOperand(name), Attribute(AttrOwner::Op(op), "abi_vector_count", attr)
+    ) -> Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CallStep(op, -1))), name, attr));
+    let move_op<op, slot, file, fi, ti, kind, src, dst, fa, ta, place, i, d, l>: Rule((
+        CopyMove(op, slot, file, fi, ti, kind, src, dst, fa, ta), !OverlappingCopy(op),
+        Operation(op, asm::pcopy.kind, place, i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::Move(op, slot)), kind, place, i, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::Move(op, slot))), src, fa),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::Move(op, slot))), dst, ta)
+    ));
+    // Register allocation aliases every view at a physical index. Snapshot the whole
+    // register so cycles and narrower copies use the same parallel assignment.
+    let copy_stack<op, slots, adjust, stack_dst, stack_base, size_field, size, stack, place, i, d, l>: Rule((
+        CopyStackSlots(op, slots), CopyStack(adjust, stack_dst, stack_base, size_field, size, stack),
+        Operation(op, asm::pcopy.kind, place, i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::CopyStackStep(op, 0, 0)), adjust, place, i, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 0, 0))), stack_dst, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 0, 0))), stack_base, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 0, 0))), size_field, signed_int_attribute(0 - slots * size)),
+        Operation(NativeOp(NativeOpKey::CopyStackStep(op, 3, 0)), adjust, place, i + 3, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 3, 0))), stack_dst, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 3, 0))), stack_base, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 3, 0))), size_field, signed_int_attribute(slots * size))
+    ));
+    let copy_stack_transfer<op, slot, save, restore, source, destination, base, disp, from, to,
+        adjust, pd, pb, sf, size, stack, place, i, d, l>: Rule((
+        CopyStackMove(op, slot, save, restore, source, destination, base, disp, from, to),
+        CopyStack(adjust, pd, pb, sf, size, stack), Operation(op, asm::pcopy.kind, place, i, d, l)
+    ) -> (
+        Operation(NativeOp(NativeOpKey::CopyStackStep(op, 1, slot)), save, place, i + 1, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 1, slot))), source, from),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 1, slot))), base, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 1, slot))), disp, signed_int_attribute(slot * size)),
+        Operation(NativeOp(NativeOpKey::CopyStackStep(op, 2, slot)), restore, place, i + 2, -1, l),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 2, slot))), destination, to),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 2, slot))), base, stack),
+        Attribute(AttrOwner::Op(NativeOp(NativeOpKey::CopyStackStep(op, 2, slot))), disp, signed_int_attribute(slot * size))
+    ));
+    let copy_op<f, op, place, i, d, l>: Rule((
+        FunctionBody(f, op), Operation(op, asm::pcopy.kind, place, i, d, l)
+    ) -> delete(Operation(op, asm::pcopy.kind, place, i, d, l)));
+    let copy_operand<op, slot, expr>: Rule((CopyBound(op, slot), Operand(op, slot, expr)) -> delete(Operand(op, slot)));
+    let copy_result<op, slot, spec>: Rule((CopyBound(op, slot), Value(Def::Result(op), slot, spec)) -> delete(Value(Def::Result(op), slot)));
+    let entry_parameter<b, slot, spec>: Rule((
+        EntryBound(b, slot), Value(Def::BlockArg(b), slot, spec)
+    ) -> delete(Value(Def::BlockArg(b), slot)));
+    let entry_attribute<b, slot, attr>: Rule((
+        EntryBound(b, slot), Attribute(AttrOwner::Block(b), "abi_incoming", attr)
+    ) -> delete(Attribute(AttrOwner::Block(b), "abi_incoming")));
+    let symbol<f, r, entry, place, pos, disp, loc, name>: Rule((
+        CfgRegion(r, f, entry), Operation(f, func::func.kind, place, pos, disp, loc),
+        Attribute(AttrOwner::Op(f), "sym_name", name)
+    ) -> (
+        delete(Operation(f, func::func.kind, place, pos, disp, loc)),
+        Operation(f, asm::symbol.kind, place, pos, disp, loc),
+        Attribute(AttrOwner::Op(f), "name", name),
+        delete(Attribute(AttrOwner::Op(f), "sym_name")),
+        delete(Attribute(AttrOwner::Op(f), "ret_type")),
+        delete(Attribute(AttrOwner::Op(f), "assignment")),
+        delete(Value(Def::Result(f), 0))
+    ));
+    Schedule::Once(List(extend_return, reg, use_port, def_port, clear_pins, clear_returned_in, ret_value, ret_attr, ret, call_operand, call_result, call_attr, call, call_step, call_step_operand, call_vector_count, move_op, copy_stack, copy_stack_transfer, copy_op, copy_operand, copy_result, entry_parameter, entry_attribute, symbol))
+};
+
+pub let lower_switches = executable(List(run_schedule(native_branches::lower_switches)));
+
+pub let finalize = executable(List(
+    run_schedule(native_branches::plan),
+    reject_rows(native_branches::BadBranch, "native branch {0}: {1}"),
+    run_schedule(native_branches::publish),
+    run_schedule(native_spills::schedule),
+    run_schedule(scope),
+    run_schedule(select),
+    run_schedule(plan_copy_stack),
+    run_schedule(plan_return_extension),
+    run_schedule(verify),
+    reject_rows(BadFunction, "native function {0}: {1}"),
+    reject_rows(SavedRegisterDef, "native instruction {0} modifies a callee-saved register without a frame"),
+    reject_rows(BadOperation, "native lowering is unavailable for operation {0} ({1})"),
+    reject_rows(BadPort, "native instruction {0} is missing the register for port {2} (role {1})"),
+    reject_rows(BadReturn, "native return {0} has no supported ABI assignment"),
+    reject_rows(BadCall, "native call {0} has no supported ABI assignment"),
+    reject_rows(BadCopy, "native parallel copy {0} has unavailable or overlapping registers"),
+    run_schedule(publish)
+));

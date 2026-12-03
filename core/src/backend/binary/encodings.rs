@@ -387,7 +387,7 @@ pub fn encode_with(
     _assignment: &RegAssignment,
 ) -> Result<EncodedInst, BinaryEmitError> {
     let cannot_encode = || BinaryEmitError::CannotEncode {
-        op: op.name().to_string(),
+        op: format!("{} {:?}", op.name(), op.attributes()),
     };
     if !op.operands().is_empty()
         || !op.results().is_empty()

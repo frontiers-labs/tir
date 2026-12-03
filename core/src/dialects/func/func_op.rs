@@ -31,8 +31,20 @@ impl FuncOpBuilder {
     }
 
     pub fn noalias(self, arguments: &[usize]) -> Self {
+        self.indexed_arguments("noalias", arguments)
+    }
+
+    /// The caller guarantees these argument values contain no undef or poison.
+    pub fn defined_arguments(self, arguments: &[usize]) -> Self {
+        if arguments.is_empty() {
+            return self;
+        }
+        self.indexed_arguments("defined_args", arguments)
+    }
+
+    fn indexed_arguments(self, name: &str, arguments: &[usize]) -> Self {
         self.attr(
-            "noalias",
+            name,
             tir::attributes::AttributeValue::Array(
                 arguments
                     .iter()
@@ -104,7 +116,7 @@ impl FuncOp {
     /// The parameters the caller guarantees name memory nothing else the
     /// function reaches names: a `restrict`-qualified pointer, by index.
     pub fn noalias_arguments(&self) -> Vec<usize> {
-        super::noalias_arguments(self)
+        super::indexed_arguments(self, "noalias")
     }
 }
 
@@ -166,11 +178,25 @@ impl FuncOp {
             fmt.write(" -> ")?;
             context.registry().print_type(ret_type, fmt)?;
         }
+        if let Some(tir::attributes::AttributeValue::Bool(signed)) =
+            self.attr("return_extend_signed")
+        {
+            fmt.write(if signed {
+                " signext_return"
+            } else {
+                " zeroext_return"
+            })?;
+        }
         if self.has_result_address() {
             fmt.write(" result_address")?;
         }
         super::print_keyed_list(fmt, "argument_alignments", &self.argument_alignments())?;
         super::print_keyed_list(fmt, "noalias", &self.noalias_arguments())?;
+        super::print_keyed_list(
+            fmt,
+            "defined_args",
+            &super::indexed_arguments(self, "defined_args"),
+        )?;
         if let Some(assignment) = self.attr(tir::backend::ASSIGNMENT_ATTR) {
             fmt.write(" assignment ")?;
             assignment.print(fmt, &context)?;
@@ -228,10 +254,19 @@ impl FuncOp {
         } else {
             UnitType::new(context)
         };
+        let return_extension = if parser.parse_token("signext_return") {
+            Some(true)
+        } else if parser.parse_token("zeroext_return") {
+            Some(false)
+        } else {
+            None
+        };
         let result_address = parser.parse_token("result_address");
         let argument_alignments =
             super::parse_keyed_array(parser, context, "argument_alignments", "alignment list")?;
         let noalias = super::parse_keyed_array(parser, context, "noalias", "argument list")?;
+        let defined_args =
+            super::parse_keyed_array(parser, context, "defined_args", "argument list")?;
         let assignment =
             super::parse_keyed_array(parser, context, tir::backend::ASSIGNMENT_ATTR, "assignment")?;
         let spill_slots = super::parse_keyed_array(
@@ -249,6 +284,12 @@ impl FuncOp {
             .ret_type(ret_type)
             .result_type(tir::builtin::FnType::new(context, &parameters, ret_type))
             .body(body_region.id());
+        if let Some(signed) = return_extension {
+            builder = builder.attr(
+                "return_extend_signed",
+                tir::attributes::AttributeValue::Bool(signed),
+            );
+        }
         if result_address {
             builder = builder.result_address();
         }
@@ -257,6 +298,9 @@ impl FuncOp {
         }
         if let Some(noalias) = noalias {
             builder = builder.attr("noalias", noalias);
+        }
+        if let Some(defined_args) = defined_args {
+            builder = builder.attr("defined_args", defined_args);
         }
         if let Some(assignment) = assignment {
             builder = builder.attr(
