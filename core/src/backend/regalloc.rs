@@ -1,4 +1,16 @@
-use tir::{Executable, OpId, Pass, PassError};
+use tir::attributes::AttributeRole;
+use tir::{Context, Executable, OpId, Pass, PassError};
+use tir_egglog::SeedValue;
+
+use crate::analysis::cfg_analysis;
+use crate::backend::{
+    ControlFlow, InstrInfo, MemoryEffects, PhysReg, RegClassType, TargetMachine, phys_attr,
+};
+
+#[allow(dead_code)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/regalloc.rs"));
+}
 
 /// Architectural metadata for one register class.
 #[derive(Debug, Clone)]
@@ -174,20 +186,395 @@ impl RegisterInfo {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct RegisterAllocationPass;
-impl RegisterAllocationPass {
-    pub fn new() -> Self {
-        Self
+type SeedBatch = Vec<(&'static str, Vec<SeedValue>)>;
+
+/// Canonical physical-register table keyed by `(file, bit_offset, group_width, index)`.
+#[derive(Default)]
+struct PRegCatalog {
+    keys: Vec<(&'static str, u32, u16, u16)>,
+}
+
+impl PRegCatalog {
+    fn intern(&mut self, class: RegClassId, index: u16) -> i64 {
+        let key = (
+            class.file(),
+            class.view.bit_offset,
+            class.group_width.max(1),
+            index,
+        );
+        if let Some(pos) = self.keys.iter().position(|k| *k == key) {
+            return pos as i64;
+        }
+        let id = self.keys.len() as i64;
+        self.keys.push(key);
+        id
     }
 }
+
+fn overlaps_any(class: RegClassId, index: u16, regs: &[PhysReg]) -> bool {
+    regs.iter()
+        .any(|&(other, other_index)| class.overlaps(index, other, other_index))
+}
+
+fn overlaps_zero(class: RegClassId, index: u16, zeros: &[(&'static str, u16)]) -> bool {
+    let file = class.file();
+    let width = class.group_width.max(1);
+    zeros
+        .iter()
+        .any(|&(zf, zi)| zf == file && index <= zi && zi < index + width)
+}
+
+#[derive(Default)]
+struct SeedTables {
+    rows: SeedBatch,
+}
+
+impl SeedTables {
+    fn push(&mut self, table: &'static str, row: Vec<SeedValue>) {
+        self.rows.push((table, row));
+    }
+
+    fn into_batch(self) -> SeedBatch {
+        self.rows
+    }
+}
+
+fn seed_classes(
+    context: &Context,
+    classes: &'static [RegClassInfo],
+    reserved: &[PhysReg],
+    callee_saved: &[PhysReg],
+    hardwired_zero: &[(&'static str, u16)],
+    catalog: &mut PRegCatalog,
+    out: &mut SeedTables,
+) {
+    let mut emitted_units = Vec::new();
+    for info in classes {
+        let class = RegClassId::new(info);
+        let ty = RegClassType::new(context, class);
+        out.push(
+            "ClassType",
+            vec![
+                SeedValue::int(i64::from(ty.number())),
+                SeedValue::string(class.name()),
+            ],
+        );
+        out.push(
+            "ClassView",
+            vec![
+                SeedValue::string(class.name()),
+                SeedValue::string(class.file()),
+                SeedValue::int(i64::from(class.view.bit_offset)),
+                SeedValue::int(i64::from(class.group_width.max(1))),
+            ],
+        );
+        seed_class_members(
+            context,
+            class,
+            reserved,
+            callee_saved,
+            hardwired_zero,
+            catalog,
+            &mut emitted_units,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_class_members(
+    context: &Context,
+    class: RegClassId,
+    reserved: &[PhysReg],
+    callee_saved: &[PhysReg],
+    hardwired_zero: &[(&'static str, u16)],
+    catalog: &mut PRegCatalog,
+    emitted_units: &mut Vec<i64>,
+    out: &mut SeedTables,
+) {
+    let width = class.group_width.max(1);
+    for &index in class.registers {
+        let preg = catalog.intern(class, index);
+        let attr = context.encode_attribute(phys_attr((class, index)));
+        out.push(
+            "ClassMember",
+            vec![
+                SeedValue::string(class.name()),
+                SeedValue::int(i64::from(index)),
+                SeedValue::int(preg),
+            ],
+        );
+        out.push(
+            "ClassRegAttr",
+            vec![
+                SeedValue::string(class.name()),
+                SeedValue::int(preg),
+                SeedValue::int(attr),
+            ],
+        );
+        if !emitted_units.contains(&preg) {
+            emitted_units.push(preg);
+            if !overlaps_zero(class, index, hardwired_zero) {
+                for off in 0..width {
+                    out.push(
+                        "PRegUnit",
+                        vec![
+                            SeedValue::int(preg),
+                            SeedValue::string(class.file()),
+                            SeedValue::int(i64::from(index + off)),
+                        ],
+                    );
+                }
+            }
+        }
+        if !overlaps_any(class, index, reserved) && !overlaps_zero(class, index, hardwired_zero) {
+            let cost = if overlaps_any(class, index, callee_saved) {
+                10
+            } else {
+                0
+            };
+            out.push(
+                "AllocReg",
+                vec![
+                    SeedValue::string(class.name()),
+                    SeedValue::int(preg),
+                    SeedValue::int(cost),
+                ],
+            );
+        }
+    }
+}
+
+fn seed_instructions(
+    dialect: Option<&str>,
+    instructions: &[&'static InstrInfo],
+    catalog: &mut PRegCatalog,
+    out: &mut SeedTables,
+) {
+    for schema in crate::schema::OP_SCHEMAS {
+        let kind = (schema.declaration)();
+        for (slot, field) in schema.operands.iter().enumerate() {
+            if field.variadic {
+                break;
+            }
+            out.push(
+                "OpSlotName",
+                vec![
+                    SeedValue::native(kind),
+                    SeedValue::int(0),
+                    SeedValue::int(slot as i64),
+                    SeedValue::string(field.name),
+                ],
+            );
+        }
+        let info = dialect
+            .filter(|&d| d == schema.dialect)
+            .and_then(|_| instructions.iter().copied().find(|i| i.name == schema.name));
+        if let Some(info) = info {
+            seed_one_instruction(kind, schema, info, catalog, out);
+        }
+    }
+}
+
+fn seed_one_instruction(
+    kind: tir::NativeIdentity,
+    schema: &crate::OpSchema,
+    info: &'static InstrInfo,
+    catalog: &mut PRegCatalog,
+    out: &mut SeedTables,
+) {
+    seed_instruction_attrs(kind, schema, info, out);
+    seed_instruction_semantics(kind, schema, info, catalog, out);
+}
+
+fn seed_instruction_attrs(
+    kind: tir::NativeIdentity,
+    schema: &crate::OpSchema,
+    info: &'static InstrInfo,
+    out: &mut SeedTables,
+) {
+    let mut def_slot = 0i64;
+    for &(name, role) in info.register_attrs {
+        let is_def = matches!(role, AttributeRole::Def | AttributeRole::ReadWrite);
+        let is_use = matches!(role, AttributeRole::Use | AttributeRole::ReadWrite);
+        if is_def || is_use {
+            out.push(
+                "OpRegAttrRole",
+                vec![
+                    SeedValue::native(kind),
+                    SeedValue::string(name),
+                    SeedValue::int(i64::from(is_def)),
+                    SeedValue::int(i64::from(is_use)),
+                ],
+            );
+        }
+        if is_def {
+            out.push(
+                "OpSlotName",
+                vec![
+                    SeedValue::native(kind),
+                    SeedValue::int(1),
+                    SeedValue::int(def_slot),
+                    SeedValue::string(name),
+                ],
+            );
+            if role == AttributeRole::ReadWrite {
+                let tied_name = format!("{name}_tied");
+                if let Some(use_slot) = schema
+                    .operands
+                    .iter()
+                    .position(|f| f.name == tied_name || f.name == name)
+                {
+                    out.push(
+                        "OpTied",
+                        vec![
+                            SeedValue::native(kind),
+                            SeedValue::int(def_slot),
+                            SeedValue::int(use_slot as i64),
+                        ],
+                    );
+                    if schema.operands[use_slot].name != name {
+                        out.push(
+                            "OpSlotName",
+                            vec![
+                                SeedValue::native(kind),
+                                SeedValue::int(0),
+                                SeedValue::int(use_slot as i64),
+                                SeedValue::string(name),
+                            ],
+                        );
+                    }
+                }
+            }
+            def_slot += 1;
+        }
+    }
+}
+
+fn seed_instruction_semantics(
+    kind: tir::NativeIdentity,
+    schema: &crate::OpSchema,
+    info: &'static InstrInfo,
+    catalog: &mut PRegCatalog,
+    out: &mut SeedTables,
+) {
+    if let Some(copy) = info.copy {
+        let def_pos = info
+            .register_attrs
+            .iter()
+            .filter(|(_, role)| matches!(role, AttributeRole::Def | AttributeRole::ReadWrite))
+            .position(|(name, _)| *name == copy.dst);
+        let use_pos = schema.operands.iter().position(|f| f.name == copy.src);
+        if let (Some(d), Some(u)) = (def_pos, use_pos) {
+            out.push(
+                "OpCopy",
+                vec![
+                    SeedValue::native(kind),
+                    SeedValue::int(d as i64),
+                    SeedValue::int(u as i64),
+                ],
+            );
+        }
+    }
+    if info.effects == MemoryEffects::NONE
+        && info.control_flow == ControlFlow::None
+        && info.implicit_regs.is_empty()
+    {
+        out.push("OpRemat", vec![SeedValue::native(kind)]);
+    }
+    for implicit in info.implicit_regs {
+        let preg = catalog.intern(implicit.class, implicit.index);
+        if matches!(
+            implicit.role,
+            AttributeRole::Def | AttributeRole::Clobber | AttributeRole::ReadWrite
+        ) {
+            out.push(
+                "OpImplicitClobber",
+                vec![SeedValue::native(kind), SeedValue::int(preg)],
+            );
+        }
+        if matches!(implicit.role, AttributeRole::Use | AttributeRole::ReadWrite) {
+            out.push(
+                "OpImplicitUse",
+                vec![SeedValue::native(kind), SeedValue::int(preg)],
+            );
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RegisterAllocationPass {
+    seeds: Option<SeedBatch>,
+}
+
+impl RegisterAllocationPass {
+    pub fn new() -> Self {
+        Self { seeds: None }
+    }
+
+    pub fn for_target(target: &dyn TargetMachine, context: &Context) -> Self {
+        let info = target.register_info();
+        let abi = target.abi();
+        let mut reserved = abi.reserved.to_vec();
+        if !reserved.contains(&abi.sp) {
+            reserved.push(abi.sp);
+        }
+        let dialect = info.classes.first().map(|c| c.dialect);
+        Self::from_parts(
+            context,
+            info.classes,
+            &reserved,
+            abi.callee_saved,
+            target.hardwired_zero_registers(),
+            dialect,
+            target.instruction_infos(),
+        )
+    }
+
+    pub fn from_parts(
+        context: &Context,
+        classes: &'static [RegClassInfo],
+        reserved: &[PhysReg],
+        callee_saved: &[PhysReg],
+        hardwired_zero: &[(&'static str, u16)],
+        dialect: Option<&str>,
+        instructions: &[&'static InstrInfo],
+    ) -> Self {
+        let mut catalog = PRegCatalog::default();
+        let mut out = SeedTables::default();
+        seed_classes(
+            context,
+            classes,
+            reserved,
+            callee_saved,
+            hardwired_zero,
+            &mut catalog,
+            &mut out,
+        );
+        seed_instructions(dialect, instructions, &mut catalog, &mut out);
+        Self {
+            seeds: Some(out.into_batch()),
+        }
+    }
+}
+
 crate::register_pass!(RegisterAllocationPass, "register-allocation");
 
 impl Pass for RegisterAllocationPass {
     fn name(&self) -> &'static str {
         "register-allocation"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+
+    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
+        let Some(seeds) = self.seeds.clone() else {
+            return Err(PassError::InvalidRuleSet(
+                "register-allocation requires target register metadata".into(),
+            ));
+        };
+        Ok(generated::run()
+            .with_analysis(cfg_analysis::cfg_loops_spec(
+                cfg_analysis::OperationId::from_raw(root.number()),
+            ))
+            .seed_inputs(seeds))
     }
 }

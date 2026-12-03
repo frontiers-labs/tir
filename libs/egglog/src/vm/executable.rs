@@ -2,6 +2,7 @@
 
 use crate::ast::Schedule;
 use crate::extract::{AdditiveCostModel, DefaultCost, TableCostModel, TreeCostModelFromDag};
+use crate::solve::{SolveSpec, SolveTables, solve_wcsp};
 use crate::{
     Color, Database, Error, ExtractRoot, LoadError, LocalTable, NativeIdentity, Program, SortKind,
     TableId, Value,
@@ -14,6 +15,7 @@ pub enum SeedValue {
     Int(i64),
     Bool(bool),
     String(String),
+    Native(NativeIdentity),
 }
 
 impl SeedValue {
@@ -33,12 +35,17 @@ impl SeedValue {
         Self::String(value.into())
     }
 
+    pub const fn native(value: NativeIdentity) -> Self {
+        Self::Native(value)
+    }
+
     fn resolve(&self, db: &Database) -> Value {
         match self {
             Self::Eq(raw) => db.find(Value::new(*raw)),
             Self::Int(value) => db.base(*value),
             Self::Bool(value) => db.base(*value),
             Self::String(value) => db.base(value.clone()),
+            Self::Native(value) => db.base(*value),
         }
     }
 }
@@ -107,6 +114,7 @@ enum Step {
         refines: Option<&'static str>,
         cost: CostSpec,
     },
+    SolveWcsp(SolveSpec),
 }
 
 /// A self-contained, unbound egglog execution plan.
@@ -182,6 +190,27 @@ impl Executable {
         self
     }
 
+    /// Insert a batch of bound input rows right after loading the program.
+    pub fn seed_inputs(
+        mut self,
+        rows: impl IntoIterator<Item = (&'static str, Vec<SeedValue>)>,
+    ) -> Self {
+        let new_steps: Vec<Step> = rows
+            .into_iter()
+            .map(|(table, row)| Step::Seed { table, row })
+            .collect();
+        if let Some(pos) = self
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::LoadLocal { .. }))
+        {
+            self.steps.splice(pos + 1..pos + 1, new_steps);
+        } else {
+            self.steps.extend(new_steps);
+        }
+        self
+    }
+
     /// Run a schedule against the loaded program and rebuild the database.
     pub fn run_schedule(mut self, schedule: Schedule) -> Self {
         self.steps.push(Step::RunSchedule(schedule));
@@ -232,6 +261,13 @@ impl Executable {
             refines,
             cost,
         });
+        self
+    }
+
+    /// Solve a weighted constraint satisfaction / PBQP problem defined by
+    /// declarative database relations and write the assignment to `spec.output`.
+    pub fn solve_wcsp(mut self, spec: SolveSpec) -> Self {
+        self.steps.push(Step::SolveWcsp(spec));
         self
     }
 
@@ -294,6 +330,19 @@ impl Executable {
                         if let Some(message) = check_non_empty(db, table_id, template) {
                             return Err(Error::Diagnostic(message));
                         }
+                    }
+                    Step::SolveWcsp(spec) => {
+                        let table = |name| resolve_table(db, &inputs, loaded.as_ref(), name);
+                        let resolved = SolveTables {
+                            domain: table(spec.domain)?,
+                            conflict: table(spec.conflict)?,
+                            val_conflict: table(spec.val_conflict)?,
+                            equal: table(spec.equal)?,
+                            affinity: table(spec.affinity)?,
+                            output: table(spec.output)?,
+                        };
+                        solve_wcsp(db, &resolved)?;
+                        db.rebuild()?;
                     }
                     Step::Saturate(ruleset) => {
                         let (program, _) = loaded.as_mut().ok_or_else(|| {

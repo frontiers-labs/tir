@@ -94,9 +94,16 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_segments_1(db, attribute_store::segments_1)?;
     ir_program::bind_segments_2(db, attribute_store::segments_2)?;
     ir_program::bind_segments_4(db, attribute_store::segments_4)?;
+    ir_program::bind_attr_dict_len(db, attribute_store::attr_dict_len)?;
+    ir_program::bind_attr_dict_key(db, attribute_store::attr_dict_key)?;
+    ir_program::bind_attr_dict_val(db, attribute_store::attr_dict_val)?;
     ir_program::bind_attr_dict_1(db, attribute_store::attr_dict_1)?;
     ir_program::bind_attr_dict_insert(db, attribute_store::attr_dict_insert)?;
-    ir_program::bind_attr_array_1(db, attribute_store::attr_array_1)
+    ir_program::bind_attr_array_len(db, attribute_store::attr_array_len)?;
+    ir_program::bind_attr_array_get(db, attribute_store::attr_array_get)?;
+    ir_program::bind_attr_array_1(db, attribute_store::attr_array_1)?;
+    ir_program::bind_phys_reg_class(db, attribute_store::phys_reg_class)?;
+    ir_program::bind_phys_reg_index(db, attribute_store::phys_reg_index)
 }
 
 fn bind_post_schema_primitives(db: &mut Database) {
@@ -110,6 +117,26 @@ fn bind_post_schema_primitives(db: &mut Database) {
     .unwrap_or_else(|error| panic!("IR type align bytes: {error}"));
     ir_program::bind_block_ref_attribute(db, |p, block| attribute_store::block_ref(p, block.raw()))
         .unwrap_or_else(|error| panic!("IR block ref attribute: {error}"));
+    ir_program::bind_value_number(db, |_p, value| Some(i64::from(value.raw())))
+        .unwrap_or_else(|error| panic!("IR value number: {error}"));
+    ir_program::bind_assignment_attr(db, |p, entries| {
+        attribute_store::assignment_attr(
+            p,
+            entries.into_iter().map(|(v, h)| (v.raw(), h)).collect(),
+        )
+    })
+    .unwrap_or_else(|error| panic!("IR assignment attr: {error}"));
+    ir_program::bind_assigned_register(db, |p, handle, value| {
+        attribute_store::assigned_register(p, handle, value.raw())
+    })
+    .unwrap_or_else(|error| panic!("IR assigned register: {error}"));
+    ir_program::bind_spill_slots_attr(db, |p, entries| {
+        attribute_store::spill_slots_attr(
+            p,
+            entries.into_iter().map(|(v, s)| (v.raw(), s)).collect(),
+        )
+    })
+    .unwrap_or_else(|error| panic!("IR spill slots attr: {error}"));
 
     let i64_sort = db.sort("i64").expect("i64 sort");
     let bool_sort = db.sort("bool").expect("bool sort");

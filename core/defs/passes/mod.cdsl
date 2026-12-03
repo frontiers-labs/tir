@@ -3,3 +3,4 @@ pub mod destructure;
 pub mod fixups;
 pub mod memopt;
 pub mod restructure;
+pub mod regalloc;

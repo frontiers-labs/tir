@@ -157,6 +157,11 @@ pub trait TargetMachine {
         &[]
     }
 
+    /// Static TMDL metadata for every instruction in this target dialect.
+    fn instruction_infos(&self) -> &'static [&'static crate::backend::InstrInfo] {
+        &[]
+    }
+
     /// Parse target-specific assembly text into a module, for pseudo-ISAs whose
     /// syntax the shared flat assembler cannot represent (e.g. PTX kernels with
     /// typed register declarations, parameter lists, predication and labels).

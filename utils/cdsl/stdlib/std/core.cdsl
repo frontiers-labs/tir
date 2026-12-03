@@ -497,6 +497,14 @@ pub let reject_rows<Args>: (Relation<Args>, String) -> Step;
 pub let saturate: List<Rule> -> Step;
 pub let extract: (List<ExtractionRoot>, List<CarriedTable>, CostModel) -> Step;
 pub let extract_refined<T>: (List<ExtractionRoot>, List<CarriedTable>, Relation<(T, T)>, CostModel) -> Step;
+pub let solve_wcsp<Var, Val>: (
+    Relation<(Var, Val, Int)>,
+    Relation<(Var, Var)>,
+    Relation<(Val, Val)>,
+    Relation<(Var, Var)>,
+    Relation<(Var, Var, Int)>,
+    Relation<(Var, Val)>,
+) -> Step;
 
 pub let relation_rows<Args>: Relation<Args> -> ExtractionRoot;
 pub let table_rows<K, V, M: Merge<V>>: Table<K, V, M> -> ExtractionRoot;
@@ -519,6 +527,7 @@ extract rust reject_rows      => "@exec_reject";
 extract rust saturate         => "@exec_saturate";
 extract rust extract          => "@exec_extract";
 extract rust extract_refined  => "@exec_extract_refined";
+extract rust solve_wcsp       => "@exec_solve_wcsp";
 extract rust relation_rows    => "@exec_relation_rows";
 extract rust table_rows       => "@exec_table_rows";
 extract rust table_keys       => "@exec_table_keys";

@@ -1,0 +1,80 @@
+// RUN: tir mc --march=riscv64 --stage=regalloc %s | filecheck %s
+
+module {
+  // RVV LMUL=2 group (VRM2[0] covers v0..v1) live simultaneously with a VR
+  // value: VR must avoid both v0 and v1 and pick VR[2] or higher.
+  %fn_rvv = func.func @rvv_group_overlap(%g: !riscv.VRM2, %v: !riscv.VR) -> !riscv.VR {
+    %g2 = asm.pcopy %g {returned_in = [VRM2[0]]} : !riscv.VRM2
+    %r = asm.pcopy %v : !riscv.VR
+    %g3 = asm.pcopy %g2 {passed_in = [VRM2[0]]} : !riscv.VRM2
+    func.return %r
+  }
+
+  // Critical-edge parallel swap: conditional branch swaps two pinned loop
+  // block arguments on the taken edge, forcing a critical-edge split block
+  // with a single parallel `asm.pcopy` and unconditional `cfg.br`.
+  %fn_swap = func.func @crit_edge_swap(%c: !i1, %a: !riscv.GPR, %b: !riscv.GPR) -> !riscv.GPR {
+    %pa = riscv.add %a, %a {pins = {rd = GPR[10]}} : !riscv.GPR
+    %pb = riscv.add %b, %b {pins = {rd = GPR[11]}} : !riscv.GPR
+    cfg.cond_br %c, ^bb1(%pb, %pa : !riscv.GPR, !riscv.GPR), ^bb2(%pa : !riscv.GPR)
+  ^bb1(%x: !riscv.GPR, %y: !riscv.GPR):
+    %s1 = riscv.add %x, %y {pins = {rs1 = GPR[10], rs2 = GPR[11]}} : !riscv.GPR
+    func.return %s1
+  ^bb2(%z: !riscv.GPR):
+    func.return %z
+  }
+
+  // High register pressure (30 simultaneously live non-remat GPR values on RV64
+  // with 27 allocatable GPRs) forces spilling and stack-slot assignment, while
+  // a zero-operand `riscv.lui` is rematerialized instead of spilled.
+  %fn_spill = func.func @pressure_spill_and_remat(%p0: !riscv.GPR, %p1: !riscv.GPR, %p2: !riscv.GPR, %p3: !riscv.GPR, %p4: !riscv.GPR, %p5: !riscv.GPR, %p6: !riscv.GPR, %p7: !riscv.GPR, %p8: !riscv.GPR, %p9: !riscv.GPR, %p10: !riscv.GPR, %p11: !riscv.GPR, %p12: !riscv.GPR, %p13: !riscv.GPR, %p14: !riscv.GPR, %p15: !riscv.GPR, %p16: !riscv.GPR, %p17: !riscv.GPR, %p18: !riscv.GPR, %p19: !riscv.GPR, %p20: !riscv.GPR, %p21: !riscv.GPR, %p22: !riscv.GPR, %p23: !riscv.GPR, %p24: !riscv.GPR, %p25: !riscv.GPR, %p26: !riscv.GPR, %p27: !riscv.GPR, %p28: !riscv.GPR, %p29: !riscv.GPR) -> !riscv.GPR {
+    %c = riscv.lui {imm = 1} : !riscv.GPR
+    %s0 = riscv.add %p0, %p1 : !riscv.GPR
+    %s1 = riscv.add %s0, %p2 : !riscv.GPR
+    %s2 = riscv.add %s1, %p3 : !riscv.GPR
+    %s3 = riscv.add %s2, %p4 : !riscv.GPR
+    %s4 = riscv.add %s3, %p5 : !riscv.GPR
+    %s5 = riscv.add %s4, %p6 : !riscv.GPR
+    %s6 = riscv.add %s5, %p7 : !riscv.GPR
+    %s7 = riscv.add %s6, %p8 : !riscv.GPR
+    %s8 = riscv.add %s7, %p9 : !riscv.GPR
+    %s9 = riscv.add %s8, %p10 : !riscv.GPR
+    %s10 = riscv.add %s9, %p11 : !riscv.GPR
+    %s11 = riscv.add %s10, %p12 : !riscv.GPR
+    %s12 = riscv.add %s11, %p13 : !riscv.GPR
+    %s13 = riscv.add %s12, %p14 : !riscv.GPR
+    %s14 = riscv.add %s13, %p15 : !riscv.GPR
+    %s15 = riscv.add %s14, %p16 : !riscv.GPR
+    %s16 = riscv.add %s15, %p17 : !riscv.GPR
+    %s17 = riscv.add %s16, %p18 : !riscv.GPR
+    %s18 = riscv.add %s17, %p19 : !riscv.GPR
+    %s19 = riscv.add %s18, %p20 : !riscv.GPR
+    %s20 = riscv.add %s19, %p21 : !riscv.GPR
+    %s21 = riscv.add %s20, %p22 : !riscv.GPR
+    %s22 = riscv.add %s21, %p23 : !riscv.GPR
+    %s23 = riscv.add %s22, %p24 : !riscv.GPR
+    %s24 = riscv.add %s23, %p25 : !riscv.GPR
+    %s25 = riscv.add %s24, %p26 : !riscv.GPR
+    %s26 = riscv.add %s25, %p27 : !riscv.GPR
+    %s27 = riscv.add %s26, %p28 : !riscv.GPR
+    %s28 = riscv.add %s27, %p29 : !riscv.GPR
+    %out = riscv.add %s28, %c : !riscv.GPR
+    func.return %out
+  }
+
+  module_end
+}
+
+// CHECK-LABEL: func.func @rvv_group_overlap(
+// CHECK-SAME: assignment [
+// CHECK-NOT: :VR[0]
+// CHECK-NOT: :VR[1]
+// CHECK: asm.pcopy
+// CHECK-LABEL: func.func @crit_edge_swap(
+// CHECK-SAME: assignment [
+// CHECK: asm.pcopy
+// CHECK-LABEL: func.func @pressure_spill_and_remat(
+// CHECK-SAME: assignment [
+// CHECK-SAME: spill_slots [
+// CHECK: asm.pcopy
+// CHECK: riscv.lui {imm = 1}

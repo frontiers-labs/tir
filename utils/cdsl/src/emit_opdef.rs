@@ -1047,19 +1047,26 @@ fn emit_generic_parse(sig: &Signature, op: &MlOpDef, bname: &str, out: &mut Stri
          \x20       }\n",
     );
 
-    // Result type `: !ty`
+    // Result type `: !ty` (or comma-separated list for variadic results)
     if let Some(res) = op.results.iter().find(|p| !is_state_port(p)) {
-        let set = if matches!(res.arity, PortArity::Variadic) {
-            "builder = builder.result_types(vec![ty]);"
+        if matches!(res.arity, PortArity::Variadic) {
+            let _ = writeln!(
+                out,
+                "        if !parser.parse_token(\":\") {{ return Err((tir::parse::common::Cursor::span(parser), tir::Error::ExpectedToken(\":\"))); }}\n\
+                 \x20       let mut types = vec![parser.parse_type(context)?.ok_or_else(|| (tir::parse::common::Cursor::span(parser), tir::Error::ExpectedType))?];\n\
+                 \x20       while parser.parse_token(\",\") {{\n\
+                 \x20           types.push(parser.parse_type(context)?.ok_or_else(|| (tir::parse::common::Cursor::span(parser), tir::Error::ExpectedType))?);\n\
+                 \x20       }}\n\
+                 \x20       builder = builder.result_types(types);"
+            );
         } else {
-            "builder = builder.result_type(ty);"
-        };
-        let _ = writeln!(
-            out,
-            "        if !parser.parse_token(\":\") {{ return Err((tir::parse::common::Cursor::span(parser), tir::Error::ExpectedToken(\":\"))); }}\n\
-             \x20       let ty = parser.parse_type(context)?.ok_or_else(|| (tir::parse::common::Cursor::span(parser), tir::Error::ExpectedType))?;\n\
-             \x20       {set}"
-        );
+            let _ = writeln!(
+                out,
+                "        if !parser.parse_token(\":\") {{ return Err((tir::parse::common::Cursor::span(parser), tir::Error::ExpectedToken(\":\"))); }}\n\
+                 \x20       let ty = parser.parse_type(context)?.ok_or_else(|| (tir::parse::common::Cursor::span(parser), tir::Error::ExpectedType))?;\n\
+                 \x20       builder = builder.result_type(ty);"
+            );
+        }
     }
 
     // Single non-variadic region

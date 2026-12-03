@@ -8,4 +8,4 @@ pub mod vec;
 pub mod mem;
 pub mod ctrl;
 
-pub use core::{CostModel, saturate, extract, extract_refined, keyed_cost};
+pub use core::{CostModel, saturate, extract, extract_refined, keyed_cost, solve_wcsp};

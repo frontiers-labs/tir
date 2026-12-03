@@ -222,11 +222,16 @@ pub fn print_generic(
         fmt.write("}")?;
     }
     let results = op.value_results();
-    if let Some(&result) = results.first() {
+    if !results.is_empty() {
         fmt.write(" : ")?;
-        context
-            .registry()
-            .print_type(context.view().get_value(result).ty(), fmt)?;
+        for (index, &result) in results.iter().enumerate() {
+            if index > 0 {
+                fmt.write(", ")?;
+            }
+            context
+                .registry()
+                .print_type(context.view().get_value(result).ty(), fmt)?;
+        }
     }
     let regions = op.regions();
     match regions.first() {

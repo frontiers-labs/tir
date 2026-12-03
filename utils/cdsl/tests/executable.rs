@@ -1437,3 +1437,109 @@ mod pass {
         "got: {err}"
     );
 }
+
+#[test]
+fn solve_wcsp_step_solves_pbqp_conflicts_equalities_affinities_and_unsat() {
+    let src = r#"
+use std::core::*;
+
+pub enum Var { V(Int) }
+pub enum Val { R(Int), Spill }
+extract egglog Var => "Var";
+extract egglog Val => "Val";
+
+pub let Dom: Relation<(Var, Val, Int)>;
+pub let Conf: Relation<(Var, Var)>;
+pub let VConf: Relation<(Val, Val)>;
+pub let EqVar: Relation<(Var, Var)>;
+pub let Aff: Relation<(Var, Var, Int)>;
+pub let Out: Relation<(Var, Val)>;
+pub let Result: Relation<(Int, Int)>;
+
+let setup = || -> Schedule {
+    let r: Rule(() -> (
+        VConf(Val::R(0), Val::R(0)),
+        VConf(Val::R(1), Val::R(1)),
+        Dom(Var::V(0), Val::R(0), 0),
+        Dom(Var::V(1), Val::R(0), 0),
+        Dom(Var::V(1), Val::R(1), 0),
+        Dom(Var::V(2), Val::R(0), 0),
+        Dom(Var::V(2), Val::R(1), 0),
+        Dom(Var::V(2), Val::Spill, 100),
+        Dom(Var::V(3), Val::R(0), 0),
+        Dom(Var::V(3), Val::R(1), 0),
+        Dom(Var::V(3), Val::Spill, 50),
+        EqVar(Var::V(0), Var::V(1)),
+        Conf(Var::V(0), Var::V(2)),
+        Conf(Var::V(0), Var::V(3)),
+        Conf(Var::V(2), Var::V(3)),
+        Aff(Var::V(2), Var::V(3), 5)
+    ));
+    Schedule::Once(List(r))
+};
+
+let project = || -> Schedule {
+    let p_reg<i, r>: Rule(Out(Var::V(i), Val::R(r)) -> Result(i, r));
+    let p_sp<i>: Rule(Out(Var::V(i), Val::Spill) -> Result(i, 0 - 1));
+    Schedule::Once(List(p_reg, p_sp))
+};
+
+pub let run = || executable(List(
+    run_schedule(setup()),
+    solve_wcsp(Dom, Conf, VConf, EqVar, Aff, Out),
+    run_schedule(project())
+));
+"#;
+    let mut checked = tir_cdsl::CheckedProgram::from_source(src).unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        &bundle.executables[0].steps[1],
+        tir_cdsl::erase::MlStep::SolveWcsp { output, .. } if output == "Out"
+    ));
+
+    let code = Box::leak(bundle.code_bytes.clone().unwrap().into_boxed_slice());
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let to_sched = |step: &tir_cdsl::erase::MlStep| match step {
+        tir_cdsl::erase::MlStep::Run(tir_cdsl::tegg::IrSchedule::Run(name, 1)) => {
+            Schedule::run(name)
+        }
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let exec = tir_egglog::Executable::from_static_local(code, None)
+        .run_schedule(to_sched(&bundle.executables[0].steps[0]))
+        .solve_wcsp(tir_egglog::SolveSpec {
+            domain: "Dom",
+            conflict: "Conf",
+            val_conflict: "VConf",
+            equal: "EqVar",
+            affinity: "Aff",
+            output: "Out",
+        })
+        .run_schedule(to_sched(&bundle.executables[0].steps[2]));
+    exec.run(db).unwrap();
+
+    let table = db.table("Result").unwrap();
+    let mut results = std::collections::BTreeMap::new();
+    for row in db.rows(table).filter(|r| !r.is_subsumed()) {
+        let cells: Vec<_> = row.values().collect();
+        let k = db.base_value::<i64>(cells[0]);
+        let v = db.base_value::<i64>(cells[1]);
+        results.insert(k, v);
+    }
+    assert_eq!(results[&0], 0, "V(0) pinned to R(0)");
+    assert_eq!(results[&1], 0, "V(1) equal to V(0) -> R(0)");
+    assert_eq!(results[&2], 1, "V(2) high spill cost -> R(1)");
+    assert_eq!(results[&3], -1, "V(3) lower spill cost -> Spill");
+}

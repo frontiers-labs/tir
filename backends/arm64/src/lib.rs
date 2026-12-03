@@ -184,10 +184,6 @@ tir::impl_target_machine! {
     fn instruction_decoder(&self) -> Option<tir::backend::InstructionDecoder> {
         Some(decode_instruction)
     }
-
-    fn hardwired_zero_registers(&self) -> &'static [(&'static str, u16)] {
-        hardwired_zero_registers()
-    }
 }
 
 fn select_arm64(

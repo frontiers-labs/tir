@@ -1853,6 +1853,19 @@ fn emit_executable(sig: &Signature, executable: &MlExecutable, out: &mut String)
                     out.push(')');
                 }
             },
+            MlStep::SolveWcsp {
+                domain,
+                conflict,
+                val_conflict,
+                equal,
+                affinity,
+                output,
+            } => {
+                let _ = write!(
+                    out,
+                    "\n        .solve_wcsp(::tir_egglog::SolveSpec {{ domain: {domain:?}, conflict: {conflict:?}, val_conflict: {val_conflict:?}, equal: {equal:?}, affinity: {affinity:?}, output: {output:?} }})"
+                );
+            }
         }
     }
     out.push_str("\n}\n\n");

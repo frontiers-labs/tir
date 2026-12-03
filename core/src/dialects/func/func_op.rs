@@ -171,6 +171,14 @@ impl FuncOp {
         }
         super::print_keyed_list(fmt, "argument_alignments", &self.argument_alignments())?;
         super::print_keyed_list(fmt, "noalias", &self.noalias_arguments())?;
+        if let Some(assignment) = self.attr(tir::backend::ASSIGNMENT_ATTR) {
+            fmt.write(" assignment ")?;
+            assignment.print(fmt, &context)?;
+        }
+        if let Some(spill_slots) = self.attr(tir::backend::SPILL_SLOTS_ATTR) {
+            fmt.write(" spill_slots ")?;
+            spill_slots.print(fmt, &context)?;
+        }
 
         tir::region_format::print_op_region(fmt, &context, self, 0)?;
 
@@ -224,6 +232,14 @@ impl FuncOp {
         let argument_alignments =
             super::parse_keyed_array(parser, context, "argument_alignments", "alignment list")?;
         let noalias = super::parse_keyed_array(parser, context, "noalias", "argument list")?;
+        let assignment =
+            super::parse_keyed_array(parser, context, tir::backend::ASSIGNMENT_ATTR, "assignment")?;
+        let spill_slots = super::parse_keyed_array(
+            parser,
+            context,
+            tir::backend::SPILL_SLOTS_ATTR,
+            "spill slots",
+        )?;
 
         let parameters: Vec<tir::TypeId> = block_args.iter().map(tir::Value::ty).collect();
         let body_region = parser.parse_region_with_entry_args(context, block_args)?;
@@ -241,6 +257,18 @@ impl FuncOp {
         }
         if let Some(noalias) = noalias {
             builder = builder.attr("noalias", noalias);
+        }
+        if let Some(assignment) = assignment {
+            builder = builder.attr(
+                tir::backend::ASSIGNMENT_ATTR,
+                parser.resolve_attribute_values(assignment),
+            );
+        }
+        if let Some(spill_slots) = spill_slots {
+            builder = builder.attr(
+                tir::backend::SPILL_SLOTS_ATTR,
+                parser.resolve_attribute_values(spill_slots),
+            );
         }
         if is_private {
             builder = builder.attr(

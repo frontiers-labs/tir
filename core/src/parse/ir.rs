@@ -245,6 +245,18 @@ fn parse_located_op<'src>(
             .map_err(|e| (parser.span(), e))?;
 
         let op = op_parser(parser, context)?;
+        if context.get_op(op.id()).is::<crate::backend::SymbolOp>() {
+            let handle = context.get_op(op.id());
+            for attr_name in [
+                crate::backend::ASSIGNMENT_ATTR,
+                crate::backend::SPILL_SLOTS_ATTR,
+            ] {
+                if let Some(attr) = handle.attr(attr_name) {
+                    let resolved = parser.resolve_attribute_values(attr);
+                    context.builder().set_op_attr(op.id(), attr_name, resolved);
+                }
+            }
+        }
         // A name past what the op's own parser produced binds a state the text
         // says it leaves, at whatever count the text names.
         let unit = crate::builtin::UnitType::new(context);

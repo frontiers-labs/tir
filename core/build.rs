@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("core::passes::memopt::*", Program("memopt.rs")),
         ("core::passes::destructure::*", Program("destructure.rs")),
         ("core::passes::restructure::*", Program("restructure.rs")),
+        ("core::passes::regalloc::*", Program("regalloc.rs")),
     ])?;
     Ok(())
 }

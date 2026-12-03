@@ -271,6 +271,14 @@ impl<'a> IrBuilder<'a> {
         self.set_attribute(owner, name, value);
     }
 
+    pub(crate) fn set_op_attr(&self, op: OpId, name: &str, value: AttributeValue) {
+        let owner = self
+            .keys
+            .attr_owner_op
+            .encode(&mut self.database_mut(), op.raw());
+        self.set_attribute(owner, name, value);
+    }
+
     pub(crate) fn retype_block_argument(&self, block: BlockId, index: usize, ty: TypeId) {
         if let Some(value) = self.view().block_arguments(block).get(index) {
             ValueRow::edit(&mut self.database_mut(), self.keys, value.id(), |r| {

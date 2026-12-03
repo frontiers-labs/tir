@@ -1,0 +1,35 @@
+// RUN: tir mc --march=x86_64 --stage=regalloc %s | filecheck %s
+// RUN: tir mc --march=x86_64 --stage=regalloc %s | tir mc --march=x86_64 --stage=isel | filecheck %s
+
+module {
+  // Two-address tied operand where %a remains live after `x86_64.add`:
+  // regalloc must preserve %a via an `asm.pcopy` before the tied add while
+  // assigning the copied operand and the add's result to the same GPR.
+  %fn_tied = func.func @tied_preserve(%a: !x86_64.GPR, %b: !x86_64.GPR) -> !x86_64.GPR {
+    %sum = x86_64.add %a, %b : !x86_64.GPR
+    %res = x86_64.add %sum, %a : !x86_64.GPR
+    func.return %res
+  }
+
+  // Slot pins and clobbers: %x is live across a clobber of GPR[0] (rax),
+  // while %t is pinned to GPR[2] (rdx) on output and reads %y pinned to GPR[1] (rcx).
+  %fn_pins = func.func @pins_and_clobbers(%x: !x86_64.GPR, %y: !x86_64.GPR) -> !x86_64.GPR {
+    %k = x86_64.mov_imm {imm = 1, clobbers = [GPR[0]]} : !x86_64.GPR
+    %t = x86_64.add %k, %y {pins = {dst = GPR[2], src = GPR[1]}} : !x86_64.GPR
+    %out = x86_64.add %t, %x : !x86_64.GPR
+    func.return %out
+  }
+
+  module_end
+}
+
+// CHECK-LABEL: func.func @tied_preserve(
+// CHECK-SAME: assignment [
+// CHECK: asm.pcopy
+// CHECK: x86_64.add
+// CHECK: x86_64.add
+// CHECK-LABEL: func.func @pins_and_clobbers(
+// CHECK-SAME: assignment [
+// CHECK: x86_64.mov_imm
+// CHECK: x86_64.add
+// CHECK: x86_64.add
