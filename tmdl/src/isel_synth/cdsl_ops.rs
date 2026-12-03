@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use tir_adt::Predicate;
 use tir_cdsl::CheckedProgram;
 use tir_cdsl::core::{Decl, ExtractSpec, ExtractTarget, Interner, Lit, Pattern, Sym, Term};
 
@@ -231,7 +232,6 @@ pub(crate) fn reflect_source_ops(
     let mut comm_ops = BTreeSet::new();
     let mut vec_comm_ops = BTreeSet::new();
     let mut comm_attr_ops = BTreeSet::new();
-    let mut jump_op: Option<(String, String)> = None;
 
     for decl in &checked.signature.decl_order {
         let Decl::Def(ns, _, body) = decl else {
@@ -252,13 +252,17 @@ pub(crate) fn reflect_source_ops(
         let attrs = extract_ports(intr, &fs[5]);
         let ifaces = extract_interfaces(intr, &fs[8]);
 
-        // Any terminator whose non-state operands are all polymorphic `Any`/`Option<Any>`/`..Any`
-        // consumes selected target register values without forcing producer rollback.
-        if ifaces.contains("Terminator")
-            && ops
-                .iter()
-                .filter(|p| p.kind != PortKind::State)
-                .all(|p| is_any_port(&p.desc))
+        // These operations consume allocated registers before native ABI publication.
+        if ifaces.contains("Apply")
+            || (d == "builtin" && n == "ptr_to_fn")
+            || (d == "ptr" && n == "memset")
+            || (ifaces.contains("Terminator")
+                && (ifaces.contains("BranchGuard")
+                    || ifaces.contains("CaseGuard")
+                    || ops
+                        .iter()
+                        .filter(|p| p.kind != PortKind::State)
+                        .all(|p| is_any_port(&p.desc))))
         {
             reg_consumers.insert((d.clone(), n.clone()));
         }
@@ -330,7 +334,6 @@ pub(crate) fn reflect_source_ops(
                     &mut comm_ops,
                     &mut vec_comm_ops,
                     &mut comm_attr_ops,
-                    &mut jump_op,
                 );
             }
         }
@@ -346,7 +349,6 @@ pub(crate) fn reflect_source_ops(
         comm_ops,
         vec_comm_ops,
         comm_attr_ops,
-        jump_op,
         type_ctors,
     })
 }
@@ -372,7 +374,6 @@ fn record_lowered_op(
     comm_ops: &mut BTreeSet<(String, String)>,
     vec_comm_ops: &mut BTreeSet<(String, String)>,
     comm_attr_ops: &mut BTreeSet<(String, String, String, String)>,
-    jump_op: &mut Option<(String, String)>,
 ) {
     let is_sem_comm = is_comm_sem(&le.sem);
     if matches!(le.sem, Sem::Param(0, _)) {
@@ -381,9 +382,6 @@ fn record_lowered_op(
     }
     if let Some(ca) = &le.const_attr {
         const_ops.insert((d.to_owned(), n.to_owned(), ca.clone()));
-    }
-    if matches!(le.sem, Sem::Jump) && jump_op.is_none() {
-        *jump_op = Some((d.to_owned(), n.to_owned()));
     }
     if odoms.len() == 2 && le.attr_case.is_none() {
         if is_comm_iface || is_sem_comm {
@@ -443,7 +441,6 @@ fn record_lowered_op(
     if odoms.len() == 2
         && matches!(&le.sem, Sem::Op(_, a) if a.len() == 2)
         && let Domain::Bits(w) = odoms[1]
-        && w >= 32
     {
         out.push(SourceOp {
             id: format!("{id}.imm1"),
@@ -457,7 +454,6 @@ fn record_lowered_op(
         if !is_comm_iface
             && !is_sem_comm
             && let Domain::Bits(w0) = odoms[0]
-            && w0 >= 32
             && matches!(&le.sem, Sem::Op(k, _) if k == "Sub")
         {
             out.push(SourceOp {
@@ -943,7 +939,7 @@ fn enum_insts(
             })
             .collect();
     }
-    insts = expand_nats(intr, exec, insts, &nat_params, uses_ptr, is_const, max_pw);
+    insts = expand_nats(intr, exec, insts, &nat_params, uses_ptr, is_const, isa);
     expand_val_types(insts, &val_type_params, is_mem, &isa.float_widths, max_pw)
 }
 
@@ -988,24 +984,26 @@ fn expand_nats(
     nat_params: &[Sym],
     uses_ptr: bool,
     is_const: bool,
-    max_pw: u32,
+    isa: &TargetIsa,
 ) -> Vec<Inst> {
+    let widths = [1, 8, 16, 32, 64]
+        .into_iter()
+        .filter(|&w| w <= isa.ptr_bits);
+    let has_register_width =
+        |w| w >= 32 || (w >= 8 && isa.rcs.values().any(|rc| rc.is_gpr && rc.bits == w));
     if nat_params.len() == 2 {
         let is_narrow = exec_uses_std(intr, exec, "std::bits::trunc");
         let is_widen = exec_uses_std(intr, exec, "std::bits::sext")
             || exec_uses_std(intr, exec, "std::bits::zext");
-        let all_w: Vec<u32> = [1, 8, 16, 32, 64]
-            .into_iter()
-            .filter(|&w| w <= max_pw)
-            .collect();
+        let all_w: Vec<u32> = widths.collect();
         let mut next = Vec::new();
         for base in &insts {
             for &w0 in &all_w {
                 for &w1 in &all_w {
                     let ok = if is_narrow {
-                        w0 > w1 && w0 >= 32
+                        w0 > w1 && has_register_width(w0)
                     } else if is_widen {
-                        w0 < w1 && w1 >= 32
+                        w0 < w1 && has_register_width(w1)
                     } else {
                         w0 != w1
                     };
@@ -1026,13 +1024,11 @@ fn expand_nats(
             .flat_map(|base| {
                 let ws: Vec<u32> = if uses_ptr {
                     vec![base.pw]
-                } else if is_const {
-                    [1, 8, 16, 32, 64]
-                        .into_iter()
-                        .filter(|&w| w <= max_pw)
-                        .collect()
                 } else {
-                    [32, 64].into_iter().filter(|&w| w <= max_pw).collect()
+                    widths
+                        .clone()
+                        .filter(|&w| is_const || has_register_width(w))
+                        .collect()
                 };
                 ws.into_iter().map(move |w| {
                     let mut c = base.clone();
@@ -1372,18 +1368,18 @@ fn lower_std(
             let a = tl(3);
             let an = self_proj_field(intr, a[0], ss).unwrap_or_else(|| "predicate".into());
             [
-                ("eq", "Eq"),
-                ("ne", "Ne"),
-                ("lt", "ULt"),
-                ("le", "ULe"),
-                ("gt", "UGt"),
-                ("ge", "UGe"),
+                (Predicate::Eq, "Eq"),
+                (Predicate::Ne, "Ne"),
+                (Predicate::Ult, "ULt"),
+                (Predicate::Ule, "ULe"),
+                (Predicate::Ugt, "UGt"),
+                (Predicate::Uge, "UGe"),
             ]
             .into_iter()
             .flat_map(|(p, k)| {
                 let an = an.clone();
                 m2(a[1], a[2], k).into_iter().map(move |mut le| {
-                    le.attr_case = Some((an.clone(), p.into()));
+                    le.attr_case = Some((an.clone(), p.name().into()));
                     le
                 })
             })

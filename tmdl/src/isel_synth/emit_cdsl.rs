@@ -93,7 +93,7 @@ pub(crate) fn emit_isel_cdsl(
             &[("", false)][..]
         } {
             let rn = format!("sel_{i}{suf}");
-            if let Some((sig, code)) = emit_rule(&rn, i * 2 + usize::from(st), r, isa, catalog, st)
+            if let Some((sig, code)) = emit_rule(&rn, i * 2 + usize::from(st), r, isa, st)
                 && seen.insert(sig)
             {
                 let _ = writeln!(rules_s, "{code}");
@@ -113,10 +113,13 @@ pub(crate) fn emit_isel_cdsl(
     } else {
         format!(", {}", feat_rs.join(", "))
     };
-    let stail = if sels.is_empty() {
+    let run_sels = if sels.is_empty() {
         String::new()
     } else {
-        format!(", {}", sels.join(", "))
+        format!(
+            "    run_schedule(Schedule::OnceFlag(List({}))),\n",
+            sels.join(", ")
+        )
     };
     RUNTIME_CDSL
         .replace("__DIALECT__", &isa.dialect)
@@ -126,7 +129,7 @@ pub(crate) fn emit_isel_cdsl(
         .replace("__TYPE_RULE_NAMES__", &ttail)
         .replace("__RULES__", &rules_s)
         .replace("__FEATS__", &ftail)
-        .replace("__SELS__", &stail)
+        .replace("__RUN_SELS__\n", &run_sels)
 }
 
 fn seed_catalog_facts(
@@ -153,9 +156,6 @@ fn seed_catalog_facts(
         used_d.insert(d.clone());
     }
     for (d, _, _, _) in &catalog.comm_attr_ops {
-        used_d.insert(d.clone());
-    }
-    if let Some((d, _)) = &catalog.jump_op {
         used_d.insert(d.clone());
     }
 
@@ -309,6 +309,16 @@ fn collect_instrs(n: &CoverNode, out: &mut BTreeSet<usize>) {
             collect_instrs(d, out);
             collect_instrs(u, out);
         }
+        CoverNode::FixedPair {
+            def_instr,
+            use_instr,
+            use_args,
+            ..
+        } => {
+            out.insert(*def_instr);
+            out.insert(*use_instr);
+            use_args.iter().for_each(|x| collect_instrs(x, out));
+        }
         _ => {}
     }
 }
@@ -384,7 +394,6 @@ fn emit_rule(
     ridx: usize,
     rule: &SynthRule,
     isa: &TargetIsa,
-    catalog: &SourceCatalog,
     st: bool,
 ) -> Option<(String, String)> {
     // Pure passthrough rules on non-float domains are handled by `r_sel_passthrough`
@@ -482,30 +491,13 @@ fn emit_rule(
         }
     }
 
-    let k0 = ctx.inputs.get(&0).map_or("e", String::as_str).to_owned();
-    let k1 = ctx.inputs.get(&1).map_or("e", String::as_str).to_owned();
-    let k2 = ctx.inputs.get(&2).map_or("e", String::as_str).to_owned();
-    let mut extra = Vec::new();
-    if let Some(fbb) = ctx.fbb.clone()
-        && let Some((jd, jn)) = &catalog.jump_op
-    {
-        let br = format!("SelOp(run, op_src, {ridx}, 0 - 1, {k0}, {k1}, {k2})");
-        let jk = op_kind(jd, jn);
-        act!(
-            ctx,
-            "Operation({br}, {jk}, Place::InBlock(b), pos + 1, 0 - 1, pair_of(0 - 1, vec1({br})))"
-        );
-        act!(ctx, "Successor({br}, 0, {fbb})");
-        act!(ctx, "FallthroughCopy({br}, op_src)");
-        extra.push(br);
-    }
     let mut nc = 0;
     let (tgt, _) = emit_cover(
         &rule.1,
         isa,
         ridx,
         mst.as_ref(),
-        &extra,
+        &[],
         None,
         0,
         &mut nc,
@@ -548,15 +540,14 @@ fn emit_pat(
                 && !(pres == Domain::Ctrl && *dm == Domain::Bits(1))
                 && prev != Some(*dm)
             {
-                let (vv, vn, vo, vd) = (
+                let (vv, vn, vo, vty) = (
                     ctx.fresh("v"),
                     ctx.fresh("n"),
                     ctx.fresh("o"),
-                    ctx.fresh("d"),
+                    ctx.fresh("ty"),
                 );
-                let (vs, vty, vdc) = (ctx.fresh("s"), ctx.fresh("ty"), ctx.fresh("dc"));
                 fact!(ctx, "Expr::At({vv}, {vn}, {vo}, r, run) == {ev}");
-                fact!(ctx, "Value({vd}, {vs}, ValueSpec::Of({vv}, {vty}, {vdc}))");
+                fact!(ctx, "SourceValueType({vv}, {vty})");
                 emit_dom(*dm, &vty, ctx);
             }
         }
@@ -583,12 +574,14 @@ fn emit_pat(
             let opv = known.map(str::to_owned).or_else(|| {
                 (af.is_some() || is_const_root || num_successors > 0).then(|| {
                     let o = ctx.fresh("op");
-                    fact!(ctx, "ExprOp({ev}, {o})");
+                    if af.is_none() {
+                        fact!(ctx, "ExprOp({ev}, {o})");
+                    }
                     o
                 })
             });
             if let (Some((ak, av)), Some(o)) = (af, &opv) {
-                fact!(ctx, "OpCaseAttr({o}, {ak:?}, {av:?})");
+                fact!(ctx, "ExprCaseAttr({ev}, {o}, {ak:?}, {av:?})");
             }
             if is_const_root && let Some(o) = &opv {
                 ctx.var("cval");
@@ -681,6 +674,199 @@ fn vec_e(es: &[String]) -> Option<String> {
     })
 }
 
+fn pins_dict_expr(
+    fixed_pin_uses: &[(usize, String, String, u16)],
+    ctx: &mut Ctx,
+) -> Option<String> {
+    let mut iter = fixed_pin_uses.iter();
+    let (_, n0, rc0, ri0) = iter.next()?;
+    let pv0 = ctx.pr(rc0, *ri0);
+    let mut acc = format!("attr_dict_1({n0:?}, {pv0})");
+    for (_, n, rc, ri) in iter {
+        let pv = ctx.pr(rc, *ri);
+        acc = format!("attr_dict_insert({acc}, {n:?}, {pv})");
+    }
+    Some(acc)
+}
+
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
+fn emit_instr_node(
+    i: usize,
+    ch: Vec<String>,
+    imms: &[(String, CoverNode)],
+    isa: &TargetIsa,
+    ridx: usize,
+    mst: Option<&StateBinding>,
+    extra: &[String],
+    fdep: Option<&str>,
+    fixed_out: Option<&(String, u16)>,
+    depth: usize,
+    nc: &mut usize,
+    ctx: &mut Ctx,
+) -> Option<(String, String)> {
+    let ins = &isa.instrs[i];
+    let (id, tid, rst) = (*nc, op_id(ins), (depth == 0).then_some(mst).flatten());
+    if id >= 30 {
+        return None;
+    }
+    *nc += 1;
+    let rty = if let Some((rc, _)) = fixed_out {
+        ctx.rc(rc)
+    } else {
+        match &ins.effect {
+            InstrEffect::Value(rc, ..)
+            | InstrEffect::FlagSet(_, _, rc, _)
+            | InstrEffect::FixedDef(rc, ..) => ctx.rc(rc),
+            InstrEffect::Store(..) => rst
+                .and_then(|sb| sb.out_state.as_ref().map(|(t, _)| t.clone()))
+                .unwrap_or_else(|| "0".into()),
+            _ => "0".into(),
+        }
+    };
+    let mut nargs = ch.clone();
+    if let Some(d) = fdep {
+        nargs.push(d.into());
+    }
+    let ovec = vec_e(&nargs)?;
+    let body = format!("Node::Apply({tid}.kind, {rty}, {ovec}, vec_empty())");
+    let spos = if depth == 0 {
+        "pos".into()
+    } else {
+        format!("pos - {}", 30_usize.saturating_sub(id))
+    };
+    let k0 = ctx.inputs.get(&0).map_or("e", String::as_str);
+    let k1 = ctx.inputs.get(&1).map_or("e", String::as_str);
+    let k2 = ctx.inputs.get(&2).map_or("e", String::as_str);
+    let (nop, nval) = (
+        format!("SelOp(run, op_src, {ridx}, {id}, {k0}, {k1}, {k2})"),
+        format!("SelVal(run, op_src, {ridx}, {id}, {k0}, {k1}, {k2})"),
+    );
+    let mut owns = extra.to_vec();
+    owns.push(nop.clone());
+    let own_v = vec_e(&owns)?;
+    act!(
+        ctx,
+        "Operation({nop}, {tid}.kind, Place::InBlock(b), {spos}, {id}, pair_of(0 - 1, vec1({nop})))"
+    );
+    act!(ctx, "SpeculativeOp({nop})");
+    if ins.has_def {
+        act!(
+            ctx,
+            "Value(Def::Result({nop}), 0, ValueSpec::Of({nval}, {rty}, 0 - 1))"
+        );
+    }
+    for (s, c) in ch.iter().enumerate() {
+        act!(ctx, "Operand({nop}, {s}, {c})");
+    }
+    let st_cnt = if let Some(sb) = rst {
+        act!(
+            ctx,
+            "StateCopy({nop}, op_src, {}, {})",
+            ch.len(),
+            sb.src_state_base
+        );
+        if let Some((sty, oe)) = &sb.out_state {
+            if sb.has_data_result {
+                let stv = format!("SelVal(run, op_src, {ridx}, 0 - 2, {k0}, {k1}, {k2})");
+                act!(
+                    ctx,
+                    "Value(Def::Result({nop}), 1, ValueSpec::Of({stv}, {sty}, 0 - 1))"
+                );
+                if let Some(es) = oe {
+                    act!(
+                        ctx,
+                        "Refines({es}, Expr::At({stv}, Node::Apply({tid}.kind, {sty}, {ovec}, vec_empty()), {own_v}, r, run))"
+                    );
+                }
+            } else {
+                act!(
+                    ctx,
+                    "Value(Def::Result({nop}), 0, ValueSpec::Of({nval}, {sty}, 0 - 1))"
+                );
+            }
+        }
+        "st_cnt"
+    } else {
+        "0"
+    };
+    let mut pmask = 0_u64;
+    for (os, pn, rc, ri) in &ins.pin_uses {
+        pmask |= 1_u64 << *os;
+        let pv = ctx.pr(rc, *ri);
+        act!(ctx, "Attribute(AttrOwner::Op({nop}), {pn:?}, {pv})");
+    }
+    for (pn, rc, ri) in &ins.pin_defs {
+        let pv = ctx.pr(rc, *ri);
+        act!(ctx, "Attribute(AttrOwner::Op({nop}), {pn:?}, {pv})");
+    }
+    if let Some(dict_e) = pins_dict_expr(&ins.fixed_pin_uses, ctx) {
+        act!(ctx, "Attribute(AttrOwner::Op({nop}), \"pins\", {dict_e})");
+    }
+    let ret_pin = fixed_out.cloned().or_else(|| match &ins.effect {
+        InstrEffect::FixedDef(rc, ri, ..) => Some((rc.clone(), *ri)),
+        _ => None,
+    });
+    if let Some((rc, ri)) = ret_pin {
+        let pv = ctx.pr(&rc, ri);
+        act!(
+            ctx,
+            "Attribute(AttrOwner::Op({nop}), \"returned_in\", attr_array_1({pv}))"
+        );
+    }
+    act!(
+        ctx,
+        "Attribute(AttrOwner::Op({nop}), \"operand_segment_sizes\", operand_segments({}, {pmask}, {st_cnt}))",
+        ins.orig_uses
+    );
+    for (an, im) in imms {
+        match im {
+            CoverNode::ImmInput(o, neg) => {
+                let ve = imm_expr(ctx.imm.as_deref()?, *o, *neg);
+                act!(
+                    ctx,
+                    "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({ve}))"
+                );
+            }
+            CoverNode::ConstImm(v) => act!(
+                ctx,
+                "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({v}))"
+            ),
+            CoverNode::BlockTarget => {
+                let bb = ctx.tbb.as_deref()?;
+                act!(
+                    ctx,
+                    "Attribute(AttrOwner::Op({nop}), {an:?}, block_ref_attribute({bb}))"
+                );
+                act!(ctx, "Successor({nop}, 0, {bb})");
+                act!(ctx, "EdgeArgCopy({nop}, op_src, 0, {})", ch.len());
+                if let Some(fbb) = ctx.fbb.as_deref() {
+                    act!(ctx, "Successor({nop}, 1, {fbb})");
+                    act!(ctx, "EdgeArgCopy({nop}, op_src, 1, {})", ch.len());
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !ins.demands.is_empty()
+        && let Some((lv, sv)) = ctx.vmeta.clone()
+    {
+        if let Some(max_bits) = isa.max_vec_bits {
+            fact!(ctx, "{lv} >= 1");
+            fact!(ctx, "{lv} * {sv} <= {max_bits}");
+        }
+        for (an, k) in &ins.demands {
+            let ve = if k == "vl" { &lv } else { &sv };
+            act!(
+                ctx,
+                "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({ve}))"
+            );
+        }
+    }
+    let expr = format!("Expr::At({nval}, {body}, {own_v}, r, run)");
+    act!(ctx, "TargetExprOp({expr}, {nop})");
+    Some((expr, nop))
+}
+
 #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 fn emit_cover(
     node: &CoverNode,
@@ -701,146 +887,66 @@ fn emit_cover(
             act!(ctx, "FlagPartner({uop}, {dop})");
             Some((ue, uop))
         }
+        CoverNode::FixedPair {
+            def_instr,
+            def_arg_map,
+            use_instr,
+            use_args,
+            guard_slot,
+            out_reg,
+        } => {
+            let mut emitted_args = Vec::with_capacity(use_args.len());
+            for a in use_args {
+                emitted_args.push(emit_cover(a, isa, ridx, None, &[], None, depth + 1, nc, ctx)?.0);
+            }
+            let d_ch: Vec<String> = def_arg_map
+                .iter()
+                .map(|&idx| emitted_args.get(idx).cloned())
+                .collect::<Option<_>>()?;
+            let (de, dop) = emit_instr_node(
+                *def_instr,
+                d_ch,
+                &[],
+                isa,
+                ridx,
+                None,
+                &[],
+                None,
+                None,
+                depth + 1,
+                nc,
+                ctx,
+            )?;
+            let mut u_ch = emitted_args;
+            if *guard_slot > u_ch.len() {
+                return None;
+            }
+            u_ch.insert(*guard_slot, de);
+            let mut u_extra = extra.to_vec();
+            u_extra.push(dop);
+            emit_instr_node(
+                *use_instr,
+                u_ch,
+                &[],
+                isa,
+                ridx,
+                mst,
+                &u_extra,
+                fdep,
+                Some(out_reg),
+                depth,
+                nc,
+                ctx,
+            )
+        }
         CoverNode::Instr(i, args, imms) => {
-            let ins = &isa.instrs[*i];
             let mut ch = Vec::with_capacity(args.len());
             for a in args {
                 ch.push(emit_cover(a, isa, ridx, None, &[], None, depth + 1, nc, ctx)?.0);
             }
-            let (id, tid, rst) = (*nc, op_id(ins), (depth == 0).then_some(mst).flatten());
-            if id >= 30 {
-                return None;
-            }
-            *nc += 1;
-            let rty = match &ins.effect {
-                InstrEffect::Value(rc, ..) | InstrEffect::FlagSet(_, _, rc, _) => ctx.rc(rc),
-                InstrEffect::Store(..) => rst
-                    .and_then(|sb| sb.out_state.as_ref().map(|(t, _)| t.clone()))
-                    .unwrap_or_else(|| "0".into()),
-                _ => "0".into(),
-            };
-            let mut nargs = ch.clone();
-            if let Some(d) = fdep {
-                nargs.push(d.into());
-            }
-            let ovec = vec_e(&nargs)?;
-            let body = format!("Node::Apply({tid}.kind, {rty}, {ovec}, vec_empty())");
-            let spos = if depth == 0 {
-                "pos".into()
-            } else {
-                format!("pos - {}", 30_usize.saturating_sub(id))
-            };
-            let k0 = ctx.inputs.get(&0).map_or("e", String::as_str);
-            let k1 = ctx.inputs.get(&1).map_or("e", String::as_str);
-            let k2 = ctx.inputs.get(&2).map_or("e", String::as_str);
-            let (nop, nval) = (
-                format!("SelOp(run, op_src, {ridx}, {id}, {k0}, {k1}, {k2})"),
-                format!("SelVal(run, op_src, {ridx}, {id}, {k0}, {k1}, {k2})"),
-            );
-            let mut owns = extra.to_vec();
-            owns.push(nop.clone());
-            let own_v = vec_e(&owns)?;
-            act!(
-                ctx,
-                "Operation({nop}, {tid}.kind, Place::InBlock(b), {spos}, {id}, pair_of(0 - 1, vec1({nop})))"
-            );
-            if ins.has_def {
-                act!(
-                    ctx,
-                    "Value(Def::Result({nop}), 0, ValueSpec::Of({nval}, {rty}, 0 - 1))"
-                );
-            }
-            for (s, c) in ch.iter().enumerate() {
-                act!(ctx, "Operand({nop}, {s}, {c})");
-            }
-            let st_cnt = if let Some(sb) = rst {
-                act!(
-                    ctx,
-                    "StateCopy({nop}, op_src, {}, {})",
-                    ch.len(),
-                    sb.src_state_base
-                );
-                if let Some((sty, oe)) = &sb.out_state {
-                    if sb.has_data_result {
-                        let stv = format!("SelVal(run, op_src, {ridx}, 0 - 2, {k0}, {k1}, {k2})");
-                        act!(
-                            ctx,
-                            "Value(Def::Result({nop}), 1, ValueSpec::Of({stv}, {sty}, 0 - 1))"
-                        );
-                        if let Some(es) = oe {
-                            act!(
-                                ctx,
-                                "Refines({es}, Expr::At({stv}, Node::Apply({tid}.kind, {sty}, {ovec}, vec_empty()), {own_v}, r, run))"
-                            );
-                        }
-                    } else {
-                        act!(
-                            ctx,
-                            "Value(Def::Result({nop}), 0, ValueSpec::Of({nval}, {sty}, 0 - 1))"
-                        );
-                    }
-                }
-                "st_cnt"
-            } else {
-                "0"
-            };
-            let mut pmask = 0_u64;
-            for (os, pn, rc, ri) in &ins.pin_uses {
-                pmask |= 1_u64 << *os;
-                let pv = ctx.pr(rc, *ri);
-                act!(ctx, "Attribute(AttrOwner::Op({nop}), {pn:?}, {pv})");
-            }
-            for (pn, rc, ri) in &ins.pin_defs {
-                let pv = ctx.pr(rc, *ri);
-                act!(ctx, "Attribute(AttrOwner::Op({nop}), {pn:?}, {pv})");
-            }
-            act!(
-                ctx,
-                "Attribute(AttrOwner::Op({nop}), \"operand_segment_sizes\", operand_segments({}, {pmask}, {st_cnt}))",
-                ins.orig_uses
-            );
-            for (an, im) in imms {
-                match im {
-                    CoverNode::ImmInput(o, neg) => {
-                        let ve = imm_expr(ctx.imm.as_deref()?, *o, *neg);
-                        act!(
-                            ctx,
-                            "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({ve}))"
-                        );
-                    }
-                    CoverNode::ConstImm(v) => act!(
-                        ctx,
-                        "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({v}))"
-                    ),
-                    CoverNode::BlockTarget => {
-                        let bb = ctx.tbb.as_deref()?;
-                        act!(
-                            ctx,
-                            "Attribute(AttrOwner::Op({nop}), {an:?}, block_ref_attribute({bb}))"
-                        );
-                        act!(ctx, "Successor({nop}, 0, {bb})");
-                    }
-                    _ => return None,
-                }
-            }
-            if !ins.demands.is_empty()
-                && let Some((lv, sv)) = ctx.vmeta.clone()
-            {
-                if let Some(max_bits) = isa.max_vec_bits {
-                    fact!(ctx, "{lv} >= 1");
-                    fact!(ctx, "{lv} * {sv} <= {max_bits}");
-                }
-                for (an, k) in &ins.demands {
-                    let ve = if k == "vl" { &lv } else { &sv };
-                    act!(
-                        ctx,
-                        "Attribute(AttrOwner::Op({nop}), {an:?}, signed_int_attribute({ve}))"
-                    );
-                }
-            }
-            let expr = format!("Expr::At({nval}, {body}, {own_v}, r, run)");
-            act!(ctx, "TargetExprOp({expr}, {nop})");
-            Some((expr, nop))
+            emit_instr_node(
+                *i, ch, imms, isa, ridx, mst, extra, fdep, None, depth, nc, ctx,
+            )
         }
         _ => None,
     }

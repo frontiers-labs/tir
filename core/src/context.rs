@@ -1,7 +1,8 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
+    collections::HashSet,
     rc::Rc,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, OnceLock, atomic::AtomicU32},
 };
 
 use tir_adt::Sym;
@@ -54,10 +55,21 @@ impl Context {
         let next_id = Arc::new(AtomicU32::new(0));
         let engine = Rc::new(RefCell::new(engine));
         let terms = Rc::new(Terms::with_engine(engine.clone(), next_id.clone()));
-        for schema in OP_SCHEMAS {
-            for attribute in schema.attributes {
-                terms.intern_symbol(attribute.name);
+        static UNIQUE_ATTR_NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+        let attr_names = UNIQUE_ATTR_NAMES.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let mut names = Vec::new();
+            for schema in OP_SCHEMAS {
+                for attribute in schema.attributes {
+                    if seen.insert(attribute.name) {
+                        names.push(attribute.name);
+                    }
+                }
             }
+            names
+        });
+        for &name in attr_names {
+            terms.intern_symbol(name);
         }
         let registry = RefCell::new(Registry::new(terms.clone()));
         Self(Rc::new(Inner {

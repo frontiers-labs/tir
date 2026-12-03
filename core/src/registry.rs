@@ -3,9 +3,10 @@ use std::{
     collections::HashMap,
     panic::panic_any,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
+use tir_adt::FxBuildHasher;
 use tir_egglog::NativeIdentity;
 
 use crate::{
@@ -26,25 +27,13 @@ where
     Box::new(Op::from_op_instance(instance)).into_interface()
 }
 
-struct InterfaceRegistration {
-    kind: NativeIdentity,
-    interface: TypeId,
-    convert: &'static dyn Any,
-}
-
-impl InterfaceRegistration {
-    fn key(&self) -> (NativeIdentity, TypeId) {
-        (self.kind, self.interface)
-    }
-}
-
 /// Dialect, operation-interface, register-class, and type-spelling registry.
 pub struct Registry {
     dialects: HashMap<&'static str, Arc<dyn Dialect>>,
     reg_classes: HashMap<(Name, Name), RegClassId>,
     spellings: Spellings,
     core_types: bool,
-    op_interfaces: Vec<InterfaceRegistration>,
+    op_interfaces: HashMap<(NativeIdentity, TypeId), &'static dyn Any, FxBuildHasher>,
 }
 
 impl AsRef<Terms> for Registry {
@@ -60,7 +49,7 @@ impl Registry {
             reg_classes: HashMap::new(),
             spellings: Spellings::new(terms),
             core_types: false,
-            op_interfaces: Vec::new(),
+            op_interfaces: HashMap::default(),
         }
     }
 
@@ -206,38 +195,50 @@ impl Registry {
         check_registered_operation::<Op>();
         let kind = Op::native_identity();
         let interface = TypeId::of::<I>();
-        if let Err(index) = self
-            .op_interfaces
-            .binary_search_by_key(&(kind, interface), InterfaceRegistration::key)
-        {
-            self.op_interfaces.insert(
-                index,
-                InterfaceRegistration {
-                    kind,
-                    interface,
-                    convert: const { &(convert_interface::<Op, I> as InterfaceConverter<I>) },
-                },
-            );
-        }
+        self.op_interfaces
+            .entry((kind, interface))
+            .or_insert(const { &(convert_interface::<Op, I> as InterfaceConverter<I>) });
     }
 
     pub(crate) fn find_op_interface<I: ?Sized + 'static>(
         &self,
         kind: &NativeIdentity,
     ) -> Option<InterfaceConverter<I>> {
-        let key = (*kind, TypeId::of::<I>());
-        let index = self
-            .op_interfaces
-            .binary_search_by_key(&key, InterfaceRegistration::key)
-            .ok()?;
-        self.op_interfaces[index].convert.downcast_ref().copied()
+        self.op_interfaces
+            .get(&(*kind, TypeId::of::<I>()))?
+            .downcast_ref()
+            .copied()
     }
 }
 
+fn schemas_by_kind() -> &'static HashMap<NativeIdentity, &'static OpSchema, FxBuildHasher> {
+    static INDEX: OnceLock<HashMap<NativeIdentity, &'static OpSchema, FxBuildHasher>> =
+        OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::with_capacity_and_hasher(OP_SCHEMAS.len(), FxBuildHasher::default());
+        for schema in OP_SCHEMAS {
+            map.entry((schema.declaration)()).or_insert(schema);
+        }
+        map
+    })
+}
+
+fn schemas_by_name() -> &'static HashMap<(&'static str, &'static str), NativeIdentity, FxBuildHasher>
+{
+    static INDEX: OnceLock<HashMap<(&'static str, &'static str), NativeIdentity, FxBuildHasher>> =
+        OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = HashMap::with_capacity_and_hasher(OP_SCHEMAS.len(), FxBuildHasher::default());
+        for schema in OP_SCHEMAS {
+            map.entry((schema.dialect, schema.name))
+                .or_insert_with(|| (schema.declaration)());
+        }
+        map
+    })
+}
+
 pub(crate) fn schema_for_kind(kind: NativeIdentity) -> Option<&'static OpSchema> {
-    OP_SCHEMAS
-        .iter()
-        .find(|schema| (schema.declaration)() == kind)
+    schemas_by_kind().get(&kind).copied()
 }
 
 pub(crate) fn check_registered_operation<T: Operation>() {
@@ -247,10 +248,7 @@ pub(crate) fn check_registered_operation<T: Operation>() {
 }
 
 pub(crate) fn resolve_native_operation(identity: (&str, &str)) -> Option<NativeIdentity> {
-    OP_SCHEMAS
-        .iter()
-        .find(|schema| (schema.dialect, schema.name) == identity)
-        .map(|schema| (schema.declaration)())
+    schemas_by_name().get(&identity).copied()
 }
 
 pub(crate) fn operation_factory(

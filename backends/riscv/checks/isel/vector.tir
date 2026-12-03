@@ -47,7 +47,6 @@ module {
 // CHECK-NEXT: func.return %[[O2]]
 
 // CHECK-LABEL: func.func @vadd_call_keeps_vec(%[[C0:[0-9]+]]: !vector.vec<4xi32>, %[[C1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
-// CHECK-NOT: riscv.vadd.vv
-// CHECK: %[[C2:[0-9]+]] = vector.add %[[C0]], %[[C1]] : !vector.vec<4xi32>
-// CHECK-NEXT: %[[C3:[0-9]+]] = func.call %{{[0-9]+}}(%[[C2]] : !vector.vec<4xi32>) -> !vector.vec<4xi32>
+// CHECK: %[[C2:[0-9]+]] = riscv.vadd.vv %[[C0]], %[[C1]] {sew = 32, vl = 4} : !riscv.VR
+// CHECK-NEXT: %[[C3:[0-9]+]] = func.call %{{[0-9]+}}(%[[C2]] : !riscv.VR) -> !vector.vec<4xi32>
 // CHECK-NEXT: func.return %[[C3]]

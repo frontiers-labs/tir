@@ -27,14 +27,13 @@ module {
 // CHECK-NOT: scf.
 // CHECK-LABEL: func.func @pick(%[[C:[0-9]+]]: !i1, %[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64) -> !i64
 // CHECK: %[[MASK:[0-9]+]] = riscv.{{(c\.)?}}andi %[[C]] {imm = 1} : !riscv.GPR{{C?}}
-// CHECK-NEXT: riscv.{{(c\.bnez|bne)}} %[[MASK]] {{.*}}imm = ^[[THEN:bb[0-9]+]]}
-// CHECK-NEXT: cfg.br ^[[ELSE:bb[0-9]+]]
+// CHECK-NEXT: riscv.{{(c\.bnez|bne)}} %[[MASK]] {{.*}}imm = ^[[THEN:bb[0-9]+]]} ^[[ELSE:bb[0-9]+]]
 // CHECK: ^[[THEN]]:
 // CHECK-NEXT: %[[ADD:[0-9]+]] = riscv.{{(c\.)?}}add %[[A]], %[[B]] : !riscv.GPR
-// CHECK-NEXT: cfg.br ^[[MERGE:bb[0-9]+]](%[[ADD]] : !riscv.GPR)
+// CHECK-NEXT: riscv.jal %[[ADD]] {{.*}}imm = ^[[MERGE:bb[0-9]+]]}
 // CHECK: ^[[ELSE]]:
 // CHECK-NEXT: %[[SUB:[0-9]+]] = riscv.{{(c\.)?}}sub %[[A]], %[[B]] : !riscv.GPR{{C?}}
-// CHECK-NEXT: cfg.br ^[[MERGE]](%[[SUB]] : !riscv.GPR{{C?}})
+// CHECK-NEXT: riscv.jal %[[SUB]] {{.*}}imm = ^[[MERGE]]}
 // CHECK: ^[[MERGE]](%[[R:[0-9]+]]: !i64):
 // CHECK-NEXT: func.return %[[R]]
 // CHECK-LABEL: func.func @jump(

@@ -25,18 +25,17 @@ module {layout.spec = #layout_spec} {
 
 // CHECK-NOT: scf.
 // The entry edge carries the lower bound and the initial accumulator.
-// CHECK: cfg.br ^[[HEAD:bb[0-9]+]](%[[LB:[0-9]+]], %{{[0-9]+}} : !i64, !i64)
+// CHECK: x86_64.jmp %[[LB:[0-9]+]], %{{[0-9]+}} {{.*}}imm = ^[[HEAD:bb[0-9]+]]}
 // CHECK: ^[[HEAD]](%[[IV:[0-9]+]]: !i64, %[[ACC:[0-9]+]]: !i64):
 // The counter test fuses into the header's branch.
 // CHECK-NEXT: x86_64.cmp %[[IV]], %[[UB:[0-9]+]]
-// CHECK-NEXT: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]}
-// CHECK-NEXT: cfg.br ^[[EXIT:bb[0-9]+]]
+// CHECK-NEXT: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
 // The body advances both ports. The constant folds into the accumulator's
 // instruction.
 // CHECK: ^[[BODY]]:
 // CHECK-NEXT: %[[NACC:[0-9]+]] = x86_64.lea_base_disp %[[ACC]] {imm = 5} : !x86_64.GPR
 // CHECK-NEXT: %[[NEXT:[0-9]+]] = x86_64.add %[[IV]], %{{[0-9]+}} : !x86_64.GPR
-// CHECK-NEXT: cfg.br ^[[HEAD]](%[[NEXT]], %[[NACC]] : !x86_64.GPR, !x86_64.GPR)
+// CHECK-NEXT: x86_64.jmp %[[NEXT]], %[[NACC]] {{.*}}imm = ^[[HEAD]]}
 // CHECK: ^[[EXIT]]:
 // CHECK-NEXT: func.return %[[ACC]]
 // CHECK-NOT: scf.

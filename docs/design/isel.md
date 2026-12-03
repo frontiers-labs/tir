@@ -1030,6 +1030,39 @@ assignments. For example, RISC-V compression can replace an instruction with a
 shorter encoding when its actual registers and immediates meet the compressed
 form's restrictions.
 
+## Refinement ISel: control flow, speculative liveness, and fixed-register synthesis
+
+In the CDSL refinement ISel pipeline (`tmdl/src/isel_synth/`), target-independent
+`cfg.switch` lowering expands switches into `cmpi eq` + `cfg.cond_br` chains before
+selection so every comparison and branch goes through the e-graph. Every candidate
+operation emitted by a selection rule is marked `SpeculativeOp`; after
+`extract_refined`, liveness starts from non-speculative roots and the ops owned by
+winning `SelectedStmt` entries (walking operand definitions and `FlagPartner` edges)
+and sweeps every unselected candidate op together with its operands, results,
+attributes, `Successor` rows, and `SuccessorArgument` rows. Selected branches and jumps remain the single terminator of their basic block: a
+conditional branch carries both its taken successor (`Successor(_, 0, tbb)`,
+stored in its immediate target attribute) and its fallthrough successor
+(`Successor(_, 1, fbb)`), and copies both edges' successor arguments onto the
+same terminator (`EdgeArgCopy`). Only post-allocation assembly finalization
+(`native_branches::publish`) materializes a linear fallthrough jump when
+lowering into `asm.symbol` (which `fallthrough_branch` elides whenever the
+fallthrough block is next in layout order).
+
+Instructions whose TMDL behavior reads an allocatable fixed register (for example,
+variable-count shifts reading `GPR::rcx`) reflect that read as an implicit operand
+slot in `instruction_values` order and emit a `pins` dictionary attribute binding
+the slot to its physical register (preserving sub-register width compatibility when
+every read of the register extracts a low bit slice `[hi..0]`). Instructions that
+define an allocatable fixed register (`FixedDef`, e.g. `cqo`, `cdq`, `xor edx, edx`)
+compose structurally with instructions whose behavior guards fixed-register outputs
+on an equality check against that register (`GuardedFixedDef`, e.g. `idiv`, `div`):
+when the definer's semantics match the consumer's guard expression after aligning
+shared fixed-register inputs, synthesis emits a `FixedPair` covering each output
+register (`returned_in`) with the definer feeding the guarded operand slot. Register
+allocation honors `pins` and `returned_in` against `OpImplicitUse` /
+`OpImplicitClobber`, and native lowering verifies and drops those implicit SSA ports
+without emitting explicit assembly register operands.
+
 ## Diagnostics
 
 `TIR_ISEL_SYNTH` reports what synthesis found and how long it took, and lists

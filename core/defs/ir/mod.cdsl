@@ -34,6 +34,9 @@ pub let operand_segments: (Int, Int, Int) -> AttrHandle;
 pub let segments_1: Int -> AttrHandle;
 pub let segments_2: (Int, Int) -> AttrHandle;
 pub let segments_4: (Int, Int, Int, Int) -> AttrHandle;
+pub let attr_dict_1: (String, AttrHandle) -> AttrHandle;
+pub let attr_dict_insert: (AttrHandle, String, AttrHandle) -> AttrHandle;
+pub let attr_array_1: AttrHandle -> AttrHandle;
 
 pub enum Place {
     Root,

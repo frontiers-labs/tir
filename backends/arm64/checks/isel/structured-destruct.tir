@@ -23,15 +23,14 @@ module {
 }
 
 // CHECK-NOT: scf.
-// CHECK: cfg.br ^[[HDR:bb[0-9]+]](%{{[0-9]+}}, %{{[0-9]+}} : !i64, !i64)
+// CHECK: arm64.b %{{[0-9]+}}, %{{[0-9]+}} {{.*}}imm = ^[[HDR:bb[0-9]+]]}
 // CHECK: ^[[HDR]](%[[A:[0-9]+]]: !i64, %[[I:[0-9]+]]: !i64):
 // CHECK: arm64.cmp
-// CHECK-NEXT: arm64.b.lt {imm = ^[[BODY:bb[0-9]+]]}
-// CHECK-NEXT: cfg.br ^[[EXIT:bb[0-9]+]]
+// CHECK-NEXT: arm64.b.lt {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
 // CHECK: ^[[BODY]]:
 // CHECK-NEXT: %[[NA:[0-9]+]] = arm64.add %[[A]], %[[I]] : !arm64.GPR
 // CHECK-NEXT: %[[NI:[0-9]+]] = arm64.sub_imm %[[I]] {imm = 1} : !arm64.GPRsp
-// CHECK-NEXT: cfg.br ^[[HDR]](%[[NA]], %[[NI]] : !arm64.GPR, !arm64.GPRsp)
+// CHECK-NEXT: arm64.b %[[NA]], %[[NI]] {{.*}}imm = ^[[HDR]]}
 // CHECK: ^[[EXIT]]:
 // CHECK-NEXT: func.return %[[A]]
 // CHECK-NOT: scf.

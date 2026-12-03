@@ -56,11 +56,45 @@ fn collect_res<T, E: std::fmt::Display, C: FromIterator<T>>(
     it.collect::<Result<_, _>>().map_err(ce)
 }
 
+#[derive(Clone)]
+enum CompEntry {
+    FlagPair(usize, usize),
+    FixedPair {
+        def_idx: usize,
+        use_idx: usize,
+        def_arg_map: Vec<usize>,
+        guard_slot: usize,
+        out_reg: (String, u16),
+        out_dom: Domain,
+        exposed_uses: Vec<super::RegOp>,
+    },
+}
+
+fn remap_sem_params(s: &Sem, map: &HashMap<usize, usize>) -> Option<Sem> {
+    match s {
+        Sem::Param(i, d) => map.get(i).map(|&ni| Sem::Param(ni, *d)),
+        Sem::Op(k, a) => Some(Sem::Op(
+            k.clone(),
+            a.iter()
+                .map(|x| remap_sem_params(x, map))
+                .collect::<Option<_>>()?,
+        )),
+        Sem::Load(a, b, d) => Some(Sem::Load(Box::new(remap_sem_params(a, map)?), *b, *d)),
+        Sem::Store(a, b, v) => Some(Sem::Store(
+            Box::new(remap_sem_params(a, map)?),
+            *b,
+            Box::new(remap_sem_params(v, map)?),
+        )),
+        Sem::Branch(c) => Some(Sem::Branch(Box::new(remap_sem_params(c, map)?))),
+        other => Some(other.clone()),
+    }
+}
+
 pub(crate) fn synthesize_rules(
     isa: &TargetIsa,
     sources: &[SourceOp],
 ) -> Result<Vec<SynthRule>, TMDLError> {
-    let mut comp = Vec::new();
+    let mut comp: Vec<CompEntry> = Vec::new();
     let mut raw: Vec<(usize, Sem)> = isa
         .instrs
         .iter()
@@ -98,9 +132,11 @@ pub(crate) fn synthesize_rules(
                 isa.instrs.len() + comp.len(),
                 if br { Sem::Branch(Box::new(sub)) } else { sub },
             ));
-            comp.push((di, ui));
+            comp.push(CompEntry::FlagPair(di, ui));
         }
     }
+
+    compose_fixed_pairs(isa, &mut raw, &mut comp);
 
     let canon = canon_targets(&raw)?;
     let (mut all, mut cov) = (Vec::new(), BTreeSet::new());
@@ -148,6 +184,89 @@ pub(crate) fn synthesize_rules(
         }
     }
     Ok(all)
+}
+
+fn compose_fixed_pairs(isa: &TargetIsa, raw: &mut Vec<(usize, Sem)>, comp: &mut Vec<CompEntry>) {
+    for (di, d) in isa.instrs.iter().enumerate() {
+        let InstrEffect::FixedDef(dcls, didx, dsem) = &d.effect else {
+            continue;
+        };
+        if !d.imms.is_empty() {
+            continue;
+        }
+        for (ui, u) in isa.instrs.iter().enumerate() {
+            let InstrEffect::GuardedFixedDef {
+                guard_reg,
+                guard_slot,
+                guard_rhs,
+                outputs,
+            } = &u.effect
+            else {
+                continue;
+            };
+            if dcls != &guard_reg.0
+                || *didx != guard_reg.1
+                || !u.imms.is_empty()
+                || matches!((&d.base, &u.base), (Some(a), Some(b)) if a != b)
+            {
+                continue;
+            }
+            let mut old_to_new = HashMap::new();
+            let mut exposed_uses = Vec::new();
+            for (sl, reg_op) in u.uses.iter().enumerate() {
+                if sl != *guard_slot {
+                    old_to_new.insert(sl, exposed_uses.len());
+                    exposed_uses.push(reg_op.clone());
+                }
+            }
+            let Some((d_to_u, def_arg_map)) =
+                align_fixed_def_inputs(d, u, *guard_slot, &old_to_new)
+            else {
+                continue;
+            };
+            let Some(dsem_in_u) = remap_sem_params(dsem, &d_to_u) else {
+                continue;
+            };
+            if &dsem_in_u != guard_rhs {
+                continue;
+            }
+            for (ocls, oidx, odom, osem) in outputs {
+                let Some(remapped) = remap_sem_params(osem, &old_to_new) else {
+                    continue;
+                };
+                raw.push((isa.instrs.len() + comp.len(), remapped));
+                comp.push(CompEntry::FixedPair {
+                    def_idx: di,
+                    use_idx: ui,
+                    def_arg_map: def_arg_map.clone(),
+                    guard_slot: *guard_slot,
+                    out_reg: (ocls.clone(), *oidx),
+                    out_dom: *odom,
+                    exposed_uses: exposed_uses.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn align_fixed_def_inputs(
+    d: &TmdlInstr,
+    u: &TmdlInstr,
+    guard_slot: usize,
+    old_to_new: &HashMap<usize, usize>,
+) -> Option<(HashMap<usize, usize>, Vec<usize>)> {
+    let mut d_to_u = HashMap::new();
+    let mut def_arg_map = Vec::with_capacity(d.uses.len());
+    for ds in 0..d.uses.len() {
+        let (_, _, fcls, fidx) = d.fixed_pin_uses.iter().find(|p| p.0 == ds)?;
+        let (us, ..) = u
+            .fixed_pin_uses
+            .iter()
+            .find(|p| p.0 != guard_slot && &p.2 == fcls && p.3 == *fidx)?;
+        d_to_u.insert(ds, *us);
+        def_arg_map.push(old_to_new[us]);
+    }
+    Some((d_to_u, def_arg_map))
 }
 
 fn has_sem_input(s: &Sem) -> bool {
@@ -328,30 +447,41 @@ fn ir_to_schedule(s: &IrSchedule) -> Schedule {
 fn compile_matcher(
     canon: &[(usize, CSem)],
     isa: &TargetIsa,
-    comp: &[(usize, usize)],
+    comp: &[CompEntry],
 ) -> Result<CompiledMatcher, TMDLError> {
     let mut src = String::from(SYNTH_CDSL);
     src.push('\n');
     let mut rnames = Vec::new();
     for &(iid, ref csem) in canon {
-        let pi = if iid < isa.instrs.len() {
-            iid
+        let (nu, imm_cnt, is_ctrl) = if iid < isa.instrs.len() {
+            let ins = &isa.instrs[iid];
+            (
+                ins.uses.len(),
+                ins.imms.len(),
+                matches!(ins.effect, InstrEffect::Branch(..) | InstrEffect::Jump(_)),
+            )
         } else {
-            comp[iid - isa.instrs.len()].0
+            match &comp[iid - isa.instrs.len()] {
+                CompEntry::FlagPair(di, _) => {
+                    let ins = &isa.instrs[*di];
+                    (
+                        ins.uses.len(),
+                        ins.imms.len(),
+                        matches!(ins.effect, InstrEffect::Branch(..) | InstrEffect::Jump(_)),
+                    )
+                }
+                CompEntry::FixedPair { exposed_uses, .. } => (exposed_uses.len(), 0, false),
+            }
         };
-        let (mut seen, mut has_imm, nu) = (BTreeSet::new(), false, isa.instrs[pi].uses.len());
+        let (mut seen, mut has_imm) = (BTreeSet::new(), false);
         let Some(pat) = csem_pat(csem, nu, &mut seen, &mut has_imm) else {
             continue;
         };
         let ims = usize::from(has_imm);
-        let is_ctrl = matches!(
-            isa.instrs[pi].effect,
-            InstrEffect::Branch(..) | InstrEffect::Jump(_)
-        );
         if seen.len() != nu
             || nu + ims > 3
-            || (is_ctrl && (has_imm || isa.instrs[pi].imms.len() != 1))
-            || (!is_ctrl && isa.instrs[pi].imms.len() != ims)
+            || (is_ctrl && (has_imm || imm_cnt != 1))
+            || (!is_ctrl && imm_cnt != ims)
         {
             continue;
         }
@@ -525,7 +655,7 @@ fn extract_covers(
     nb: u32,
     sources: &[&SourceOp],
     isa: &TargetIsa,
-    comp: &[(usize, usize)],
+    comp: &[CompEntry],
 ) -> Result<Vec<SynthRule>, TMDLError> {
     let p = SynthProg::load(db).map_err(ce)?;
     let pleaf: HashMap<u32, (usize, Domain)> = collect_res(
@@ -764,16 +894,135 @@ fn bind_imm(m: &MRow, ins: &TmdlInstr, nu: usize, l: &Leaves<'_>) -> Option<ImmB
 fn build_covers(
     m: &MRow,
     isa: &TargetIsa,
-    comp: &[(usize, usize)],
+    comp: &[CompEntry],
     fr: &HashMap<u32, Vec<CItem>>,
     l: &Leaves<'_>,
     trunc: bool,
 ) -> Vec<CItem> {
+    if m.1 >= isa.instrs.len()
+        && let CompEntry::FixedPair {
+            def_idx,
+            use_idx,
+            def_arg_map,
+            guard_slot,
+            out_reg,
+            out_dom,
+            exposed_uses,
+        } = &comp[m.1 - isa.instrs.len()]
+    {
+        let (dins, uins) = (&isa.instrs[*def_idx], &isa.instrs[*use_idx]);
+        let nu = exposed_uses.len();
+        let mbase = dins.base.as_deref().or(uins.base.as_deref());
+        let mut chs = Vec::with_capacity(nu);
+        for (sl, &ac) in m.2.iter().take(nu).enumerate() {
+            let Some(cands) = fr.get(&ac) else {
+                return Vec::new();
+            };
+            let reg_op = &exposed_uses[sl];
+            let ok = |c: &&CItem| {
+                (c.base.is_none() || mbase.is_none() || c.base.as_deref() == mbase)
+                    && c.dom.is_none_or(|s| {
+                        in_compat(reg_op.2, reg_op.3, s, uins, mbase, l, &m.2, trunc)
+                    })
+            };
+            if let Some(p) = cands
+                .iter()
+                .find(|c| matches!(c.cover, CoverNode::Input(_)))
+            {
+                if !ok(&p) {
+                    return Vec::new();
+                }
+                chs.push(vec![p]);
+            } else {
+                let v: Vec<_> = cands.iter().filter(ok).collect();
+                if v.is_empty() {
+                    return Vec::new();
+                }
+                chs.push(v);
+            }
+        }
+        let mut combos: Vec<Vec<&CItem>> = vec![Vec::new()];
+        for cs in &chs {
+            combos = combos
+                .iter()
+                .flat_map(|pre| {
+                    cs.iter().map(move |&c| {
+                        let mut r = pre.clone();
+                        r.push(c);
+                        r
+                    })
+                })
+                .collect();
+        }
+        let own = dins.cost + uins.cost;
+        let mut out = Vec::with_capacity(combos.len());
+        for combo in combos {
+            let mut base = mbase.map(str::to_owned);
+            if combo
+                .iter()
+                .any(|c| matches!((&base, &c.base), (Some(a), Some(b)) if a != b))
+            {
+                continue;
+            }
+            let (mut cost, mut clobs, mut gs, mut ra) = (
+                own,
+                dins.clobbers
+                    .iter()
+                    .chain(uins.clobbers.iter())
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                Vec::new(),
+                Vec::with_capacity(nu),
+            );
+            let mut feats = Cnf::new();
+            if !dins.features.is_empty() {
+                feats.insert(dins.features.iter().cloned().collect());
+            }
+            if !uins.features.is_empty() {
+                feats.insert(uins.features.iter().cloned().collect());
+            }
+            for c in &combo {
+                base = base.or_else(|| c.base.clone());
+                cost += c.cost;
+                feats.extend(c.feats.iter().cloned());
+                clobs.extend(c.clobs.iter().cloned());
+                gs.extend(c.guards.iter().cloned());
+                ra.push(c.cover.clone());
+            }
+            if let Some(b) = &base {
+                feats.insert(BTreeSet::from([b.clone()]));
+            }
+            let all_f: Vec<_> = feats.iter().cloned().collect();
+            feats.retain(|c| !all_f.iter().any(|o| o.len() < c.len() && o.is_subset(c)));
+            gs.sort();
+            gs.dedup();
+            out.push(CItem {
+                cover: CoverNode::FixedPair {
+                    def_instr: *def_idx,
+                    def_arg_map: def_arg_map.clone(),
+                    use_instr: *use_idx,
+                    use_args: ra,
+                    guard_slot: *guard_slot,
+                    out_reg: out_reg.clone(),
+                },
+                cost,
+                feats,
+                clobs: clobs.into_iter().collect(),
+                guards: gs,
+                base,
+                dom: Some(*out_dom),
+            });
+        }
+        return out;
+    }
+
     let (pi, uo) = if m.1 < isa.instrs.len() {
         (m.1, None)
     } else {
-        let (d, u) = comp[m.1 - isa.instrs.len()];
-        (d, Some(u))
+        match comp[m.1 - isa.instrs.len()] {
+            CompEntry::FlagPair(d, u) => (d, Some(u)),
+            CompEntry::FixedPair { .. } => unreachable!(),
+        }
     };
     let ins = &isa.instrs[pi];
     let nu = ins.uses.len();
@@ -790,11 +1039,11 @@ fn build_covers(
         let Some(cands) = fr.get(&ac) else {
             return Vec::new();
         };
-        let wd = ins.uses.get(sl).map(|u| u.2);
+        let wd = ins.uses.get(sl).map(|u| (u.2, u.3));
         let ok = |c: &&CItem| {
             (c.base.is_none() || mbase.is_none() || c.base.as_deref() == mbase)
                 && match (wd, c.dom) {
-                    (Some(w), Some(s)) => in_compat(w, s, ins, mbase, l, &m.2, trunc),
+                    (Some((w, mb)), Some(s)) => in_compat(w, mb, s, ins, mbase, l, &m.2, trunc),
                     _ => true,
                 }
         };
@@ -959,13 +1208,17 @@ fn is_cmp_op(k: &str) -> bool {
     )
 }
 
-fn res_dom(iid: usize, isa: &TargetIsa, comp: &[(usize, usize)]) -> Option<Domain> {
-    let i = if iid < isa.instrs.len() {
-        iid
-    } else {
-        comp[iid - isa.instrs.len()].1
-    };
-    match &isa.instrs[i].effect {
+fn res_dom(iid: usize, isa: &TargetIsa, comp: &[CompEntry]) -> Option<Domain> {
+    if iid >= isa.instrs.len() {
+        return match &comp[iid - isa.instrs.len()] {
+            CompEntry::FlagPair(_, ui) => match &isa.instrs[*ui].effect {
+                InstrEffect::Value(_, d, _) | InstrEffect::FlagSet(_, _, _, d) => Some(*d),
+                _ => None,
+            },
+            CompEntry::FixedPair { out_dom, .. } => Some(*out_dom),
+        };
+    }
+    match &isa.instrs[iid].effect {
         InstrEffect::Value(_, d, _) | InstrEffect::FlagSet(_, _, _, d) => Some(*d),
         _ => None,
     }
@@ -983,8 +1236,10 @@ fn non_int_compat(t: Domain, s: Domain) -> Option<bool> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn in_compat(
     t: Domain,
+    min_bits: Option<u32>,
     s: Domain,
     ins: &TmdlInstr,
     base: Option<&str>,
@@ -999,6 +1254,12 @@ fn in_compat(
         return true;
     };
     if tw == sw {
+        return true;
+    }
+    if let Some(mb) = min_bits
+        && sw >= mb
+        && sw <= tw
+    {
         return true;
     }
     let masked_flag_def = matches!(
@@ -1034,11 +1295,20 @@ fn in_compat(
     (trunc && tw < sw) || tw == carrier_w(l.gprs, base, sw)
 }
 
-fn dom_compat(src: &SourceOp, iid: usize, isa: &TargetIsa, comp: &[(usize, usize)]) -> bool {
+fn dom_compat(src: &SourceOp, iid: usize, isa: &TargetIsa, comp: &[CompEntry]) -> bool {
+    if iid >= isa.instrs.len()
+        && let CompEntry::FixedPair { out_dom, .. } = &comp[iid - isa.instrs.len()]
+    {
+        let exp = src.pat.res_dom();
+        return non_int_compat(*out_dom, exp).unwrap_or(*out_dom == exp);
+    }
     let (di, i) = if iid < isa.instrs.len() {
         (iid, iid)
     } else {
-        comp[iid - isa.instrs.len()]
+        match comp[iid - isa.instrs.len()] {
+            CompEntry::FlagPair(d, u) => (d, u),
+            CompEntry::FixedPair { .. } => unreachable!(),
+        }
     };
     let (ins, dins) = (&isa.instrs[i], &isa.instrs[di]);
     if matches!(

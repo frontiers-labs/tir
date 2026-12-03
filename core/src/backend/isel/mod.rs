@@ -36,14 +36,29 @@ impl InstructionSelectPass {
                 (class.name, RegClassType::new(context, id).number())
             })
             .collect();
-        let phys_reg_attrs = hardwired_zeros
-            .iter()
-            .filter_map(|&(class_name, index)| {
-                let info = classes.iter().find(|c| c.name == class_name)?;
+        let mut phys_reg_attrs: Vec<(&'static str, u16, i64)> = Vec::new();
+        for info in classes {
+            let id = RegClassId::new(info);
+            for &index in info.registers {
+                if !phys_reg_attrs
+                    .iter()
+                    .any(|&(c, i, _)| c == info.name && i == index)
+                {
+                    let handle = context.encode_attribute(phys_attr((id, index)));
+                    phys_reg_attrs.push((info.name, index, handle));
+                }
+            }
+        }
+        for &(class_name, index) in hardwired_zeros {
+            if !phys_reg_attrs
+                .iter()
+                .any(|&(c, i, _)| c == class_name && i == index)
+                && let Some(info) = classes.iter().find(|c| c.name == class_name)
+            {
                 let handle = context.encode_attribute(phys_attr((RegClassId::new(info), index)));
-                Some((class_name, index, handle))
-            })
-            .collect();
+                phys_reg_attrs.push((class_name, index, handle));
+            }
+        }
         Self {
             build: Some(build),
             features,

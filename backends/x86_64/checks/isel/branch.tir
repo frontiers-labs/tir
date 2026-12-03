@@ -17,8 +17,7 @@ module {
   }
   // CHECK-LABEL: func.func @slt_branch(%[[A0:[0-9]+]]: !i64, %[[A1:[0-9]+]]: !i64) -> !i64
   // CHECK: x86_64.cmp %[[A0]], %[[A1]]
-  // CHECK-NEXT: x86_64.jl {imm = ^bb1}
-  // CHECK-NEXT: cfg.br ^bb2
+  // CHECK-NEXT: x86_64.jl {imm = ^bb1} ^bb2
 
   %fn_sle_branch = func.func @sle_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "sle"} : !i1
@@ -78,8 +77,7 @@ module {
   // alone: `test c, 1` + `jne`, never a whole-register compare.
   // CHECK-LABEL: func.func @fallback(%[[C0:[0-9]+]]: !i1) -> !i64
   // CHECK: x86_64.test_imm{{8|32}} %[[C0]] {imm = 1}
-  // CHECK-NEXT: x86_64.jne {imm = ^bb1}
-  // CHECK-NEXT: cfg.br ^bb2
+  // CHECK-NEXT: x86_64.jne {imm = ^bb1} ^bb2
 
   %fn_constant_operand_branch = func.func @constant_operand_branch(%0: !i64) -> !i64 {
     %1 = constant {value = 0} : !i32

@@ -93,7 +93,10 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_operand_segments(db, attribute_store::operand_segments)?;
     ir_program::bind_segments_1(db, attribute_store::segments_1)?;
     ir_program::bind_segments_2(db, attribute_store::segments_2)?;
-    ir_program::bind_segments_4(db, attribute_store::segments_4)
+    ir_program::bind_segments_4(db, attribute_store::segments_4)?;
+    ir_program::bind_attr_dict_1(db, attribute_store::attr_dict_1)?;
+    ir_program::bind_attr_dict_insert(db, attribute_store::attr_dict_insert)?;
+    ir_program::bind_attr_array_1(db, attribute_store::attr_array_1)
 }
 
 fn bind_post_schema_primitives(db: &mut Database) {

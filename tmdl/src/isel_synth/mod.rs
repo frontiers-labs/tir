@@ -150,12 +150,11 @@ pub(crate) struct SourceCatalog {
     pub comm_ops: BTreeSet<(String, String)>,
     pub vec_comm_ops: BTreeSet<(String, String)>,
     pub comm_attr_ops: BTreeSet<(String, String, String, String)>,
-    pub jump_op: Option<(String, String)>,
     pub type_ctors: TypeCtors,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RegOp(pub String, pub String, pub Domain);
+pub(crate) struct RegOp(pub String, pub String, pub Domain, pub Option<u32>);
 #[derive(Clone, Debug)]
 pub(crate) struct ImmOp(pub String, pub u32, pub bool, pub u64, pub bool);
 
@@ -168,6 +167,13 @@ pub(crate) enum InstrEffect {
     FlagDef(String, BTreeMap<String, Sem>),
     FlagBranch(String, Sem, String),
     FlagSet(String, Sem, String, Domain),
+    FixedDef(String, u16, Sem),
+    GuardedFixedDef {
+        guard_reg: (String, u16),
+        guard_slot: usize,
+        guard_rhs: Sem,
+        outputs: Vec<(String, u16, Domain, Sem)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +190,7 @@ pub(crate) struct TmdlInstr {
     pub has_def: bool,
     pub pure_def: bool,
     pub pin_uses: Vec<(usize, String, String, u16)>,
+    pub fixed_pin_uses: Vec<(usize, String, String, u16)>,
     pub pin_defs: Vec<(String, String, u16)>,
     pub imms: Vec<ImmOp>,
     pub clobbers: Vec<String>,
@@ -234,6 +241,14 @@ pub(crate) enum CoverNode {
     BlockTarget,
     Instr(usize, Vec<CoverNode>, Vec<(String, CoverNode)>),
     FlagPair(Box<CoverNode>, Box<CoverNode>),
+    FixedPair {
+        def_instr: usize,
+        def_arg_map: Vec<usize>,
+        use_instr: usize,
+        use_args: Vec<CoverNode>,
+        guard_slot: usize,
+        out_reg: (String, u16),
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

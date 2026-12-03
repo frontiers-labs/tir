@@ -28,13 +28,12 @@ module {layout.spec = #layout_spec} {
 // CHECK-NOT: scf.
 // The header reads the counter and one argument per port.
 // CHECK: ^[[HEAD:bb[0-9]+]](%{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64):
-// CHECK: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]}
-// CHECK-NEXT: cfg.br ^[[EXIT:bb[0-9]+]]
+// CHECK: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
 // CHECK: ^[[BODY]]:
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.sub
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
-// CHECK-NEXT: cfg.br ^[[HEAD]](%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} : !x86_64.GPR, !x86_64.GPR, !x86_64.GPR)
+// CHECK-NEXT: x86_64.jmp %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} {{.*}}imm = ^[[HEAD]]}
 // CHECK: ^[[EXIT]]:
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
 // CHECK-NEXT: func.return

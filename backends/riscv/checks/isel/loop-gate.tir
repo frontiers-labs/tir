@@ -21,11 +21,11 @@ module {
 }
 
 // CHECK-LABEL: func.func @count(
-// CHECK:       cfg.br ^[[HDR:bb[0-9]+]](%{{[0-9]+}} : !riscv.GPR)
+// CHECK:       riscv.jal %{{[0-9]+}} {{.*}}imm = ^[[HDR:bb[0-9]+]]}
 // CHECK:       ^[[HDR]](%[[IV:[0-9]+]]: !i64):
 // CHECK:       riscv.blt %[[IV]], %{{[0-9]+}} {imm = ^[[BODY:bb[0-9]+]]}
 // CHECK:       ^[[BODY]]:
 // CHECK:       %[[NEXT:[0-9]+]] = riscv.addi %[[IV]] {imm = 1} : !riscv.GPR
 // The latch value returns directly to the header without a repeated test.
-// CHECK-NEXT:  cfg.br ^[[HDR]](%[[NEXT]] : !riscv.GPR)
+// CHECK-NEXT:  riscv.jal %[[NEXT]] {{.*}}imm = ^[[HDR]]}
 // CHECK-NOT:   riscv.blt

@@ -345,9 +345,15 @@ fn extract_rc(
     }
 }
 
+type FixedReg = (String, u32);
+type FixedAssign = (FixedReg, NodeId);
+type GuardedFixed = (FixedReg, NodeId, Vec<FixedAssign>);
+
 #[derive(Default)]
 struct EffSum {
     reg_assigns: Vec<(String, NodeId)>,
+    fixed_assigns: Vec<FixedAssign>,
+    guarded_fixed: Option<GuardedFixed>,
     flag_assigns: BTreeMap<(String, String), NodeId>,
     stores: Vec<NodeId>,
     cond_pc: Option<(NodeId, bool, NodeId)>,
@@ -355,6 +361,15 @@ struct EffSum {
     other_fixed: bool,
     clobbers: BTreeSet<String>,
     defined: HashSet<String>,
+}
+
+struct ClassifiedOps {
+    uses: Vec<RegOp>,
+    defs: Vec<RegOp>,
+    imms: Vec<ImmOp>,
+    uidx: HashMap<String, usize>,
+    fixed_uidx: HashMap<FixedReg, usize>,
+    fixed_pin_uses: Vec<(usize, String, String, u16)>,
 }
 
 fn lower_instr(
@@ -399,13 +414,19 @@ fn lower_instr(
     let (mread, mwrite) = behavior_memory_effects(&inst.behavior);
 
     let mut eff = EffSum::default();
-    collect_eff(&bg, bg.root, &omap, ctx.ridx, ctx.rcs, &mut eff);
+    collect_eff(&bg, bg.root, &omap, &s2r, ctx, &mut eff);
     if eff.other_fixed {
         return None;
     }
 
-    let (uses, mut defs, imms, uidx) =
-        classify_ops(&ops, &cstrs, &eff.defined, &bg, &s2v, ctx.rcs, base_ov);
+    let ClassifiedOps {
+        uses,
+        mut defs,
+        imms,
+        uidx,
+        fixed_uidx,
+        fixed_pin_uses,
+    } = classify_ops(&ops, &cstrs, &eff.defined, &bg, (&s2v, &s2r), ctx, base_ov);
     let sctx = SemCtx {
         g: &bg.graph,
         s2v: &s2v,
@@ -413,6 +434,7 @@ fn lower_instr(
         rname: ctx.rname,
         rconst: ctx.rconst,
         uidx: &uidx,
+        fixed_uidx: &fixed_uidx,
         uses: &uses,
         imms: &imms,
         rcs: ctx.rcs,
@@ -447,11 +469,15 @@ fn lower_instr(
     } else {
         0
     };
-    let has_def = !defs.is_empty();
+    let has_def = !defs.is_empty()
+        || matches!(
+            effect,
+            InstrEffect::FixedDef(..) | InstrEffect::GuardedFixedDef { .. }
+        );
     let pure_def = !mread
         && !mwrite
         && !is_term
-        && has_def
+        && !defs.is_empty()
         && matches!(effect, InstrEffect::Value(..) | InstrEffect::FlagSet(..));
     let eff_bits = match &effect {
         InstrEffect::Value(_, _, s) => infer_eff(s),
@@ -479,6 +505,7 @@ fn lower_instr(
         has_def,
         pure_def,
         pin_uses: Vec::new(),
+        fixed_pin_uses,
         pin_defs,
         imms,
         clobbers: eff.clobbers.into_iter().collect(),
@@ -486,26 +513,28 @@ fn lower_instr(
         effect,
     };
     let mut out = vec![primary.clone()];
-    let mut pin = |slot: usize, mk: &dyn Fn(Sem) -> InstrEffect, sem: &Sem| {
-        if let Some(zi) = zero_reg(ctx.rcs, &primary.uses[slot].1) {
-            let u = &primary.uses[slot];
-            let mut p = primary.clone();
-            p.pin_uses.push((slot, u.0.clone(), u.1.clone(), zi as u16));
-            p.uses.remove(slot);
-            p.effect = mk(sem.subst_param(slot, &Sem::Const(0, u.2.bit_width().unwrap_or(64))));
-            out.push(p);
+    if primary.fixed_pin_uses.is_empty() {
+        let mut pin = |slot: usize, mk: &dyn Fn(Sem) -> InstrEffect, sem: &Sem| {
+            if let Some(zi) = zero_reg(ctx.rcs, &primary.uses[slot].1) {
+                let u = &primary.uses[slot];
+                let mut p = primary.clone();
+                p.pin_uses.push((slot, u.0.clone(), u.1.clone(), zi as u16));
+                p.uses.remove(slot);
+                p.effect = mk(sem.subst_param(slot, &Sem::Const(0, u.2.bit_width().unwrap_or(64))));
+                out.push(p);
+            }
+        };
+        if let InstrEffect::Value(rc, rd, s) = &primary.effect
+            && primary.uses.len() == 1
+            && !primary.imms.is_empty()
+        {
+            pin(0, &|ns| InstrEffect::Value(rc.clone(), *rd, ns), s);
         }
-    };
-    if let InstrEffect::Value(rc, rd, s) = &primary.effect
-        && primary.uses.len() == 1
-        && !primary.imms.is_empty()
-    {
-        pin(0, &|ns| InstrEffect::Value(rc.clone(), *rd, ns), s);
-    }
-    if let InstrEffect::Branch(c, ta) = &primary.effect
-        && primary.uses.len() == 2
-    {
-        pin(1, &|nc| InstrEffect::Branch(nc, ta.clone()), c);
+        if let InstrEffect::Branch(c, ta) = &primary.effect
+            && primary.uses.len() == 2
+        {
+            pin(1, &|nc| InstrEffect::Branch(nc, ta.clone()), c);
+        }
     }
     Some(out)
 }
@@ -519,8 +548,10 @@ fn classify_effect(
     mread: bool,
     base_ov: Option<(&str, u32)>,
 ) -> Option<InstrEffect> {
+    let no_fixed = eff.fixed_assigns.is_empty() && eff.guarded_fixed.is_none();
     if let Some((cn, neg, prhs)) = eff.cond_pc {
         if eff.uncond_pc.is_some()
+            || !no_fixed
             || mread
             || !eff.stores.is_empty()
             || !defs.is_empty()
@@ -543,7 +574,8 @@ fn classify_effect(
         });
     }
     if let Some(prhs) = eff.uncond_pc {
-        if mread
+        if !no_fixed
+            || mread
             || !eff.stores.is_empty()
             || !is_pc_rel(&bg.graph, prhs, sctx.s2r, sctx.s2v, sctx.imms, sctx.rcs)
         {
@@ -561,7 +593,7 @@ fn classify_effect(
         }
         return Some(InstrEffect::Jump(ta));
     }
-    if eff.stores.len() == 1 && defs.is_empty() {
+    if eff.stores.len() == 1 && defs.is_empty() && no_fixed {
         let ch: Vec<_> = bg
             .graph
             .children(bg.graph.children(eff.stores[0]).next()?)
@@ -586,7 +618,7 @@ fn classify_effect(
             Sem::Store(Box::new(addr), bytes, Box::new(val)),
         ));
     }
-    if eff.stores.is_empty() && eff.reg_assigns.len() == 1 && defs.len() == 1 {
+    if eff.stores.is_empty() && eff.reg_assigns.len() == 1 && defs.len() == 1 && no_fixed {
         let (dn, vn) = &eff.reg_assigns[0];
         let d = defs.iter().find(|d| &d.0 == dn)?;
         let sem = lower_sem(sctx, *vn, d.2)?;
@@ -596,7 +628,44 @@ fn classify_effect(
             _ => Some(InstrEffect::Value(d.1.clone(), d.2, sem)),
         };
     }
-    if eff.stores.is_empty() && eff.reg_assigns.is_empty() && !eff.flag_assigns.is_empty() {
+    if eff.stores.is_empty()
+        && eff.reg_assigns.is_empty()
+        && defs.is_empty()
+        && eff.guarded_fixed.is_none()
+        && eff.fixed_assigns.len() == 1
+    {
+        let ((cls, idx), vn) = &eff.fixed_assigns[0];
+        let dm = reg_class_domain(sctx.rcs, cls, base_ov);
+        let sem = lower_sem(sctx, *vn, dm)?;
+        return Some(InstrEffect::FixedDef(cls.clone(), *idx as u16, sem));
+    }
+    if eff.stores.is_empty()
+        && eff.reg_assigns.is_empty()
+        && defs.is_empty()
+        && eff.fixed_assigns.is_empty()
+        && let Some(((gcls, gidx), grhs_n, then_assigns)) = &eff.guarded_fixed
+    {
+        let &guard_slot = sctx.fixed_uidx.get(&(gcls.clone(), *gidx))?;
+        let gdm = reg_class_domain(sctx.rcs, gcls, base_ov);
+        let guard_rhs = lower_sem(sctx, *grhs_n, gdm)?;
+        let mut outputs = Vec::with_capacity(then_assigns.len());
+        for ((ocls, oidx), vn) in then_assigns {
+            let odm = reg_class_domain(sctx.rcs, ocls, base_ov);
+            let osem = lower_sem(sctx, *vn, odm)?;
+            outputs.push((ocls.clone(), *oidx as u16, odm, osem));
+        }
+        return (!outputs.is_empty()).then_some(InstrEffect::GuardedFixedDef {
+            guard_reg: (gcls.clone(), *gidx as u16),
+            guard_slot,
+            guard_rhs,
+            outputs,
+        });
+    }
+    if eff.stores.is_empty()
+        && eff.reg_assigns.is_empty()
+        && no_fixed
+        && !eff.flag_assigns.is_empty()
+    {
         let res = eff.flag_assigns.keys().next()?.0.clone();
         let flags: BTreeMap<_, _> = eff
             .flag_assigns
@@ -607,6 +676,20 @@ fn classify_effect(
         return (!flags.is_empty()).then_some(InstrEffect::FlagDef(res, flags));
     }
     None
+}
+
+fn reg_class_domain(
+    rcs: &BTreeMap<String, RegClass>,
+    cls: &str,
+    base_ov: Option<(&str, u32)>,
+) -> Domain {
+    let mut dm = rcs.get(cls).map_or(Domain::Bits(64), RegClass::domain);
+    if let (Some((_, xl)), Domain::Bits(64)) = (base_ov, dm)
+        && rcs.get(cls).is_some_and(|rc| !rc.is_float && !rc.is_poly)
+    {
+        dm = Domain::Bits(xl);
+    }
+    dm
 }
 
 fn zero_reg(rcs: &BTreeMap<String, RegClass>, cls: &str) -> Option<u32> {
@@ -622,10 +705,11 @@ fn classify_ops(
     cstrs: &HashMap<String, OperandConstraint>,
     defd: &HashSet<String>,
     bg: &BehaviorGraph,
-    s2v: &HashMap<u32, String>,
-    rcs: &BTreeMap<String, RegClass>,
+    syms: (&HashMap<u32, String>, &HashMap<u32, FixedReg>),
+    ctx: &RCtx<'_>,
     base_ov: Option<(&str, u32)>,
-) -> (Vec<RegOp>, Vec<RegOp>, Vec<ImmOp>, HashMap<String, usize>) {
+) -> ClassifiedOps {
+    let (s2v, s2r) = syms;
     let rvars: HashSet<String> = (0..bg.graph.len())
         .filter_map(|i| {
             let n = NodeId::from_index(i);
@@ -643,15 +727,10 @@ fn classify_ops(
     for (nm, ty) in ops {
         match ty {
             Type::Struct(cls) => {
-                let mut dm = rcs.get(cls).map_or(Domain::Bits(64), RegClass::domain);
-                if let (Some((_, xl)), Domain::Bits(64)) = (base_ov, dm)
-                    && rcs.get(cls).is_some_and(|rc| !rc.is_float && !rc.is_poly)
-                {
-                    dm = Domain::Bits(xl);
-                }
+                let dm = reg_class_domain(ctx.rcs, cls, base_ov);
                 let is_d = defd.contains(nm);
                 if is_d {
-                    defs.push(RegOp(nm.clone(), cls.clone(), dm));
+                    defs.push(RegOp(nm.clone(), cls.clone(), dm, None));
                 }
                 if !is_d || rvars.contains(nm) {
                     uidx.insert(nm.clone(), uses.len());
@@ -663,6 +742,7 @@ fn classify_ops(
                         },
                         cls.clone(),
                         dm,
+                        None,
                     ));
                 }
             }
@@ -679,7 +759,79 @@ fn classify_ops(
             _ => {}
         }
     }
-    (uses, defs, imms, uidx)
+    // Collect implicit allocatable fixed-register reads, sorted by canonical
+    // register name to match `rustgen::instructions::instruction_values`.
+    let mut reg_reads: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    let mut reg_syms: HashMap<u32, (String, u32)> = HashMap::new();
+    for i in 0..bg.graph.len() {
+        let n = NodeId::from_index(i);
+        if *bg.graph.get_node(n) == SymKind::Symbol
+            && let Some(BehaviorPayload::Value(SymPayload::SymbolId(s))) = bg.graph.get_leaf_data(n)
+            && let Some((cls, ri)) = s2r.get(s)
+            && ctx.operand_classes.contains(cls)
+            && !ctx.rconst.contains_key(&(cls.clone(), *ri))
+            && ctx
+                .rcs
+                .get(cls)
+                .is_some_and(|rc| !rc.is_pc && !rc.is_status_flag && !rc.is_fp_effect)
+            && let Some(rn) = ctx.rname.get(&(cls.clone(), *ri))
+            && !ops.iter().any(|(on, _)| on == rn)
+        {
+            reg_reads.entry(rn.clone()).or_insert((cls.clone(), *ri));
+            reg_syms.insert(*s, (cls.clone(), *ri));
+        }
+    }
+    // Infer narrow low-bit extraction width (e.g. `extract(GPR::rcx, 4, 0)`)
+    // when every use of an implicit fixed register only reads bits `[hi..0]`.
+    let mut extract_only: HashMap<(String, u32), Option<u32>> = HashMap::new();
+    for i in 0..bg.graph.len() {
+        let p = NodeId::from_index(i);
+        let pk = *bg.graph.get_node(p);
+        let ch: Vec<_> = bg.graph.children(p).collect();
+        for (ci, &c) in ch.iter().enumerate() {
+            if *bg.graph.get_node(c) == SymKind::Symbol
+                && let Some(BehaviorPayload::Value(SymPayload::SymbolId(s))) =
+                    bg.graph.get_leaf_data(c)
+                && let Some(reg) = reg_syms.get(s)
+            {
+                let narrow = if pk == SymKind::Extract && ci == 0 && ch.len() == 3 {
+                    match (eval_u64(&bg.graph, ch[1]), eval_u64(&bg.graph, ch[2])) {
+                        (Some(hi), Some(0)) if hi < 64 => Some((hi + 1) as u32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                extract_only
+                    .entry(reg.clone())
+                    .and_modify(|cur| {
+                        *cur = match (*cur, narrow) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                    })
+                    .or_insert(narrow);
+            }
+        }
+    }
+    let mut fixed_uidx = HashMap::new();
+    let mut fixed_pin_uses = Vec::new();
+    for (rn, (cls, ri)) in reg_reads {
+        let slot = uses.len();
+        let dm = reg_class_domain(ctx.rcs, &cls, base_ov);
+        let min_bits = extract_only.get(&(cls.clone(), ri)).copied().flatten();
+        uses.push(RegOp(rn.clone(), cls.clone(), dm, min_bits));
+        fixed_uidx.insert((cls.clone(), ri), slot);
+        fixed_pin_uses.push((slot, rn, cls, ri as u16));
+    }
+    ClassifiedOps {
+        uses,
+        defs,
+        imms,
+        uidx,
+        fixed_uidx,
+        fixed_pin_uses,
+    }
 }
 
 fn is_pc_rel(
@@ -735,13 +887,13 @@ fn collect_eff(
     bg: &BehaviorGraph,
     node: NodeId,
     omap: &HashMap<&str, &Type>,
-    ridx: &HashMap<(String, String), u32>,
-    rcs: &BTreeMap<String, RegClass>,
+    s2r: &HashMap<u32, FixedReg>,
+    ctx: &RCtx<'_>,
     eff: &mut EffSum,
 ) {
     let ch: Vec<_> = bg.graph.children(node).collect();
-    let rec = |res: &str, f: Option<String>, val, e: &mut EffSum| {
-        let rc = rcs.get(res);
+    let rec = |res: &str, f: Option<String>, idx_num: Option<u32>, val, e: &mut EffSum| {
+        let rc = ctx.rcs.get(res);
         if rc.is_some_and(|r| r.is_pc) {
             e.uncond_pc = Some(val);
         } else if rc.is_some_and(|r| r.is_status_flag || r.is_fp_effect) {
@@ -751,6 +903,13 @@ fn collect_eff(
             {
                 e.flag_assigns.insert((res.into(), k), val);
             }
+        } else if ctx.operand_classes.contains(res)
+            && let Some(ri) = idx_num
+            && !ctx.rconst.contains_key(&(res.to_owned(), ri))
+        {
+            e.fixed_assigns
+                .retain(|((c, i), _)| !(c == res && *i == ri));
+            e.fixed_assigns.push(((res.into(), ri), val));
         } else {
             e.other_fixed = true;
         }
@@ -758,10 +917,10 @@ fn collect_eff(
     match *bg.graph.get_node(node) {
         SymKind::StateBlock => ch
             .into_iter()
-            .for_each(|c| collect_eff(bg, c, omap, ridx, rcs, eff)),
+            .for_each(|c| collect_eff(bg, c, omap, s2r, ctx, eff)),
         SymKind::StateTry => {
             if let Some(&b) = ch.first() {
-                collect_eff(bg, b, omap, ridx, rcs, eff);
+                collect_eff(bg, b, omap, s2r, ctx, eff);
             }
         }
         SymKind::StateStore => eff.stores.push(node),
@@ -777,17 +936,17 @@ fn collect_eff(
                     eff.reg_assigns.retain(|(x, _)| x != n);
                     eff.reg_assigns.push((n.clone(), val));
                 }
-                Destination::Path { base, members } => rec(
-                    base,
-                    members.first().map(|f| {
-                        ridx.get(&(base.clone(), f.clone()))
-                            .map_or_else(|| f.clone(), u32::to_string)
-                    }),
-                    val,
-                    eff,
-                ),
+                Destination::Path { base, members } => {
+                    let ri = members
+                        .first()
+                        .and_then(|f| ctx.ridx.get(&(base.clone(), f.clone())).copied());
+                    let key = members
+                        .first()
+                        .map(|f| ri.map_or_else(|| f.clone(), |n| n.to_string()));
+                    rec(base, key, ri, val, eff);
+                }
                 Destination::FixedRegister { class, index, .. } => {
-                    rec(class, Some(index.to_string()), val, eff)
+                    rec(class, Some(index.to_string()), Some(*index), val, eff)
                 }
                 _ => {}
             }
@@ -800,12 +959,20 @@ fn collect_eff(
             };
             if has(ch[1], &[SymKind::StateTrap]) {
                 if let Some(&e) = ch.get(2) {
-                    collect_eff(bg, e, omap, ridx, rcs, eff);
+                    collect_eff(bg, e, omap, s2r, ctx, eff);
                 }
                 return;
             }
             if ch.get(2).is_some_and(|&e| has(e, &[SymKind::StateTrap])) {
-                collect_eff(bg, ch[1], omap, ridx, rcs, eff);
+                collect_eff(bg, ch[1], omap, s2r, ctx, eff);
+                return;
+            }
+            if eff.guarded_fixed.is_none()
+                && let Some((greg, grhs)) = fixed_reg_eq_guard(&bg.graph, ch[0], s2r, ctx)
+                && let Some((then_fixed, clobs)) = collect_then_fixed_eff(bg, ch[1], ctx)
+            {
+                eff.clobbers.extend(clobs);
+                eff.guarded_fixed = Some((greg, grhs, then_fixed));
                 return;
             }
             if let Some(&e) = ch.get(2)
@@ -815,7 +982,7 @@ fn collect_eff(
                     &[SymKind::Div, SymKind::UDiv, SymKind::SRem, SymKind::URem],
                 )
             {
-                collect_eff(bg, e, omap, ridx, rcs, eff);
+                collect_eff(bg, e, omap, s2r, ctx, eff);
                 return;
             }
             let empty = |r| {
@@ -830,8 +997,8 @@ fn collect_eff(
                 )
             };
             let (tpc, epc) = (
-                only_pc(bg, ch[1], rcs),
-                ch.get(2).and_then(|&e| only_pc(bg, e, rcs)),
+                only_pc(bg, ch[1], ctx.rcs),
+                ch.get(2).and_then(|&e| only_pc(bg, e, ctx.rcs)),
             );
             if eff.cond_pc.is_none()
                 && let Some(p) = tpc
@@ -848,6 +1015,116 @@ fn collect_eff(
             }
         }
         _ => {}
+    }
+}
+
+fn fixed_reg_eq_guard(
+    g: &UnifiedGraph,
+    cond: NodeId,
+    s2r: &HashMap<u32, FixedReg>,
+    ctx: &RCtx<'_>,
+) -> Option<(FixedReg, NodeId)> {
+    if *g.get_node(cond) != SymKind::Eq {
+        return None;
+    }
+    let ch: Vec<_> = g.children(cond).collect();
+    let [lhs, rhs] = ch.as_slice() else {
+        return None;
+    };
+    let as_fixed = |n: NodeId| -> Option<FixedReg> {
+        if *g.get_node(n) != SymKind::Symbol {
+            return None;
+        }
+        let BehaviorPayload::Value(SymPayload::SymbolId(s)) = g.get_leaf_data(n)? else {
+            return None;
+        };
+        let (cls, ri) = s2r.get(s)?;
+        (ctx.operand_classes.contains(cls)
+            && !ctx.rconst.contains_key(&(cls.clone(), *ri))
+            && ctx
+                .rcs
+                .get(cls)
+                .is_some_and(|rc| !rc.is_pc && !rc.is_status_flag && !rc.is_fp_effect))
+        .then(|| (cls.clone(), *ri))
+    };
+    if let Some(reg) = as_fixed(*lhs) {
+        Some((reg, *rhs))
+    } else {
+        as_fixed(*rhs).map(|reg| (reg, *lhs))
+    }
+}
+
+fn collect_then_fixed_eff(
+    bg: &BehaviorGraph,
+    root: NodeId,
+    ctx: &RCtx<'_>,
+) -> Option<(Vec<FixedAssign>, BTreeSet<String>)> {
+    let mut fixed = Vec::new();
+    let mut clobs = BTreeSet::new();
+    fn walk(
+        bg: &BehaviorGraph,
+        n: NodeId,
+        ctx: &RCtx<'_>,
+        fixed: &mut Vec<FixedAssign>,
+        clobs: &mut BTreeSet<String>,
+    ) -> bool {
+        let ch: Vec<_> = bg.graph.children(n).collect();
+        match *bg.graph.get_node(n) {
+            SymKind::StateBlock => ch.into_iter().all(|c| walk(bg, c, ctx, fixed, clobs)),
+            SymKind::StateTry => ch.first().is_none_or(|&b| walk(bg, b, ctx, fixed, clobs)),
+            SymKind::StateAssign => {
+                let (Some(EffectPayload::Assign { destination }), Some(&val)) =
+                    (bg.effect_payload(n), ch.first())
+                else {
+                    return false;
+                };
+                let (cls, ri) = match destination {
+                    Destination::Path { base, members } => {
+                        let rc = ctx.rcs.get(base);
+                        if rc.is_some_and(|r| r.is_status_flag || r.is_fp_effect) {
+                            clobs.insert(base.clone());
+                            return true;
+                        }
+                        let Some(ri) = members
+                            .first()
+                            .and_then(|f| ctx.ridx.get(&(base.clone(), f.clone())).copied())
+                        else {
+                            return false;
+                        };
+                        (base.as_str(), ri)
+                    }
+                    Destination::FixedRegister { class, index, .. } => {
+                        let rc = ctx.rcs.get(class);
+                        if rc.is_some_and(|r| r.is_status_flag || r.is_fp_effect) {
+                            clobs.insert(class.clone());
+                            return true;
+                        }
+                        (class.as_str(), *index)
+                    }
+                    _ => return false,
+                };
+                if ctx.operand_classes.contains(cls)
+                    && !ctx.rconst.contains_key(&(cls.to_owned(), ri))
+                    && ctx
+                        .rcs
+                        .get(cls)
+                        .is_some_and(|r| !r.is_pc && !r.is_status_flag && !r.is_fp_effect)
+                {
+                    fixed.retain(|((c, i), _)| !(c == cls && *i == ri));
+                    fixed.push(((cls.to_owned(), ri), val));
+                    true
+                } else {
+                    false
+                }
+            }
+            SymKind::StateStore | SymKind::StateTrap | SymKind::StateIf => false,
+            _ => true,
+        }
+    }
+    if walk(bg, root, ctx, &mut fixed, &mut clobs) && !fixed.is_empty() {
+        Some((fixed, clobs))
+    } else {
+        None
     }
 }
 
@@ -1025,6 +1302,7 @@ struct SemCtx<'a> {
     rname: &'a HashMap<(String, u32), String>,
     rconst: &'a HashMap<(String, u32), i64>,
     uidx: &'a HashMap<String, usize>,
+    fixed_uidx: &'a HashMap<(String, u32), usize>,
     uses: &'a [RegOp],
     imms: &'a [ImmOp],
     rcs: &'a BTreeMap<String, RegClass>,
@@ -1048,6 +1326,9 @@ fn lower_symbol(c: &SemCtx<'_>, node: NodeId) -> Option<Sem> {
     let (cls, ri) = c.s2r.get(s)?;
     if let Some(&v) = c.rconst.get(&(cls.clone(), *ri)) {
         return Some(Sem::Const(v, c.rcs.get(cls).map_or(64, |r| r.bits)));
+    }
+    if let Some(&ui) = c.fixed_uidx.get(&(cls.clone(), *ri)) {
+        return Some(Sem::Param(ui, c.uses[ui].2));
     }
     let sym = if c.rcs.get(cls).is_some_and(|r| r.is_status_flag) {
         format!("{cls}::{ri}")

@@ -226,10 +226,13 @@ impl Colors {
         if self.removals.get(c as usize).is_none_or(|&n| n == 0) {
             return false;
         }
-        let key = color_key(c, table, row);
-        self.removed[id.index()]
-            .find(&key, hash_row(&key))
-            .is_some()
+        let removed = &self.removed[id.index()];
+        if removed.live_len() == 0 {
+            return false;
+        }
+        with_color_key(c, table, row, |key| {
+            removed.find(key, hash_row(key)).is_some()
+        })
     }
 
     // Whether `c` shows the base row `row` of `table`: `c` does not hide it
@@ -245,7 +248,7 @@ impl Colors {
         if held.is_none_or(|&n| n == 0) {
             return true;
         }
-        self.color_row(c, id, &color_key(c, table, row)).is_none()
+        with_color_key(c, table, row, |key| self.color_row(c, id, key).is_none())
     }
 
     // A color table for each base table, and a count per color for each.
@@ -428,11 +431,23 @@ fn removal(base: &TableSchema) -> TableSchema {
     schema
 }
 
-// The key of the base row `row` in color `c`, the color first.
-fn color_key(c: u32, table: &Table, row: u32) -> Vec<u32> {
-    once(c)
-        .chain((0..table.schema.keys).map(|column| table.cell(row, column)))
-        .collect()
+// Pass the key of the base row `row` in color `c` (color first) to `f` without
+// heap allocation for typical arities.
+fn with_color_key<R>(c: u32, table: &Table, row: u32, f: impl FnOnce(&[u32]) -> R) -> R {
+    let keys = table.schema.keys;
+    let mut stack = [0u32; 16];
+    if keys < stack.len() {
+        stack[0] = c;
+        for col in 0..keys {
+            stack[col + 1] = table.cell(row, col);
+        }
+        f(&stack[..keys + 1])
+    } else {
+        let key: Vec<u32> = once(c)
+            .chain((0..keys).map(|col| table.cell(row, col)))
+            .collect();
+        f(&key)
+    }
 }
 
 fn cells(table: &Table, row: u32) -> Vec<u32> {
@@ -854,15 +869,28 @@ impl Database {
             return self.lookup(table, key);
         }
         let t = &self.tables[table.index()];
-        let mut cells = vec![color.0];
-        cells.extend(t.canonical_key(key, &self.uf));
+        assert_eq!(key.len(), t.schema.keys, "a key of `{}`", t.schema.name);
+        let keys = t.schema.keys;
+        let mut stack = [0u32; 16];
+        let mut heap = Vec::new();
+        let cells: &mut [u32] = if keys < stack.len() {
+            stack[0] = color.0;
+            for (i, &v) in key.iter().enumerate() {
+                stack[i + 1] = v.raw();
+            }
+            &mut stack[..keys + 1]
+        } else {
+            heap.reserve(keys + 1);
+            heap.push(color.0);
+            heap.extend(key.iter().map(|v| v.raw()));
+            &mut heap
+        };
         for &column in &t.schema.ids {
             if let Some(cell) = cells.get_mut(column + 1) {
-                *cell = self.colors.root(color.0, *cell);
+                *cell = self.colors.root(color.0, self.uf.find(*cell));
             }
         }
-        let keys = t.schema.keys;
-        if let Some(row) = self.colors.color_row(color.0, table, &cells) {
+        if let Some(row) = self.colors.color_row(color.0, table, cells) {
             let output = self.colors.rows(table).columns.get(keys + 1);
             return Some(Value::new(output.map_or(0, |column| column[row as usize])));
         }

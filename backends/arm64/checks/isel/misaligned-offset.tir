@@ -24,7 +24,7 @@ module {
 }
 
 // CHECK: func.func @aligned(
-// CHECK: %{{[0-9]+}} = arm64.load_doubleword_unscaled %{{[0-9]+}} {imm = 8} : !arm64.GPR
+// CHECK: %{{[0-9]+}} = arm64.load_doubleword %{{[0-9]+}} {imm = 8} : !arm64.GPR
 
 // CHECK: func.func @misaligned(
 // CHECK-NOT: arm64.load_doubleword {

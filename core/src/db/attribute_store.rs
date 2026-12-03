@@ -34,6 +34,9 @@ enum Key {
     Segments(Vec<u64>),
     SignedInt(i64),
     BlockRef(u32),
+    Array1(u32),
+    Dict1(String, u32),
+    DictInsert(u32, String, u32),
 }
 
 impl PartialEq for Payload {
@@ -309,6 +312,45 @@ pub(super) fn segments_2(context: &PrimCtx<'_>, a: i64, b: i64) -> Option<i64> {
 
 pub(super) fn segments_4(context: &PrimCtx<'_>, a: i64, b: i64, c: i64, d: i64) -> Option<i64> {
     segments(context, &[a, b, c, d])
+}
+
+pub(super) fn attr_array_1(context: &PrimCtx<'_>, item: i64) -> Option<i64> {
+    let val = payload(context, item)?.as_ref().clone();
+    Some(intern_payload(
+        context,
+        Key::Array1(u32::try_from(item).ok()?),
+        AttributeValue::Array(vec![val].into()),
+    ))
+}
+
+pub(super) fn attr_dict_1(context: &PrimCtx<'_>, key: String, val: i64) -> Option<i64> {
+    let v = payload(context, val)?.as_ref().clone();
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(key.clone(), v);
+    Some(intern_payload(
+        context,
+        Key::Dict1(key, u32::try_from(val).ok()?),
+        AttributeValue::Dict(entries.into()),
+    ))
+}
+
+pub(super) fn attr_dict_insert(
+    context: &PrimCtx<'_>,
+    dict: i64,
+    key: String,
+    val: i64,
+) -> Option<i64> {
+    let value = payload(context, dict)?;
+    let AttributeValue::Dict(entries) = value.as_ref() else {
+        return None;
+    };
+    let mut entries = entries.as_ref().clone();
+    entries.insert(key.clone(), payload(context, val)?.as_ref().clone());
+    Some(intern_payload(
+        context,
+        Key::DictInsert(u32::try_from(dict).ok()?, key, u32::try_from(val).ok()?),
+        AttributeValue::Dict(entries.into()),
+    ))
 }
 
 pub(crate) fn layout_spec(

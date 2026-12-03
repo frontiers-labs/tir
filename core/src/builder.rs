@@ -280,6 +280,12 @@ impl<'a> IrBuilder<'a> {
         }
     }
 
+    pub(crate) fn append_block_argument(&self, block: BlockId, index: usize, ty: TypeId) -> Value {
+        let value = self.create_value(ty, None);
+        self.define_value(value.id(), Defines::BlockArgument(block), index);
+        value
+    }
+
     pub(crate) fn set_region_nodes(
         &self,
         region: RegionId,
