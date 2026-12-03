@@ -46,6 +46,7 @@ pub let phys_reg_class: AttrHandle -> String;
 pub let phys_reg_index: AttrHandle -> Int;
 pub let value_number: ValueId -> Int;
 pub let assignment_attr: Map<ValueId, AttrHandle> -> AttrHandle;
+pub let assigned_register: (AttrHandle, ValueId) -> AttrHandle;
 pub let spill_slots_attr: Map<ValueId, Int> -> AttrHandle;
 
 pub enum Place {

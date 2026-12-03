@@ -14,7 +14,7 @@ use analysis::cfg::{CfgEdge, CfgReachable, CfgRegion, NatLoop};
 use dialects::{asm, cfg, func};
 use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
 use ir::{
-    AttrOwner, Attribute, Block, Def, Operand, Operation, OptBlock, OptOp, OptRegion, Place,
+    AttrOwner, Attribute, Block, assigned_register, Def, Operand, Operation, OptBlock, OptOp, OptRegion, Place,
     Successor, SuccessorArgument, Value, ValueSpec, assignment_attr, attr_array_get, attr_array_len,
     attr_dict_key, attr_dict_len, attr_dict_val, block_ref_attribute, phys_reg_class,
     phys_reg_index, spill_slots_attr,
@@ -35,22 +35,22 @@ enum RaLoc {
 }
 
 enum RaBlockKey {
-    Crit(BlockId, Int),
+    Crit(OperationId, Int),
 }
 
 enum RaOpKey {
     UsePcopy(OperationId),
     RematOp(OperationId, ValueId, Int),
     DefPcopy(OperationId),
-    EdgePcopy(BlockId, Int),
-    CritBr(BlockId, Int),
+    EdgePcopy(OperationId, Int),
+    CritBr(OperationId, Int),
 }
 
 enum RaValKey {
     UseCopy(OperationId, ValueId, Int),
     DefTemp(OperationId, Int),
-    CritArg(BlockId, Int, Int),
-    EdgeCopy(BlockId, Int, Int),
+    CritArg(OperationId, Int, Int),
+    EdgeCopy(OperationId, Int, Int),
 }
 
 let NewBlock: Fresh<RaBlockKey, BlockId>;
@@ -101,7 +101,7 @@ let OpUseVal: Relation<(RegionId, BlockId, OperationId, Int, ValueId, String)>;
 let AnyUseInBlock: Relation<(RegionId, BlockId, ValueId, Int)>;
 let ValHasUse: Relation<ValueId>;
 let IsEdgeArg: Relation<ValueId>;
-let RaEdgeAssign: Relation<(RegionId, BlockId, Int, BlockId, Int, Int, ValueId, ValueId)>;
+let RaEdgeAssign: Relation<(RegionId, BlockId, OperationId, Int, BlockId, Int, Int, ValueId, ValueId)>;
 let MultiSucc: Relation<BlockId>;
 let TermHasNonSuccOpnd: Relation<BlockId>;
 let PortVar: Relation<(RegionId, OperationId, Int, Int, String)>;
@@ -123,6 +123,8 @@ let ClobScan: Relation<(OperationId, AttrHandle, Int)>;
 let UseScan: Relation<(OperationId, AttrHandle, Int)>;
 
 let PortHasPinAttr: Relation<(OperationId, Int, Int)>;
+let EntryPinned: Relation<(ValueId, Int)>;
+let HasEntryPin: Relation<ValueId>;
 let PortPinned: Relation<(OperationId, Int, Int, Int)>;
 let OpClobber: Relation<(OperationId, Int)>;
 let OpPhysDef: Relation<(OperationId, Int)>;
@@ -186,15 +188,16 @@ let RematChosen: Relation<(ValueId, OperationId)>;
 let IsRematOp: Relation<OperationId>;
 let NeedDefCopy: Relation<(RegionId, BlockId, OperationId, Int, Int, ValueId, String, Int)>;
 let DefCopyGroup: Table<OperationId, Map<Int, Set<ValueId>>, Merge::With(map_merge_sets)>;
-let EdgeNeedCopy: Relation<(RegionId, BlockId, Int, BlockId, Int, Int, ValueId, ValueId)>;
-let EdgeSlotCopied: Relation<(BlockId, Int, Int)>;
-let EdgeHasCopy: Relation<(RegionId, BlockId, Int, BlockId)>;
-let EdgeNeedsSplit: Relation<(RegionId, BlockId, Int, BlockId)>;
-let EdgeCopyGroup: Table<(BlockId, Int), Map<Int, Set<ValueId>>, Merge::With(map_merge_sets)>;
+let EdgeNeedCopy: Relation<(RegionId, BlockId, OperationId, Int, BlockId, Int, Int, ValueId, ValueId)>;
+let EdgeSlotCopied: Relation<(OperationId, Int, Int)>;
+let EdgeHasCopy: Relation<(RegionId, BlockId, OperationId, Int, BlockId)>;
+let EdgeNeedsSplit: Relation<(RegionId, BlockId, OperationId, Int, BlockId)>;
+let EdgeCopyGroup: Table<(OperationId, Int), Map<Int, Set<ValueId>>, Merge::With(map_merge_sets)>;
 
 let OpndRewrite: Relation<(OperationId, Int, ValueId, RegionId)>;
 let DefRewrite: Relation<(OperationId, Int, ValueId, TypeId, TypeId)>;
 let SuccRewrite: Relation<(OperationId, Int, BlockId)>;
+let AttrRewrite: Relation<(OperationId, String, BlockId)>;
 let FinalAssign: Relation<(RegionId, ValueId, String, Int)>;
 let FinalSpill: Relation<(RegionId, ValueId, Int)>;
 let AssignMap: Table<RegionId, Map<ValueId, AttrHandle>, Merge::With(map_merge)>;
@@ -286,7 +289,7 @@ let phase_model = || -> Schedule {
         Operand(term, oslot, Expr::At(av, n, o, s, e)),
         Value(Def::BlockArg(succ), psl, ValueSpec::Of(pv, pty, pdecl)),
         RegVal(r, pv, pcls), RegVal(r, av, acls)
-    ) -> RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av));
+    ) -> RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av));
 
     // Exact register-value liveness and per-block live segments [s, e).
     let live_use<r, b, v, pt>: Rule((
@@ -324,10 +327,10 @@ let phase_model = || -> Schedule {
         PortVar(r, op, is_def, sl, cls), Operation(op, k, pl, pos, d, l),
         OpSlotName(k, is_def, sl, sname), OpPinName(op, sname, vh)
     ) -> PortHasPinAttr(op, is_def, sl));
-    let pin_bind<r, op, k, pl, pos, d, l, is_def, sl, cls, sname, vh, f, bo, w, preg>: Rule((
+    let pin_bind<r, op, k, pl, pos, d, l, is_def, sl, cls, sname, vh, f, bo, w, pw, preg>: Rule((
         PortVar(r, op, is_def, sl, cls), Operation(op, k, pl, pos, d, l),
         OpSlotName(k, is_def, sl, sname), OpPinName(op, sname, vh),
-        ClassView(cls, f, bo, w), ClassView(phys_reg_class(vh), f, bo, w),
+        ClassView(cls, f, bo, w), ClassView(phys_reg_class(vh), f, bo, pw), less(w, pw + 1) == true,
         ClassMember(cls, phys_reg_index(vh), preg)
     ) -> PortPinned(op, is_def, sl, preg));
 
@@ -428,11 +431,19 @@ let phase_model = || -> Schedule {
         PortVar(r, op, 1, sl, cls), OpPhysDef(op, p), PRegUnit(p, f, u), PRegUnit(cand, f, u)
     ) -> PortForbidReg(op, 1, sl, cand));
     let pdef_forbid_i<r, op, sl, cls, p, f, u, cand>: Rule((
-        PortVar(r, op, 1, sl, cls), OpImplicitDef(op, p), PRegUnit(p, f, u), PRegUnit(cand, f, u)
+        PortVar(r, op, 1, sl, cls), OpImplicitDef(op, p), PRegUnit(p, f, u), PRegUnit(cand, f, u),
+        !PortPinned(op, 1, sl, cand)
     ) -> PortForbidReg(op, 1, sl, cand));
     let puse_forbid<r, op, sl, cls, p, f, u, cand>: Rule((
-        PortVar(r, op, 0, sl, cls), OpPhysUse(op, p), PRegUnit(p, f, u), PRegUnit(cand, f, u)
+        PortVar(r, op, 0, sl, cls), OpPhysUse(op, p), PRegUnit(p, f, u), PRegUnit(cand, f, u),
+        !PortPinned(op, 0, sl, cand)
     ) -> PortForbidReg(op, 0, sl, cand));
+
+    let entry_pin<r, b, slot, v, ty, decl, cls, assignment, attr, preg>: Rule((
+        RaBlock(r, b), Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl)), RegVal(r, v, cls),
+        Attribute(AttrOwner::Block(b), "abi_incoming", assignment),
+        attr == assigned_register(assignment, v), ClassMember(cls, phys_reg_index(attr), preg)
+    ) -> (EntryPinned(v, preg), HasEntryPin(v)));
 
     // WCSP 1: RegValConflict, RegDom, RegEqual, RegConflict, RegAffinity.
     let vc_unit<p1, p2, f, u>: Rule((
@@ -440,14 +451,16 @@ let phase_model = || -> Schedule {
     ) -> RegValConflict(RaLoc::Reg(p1), RaLoc::Reg(p2)));
 
     let dom_val_reg<r, v, cls, p, bc>: Rule((
-        RegVal(r, v, cls), AllocReg(cls, p, bc), !ValForbidReg(v, p)
+        RegVal(r, v, cls), AllocReg(cls, p, bc), !ValForbidReg(v, p), !HasEntryPin(v)
     ) -> RegDom(RaVar::Val(v), RaLoc::Reg(p), bc));
     let dom_val_remat<v, def_op, w>: Rule((
         RematEligible(v, def_op), ValWeight(v, w)
     ) -> RegDom(RaVar::Val(v), RaLoc::Remat, 20 * w + 10));
     let dom_val_spill<r, v, cls, w>: Rule((
-        RegVal(r, v, cls), !IsRematEligibleVal(v), ValWeight(v, w)
+        RegVal(r, v, cls), !IsRematEligibleVal(v), !HasEntryPin(v), ValWeight(v, w)
     ) -> RegDom(RaVar::Val(v), RaLoc::Spill, 1000 * w + 500));
+
+    let dom_entry_pin<v, p>: Rule(EntryPinned(v, p) -> RegDom(RaVar::Val(v), RaLoc::Reg(p), 0));
 
     let dom_port_pin<r, op, is_def, sl, cls, p>: Rule((
         PortVar(r, op, is_def, sl, cls), PortPinned(op, is_def, sl, p)
@@ -500,8 +513,8 @@ let phase_model = || -> Schedule {
         OpDefVal(r, b, op, sl, dv, dc), OpUseVal(r, b, op, sl, uv, uc),
         dv != uv, BlockWeight(r, b, w)
     ) -> RegAffinity(RaVar::Val(dv), RaVar::Val(uv), 100 * w));
-    let aff_edge<r, pred, edge, succ, psl, oslot, pv, av, w>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av), pv != av, BlockWeight(r, pred, w)
+    let aff_edge<r, pred, term, edge, succ, psl, oslot, pv, av, w>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av), pv != av, BlockWeight(r, pred, w)
     ) -> RegAffinity(RaVar::Val(pv), RaVar::Val(av), 200 * w));
 
     Schedule::Seq(List(
@@ -514,12 +527,12 @@ let phase_model = || -> Schedule {
         Schedule::Saturate(List(live_use, live_out, live_pass)),
         Schedule::Once(List(max_use, seg_s_in, seg_s_def, seg_e_out, seg_e_def, wt_def, wt_use)),
         Schedule::Once(List(seg_e_use)),
-        Schedule::Once(List(live_seg, pin_init, passed_init, ret_init, clob_init, use_init, exp_def, exp_use, imp_def, imp_use, has_opnd, has_res2)),
+        Schedule::Once(List(live_seg, pin_init, passed_init, ret_init, clob_init, use_init, entry_pin, exp_def, exp_use, imp_def, imp_use, has_opnd, has_res2)),
         Schedule::Saturate(List(pin_step, passed_step, ret_step, clob_step, use_step)),
         Schedule::Once(List(pin_entry, clob_bind, use_bind, passed_mark, passed_bind, ret_mark, ret_bind)),
         Schedule::Once(List(pin_mark, pin_bind, has_mut_use)),
         Schedule::Once(List(remat_ok, val_forbid_clob, val_forbid_pdef, val_forbid_idef, pdef_forbid_p, pdef_forbid_i, puse_forbid)),
-        Schedule::Once(List(vc_unit, dom_val_reg, dom_val_remat, dom_val_spill, dom_port_pin, dom_port_free, eq_tied, conf_val_val, conf_use_ports, conf_def_ports, conf_uport_live, conf_uport_sarg, conf_dport_live, aff_uport, aff_dport, aff_copy, aff_pcopy, aff_edge))
+        Schedule::Once(List(vc_unit, dom_entry_pin, dom_val_reg, dom_val_remat, dom_val_spill, dom_port_pin, dom_port_free, eq_tied, conf_val_val, conf_use_ports, conf_def_ports, conf_uport_live, conf_uport_sarg, conf_dport_live, aff_uport, aff_dport, aff_copy, aff_pcopy, aff_edge))
     ))
 };
 
@@ -543,8 +556,8 @@ let phase_slot_model = || -> Schedule {
         LiveSeg(r, b, v1, s1, e1), LiveSeg(r, b, v2, s2, e2),
         less(s1, e2) == true, less(s2, e1) == true
     ) -> SlotConflict(v1, v2));
-    let s_aff_edge<r, pred, edge, succ, psl, oslot, pv, av, w>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    let s_aff_edge<r, pred, term, edge, succ, psl, oslot, pv, av, w>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         SpilledVal(r, pv), SpilledVal(r, av), pv != av, BlockWeight(r, pred, w)
     ) -> SlotAffinity(pv, av, 100 * w));
     let s_aff_copy<r, b, op, k, pl, pos, dp, l, dsl, usl, dv, uv, dc, uc, w>: Rule((
@@ -658,55 +671,64 @@ let phase_commit = || -> Schedule {
         DefRewrite(op, dsl, NewVal(RaValKey::DefTemp(op, dsl)), dty, dty)
     ));
 
-    let plan_edge_rr<r, pred, edge, succ, psl, oslot, pv, av, p1, p2>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    let plan_edge_rr<r, pred, term, edge, succ, psl, oslot, pv, av, p1, p2>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         RegSol(RaVar::Val(pv), RaLoc::Reg(p1)), RegSol(RaVar::Val(av), RaLoc::Reg(p2)), p1 != p2
     ) -> (
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
-        EdgeSlotCopied(pred, edge, psl),
-        EdgeHasCopy(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
+        EdgeSlotCopied(term, edge, psl),
+        EdgeHasCopy(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
     ));
-    let plan_edge_rs<r, pred, edge, succ, psl, oslot, pv, av, p1>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    let plan_edge_rs<r, pred, term, edge, succ, psl, oslot, pv, av, p1>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         RegSol(RaVar::Val(pv), RaLoc::Reg(p1)), RegSol(RaVar::Val(av), RaLoc::Spill)
     ) -> (
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
-        EdgeSlotCopied(pred, edge, psl),
-        EdgeHasCopy(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
+        EdgeSlotCopied(term, edge, psl),
+        EdgeHasCopy(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
     ));
-    let plan_edge_sr<r, pred, edge, succ, psl, oslot, pv, av, p2>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    let plan_edge_sr<r, pred, term, edge, succ, psl, oslot, pv, av, p2>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         RegSol(RaVar::Val(pv), RaLoc::Spill), RegSol(RaVar::Val(av), RaLoc::Reg(p2))
     ) -> (
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
-        EdgeSlotCopied(pred, edge, psl),
-        EdgeHasCopy(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
+        EdgeSlotCopied(term, edge, psl),
+        EdgeHasCopy(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
     ));
-    let plan_edge_slot<r, pred, edge, succ, psl, oslot, pv, av, s1, s2>: Rule((
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    let plan_edge_slot<r, pred, term, edge, succ, psl, oslot, pv, av, s1, s2>: Rule((
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         SlotSol(pv, s1), SlotSol(av, s2), s1 != s2
     ) -> (
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
-        EdgeSlotCopied(pred, edge, psl),
-        EdgeHasCopy(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
+        EdgeSlotCopied(term, edge, psl),
+        EdgeHasCopy(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, map_insert(map_empty(), psl, set_insert(set_empty(), pv)))
     ));
-    let edge_split_m<r, pred, edge, succ>: Rule((
-        EdgeHasCopy(r, pred, edge, succ), MultiSucc(pred)
-    ) -> EdgeNeedsSplit(r, pred, edge, succ));
-    let edge_split_o<r, pred, edge, succ>: Rule((
-        EdgeHasCopy(r, pred, edge, succ), TermHasNonSuccOpnd(pred)
-    ) -> EdgeNeedsSplit(r, pred, edge, succ));
+    let edge_split_m<r, pred, term, edge, succ>: Rule((
+        EdgeHasCopy(r, pred, term, edge, succ), MultiSucc(pred)
+    ) -> EdgeNeedsSplit(r, pred, term, edge, succ));
+    let edge_split_o<r, pred, term, edge, succ>: Rule((
+        EdgeHasCopy(r, pred, term, edge, succ), TermHasNonSuccOpnd(pred)
+    ) -> EdgeNeedsSplit(r, pred, term, edge, succ));
     let edge_direct_rw<r, pred, term, idx, edge, succ, psl, oslot, pv, av>: Rule((
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
-        !EdgeNeedsSplit(r, pred, edge, succ), BlockTerm(r, pred, term, idx)
-    ) -> OpndRewrite(term, oslot, NewVal(RaValKey::EdgeCopy(pred, edge, psl)), r));
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
+        !EdgeNeedsSplit(r, pred, term, edge, succ), BlockTerm(r, pred, term, idx), Successor(term, edge, succ)
+    ) -> OpndRewrite(term, oslot, NewVal(RaValKey::EdgeCopy(term, edge, psl)), r));
     let edge_split_succ<r, pred, term, idx, edge, succ>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ), BlockTerm(r, pred, term, idx)
-    ) -> SuccRewrite(term, edge, NewBlock(RaBlockKey::Crit(pred, edge))));
+        EdgeNeedsSplit(r, pred, term, edge, succ), BlockTerm(r, pred, term, idx), Successor(term, edge, succ)
+    ) -> SuccRewrite(term, edge, NewBlock(RaBlockKey::Crit(term, edge))));
+    let edge_split_attr0<r, pred, term, succ, aname, attr>: Rule((
+        EdgeNeedsSplit(r, pred, term, 0, succ),
+        Attribute(AttrOwner::Op(term), aname, attr), attr == block_ref_attribute(succ),
+        aname != "false_dest"
+    ) -> AttrRewrite(term, aname, NewBlock(RaBlockKey::Crit(term, 0))));
+    let edge_split_attr1<r, pred, term, succ, attr>: Rule((
+        EdgeNeedsSplit(r, pred, term, 1, succ),
+        Attribute(AttrOwner::Op(term), "false_dest", attr), attr == block_ref_attribute(succ)
+    ) -> AttrRewrite(term, "false_dest", NewBlock(RaBlockKey::Crit(term, 1))));
 
     // Rescale op positions to [idx * 64 + 32].
     let rescale_op<r, b, op, idx, k, pos, d, l>: Rule((
@@ -721,6 +743,7 @@ let phase_commit = || -> Schedule {
     let del_opnd<op, sl, nv, r>: Rule(OpndRewrite(op, sl, nv, r) -> delete(Operand(op, sl)));
     let del_def<op, dsl, nv, ty, decl>: Rule(DefRewrite(op, dsl, nv, ty, decl) -> delete(Value(Def::Result(op), dsl)));
     let del_succ<term, edge, nb>: Rule(SuccRewrite(term, edge, nb) -> delete(Successor(term, edge)));
+    let del_split_attr<term, aname, nb>: Rule(AttrRewrite(term, aname, nb) -> delete(Attribute(AttrOwner::Op(term), aname)));
     let del_remat_op<v, op, k, pl, pos, d, l>: Rule((
         RematChosen(v, op), Operation(op, k, pl, pos, d, l)
     ) -> delete(Operation(op, k, pl, pos, d, l)));
@@ -775,46 +798,46 @@ let phase_commit = || -> Schedule {
 
     // Direct (non-split) edge parallel copy right before unconditional terminator.
     let emit_edge_direct_op<r, pred, term, idx, edge, succ>: Rule((
-        EdgeHasCopy(r, pred, edge, succ), !EdgeNeedsSplit(r, pred, edge, succ),
-        BlockTerm(r, pred, term, idx)
-    ) -> Operation(NewOp(RaOpKey::EdgePcopy(pred, edge)), asm::pcopy.kind, Place::InBlock(pred), idx * 64 + 24, -1, pair_of(int_lit(-1), vec_empty())));
-    let emit_edge_direct_slot<r, pred, edge, succ, psl, oslot, pv, av, grp, pty>: Rule((
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av), !EdgeNeedsSplit(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, grp), ValTy(pv, pty)
+        EdgeHasCopy(r, pred, term, edge, succ), !EdgeNeedsSplit(r, pred, term, edge, succ),
+        BlockTerm(r, pred, term, idx), Successor(term, edge, succ)
+    ) -> Operation(NewOp(RaOpKey::EdgePcopy(term, edge)), asm::pcopy.kind, Place::InBlock(pred), idx * 64 + 24, -1, pair_of(int_lit(-1), vec_empty())));
+    let emit_edge_direct_slot<r, pred, term, edge, succ, psl, oslot, pv, av, grp, pty>: Rule((
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av), !EdgeNeedsSplit(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, grp), ValTy(pv, pty)
     ) -> (
-        Operand(NewOp(RaOpKey::EdgePcopy(pred, edge)), map_sets_index(grp, psl, pv), Expr::At(av, Node::Anchor(av), vec_empty(), r, int_lit(0))),
-        Value(Def::Result(NewOp(RaOpKey::EdgePcopy(pred, edge))), map_sets_index(grp, psl, pv), ValueSpec::Of(NewVal(RaValKey::EdgeCopy(pred, edge, psl)), pty, pty))
+        Operand(NewOp(RaOpKey::EdgePcopy(term, edge)), map_sets_index(grp, psl, pv), Expr::At(av, Node::Anchor(av), vec_empty(), r, int_lit(0))),
+        Value(Def::Result(NewOp(RaOpKey::EdgePcopy(term, edge))), map_sets_index(grp, psl, pv), ValueSpec::Of(NewVal(RaValKey::EdgeCopy(term, edge, psl)), pty, pty))
     ));
 
     // Split edge block with passthrough CritArgs, EdgePcopy, and CritBr -> succ.
-    let emit_crit_blk<r, pred, bidx, edge, succ>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ), BlockIdx(r, pred, bidx)
+    let emit_crit_blk<r, pred, term, tidx, bidx, edge, succ>: Rule((
+        EdgeNeedsSplit(r, pred, term, edge, succ), BlockTerm(r, pred, term, tidx), BlockIdx(r, pred, bidx)
     ) -> (
-        Block(NewBlock(RaBlockKey::Crit(pred, edge)), OptRegion::Some(r), 100000 + bidx * 16 + edge),
-        Operation(NewOp(RaOpKey::EdgePcopy(pred, edge)), asm::pcopy.kind, Place::InBlock(NewBlock(RaBlockKey::Crit(pred, edge))), 16, -1, pair_of(int_lit(-1), vec_empty())),
-        Operation(NewOp(RaOpKey::CritBr(pred, edge)), cfg::br.kind, Place::InBlock(NewBlock(RaBlockKey::Crit(pred, edge))), 32, -1, pair_of(int_lit(-1), vec_empty())),
-        Attribute(AttrOwner::Op(NewOp(RaOpKey::CritBr(pred, edge))), "dest", block_ref_attribute(succ)),
-        Successor(NewOp(RaOpKey::CritBr(pred, edge)), 0, succ)
+        Block(NewBlock(RaBlockKey::Crit(term, edge)), OptRegion::Some(r), 100000 + bidx * 64 + tidx * 4 + edge),
+        Operation(NewOp(RaOpKey::EdgePcopy(term, edge)), asm::pcopy.kind, Place::InBlock(NewBlock(RaBlockKey::Crit(term, edge))), 16, -1, pair_of(int_lit(-1), vec_empty())),
+        Operation(NewOp(RaOpKey::CritBr(term, edge)), cfg::br.kind, Place::InBlock(NewBlock(RaBlockKey::Crit(term, edge))), 32, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(NewOp(RaOpKey::CritBr(term, edge))), "dest", block_ref_attribute(succ)),
+        Successor(NewOp(RaOpKey::CritBr(term, edge)), 0, succ)
     ));
-    let emit_crit_arg<r, pred, edge, succ, psl, pv, pty, pdecl>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ),
+    let emit_crit_arg<r, pred, term, edge, succ, psl, pv, pty, pdecl>: Rule((
+        EdgeNeedsSplit(r, pred, term, edge, succ),
         Value(Def::BlockArg(succ), psl, ValueSpec::Of(pv, pty, pdecl))
     ) -> (
-        Value(Def::BlockArg(NewBlock(RaBlockKey::Crit(pred, edge))), psl, ValueSpec::Of(NewVal(RaValKey::CritArg(pred, edge, psl)), pty, pdecl)),
-        SuccessorArgument(NewOp(RaOpKey::CritBr(pred, edge)), 0, psl, psl)
+        Value(Def::BlockArg(NewBlock(RaBlockKey::Crit(term, edge))), psl, ValueSpec::Of(NewVal(RaValKey::CritArg(term, edge, psl)), pty, pdecl)),
+        SuccessorArgument(NewOp(RaOpKey::CritBr(term, edge)), 0, psl, psl)
     ));
-    let emit_crit_pass<r, pred, edge, succ, psl, pv, pty, pdecl>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ),
+    let emit_crit_pass<r, pred, term, edge, succ, psl, pv, pty, pdecl>: Rule((
+        EdgeNeedsSplit(r, pred, term, edge, succ),
         Value(Def::BlockArg(succ), psl, ValueSpec::Of(pv, pty, pdecl)),
-        !EdgeSlotCopied(pred, edge, psl)
-    ) -> Operand(NewOp(RaOpKey::CritBr(pred, edge)), psl, Expr::At(NewVal(RaValKey::CritArg(pred, edge, psl)), Node::Anchor(NewVal(RaValKey::CritArg(pred, edge, psl))), vec_empty(), r, int_lit(0))));
-    let emit_crit_pcopy_slot<r, pred, edge, succ, psl, oslot, pv, av, grp, pty>: Rule((
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av), EdgeNeedsSplit(r, pred, edge, succ),
-        EdgeCopyGroup(pred, edge, grp), ValTy(pv, pty)
+        !EdgeSlotCopied(term, edge, psl)
+    ) -> Operand(NewOp(RaOpKey::CritBr(term, edge)), psl, Expr::At(NewVal(RaValKey::CritArg(term, edge, psl)), Node::Anchor(NewVal(RaValKey::CritArg(term, edge, psl))), vec_empty(), r, int_lit(0))));
+    let emit_crit_pcopy_slot<r, pred, term, edge, succ, psl, oslot, pv, av, grp, pty>: Rule((
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av), EdgeNeedsSplit(r, pred, term, edge, succ),
+        EdgeCopyGroup(term, edge, grp), ValTy(pv, pty)
     ) -> (
-        Operand(NewOp(RaOpKey::EdgePcopy(pred, edge)), map_sets_index(grp, psl, pv), Expr::At(NewVal(RaValKey::CritArg(pred, edge, psl)), Node::Anchor(NewVal(RaValKey::CritArg(pred, edge, psl))), vec_empty(), r, int_lit(0))),
-        Value(Def::Result(NewOp(RaOpKey::EdgePcopy(pred, edge))), map_sets_index(grp, psl, pv), ValueSpec::Of(NewVal(RaValKey::EdgeCopy(pred, edge, psl)), pty, pty)),
-        Operand(NewOp(RaOpKey::CritBr(pred, edge)), psl, Expr::At(NewVal(RaValKey::EdgeCopy(pred, edge, psl)), Node::Anchor(NewVal(RaValKey::EdgeCopy(pred, edge, psl))), vec_empty(), r, int_lit(0)))
+        Operand(NewOp(RaOpKey::EdgePcopy(term, edge)), map_sets_index(grp, psl, pv), Expr::At(NewVal(RaValKey::CritArg(term, edge, psl)), Node::Anchor(NewVal(RaValKey::CritArg(term, edge, psl))), vec_empty(), r, int_lit(0))),
+        Value(Def::Result(NewOp(RaOpKey::EdgePcopy(term, edge))), map_sets_index(grp, psl, pv), ValueSpec::Of(NewVal(RaValKey::EdgeCopy(term, edge, psl)), pty, pty)),
+        Operand(NewOp(RaOpKey::CritBr(term, edge)), psl, Expr::At(NewVal(RaValKey::EdgeCopy(term, edge, psl)), Node::Anchor(NewVal(RaValKey::EdgeCopy(term, edge, psl))), vec_empty(), r, int_lit(0)))
     ));
 
     // Apply rewritten operands, defs, and successors.
@@ -825,6 +848,7 @@ let phase_commit = || -> Schedule {
         DefRewrite(op, dsl, nv, ty, decl) -> Value(Def::Result(op), dsl, ValueSpec::Of(nv, ty, decl))
     );
     let ins_succ<term, edge, nb>: Rule(SuccRewrite(term, edge, nb) -> Successor(term, edge, nb));
+    let ins_split_attr<term, aname, nb>: Rule(AttrRewrite(term, aname, nb) -> Attribute(AttrOwner::Op(term), aname, block_ref_attribute(nb)));
 
     // Collect final assignments and spill slots for original and synthetic values.
     let fin_val_reg<r, v, cls, p>: Rule((
@@ -833,23 +857,23 @@ let phase_commit = || -> Schedule {
     let fin_val_sp<r, v, slot>: Rule((
         SpilledVal(r, v), SlotSol(v, slot)
     ) -> FinalSpill(r, v, slot));
-    let fin_ecopy_reg<r, pred, edge, succ, psl, oslot, pv, av, pcls, p>: Rule((
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av),
+    let fin_ecopy_reg<r, pred, term, edge, succ, psl, oslot, pv, av, pcls, p>: Rule((
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av),
         RegVal(r, pv, pcls), RegSol(RaVar::Val(pv), RaLoc::Reg(p))
-    ) -> FinalAssign(r, NewVal(RaValKey::EdgeCopy(pred, edge, psl)), pcls, p));
-    let fin_ecopy_sp<r, pred, edge, succ, psl, oslot, pv, av, slot>: Rule((
-        EdgeNeedCopy(r, pred, edge, succ, psl, oslot, pv, av), SlotSol(pv, slot)
-    ) -> FinalSpill(r, NewVal(RaValKey::EdgeCopy(pred, edge, psl)), slot));
-    let fin_carg_reg<r, pred, edge, succ, psl, oslot, pv, av, acls, p>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ),
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    ) -> FinalAssign(r, NewVal(RaValKey::EdgeCopy(term, edge, psl)), pcls, p));
+    let fin_ecopy_sp<r, pred, term, edge, succ, psl, oslot, pv, av, slot>: Rule((
+        EdgeNeedCopy(r, pred, term, edge, succ, psl, oslot, pv, av), SlotSol(pv, slot)
+    ) -> FinalSpill(r, NewVal(RaValKey::EdgeCopy(term, edge, psl)), slot));
+    let fin_carg_reg<r, pred, term, edge, succ, psl, oslot, pv, av, acls, p>: Rule((
+        EdgeNeedsSplit(r, pred, term, edge, succ),
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         RegVal(r, av, acls), RegSol(RaVar::Val(av), RaLoc::Reg(p))
-    ) -> FinalAssign(r, NewVal(RaValKey::CritArg(pred, edge, psl)), acls, p));
-    let fin_carg_sp<r, pred, edge, succ, psl, oslot, pv, av, slot>: Rule((
-        EdgeNeedsSplit(r, pred, edge, succ),
-        RaEdgeAssign(r, pred, edge, succ, psl, oslot, pv, av),
+    ) -> FinalAssign(r, NewVal(RaValKey::CritArg(term, edge, psl)), acls, p));
+    let fin_carg_sp<r, pred, term, edge, succ, psl, oslot, pv, av, slot>: Rule((
+        EdgeNeedsSplit(r, pred, term, edge, succ),
+        RaEdgeAssign(r, pred, term, edge, succ, psl, oslot, pv, av),
         SlotSol(av, slot)
-    ) -> FinalSpill(r, NewVal(RaValKey::CritArg(pred, edge, psl)), slot));
+    ) -> FinalSpill(r, NewVal(RaValKey::CritArg(term, edge, psl)), slot));
 
     let fold_asgn<r, v, cls, p, attr>: Rule((
         FinalAssign(r, v, cls, p), ClassRegAttr(cls, p, attr)
@@ -867,10 +891,10 @@ let phase_commit = || -> Schedule {
     Schedule::Seq(List(
         Schedule::Once(List(plan_ucopy_reg, plan_ucopy_spill, plan_remat, remat_chosen, plan_dcopy_reg, plan_dcopy_spill, plan_edge_rr, plan_edge_rs, plan_edge_sr, plan_edge_slot)),
         Schedule::Once(List(edge_split_m, edge_split_o)),
-        Schedule::Once(List(edge_direct_rw, edge_split_succ)),
+        Schedule::Once(List(edge_direct_rw, edge_split_succ, edge_split_attr0, edge_split_attr1)),
         Schedule::Once(List(emit_remat_op, emit_remat_attr)),
-        Schedule::Once(List(rescale_op, del_opnd, del_def, del_succ, del_remat_op, del_remat_val, del_remat_attr, del_old_asgn, del_old_sp)),
-        Schedule::Once(List(emit_ucopy_op, emit_ucopy_slot, emit_dcopy_op, emit_dcopy_slot, emit_edge_direct_op, emit_edge_direct_slot, emit_crit_blk, emit_crit_arg, emit_crit_pass, emit_crit_pcopy_slot, ins_opnd, ins_def, ins_succ)),
+        Schedule::Once(List(rescale_op, del_opnd, del_def, del_succ, del_split_attr, del_remat_op, del_remat_val, del_remat_attr, del_old_asgn, del_old_sp)),
+        Schedule::Once(List(emit_ucopy_op, emit_ucopy_slot, emit_dcopy_op, emit_dcopy_slot, emit_edge_direct_op, emit_edge_direct_slot, emit_crit_blk, emit_crit_arg, emit_crit_pass, emit_crit_pcopy_slot, ins_opnd, ins_def, ins_succ, ins_split_attr)),
         Schedule::Once(List(fin_val_reg, fin_val_sp, fin_ecopy_reg, fin_ecopy_sp, fin_carg_reg, fin_carg_sp)),
         Schedule::Once(List(fold_asgn, fold_sp)),
         Schedule::Once(List(pub_asgn, pub_sp))

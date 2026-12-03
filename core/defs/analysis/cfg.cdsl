@@ -894,3 +894,52 @@ pub let analyze = memo |root: OperationId| {
         },
     )
 };
+
+pub let loops = memo |root: OperationId| {
+    let seed: Rule(() -> ScopeOp(arg(0)));
+    let in_region<owner, region, mode, slot, entry, node, kind, pos, disp, loc>: Rule((
+        ScopeOp(owner), Region(region, mode, OptOp::Some(owner), slot, entry),
+        Operation(node, kind, Place::InGraph(region), pos, disp, loc)
+    ) -> ScopeOp(node));
+    let in_block<owner, region, mode, slot, entry, block, index, node, kind, pos, disp, loc>: Rule((
+        ScopeOp(owner), Region(region, mode, OptOp::Some(owner), slot, entry), Block(block, OptRegion::Some(region), index),
+        Operation(node, kind, Place::InBlock(block), pos, disp, loc)
+    ) -> ScopeOp(node));
+    let module_op<node, place, pos, disp, loc>: Rule((
+        ScopeOp(node),
+        Operation(node, dialects::builtin::module.kind, place, pos, disp, loc)
+    ) -> ModuleOp(node));
+    let region<owner, r, slot, entry>: Rule((
+        ScopeOp(owner), !ModuleOp(owner),
+        Region(r, "cfg", OptOp::Some(owner), slot, OptBlock::Some(entry))
+    ) -> CfgRegion(r, owner, entry));
+    let edge<r, owner, entry, src, l1, term, kind, pos, disp, loc, slot, dst, l2>: Rule((
+        CfgRegion(r, owner, entry), Block(src, OptRegion::Some(r), l1),
+        Operation(term, kind, Place::InBlock(src), pos, disp, loc),
+        Successor(term, slot, dst), Block(dst, OptRegion::Some(r), l2)
+    ) -> (CfgEdge(r, src, slot, dst), CfgEdgeTarget(r, src, dst)));
+    let reach_start<r, owner, entry>: Rule(CfgRegion(r, owner, entry) -> CfgReachable(r, entry));
+    let reach_step<r, u, v>: Rule((CfgReachable(r, u), CfgEdgeTarget(r, u, v)) -> CfgReachable(r, v));
+    let not_dom_entry<r, owner, entry, z>: Rule((CfgRegion(r, owner, entry), CfgReachable(r, z), z != entry) -> CfgNotDom(r, entry, z));
+    let not_dom_prop<r, prev, here, z>: Rule((CfgNotDom(r, prev, z), CfgEdgeTarget(r, prev, here), z != here) -> CfgNotDom(r, here, z));
+    let dom<r, d, b>: Rule((CfgReachable(r, d), CfgReachable(r, b), !CfgNotDom(r, b, d)) -> CfgDom(r, d, b));
+    let loop_header<r, h, t>: Rule((CfgDom(r, h, t), CfgEdgeTarget(r, t, h)) -> (NatLoop(r, h, h), NatLoop(r, h, t)));
+    let loop_step<r, h, p, b>: Rule((NatLoop(r, h, b), CfgEdgeTarget(r, p, b), b != h, CfgDom(r, h, p)) -> NatLoop(r, h, p));
+    (
+        Schedule::Seq(List(
+            Schedule::Saturate(List(seed, in_region, in_block, module_op)),
+            Schedule::Once(List(region)),
+            Schedule::Once(List(edge)),
+            Schedule::Saturate(List(reach_start, reach_step)),
+            Schedule::Saturate(List(not_dom_entry, not_dom_prop)),
+            Schedule::Once(List(dom)),
+            Schedule::Saturate(List(loop_header, loop_step)),
+        )),
+        {
+            CfgRegion: output_table(region, 0),
+            CfgEdge: output_table(edge, 0),
+            CfgReachable: output_table(reach_start, 0),
+            NatLoop: output_table(loop_header, 0),
+        },
+    )
+};

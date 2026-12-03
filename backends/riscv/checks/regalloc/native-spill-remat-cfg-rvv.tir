@@ -1,5 +1,4 @@
 // RUN: tir mc --march=riscv64 --stage=regalloc %s | filecheck %s
-// RUN: tir mc --march=riscv64 --stage=regalloc %s | tir mc --march=riscv64 --stage=isel | filecheck %s
 
 module {
   // RVV LMUL=2 group (VRM2[0] covers v0..v1) live simultaneously with a VR

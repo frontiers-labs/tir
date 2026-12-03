@@ -126,6 +126,10 @@ fn bind_post_schema_primitives(db: &mut Database) {
         )
     })
     .unwrap_or_else(|error| panic!("IR assignment attr: {error}"));
+    ir_program::bind_assigned_register(db, |p, handle, value| {
+        attribute_store::assigned_register(p, handle, value.raw())
+    })
+    .unwrap_or_else(|error| panic!("IR assigned register: {error}"));
     ir_program::bind_spill_slots_attr(db, |p, entries| {
         attribute_store::spill_slots_attr(
             p,

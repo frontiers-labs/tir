@@ -38,6 +38,7 @@ enum Key {
     Array1(u32),
     Dict1(String, u32),
     DictInsert(u32, String, u32),
+    PhysicalRegister(crate::attributes::RegisterAttr),
     Assignment(Vec<(u32, crate::backend::regalloc::RegClassId, u16)>),
     SpillSlots(Vec<(u32, i64)>),
 }
@@ -449,6 +450,21 @@ pub(super) fn assignment_attr(context: &PrimCtx<'_>, entries: Vec<(u32, i64)>) -
         context,
         Key::Assignment(resolved),
         AttributeValue::Array(attr_items.into()),
+    ))
+}
+
+pub(super) fn assigned_register(context: &PrimCtx<'_>, handle: i64, value: u32) -> Option<i64> {
+    let payload = context.base_value::<Payload>(Value::new(u32::try_from(handle).ok()?));
+    let Key::Assignment(entries) = &payload.key else {
+        return None;
+    };
+    let slot = entries.binary_search_by_key(&value, |entry| entry.0).ok()?;
+    let (_, class, index) = entries[slot];
+    let reg = crate::attributes::RegisterAttr::Physical { class, index };
+    Some(intern_payload(
+        context,
+        Key::PhysicalRegister(reg),
+        AttributeValue::Register(reg),
     ))
 }
 

@@ -572,7 +572,7 @@ impl Pass for RegisterAllocationPass {
             ));
         };
         Ok(generated::run()
-            .with_analysis(cfg_analysis::cfg_analyze_spec(
+            .with_analysis(cfg_analysis::cfg_loops_spec(
                 cfg_analysis::OperationId::from_raw(root.number()),
             ))
             .seed_inputs(seeds))
