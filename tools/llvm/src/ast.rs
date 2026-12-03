@@ -163,7 +163,7 @@ pub enum Inst {
         result: Option<String>,
         ret: Type,
         callee: Operand,
-        args: Vec<(Type, Operand)>,
+        args: Vec<CallArgument>,
     },
     /// An instruction the parser recognised structurally but that has no TIR
     /// equivalent. Carries the opcode so conversion can fail with a useful
@@ -178,15 +178,24 @@ pub struct Block {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CallArgument {
+    pub ty: Type,
+    pub value: Operand,
+    pub signed_extension: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    pub noundef: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
     pub ret: Type,
+    pub signed_return_extension: Option<bool>,
     pub params: Vec<Param>,
     pub blocks: Vec<Block>,
 }

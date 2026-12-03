@@ -27,6 +27,82 @@ pub struct ModelCheckTarget {
     pub sources: &'static [(&'static str, &'static str)],
 }
 
+/// A native instruction with an immediate that carries a symbol relocation.
+pub struct SymbolInstruction {
+    pub kind: tir::NativeIdentity,
+    pub symbol_operand: &'static str,
+}
+
+/// A physical instruction whose operands are fixed by the ABI.
+pub struct AbiInstruction {
+    pub kind: tir::NativeIdentity,
+    pub operands: Vec<(&'static str, crate::attributes::AttributeValue)>,
+}
+
+/// A native register-to-register move for one register view.
+pub struct RegisterCopy {
+    pub kind: tir::NativeIdentity,
+    pub source: &'static str,
+    pub destination: &'static str,
+}
+
+/// A native indirect call and the ABI register used to hold its target.
+pub struct IndirectCallInstruction {
+    pub kind: tir::NativeIdentity,
+    pub target_operand: &'static str,
+    pub register: crate::backend::PhysReg,
+}
+
+/// The instruction that supplies the count of vector-register ABI arguments.
+pub struct VectorCountInstruction {
+    pub instruction: AbiInstruction,
+    pub count_operand: &'static str,
+}
+
+/// Target instructions for calls with register arguments.
+pub struct NativeCall {
+    pub call: SymbolInstruction,
+    pub indirect: IndirectCallInstruction,
+    pub address: SymbolInstruction,
+    pub align_stack: AbiInstruction,
+    pub restore_stack: AbiInstruction,
+    pub vector_count: Option<VectorCountInstruction>,
+    pub memset: Option<&'static str>,
+}
+
+/// Full-register moves between a physical register file and a stack slot.
+pub struct StackCopyAccess {
+    pub class: crate::backend::regalloc::RegClassId,
+    pub save: tir::NativeIdentity,
+    pub restore: tir::NativeIdentity,
+    pub source: &'static str,
+    pub destination: &'static str,
+    pub base: &'static str,
+    pub displacement: &'static str,
+}
+
+/// Native instructions for parallel copies with overlapping physical registers.
+pub struct ParallelCopyStack {
+    pub slot_size: u32,
+    pub accesses: Vec<StackCopyAccess>,
+}
+
+/// The native jump and boolean register class used to finalize CFG branches.
+pub struct NativeBranches {
+    pub jump: SymbolInstruction,
+    pub condition_class: crate::backend::regalloc::RegClassId,
+}
+
+/// The native address instruction used to form stack slot addresses.
+pub struct StackAddress {
+    pub store: tir::NativeIdentity,
+    pub load: tir::NativeIdentity,
+    pub kind: tir::NativeIdentity,
+    pub destination: &'static str,
+    pub base: &'static str,
+    pub displacement: &'static str,
+}
+
 /// A selectable code-generation / simulation target.
 ///
 /// Tools obtain one of these from a registry keyed by `--march`/`--mcpu` and
@@ -49,6 +125,45 @@ pub trait TargetMachine {
 
     /// The instruction-selection pass, nested under each function.
     fn isel_pass(&self, context: &Context) -> InstructionSelectPass;
+
+    /// The native return instruction selected during ABI finalization.
+    fn native_return(&self) -> Option<tir::NativeIdentity> {
+        None
+    }
+
+    /// Instructions for calls whose arguments all fit in registers.
+    fn native_call(&self) -> Option<NativeCall> {
+        None
+    }
+
+    /// Stack transfer instructions for overlapping parallel copies.
+    fn parallel_copy_stack(&self) -> Option<ParallelCopyStack> {
+        None
+    }
+
+    /// Native control-flow instructions for this target.
+    fn native_branches(&self) -> Option<NativeBranches> {
+        None
+    }
+
+    /// Native stack slot address calculation for this target.
+    fn stack_address(&self) -> Option<StackAddress> {
+        None
+    }
+
+    /// Extend a narrow return value into its ABI register view.
+    fn return_extension(
+        &self,
+        _class: crate::backend::regalloc::RegClassId,
+        _signed: bool,
+    ) -> Option<(RegisterCopy, crate::backend::PhysReg)> {
+        None
+    }
+
+    /// A native copy of a value in this register class.
+    fn register_copy(&self, _class: crate::backend::regalloc::RegClassId) -> Option<RegisterCopy> {
+        None
+    }
 
     /// The target's register file description. Beyond register allocation this
     /// also tells the simulator which register classes share a physical file

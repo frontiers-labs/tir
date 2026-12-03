@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("core::state_forks::*", Program("state_forks.rs")),
         ("core::passes::dce::*", Program("dce.rs")),
         ("core::passes::memopt::*", Program("memopt.rs")),
+        ("core::passes::native::*", Program("native.rs")),
+        ("core::passes::native_stack::*", Program("native_stack.rs")),
         ("core::passes::destructure::*", Program("destructure.rs")),
         ("core::passes::restructure::*", Program("restructure.rs")),
         ("core::passes::regalloc::*", Program("regalloc.rs")),

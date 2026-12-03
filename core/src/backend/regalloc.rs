@@ -345,35 +345,86 @@ fn seed_class_members(
     }
 }
 
+fn instruction_schemas<'a>(
+    dialect: Option<&'a str>,
+    instructions: &'a [&'static InstrInfo],
+) -> impl Iterator<Item = (&'static crate::OpSchema, Option<&'static InstrInfo>)> + 'a {
+    crate::schema::OP_SCHEMAS.iter().map(move |schema| {
+        let info = dialect
+            .filter(|&d| d == schema.dialect)
+            .and_then(|_| instructions.iter().copied().find(|i| i.name == schema.name));
+        (schema, info)
+    })
+}
+
+fn seed_operand_slot_names(
+    kind: tir::NativeIdentity,
+    schema: &crate::OpSchema,
+    out: &mut SeedTables,
+) {
+    for (slot, field) in schema.operands.iter().enumerate() {
+        if field.variadic {
+            break;
+        }
+        out.push(
+            "OpSlotName",
+            vec![
+                SeedValue::native(kind),
+                SeedValue::int(0),
+                SeedValue::int(slot as i64),
+                SeedValue::string(field.name),
+            ],
+        );
+    }
+}
+
 fn seed_instructions(
     dialect: Option<&str>,
     instructions: &[&'static InstrInfo],
     catalog: &mut PRegCatalog,
     out: &mut SeedTables,
 ) {
-    for schema in crate::schema::OP_SCHEMAS {
+    for (schema, info) in instruction_schemas(dialect, instructions) {
         let kind = (schema.declaration)();
-        for (slot, field) in schema.operands.iter().enumerate() {
-            if field.variadic {
-                break;
-            }
-            out.push(
-                "OpSlotName",
-                vec![
-                    SeedValue::native(kind),
-                    SeedValue::int(0),
-                    SeedValue::int(slot as i64),
-                    SeedValue::string(field.name),
-                ],
-            );
-        }
-        let info = dialect
-            .filter(|&d| d == schema.dialect)
-            .and_then(|_| instructions.iter().copied().find(|i| i.name == schema.name));
+        seed_operand_slot_names(kind, schema, out);
         if let Some(info) = info {
             seed_one_instruction(kind, schema, info, catalog, out);
         }
     }
+}
+
+pub(super) fn native_instruction_seeds(target: &dyn TargetMachine) -> SeedBatch {
+    let dialect = target
+        .register_info()
+        .classes
+        .first()
+        .map(|class| class.dialect);
+    let mut out = SeedTables::default();
+    for (schema, info) in instruction_schemas(dialect, target.instruction_infos()) {
+        let Some(info) = info.filter(|info| info.encode.is_some()) else {
+            continue;
+        };
+        let kind = (schema.declaration)();
+        out.push("Encodable", vec![SeedValue::native(kind)]);
+        if target.native_branches().is_some()
+            && let Some(format) = target.object_format()
+            && (format.pc_rel_from_end)(info.name)
+            && let Some(field) = info
+                .encode
+                .and_then(|encoding| encoding.shapes.first())
+                .and_then(|shape| shape.patch.first())
+        {
+            out.push(
+                "NativeBranchTarget",
+                vec![SeedValue::native(kind), SeedValue::string(field.attr)],
+            );
+        }
+        seed_operand_slot_names(kind, schema, &mut out);
+        seed_instruction_attrs(kind, schema, info, &mut out);
+    }
+    let mut rows = out.into_batch();
+    rows.retain(|(table, _)| *table != "OpTied");
+    rows
 }
 
 fn seed_one_instruction(

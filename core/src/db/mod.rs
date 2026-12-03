@@ -93,6 +93,7 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_operand_segments(db, attribute_store::operand_segments)?;
     ir_program::bind_segments_1(db, attribute_store::segments_1)?;
     ir_program::bind_segments_2(db, attribute_store::segments_2)?;
+    ir_program::bind_segments_3(db, attribute_store::segments_3)?;
     ir_program::bind_segments_4(db, attribute_store::segments_4)?;
     ir_program::bind_attr_dict_len(db, attribute_store::attr_dict_len)?;
     ir_program::bind_attr_dict_key(db, attribute_store::attr_dict_key)?;
@@ -102,6 +103,7 @@ fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
     ir_program::bind_attr_array_len(db, attribute_store::attr_array_len)?;
     ir_program::bind_attr_array_get(db, attribute_store::attr_array_get)?;
     ir_program::bind_attr_array_1(db, attribute_store::attr_array_1)?;
+    ir_program::bind_attr_array_append(db, attribute_store::attr_array_append)?;
     ir_program::bind_phys_reg_class(db, attribute_store::phys_reg_class)?;
     ir_program::bind_phys_reg_index(db, attribute_store::phys_reg_index)
 }
@@ -130,6 +132,10 @@ fn bind_post_schema_primitives(db: &mut Database) {
         attribute_store::assigned_register(p, handle, value.raw())
     })
     .unwrap_or_else(|error| panic!("IR assigned register: {error}"));
+    ir_program::bind_spill_slot(db, |p, handle, value| {
+        attribute_store::spill_slot(p, handle, value.raw())
+    })
+    .unwrap_or_else(|error| panic!("IR spill slot: {error}"));
     ir_program::bind_spill_slots_attr(db, |p, entries| {
         attribute_store::spill_slots_attr(
             p,

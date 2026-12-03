@@ -33,6 +33,7 @@ pub let inc_last_segment: AttrHandle -> AttrHandle;
 pub let operand_segments: (Int, Int, Int) -> AttrHandle;
 pub let segments_1: Int -> AttrHandle;
 pub let segments_2: (Int, Int) -> AttrHandle;
+pub let segments_3: (Int, Int, Int) -> AttrHandle;
 pub let segments_4: (Int, Int, Int, Int) -> AttrHandle;
 pub let attr_dict_len: AttrHandle -> Int;
 pub let attr_dict_key: (AttrHandle, Int) -> String;
@@ -42,12 +43,14 @@ pub let attr_dict_insert: (AttrHandle, String, AttrHandle) -> AttrHandle;
 pub let attr_array_len: AttrHandle -> Int;
 pub let attr_array_get: (AttrHandle, Int) -> AttrHandle;
 pub let attr_array_1: AttrHandle -> AttrHandle;
+pub let attr_array_append: (AttrHandle, AttrHandle) -> AttrHandle;
 pub let phys_reg_class: AttrHandle -> String;
 pub let phys_reg_index: AttrHandle -> Int;
 pub let value_number: ValueId -> Int;
 pub let assignment_attr: Map<ValueId, AttrHandle> -> AttrHandle;
 pub let assigned_register: (AttrHandle, ValueId) -> AttrHandle;
 pub let spill_slots_attr: Map<ValueId, Int> -> AttrHandle;
+pub let spill_slot: (AttrHandle, ValueId) -> Int;
 
 pub enum Place {
     Root,

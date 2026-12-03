@@ -152,6 +152,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
             .map_err(|e| format!("pass pipeline failed: {e}"))?;
     }
 
+    let select_for_emission = || target.isel_pass(&context);
     let output = match filetype {
         Some(FileType::Asm) if per_symbol => {
             let printer = tir::backend::AsmPrinter::new();
@@ -160,7 +161,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
                 target.as_ref(),
                 &context,
                 &module,
-                target.isel_pass(&context),
+                select_for_emission(),
                 oracles,
                 |context, op| {
                     printer
@@ -193,7 +194,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
                     target.as_ref(),
                     &context,
                     &module,
-                    target.isel_pass(&context),
+                    select_for_emission(),
                     oracles,
                     |context, op| {
                         writer

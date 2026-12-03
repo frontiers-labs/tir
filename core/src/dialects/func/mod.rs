@@ -39,8 +39,8 @@ fn argument_alignments(op: &impl Operation) -> Vec<u64> {
     }
 }
 
-fn noalias_arguments(op: &impl Operation) -> Vec<usize> {
-    match op.attr("noalias") {
+fn indexed_arguments(op: &impl Operation, name: &str) -> Vec<usize> {
+    match op.attr(name) {
         Some(AttributeValue::Array(values)) => values
             .iter()
             .filter_map(|value| match value {

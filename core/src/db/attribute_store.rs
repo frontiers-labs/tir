@@ -36,6 +36,7 @@ enum Key {
     BlockRef(u32),
     Child(u32, u32),
     Array1(u32),
+    ArrayAppend(u32, u32),
     Dict1(String, u32),
     DictInsert(u32, String, u32),
     PhysicalRegister(crate::attributes::RegisterAttr),
@@ -314,6 +315,10 @@ pub(super) fn segments_2(context: &PrimCtx<'_>, a: i64, b: i64) -> Option<i64> {
     segments(context, &[a, b])
 }
 
+pub(super) fn segments_3(context: &PrimCtx<'_>, a: i64, b: i64, c: i64) -> Option<i64> {
+    segments(context, &[a, b, c])
+}
+
 pub(super) fn segments_4(context: &PrimCtx<'_>, a: i64, b: i64, c: i64, d: i64) -> Option<i64> {
     segments(context, &[a, b, c, d])
 }
@@ -371,6 +376,20 @@ pub(super) fn attr_array_1(context: &PrimCtx<'_>, item: i64) -> Option<i64> {
         context,
         Key::Array1(u32::try_from(item).ok()?),
         AttributeValue::Array(vec![val].into()),
+    ))
+}
+
+pub(super) fn attr_array_append(context: &PrimCtx<'_>, array: i64, item: i64) -> Option<i64> {
+    let value = payload(context, array)?;
+    let AttributeValue::Array(items) = value.as_ref() else {
+        return None;
+    };
+    let mut items = items.to_vec();
+    items.push(payload(context, item)?.as_ref().clone());
+    Some(intern_payload(
+        context,
+        Key::ArrayAppend(u32::try_from(array).ok()?, u32::try_from(item).ok()?),
+        AttributeValue::Array(items.into()),
     ))
 }
 
@@ -466,6 +485,15 @@ pub(super) fn assigned_register(context: &PrimCtx<'_>, handle: i64, value: u32) 
         Key::PhysicalRegister(reg),
         AttributeValue::Register(reg),
     ))
+}
+
+pub(super) fn spill_slot(context: &PrimCtx<'_>, handle: i64, value: u32) -> Option<i64> {
+    let payload = context.base_value::<Payload>(Value::new(u32::try_from(handle).ok()?));
+    let Key::SpillSlots(entries) = &payload.key else {
+        return None;
+    };
+    let index = entries.binary_search_by_key(&value, |entry| entry.0).ok()?;
+    Some(entries[index].1)
 }
 
 pub(super) fn spill_slots_attr(context: &PrimCtx<'_>, mut entries: Vec<(u32, i64)>) -> Option<i64> {

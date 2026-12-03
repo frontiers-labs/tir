@@ -5,11 +5,11 @@
 use std::core::*;
 use std::int::{le, less};
 use dialects::{builtin, cfg, fp, func, ptr, scf, state, vector};
-use ir::types::{BlockId, RegionId, TypeId, ValueId};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
 use ir::{
     AttrOwner, Attribute, Binding, Block, Control, Def, Operand, Operation, OptBlock, OptOp,
     OptRegion, Place, Region, Successor, SuccessorArgument, TypeCtor, TypeTerm, Value, ValueSpec,
-    Yield, bool_attribute, int_aligned, int_attr_value, type_align_bytes, type_size_bytes,
+    Yield, attr_array_get, attr_array_len, bool_attribute, int_aligned, int_attr_value, type_align_bytes, type_size_bytes,
 };
 use values::{Expr, Node};
 
@@ -30,6 +30,7 @@ let CfgReach: Relation<(BlockId, BlockId)>;
 let ConstInt: Relation<(ValueId, Int)>;
 let HasWrapFlag: Relation<OperationId>;
 let Defined: Relation<ValueId>;
+let DefinedArgument: Relation<(OperationId, AttrHandle, Int)>;
 
 let AllocInfo: Relation<(OperationId, ValueId, Int, Int)>;
 let IsPtrAddRes: Relation<ValueId>;
@@ -275,6 +276,25 @@ let phase_facts = || -> Schedule {
 };
 
 let phase_defined = || -> Schedule {
+    let defined_arguments<f, place, pos, d, loc, args>: Rule((
+        ScopeOp(f), Operation(f, func::func.kind, place, pos, d, loc),
+        Attribute(AttrOwner::Op(f), "defined_args", args), attr_array_len(args) > 0
+    ) -> DefinedArgument(f, args, 0));
+    let next_argument<f, args, index>: Rule((
+        DefinedArgument(f, args, index), index + 1 < attr_array_len(args)
+    ) -> DefinedArgument(f, args, index + 1));
+    let defined_cfg_arg<f, args, index, r, b, slot, v, ty, decl>: Rule((
+        DefinedArgument(f, args, index),
+        Region(r, "cfg", OptOp::Some(f), 0, OptBlock::Some(b)),
+        Value(Def::BlockArg(b), slot, ValueSpec::Of(v, ty, decl)),
+        slot == int_attr_value(attr_array_get(args, index))
+    ) -> Defined(v));
+    let defined_graph_arg<f, args, index, r, entry, slot, v, ty, decl>: Rule((
+        DefinedArgument(f, args, index),
+        Region(r, "graph", OptOp::Some(f), 0, entry),
+        Value(Def::RegionPort(r), slot, ValueSpec::Of(v, ty, decl)),
+        slot == int_attr_value(attr_array_get(args, index))
+    ) -> Defined(v));
     let d_const<op, pl, pos, d, loc, v, ty, decl>: Rule((
         ScopeOp(op),
         Operation(op, builtin::constant.kind, pl, pos, d, loc),
@@ -379,6 +399,7 @@ let phase_defined = || -> Schedule {
         Value(Def::Result(op), 0, ValueSpec::Of(v, ty, decl))
     ) -> Defined(v));
     Schedule::Saturate(List(
+        defined_arguments, next_argument, defined_cfg_arg, defined_graph_arg,
         d_const, d_freeze, d_alloca, d_null,
         d_addi, d_subi, d_muli, d_andi, d_ori, d_xori,
         d_extsi, d_extui, d_trunci, d_bitcast, d_cmpi

@@ -123,6 +123,11 @@ impl CallOp {
             fmt.write(format!(" callee @{symbol}"))?;
         }
         super::print_keyed_list(fmt, "argument_alignments", &self.argument_alignments())?;
+        super::print_keyed_list(
+            fmt,
+            "abi_argument_extensions",
+            &super::indexed_arguments(self, "abi_argument_extensions"),
+        )?;
         if self.attr("resources").is_some() {
             let resources = self.resources().map_err(|_| std::fmt::Error)?;
             let names = resources
@@ -160,6 +165,12 @@ impl CallOp {
         let argument_alignments =
             super::parse_keyed_array(parser, context, "argument_alignments", "alignment list")?;
 
+        let argument_extensions = super::parse_keyed_array(
+            parser,
+            context,
+            "abi_argument_extensions",
+            "argument extensions",
+        )?;
         let resources = super::parse_keyed_array(parser, context, "resources", "resource list")?;
         let mut builder = CallOpBuilder::new(context)
             .callee(callee)
@@ -174,6 +185,9 @@ impl CallOp {
         }
         if let Some(argument_alignments) = argument_alignments {
             builder = builder.attr("argument_alignments", argument_alignments);
+        }
+        if let Some(argument_extensions) = argument_extensions {
+            builder = builder.attr("abi_argument_extensions", argument_extensions);
         }
         if let Some(resources) = resources {
             builder = builder.attr("resources", resources);

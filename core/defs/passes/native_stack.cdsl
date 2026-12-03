@@ -1,0 +1,277 @@
+use std::core::*;
+use analysis::cfg::{CfgEdge, CfgRegion};
+use dialects::{asm, func, ptr};
+use ir::types::{AttrHandle, BlockId, RegionId, TypeId, ValueId};
+use ir::{AttrOwner, Attribute, Block, Def, Operand, Operation, OptRegion, Place, Value, ValueSpec,
+    assigned_register, attr_array_get, attr_array_len, int_aligned, int_attr_value, phys_reg_class,
+    phys_reg_index, signed_int_attribute};
+use passes::regalloc::OpRegAttrRole;
+use values::{Expr, Node};
+
+pub let StackAddress: Relation<(OperationKind, String, String, String, TypeId, AttrHandle, Int, Int)>;
+pub let StackSave: Relation<(OperationKind, String, String, String, OperationKind, String, String, String, Int)>;
+pub let SavedRegisterAlias: Relation<(String, Int, Int, AttrHandle)>;
+
+enum FrameKey {
+    Enter(BlockId),
+    Exit(OperationId),
+    Address(OperationId, Int),
+    Save(BlockId, Int),
+    Restore(OperationId, Int),
+}
+
+let FrameOp: Fresh<FrameKey, OperationId>;
+let AddressValue: Fresh<FrameKey, ValueId>;
+let Entry: Relation<(RegionId, OperationId, BlockId)>;
+let Alloca: Relation<(RegionId, OperationId)>;
+let Stateful: Relation<OperationId>;
+let Slot: Relation<(RegionId, Int, OperationId, ValueId, Int, Int)>;
+let Slots: Table<RegionId, Map<Int, Set<OperationId>>, Merge::With(map_merge_sets)>;
+let SlotEnd: Relation<(RegionId, Int, Int)>;
+let SlotOffset: Relation<(OperationId, ValueId, Int)>;
+let LaidOut: Relation<OperationId>;
+let MaximumEnd: Table<RegionId, Int, Merge::Max>;
+let Frame: Table<RegionId, Int, Merge::Unique>;
+let HasFrame: Relation<RegionId>;
+let Stride: Table<RegionId, Int, Merge::Max>;
+let Address: Relation<(OperationId, Int, RegionId, BlockId, Int, Int)>;
+let BadAlloca: Relation<OperationId>;
+let OversizedFrame: Relation<RegionId>;
+
+let entry<r, f, b, p, i, d, l>: Rule((
+    CfgRegion(r, f, b), Operation(f, func::func.kind, p, i, d, l)
+) -> Entry(r, f, b));
+
+let plan = {
+    let alloca<r, f, b, entry, order, op, i, d, l>: Rule((
+        Entry(r, f, entry), Block(b, OptRegion::Some(r), order),
+        Operation(op, ptr::alloca.kind, Place::InBlock(b), i, d, l)
+    ) -> Alloca(r, op));
+    let operand<r, op, slot, expr>: Rule((
+        Alloca(r, op), Operand(op, slot, expr)
+    ) -> Stateful(op));
+    let result<r, op, slot, spec>: Rule((
+        Alloca(r, op), Value(Def::Result(op), slot, spec), slot != 0
+    ) -> Stateful(op));
+    let slot<r, f, b, op, i, d, l, kind, dst, base, imm, reg, sp, stack_align, bias, size_attr, align_attr, size, align, v, t, decl>: Rule((
+        Alloca(r, op), Entry(r, f, b), Operation(op, ptr::alloca.kind, Place::InBlock(b), i, d, l),
+        Attribute(AttrOwner::Op(op), "size", size_attr), int_attr_value(size_attr) == size,
+        Attribute(AttrOwner::Op(op), "align", align_attr), int_attr_value(align_attr) == align,
+        Value(Def::Result(op), 0, ValueSpec::Of(v, t, decl)),
+        StackAddress(kind, dst, base, imm, reg, sp, stack_align, bias),
+        size > 0, size <= 2147483647, align > 0, int_aligned(stack_align, align) == true,
+        !Stateful(op)
+    ) -> (Slot(r, i, op, v, size, align), Slots(r, map_insert(map_empty(), i, set_insert(set_empty(), op)))));
+    let start<r, slots>: Rule(Slots(r, slots) -> SlotEnd(r, 0, 0));
+    // Adjust SP by whole ABI alignment units and include its entry bias in slot alignment.
+    let layout<r, slots, i, op, v, size, align, index, end, kind, dst, base, imm, reg, sp, stack_align, bias, offset>: Rule((
+        Slot(r, i, op, v, size, align), Slots(r, slots), index == map_sets_index(slots, i, op),
+        SlotEnd(r, index, end), end <= 2147483647,
+        StackAddress(kind, dst, base, imm, reg, sp, stack_align, bias),
+        offset == (end + bias + align - 1) / align * align - bias
+    ) -> (SlotOffset(op, v, offset), SlotEnd(r, index + 1, offset + size), MaximumEnd(r, offset + size), LaidOut(op)));
+    let frame<r, end, kind, dst, base, imm, reg, sp, align, bias, bytes>: Rule((
+        MaximumEnd(r, end), StackAddress(kind, dst, base, imm, reg, sp, align, bias),
+        bytes == (end + align - 1) / align * align, bytes <= 2147483647
+    ) -> (Frame(r, bytes), HasFrame(r)));
+    let bad_alloca<r, op>: Rule((Alloca(r, op), !LaidOut(op)) -> BadAlloca(op));
+    let oversized<r, end>: Rule((MaximumEnd(r, end), !HasFrame(r)) -> OversizedFrame(r));
+    let address<r, bytes, b, order, op, k, i, d, l, alloc, v, offset, slot, n, o, site, e>: Rule((
+        Frame(r, bytes), Block(b, OptRegion::Some(r), order), Operation(op, k, Place::InBlock(b), i, d, l),
+        SlotOffset(alloc, v, offset), Operand(op, slot, Expr::At(v, n, o, site, e))
+    ) -> (Address(op, slot, r, b, i, offset), Stride(r, slot + 2)));
+    Schedule::Seq(List(
+        Schedule::Once(List(entry)), Schedule::Once(List(alloca)),
+        Schedule::Once(List(operand, result)), Schedule::Once(List(slot)),
+        Schedule::Once(List(start)), Schedule::Saturate(List(layout)),
+        Schedule::Once(List(frame)), Schedule::Once(List(bad_alloca, oversized, address))
+    ))
+};
+
+let publish = {
+    let reposition<r, stride, b, order, op, kind, i, d, l>: Rule((
+        Stride(r, stride), Block(b, OptRegion::Some(r), order), Operation(op, kind, Place::InBlock(b), i, d, l),
+        i != i * stride
+    ) -> (
+        delete(Operation(op, kind, Place::InBlock(b), i, d, l)),
+        Operation(op, kind, Place::InBlock(b), i * stride, d, l)
+    ));
+    let clear_operand<op, slot, r, b, i, offset>: Rule(
+        Address(op, slot, r, b, i, offset) -> delete(Operand(op, slot))
+    );
+    let remove_alloca<op, v, offset, p, i, d, l>: Rule((
+        SlotOffset(op, v, offset), Operation(op, ptr::alloca.kind, p, i, d, l)
+    ) -> (
+        delete(Operation(op, ptr::alloca.kind, p, i, d, l)), delete(Value(Def::Result(op), 0)),
+        delete(Attribute(AttrOwner::Op(op), "size")), delete(Attribute(AttrOwner::Op(op), "align"))
+    ));
+    // Materialize the address at each use, including uses after a call.
+    let address<op, slot, r, b, i, offset, stride, k, d, l, kind, dst, base, imm, reg, sp, align, bias>: Rule((
+        Address(op, slot, r, b, i, offset), Stride(r, stride),
+        Operation(op, k, Place::InBlock(b), i, d, l),
+        StackAddress(kind, dst, base, imm, reg, sp, align, bias)
+    ) -> (
+        Operation(FrameOp(FrameKey::Address(op, slot)), kind, Place::InBlock(b), i * stride - slot - 1, -1, l),
+        Value(Def::Result(FrameOp(FrameKey::Address(op, slot))), 0, ValueSpec::Of(AddressValue(FrameKey::Address(op, slot)), reg, reg)),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Address(op, slot))), base, sp), Attribute(AttrOwner::Op(FrameOp(FrameKey::Address(op, slot))), imm, signed_int_attribute(offset)),
+        Operand(op, slot, Expr::At(AddressValue(FrameKey::Address(op, slot)), Node::Anchor(AddressValue(FrameKey::Address(op, slot))), vec_empty(), r, 0))
+    ));
+    let clear_frame<r, f, b, attr>: Rule((
+        Entry(r, f, b), Attribute(AttrOwner::Op(f), "native_local_frame_size", attr)
+    ) -> delete(Attribute(AttrOwner::Op(f), "native_local_frame_size")));
+    let record_frame<r, f, b, bytes>: Rule((
+        Entry(r, f, b), Frame(r, bytes)
+    ) -> Attribute(AttrOwner::Op(f), "native_local_frame_size", signed_int_attribute(bytes)));
+    Schedule::Seq(List(
+        Schedule::Once(List(clear_operand, remove_alloca, clear_frame)),
+        Schedule::Once(List(reposition, address, record_frame))
+    ))
+};
+
+pub let lower = executable(List(
+    run_schedule(plan),
+    reject_rows(OversizedFrame, "native stack frame in region {0} exceeds its displacement range"),
+    reject_rows(BadAlloca, "native stack allocation {0} requires a fixed size and alignment in the entry block"),
+    run_schedule(publish)
+));
+
+let FrameBlock: Relation<(RegionId, OperationId, BlockId)>;
+let Saved: Relation<(RegionId, Int, AttrHandle)>;
+let SaveSlots: Table<RegionId, Map<Int, Set<AttrHandle>>, Merge::With(map_merge_sets)>;
+let LocalBytes: Table<RegionId, Int, Merge::Max>;
+let SpillEntry: Relation<(RegionId, AttrHandle, Int)>;
+let SpillCount: Table<RegionId, Int, Merge::Max>;
+let FrameEnd: Relation<(RegionId, Int, Int)>;
+let FunctionFrame: Relation<(RegionId, Int, Int)>;
+let RegisterSlot: Relation<(RegionId, Int, AttrHandle, Int)>;
+let FirstPosition: Table<BlockId, Int, Merge::Min>;
+let ReenteredFrame: Relation<RegionId>;
+
+let plan_preservation = {
+    let block<r, f, b, entry_block, order>: Rule((
+        Entry(r, f, entry_block), Block(b, OptRegion::Some(r), order)
+    ) -> FrameBlock(r, f, b));
+    let defaults<r, f, b>: Rule(Entry(r, f, b) -> (LocalBytes(r, 0), SpillCount(r, 0), SaveSlots(r, map_empty())));
+    let local<r, f, b, attr>: Rule((
+        Entry(r, f, b), Attribute(AttrOwner::Op(f), "native_local_frame_size", attr)
+    ) -> LocalBytes(r, int_attr_value(attr)));
+    let spill_first<r, f, b, attr>: Rule((
+        Entry(r, f, b), Attribute(AttrOwner::Op(f), "spill_slots", attr), attr_array_len(attr) > 0
+    ) -> SpillEntry(r, attr, 0));
+    let spill_next<r, attr, i>: Rule((
+        SpillEntry(r, attr, i), i + 1 < attr_array_len(attr)
+    ) -> SpillEntry(r, attr, i + 1));
+    let spill_count<r, attr, i, slot>: Rule((
+        SpillEntry(r, attr, i), slot == int_attr_value(attr_array_get(attr_array_get(attr, i), 1))
+    ) -> SpillCount(r, slot + 1));
+    let result<r, f, b, op, k, i, d, l, slot, v, t, decl, assignment, attr, index, saved>: Rule((
+        FrameBlock(r, f, b), Operation(op, k, Place::InBlock(b), i, d, l),
+        Value(Def::Result(op), slot, ValueSpec::Of(v, t, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment), attr == assigned_register(assignment, v),
+        SavedRegisterAlias(phys_reg_class(attr), phys_reg_index(attr), index, saved)
+    ) -> Saved(r, index, saved));
+    let block_arg<r, f, b, slot, v, t, decl, assignment, attr, index, saved>: Rule((
+        FrameBlock(r, f, b), Value(Def::BlockArg(b), slot, ValueSpec::Of(v, t, decl)),
+        Attribute(AttrOwner::Op(f), "assignment", assignment), attr == assigned_register(assignment, v),
+        SavedRegisterAlias(phys_reg_class(attr), phys_reg_index(attr), index, saved)
+    ) -> Saved(r, index, saved));
+    let physical_def<r, f, b, op, k, i, d, l, name, is_use, attr, index, saved>: Rule((
+        FrameBlock(r, f, b), Operation(op, k, Place::InBlock(b), i, d, l), OpRegAttrRole(k, name, 1, is_use),
+        Attribute(AttrOwner::Op(op), name, attr), SavedRegisterAlias(phys_reg_class(attr), phys_reg_index(attr), index, saved)
+    ) -> Saved(r, index, saved));
+    let save_group<r, index, attr>: Rule(
+        Saved(r, index, attr) -> SaveSlots(r, map_insert(map_empty(), index, set_insert(set_empty(), attr)))
+    );
+    let frame_end<r, locals, spills, slots, store, src, sb, si, load, dst, lb, li, width, count>: Rule((
+        LocalBytes(r, locals), SpillCount(r, spills), SaveSlots(r, slots),
+        StackSave(store, src, sb, si, load, dst, lb, li, width), count == map_sets_total(slots)
+    ) -> FrameEnd(r, locals + (spills + count) * width, count));
+    let frame<r, end, count, kind, dst, base, imm, reg, sp, align, bias, bytes>: Rule((
+        FrameEnd(r, end, count), StackAddress(kind, dst, base, imm, reg, sp, align, bias),
+        bytes == (end + align - 1) / align * align, bytes > 0, bytes <= 2147483647
+    ) -> FunctionFrame(r, bytes, count));
+    let overflow<r, end, count, kind, dst, base, imm, reg, sp, align, bias>: Rule((
+        FrameEnd(r, end, count), StackAddress(kind, dst, base, imm, reg, sp, align, bias),
+        (end + align - 1) / align * align > 2147483647
+    ) -> OversizedFrame(r));
+    let reentered<r, f, b, bytes, count, pred, edge>: Rule((
+        FunctionFrame(r, bytes, count), Entry(r, f, b), CfgEdge(r, pred, edge, b)
+    ) -> ReenteredFrame(r));
+    let first_pos<r, f, b, bytes, count, op, k, i, d, l>: Rule((
+        FunctionFrame(r, bytes, count), Entry(r, f, b), Operation(op, k, Place::InBlock(b), i, d, l)
+    ) -> FirstPosition(b, i));
+    let register_slot<r, index, attr, ord, slots, locals, spills, store, src, sb, si, load, dst, lb, li, width>: Rule((
+        Saved(r, index, attr), SaveSlots(r, slots), ord == map_sets_index(slots, index, attr),
+        LocalBytes(r, locals), SpillCount(r, spills), StackSave(store, src, sb, si, load, dst, lb, li, width)
+    ) -> RegisterSlot(r, ord, attr, locals + (spills + ord) * width));
+    Schedule::Seq(List(
+        Schedule::Once(List(entry)),
+        Schedule::Once(List(block, defaults, local, spill_first)),
+        Schedule::Once(List(result, block_arg, physical_def)),
+        Schedule::Saturate(List(spill_next, spill_count)),
+        Schedule::Once(List(save_group)), Schedule::Once(List(frame_end)),
+        Schedule::Once(List(frame, overflow, register_slot)), Schedule::Once(List(reentered, first_pos))
+    ))
+};
+
+let publish_frame = {
+    let reposition<r, f, b, bytes, count, op, kind, i, d, l>: Rule((
+        FunctionFrame(r, bytes, count), FrameBlock(r, f, b), Operation(op, kind, Place::InBlock(b), i, d, l),
+        i != i * (count + 5)
+    ) -> (
+        delete(Operation(op, kind, Place::InBlock(b), i, d, l)),
+        Operation(op, kind, Place::InBlock(b), i * (count + 5), d, l)
+    ));
+    let prologue<r, f, b, bytes, count, i, kind, dst, base, imm, reg, sp, align, bias>: Rule((
+        Entry(r, f, b), FunctionFrame(r, bytes, count), FirstPosition(b, i),
+        StackAddress(kind, dst, base, imm, reg, sp, align, bias)
+    ) -> (
+        Operation(FrameOp(FrameKey::Enter(b)), kind, Place::InBlock(b), (i - 1) * (count + 5), -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Enter(b))), dst, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Enter(b))), base, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Enter(b))), imm, signed_int_attribute(0 - bytes))
+    ));
+    let save<r, f, b, bytes, count, i, ord, attr, offset, kind, dst, base, imm, reg, sp, align, bias, store, src, sb, si, load, ld, lb, li, width>: Rule((
+        Entry(r, f, b), FunctionFrame(r, bytes, count), FirstPosition(b, i), RegisterSlot(r, ord, attr, offset),
+        StackAddress(kind, dst, base, imm, reg, sp, align, bias), StackSave(store, src, sb, si, load, ld, lb, li, width)
+    ) -> (
+        Operation(FrameOp(FrameKey::Save(b, ord)), store, Place::InBlock(b), (i - 1) * (count + 5) + ord + 1, -1, pair_of(int_lit(-1), vec_empty())),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Save(b, ord))), src, attr),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Save(b, ord))), sb, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Save(b, ord))), si, signed_int_attribute(offset))
+    ));
+    let restore<r, f, b, bytes, count, ret, i, d, l, ord, attr, offset, kind, dst, base, imm, reg, sp, align, bias, store, src, sb, si, load, ld, lb, li, width>: Rule((
+        FrameBlock(r, f, b), FunctionFrame(r, bytes, count), RegisterSlot(r, ord, attr, offset),
+        Operation(ret, asm::vret.kind, Place::InBlock(b), i, d, l),
+        StackAddress(kind, dst, base, imm, reg, sp, align, bias), StackSave(store, src, sb, si, load, ld, lb, li, width)
+    ) -> (
+        Operation(FrameOp(FrameKey::Restore(ret, ord)), load, Place::InBlock(b), i * (count + 5) - count - 3 + ord, -1, l),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Restore(ret, ord))), ld, attr),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Restore(ret, ord))), lb, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Restore(ret, ord))), li, signed_int_attribute(offset))
+    ));
+    let epilogue<r, f, b, bytes, count, ret, i, d, l, kind, dst, base, imm, reg, sp, align, bias>: Rule((
+        FrameBlock(r, f, b), FunctionFrame(r, bytes, count),
+        Operation(ret, asm::vret.kind, Place::InBlock(b), i, d, l),
+        StackAddress(kind, dst, base, imm, reg, sp, align, bias)
+    ) -> (
+        Operation(FrameOp(FrameKey::Exit(ret)), kind, Place::InBlock(b), i * (count + 5) - 3, -1, l),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Exit(ret))), dst, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Exit(ret))), base, sp),
+        Attribute(AttrOwner::Op(FrameOp(FrameKey::Exit(ret))), imm, signed_int_attribute(bytes))
+    ));
+    let clear_local<r, f, b, attr>: Rule((
+        Entry(r, f, b), Attribute(AttrOwner::Op(f), "native_local_frame_size", attr)
+    ) -> delete(Attribute(AttrOwner::Op(f), "native_local_frame_size")));
+    let spill_base<r, f, b, bytes, count, locals, spills>: Rule((
+        Entry(r, f, b), FunctionFrame(r, bytes, count), LocalBytes(r, locals), SpillCount(r, spills), spills > 0
+    ) -> Attribute(AttrOwner::Op(f), "native_spill_base", signed_int_attribute(locals)));
+    Schedule::Once(List(reposition, prologue, save, restore, epilogue, clear_local, spill_base))
+};
+
+pub let preserve = executable(List(
+    run_schedule(plan_preservation),
+    reject_rows(OversizedFrame, "native stack frame in region {0} exceeds its displacement range"),
+    reject_rows(ReenteredFrame, "native stack frame in region {0} has an incoming edge to entry"),
+    run_schedule(publish_frame)
+));
