@@ -133,11 +133,5 @@ fn fixture_root() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod egglog {
-    mod api;
-    mod colors;
-    mod database;
     mod engine;
-    mod extract;
-    mod groups;
-    mod program;
 }

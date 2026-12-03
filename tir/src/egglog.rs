@@ -6,7 +6,7 @@ use std::time::Instant;
 use clap::Args;
 use tir::Context;
 use tir_cdsl::lexer::TokenStream;
-use tir_egglog::{EGraph, Program, Schedule};
+use tir_egglog::{Database, Program, Schedule};
 
 #[derive(Args)]
 #[command(
@@ -31,16 +31,16 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
         .register_dialect::<tir_gpu::spirv::SpirvDialect>();
     crate::common::parse_tir(&context, &input)
         .map_err(|err| format!("{}: {err}", args.input.display()))?;
-    let mut egraph = context
-        .into_egraph()
+    let mut db = context
+        .into_database()
         .ok_or_else(|| io::Error::from(io::ErrorKind::ResourceBusy))?;
     if let Some(path) = args.rules {
         let mut program =
             tir_cdsl::compile_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        execute(&mut egraph, &mut program, &args.schedule, false)
+        execute(&mut db, &mut program, &args.schedule, false)
             .map_err(|err| format!("{}: {err}", path.display()))?;
     } else {
-        repl(&mut egraph, &args.schedule)?;
+        repl(&mut db, &args.schedule)?;
     }
     Ok(())
 }
@@ -63,7 +63,7 @@ fn ir_schedule_to_egglog(sched: &tir_cdsl::tegg::IrSchedule) -> Schedule {
 }
 
 fn execute(
-    egraph: &mut EGraph,
+    database: &mut Database,
     checked: &mut tir_cdsl::CheckedProgram,
     schedule: &str,
     allow_missing_schedule: bool,
@@ -106,11 +106,10 @@ fn execute(
         }
         return Err(format!("CDSL schedule {schedule} does not exist").into());
     };
-    let database = egraph.database_mut();
     if let Some(catalog) = catalog {
-        let _ = Program::from_bytes(catalog, database)?;
+        let _ = Program::load(catalog, database)?;
     }
-    let mut program = Program::from_bytes(bytes, database)?;
+    let mut program = Program::load(bytes, database)?;
     let compilation = start.elapsed();
     let start = Instant::now();
     program.run(database, &sched, &[])?;
@@ -122,7 +121,7 @@ fn execute(
     Ok(())
 }
 
-fn repl(egraph: &mut EGraph, schedule: &str) -> Result<(), Box<dyn Error>> {
+fn repl(database: &mut Database, schedule: &str) -> Result<(), Box<dyn Error>> {
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
     let mut input = stdin.lock();
@@ -170,7 +169,7 @@ fn repl(egraph: &mut EGraph, schedule: &str) -> Result<(), Box<dyn Error>> {
                 let revision = format!("{accepted}{pending}");
                 match tir_cdsl::compile_source(&revision) {
                     Ok(mut program) => {
-                        execute(egraph, &mut program, schedule, true)
+                        execute(database, &mut program, schedule, true)
                             .map_err(|error| error.to_string())?;
                         accepted = revision;
                     }

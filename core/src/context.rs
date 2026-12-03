@@ -6,7 +6,7 @@ use std::{
 };
 
 use tir_adt::Sym;
-use tir_egglog::{Database, DatabaseId, EGraph};
+use tir_egglog::{Database, DatabaseId};
 
 use crate::{
     OpId,
@@ -40,7 +40,7 @@ impl AsRef<Terms> for Context {
 }
 
 struct Inner {
-    engine: Rc<RefCell<EGraph>>,
+    engine: Rc<RefCell<Database>>,
     terms: Rc<Terms>,
     next_id: Arc<AtomicU32>,
     origin: Cell<Option<Span>>,
@@ -130,23 +130,23 @@ impl Context {
 
     // Intern an [`AttributeValue`] into the IR database and return its handle.
     pub(crate) fn encode_attribute(&self, value: crate::attributes::AttributeValue) -> i64 {
-        let engine = self.0.engine.borrow();
-        crate::db::attribute_store::encode_id(engine.database(), &self.0.next_id, value, None)
+        let db = self.0.engine.borrow();
+        crate::db::attribute_store::encode_id(&db, &self.0.next_id, value, None)
     }
 
     /// Inspect the relations that own the live IR.
     pub fn database(&self) -> Ref<'_, Database> {
-        Ref::map(self.0.engine.borrow(), EGraph::database)
+        self.0.engine.borrow()
     }
 
     /// Borrow the live IR relations mutably to run a compiled CDSL program.
     pub fn database_mut(&self) -> RefMut<'_, Database> {
-        RefMut::map(self.0.engine.borrow_mut(), EGraph::database_mut)
+        self.0.engine.borrow_mut()
     }
 
-    /// Convert an unshared context into a standalone engine for Egglog experiments.
-    /// Returns `None` if another handle still shares the engine.
-    pub fn into_egraph(self) -> Option<EGraph> {
+    /// Convert an unshared context into a standalone database for Egglog experiments.
+    /// Returns `None` if another handle still shares the database.
+    pub fn into_database(self) -> Option<Database> {
         let Inner {
             engine,
             terms,
@@ -156,10 +156,6 @@ impl Context {
         drop(registry);
         drop(terms);
         Rc::into_inner(engine).map(RefCell::into_inner)
-    }
-
-    pub(crate) fn egraph(&self) -> RefMut<'_, EGraph> {
-        self.0.engine.borrow_mut()
     }
 
     #[cfg(feature = "interp")]

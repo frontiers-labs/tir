@@ -1,7 +1,7 @@
 use std::cell::{Ref, RefCell};
 
 use tir_adt::Sym;
-use tir_egglog::{Database, EGraph, IndexId, NativeIdentity, Value as EggValue};
+use tir_egglog::{Database, IndexId, NativeIdentity, Value as EggValue};
 
 use crate::{
     BlockId, InsertionPoint, OpId, RegionId, TypeId,
@@ -22,13 +22,13 @@ use crate::{
 /// pre-registered indices.
 #[derive(Clone, Copy)]
 pub struct IrView<'a> {
-    engine: &'a RefCell<EGraph>,
+    engine: &'a RefCell<Database>,
     keys: &'a Keys,
     terms: &'a Terms,
 }
 
 impl<'a> IrView<'a> {
-    pub(crate) fn new(engine: &'a RefCell<EGraph>, keys: &'a Keys, terms: &'a Terms) -> Self {
+    pub(crate) fn new(engine: &'a RefCell<Database>, keys: &'a Keys, terms: &'a Terms) -> Self {
         Self {
             engine,
             keys,
@@ -37,7 +37,7 @@ impl<'a> IrView<'a> {
     }
 
     fn database(&self) -> Ref<'_, Database> {
-        Ref::map(self.engine.borrow(), EGraph::database)
+        self.engine.borrow()
     }
 
     fn record<R: Record>(&self, id: u32) -> Option<R> {

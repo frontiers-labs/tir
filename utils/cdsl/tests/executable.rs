@@ -9,7 +9,7 @@ use tir_cdsl::{
     compile_source,
     format::{FormatOptions, format_source},
 };
-use tir_egglog::{EGraph, Program, Schedule};
+use tir_egglog::{Database, Program, Schedule};
 
 #[derive(Debug)]
 struct Sources(PathBuf);
@@ -204,9 +204,9 @@ let prog: EgglogProgram = EgglogProgram::ProgramFull(
     let mut checked = compile_source(source).unwrap();
     let bytes = checked.emit_tegg().unwrap();
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let mut program = Program::from_bytes(&bytes, db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let mut program = Program::load(&bytes, db).unwrap();
     let edge = db.table("Edge").unwrap();
     let blocked = db.table("Blocked").unwrap();
     db.insert(edge, &[db.base(1_i64), db.base(3_i64)]).unwrap();
@@ -321,9 +321,9 @@ pub let prog: EgglogProgram = EgglogProgram::ProgramFull(
         String::from_utf8_lossy(&out.stderr)
     );
     let bytes = fs::read(&tegg_file).unwrap();
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let mut program = Program::from_bytes(&bytes, db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let mut program = Program::load(&bytes, db).unwrap();
     db.insert(db.table("In").unwrap(), &[db.base(5_i64)])
         .unwrap();
     program.run(db, &Schedule::run("copy"), &[]).unwrap();
@@ -436,8 +436,8 @@ pub let run: Schedule = Schedule::Once(List(seed_bits, seed_sum, seed_custom));
         bundle.externs
     );
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
+    let mut db = Database::new();
+    let db = &mut db;
     let i64_sort = db.sort("i64").unwrap();
     db.add_primitive(
         "host_merge",
@@ -452,8 +452,8 @@ pub let run: Schedule = Schedule::Once(List(seed_bits, seed_sum, seed_custom));
         },
     );
 
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
-    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::load(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
     let sched = match &bundle.schedules[0].schedule {
         tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
         other => panic!("unexpected schedule: {other:?}"),
@@ -639,8 +639,8 @@ pub let rewrites = || -> List<Rewrite> { List(factor_mul) };
         })
         .expect("program bundle");
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
+    let mut db = Database::new();
+    let db = &mut db;
     struct AddiDecl;
     impl tir_egglog::NativeDeclaration for AddiDecl {
         const NAME: &'static str = "ops.addi";
@@ -654,8 +654,8 @@ pub let rewrites = || -> List<Rewrite> { List(factor_mul) };
     db.bind_declaration::<AddiDecl>().unwrap();
     db.bind_declaration::<MuliDecl>().unwrap();
 
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
-    let mut prog = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
+    let mut prog = Program::load(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
 
     let op_node = db.table("OpNode").unwrap();
     let res_tbl = db.table("Res").unwrap();
@@ -682,9 +682,9 @@ pub let rewrites = || -> List<Rewrite> { List(factor_mul) };
     db.rebuild().unwrap();
 
     let mark = db.mark();
-    let color = db.color(&[]);
+    let color = db.color();
     let rs_name = bundle.collections[0].ruleset_name.as_str();
-    Program::saturate_in(db, color, &mut [(&mut prog, rs_name)], &[]).unwrap();
+    prog.saturate_in(db, color, rs_name).unwrap();
     db.commit_extracted_in(
         color,
         mark,
@@ -966,10 +966,10 @@ pub let run: Schedule = Schedule::Seq(List(
         })
         .unwrap();
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
-    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::load(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
     let sched = match &bundle.schedules[0].schedule {
         tir_cdsl::tegg::IrSchedule::Seq(steps) => Schedule::seq(steps.iter().map(|s| match s {
             tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
@@ -1052,10 +1052,10 @@ pub let run: Schedule = Schedule::Once(List(make_blocks));
         })
         .unwrap();
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
-    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::load(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
     let sched = match &bundle.schedules[0].schedule {
         tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
         other => panic!("unexpected schedule: {other:?}"),
@@ -1106,7 +1106,7 @@ pub let run: Schedule = Schedule::Once(List(make_blocks));
     drop(extractor);
 
     let mark = db.mark();
-    let color = db.color(&[]);
+    let color = db.color();
     db.commit_extracted_in(
         color,
         mark,
@@ -1181,10 +1181,10 @@ pub let run: Schedule = Schedule::Seq(List(
         })
         .unwrap();
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
-    let mut program = Program::from_bytes(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
+    let mut program = Program::load(bundle.code_bytes.as_deref().unwrap(), db).unwrap();
     let sched = match &bundle.schedules[0].schedule {
         tir_cdsl::tegg::IrSchedule::Seq(steps) => Schedule::seq(steps.iter().map(|s| match s {
             tir_cdsl::tegg::IrSchedule::Run(rs, 1) => Schedule::run(rs),
@@ -1285,9 +1285,9 @@ pub let run = || executable(List(
         })
         .unwrap();
 
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
     let leaf_tbl = db.table("Expr::Leaf").unwrap();
     let op_tbl = db.table("Expr::Op").unwrap();
     let root_tbl = db.table("Root").unwrap();
@@ -1417,9 +1417,9 @@ mod pass {
         tir_cdsl::erase::MlStep::Saturate(name) => Box::leak(name.clone().into_boxed_str()),
         other => panic!("unexpected step: {other:?}"),
     };
-    let mut bad_engine = EGraph::default();
-    let bad_db = bad_engine.database_mut();
-    let _ = Program::from_bytes(&cat_bundle.catalog_bytes, bad_db).unwrap();
+    let mut bad_db = Database::new();
+    let bad_db = &mut bad_db;
+    let _ = Program::load(&cat_bundle.catalog_bytes, bad_db).unwrap();
     let bad_code = Box::leak(bad_bundle.code_bytes.clone().unwrap().into_boxed_slice());
     let bad_exec = tir_egglog::Executable::from_static_local(bad_code, None)
         .saturate(bad_ruleset)
@@ -1508,9 +1508,9 @@ pub let run = || executable(List(
     ));
 
     let code = Box::leak(bundle.code_bytes.clone().unwrap().into_boxed_slice());
-    let mut engine = EGraph::default();
-    let db = engine.database_mut();
-    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let mut db = Database::new();
+    let db = &mut db;
+    let _ = Program::load(&bundle.catalog_bytes, db).unwrap();
     let to_sched = |step: &tir_cdsl::erase::MlStep| match step {
         tir_cdsl::erase::MlStep::Run(tir_cdsl::tegg::IrSchedule::Run(name, 1)) => {
             Schedule::run(name)

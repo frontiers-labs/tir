@@ -7,10 +7,6 @@ edition = "2024"
 fearless_simd = "1.1"
 tir-adt.workspace = true
 
-[dev-dependencies]
-criterion.workspace = true
-tir-bench.workspace = true
-
 [lints]
 workspace = true
 
@@ -18,7 +14,3 @@ workspace = true
 test = false
 doctest = false
 bench = false
-
-[[bench]]
-name = "rule_vm"
-harness = false

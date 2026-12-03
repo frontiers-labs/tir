@@ -14,23 +14,20 @@ mod ir_program {
 use std::panic::panic_any;
 
 use smallvec::SmallVec;
-use tir_egglog::{
-    Database, EGraph, Error, IndexId, LocalTable, Signature, TableId, Value as EggValue,
-};
+use tir_egglog::{Database, Error, IndexId, LocalTable, Signature, TableId, Value as EggValue};
 
 use crate::schema::OP_SCHEMAS;
 
-pub(crate) fn init_engine() -> (EGraph, keys::Keys, revisions::Revisions) {
-    let mut engine = EGraph::default();
-    bind_ir_primitives(engine.database_mut())
-        .unwrap_or_else(|error| panic!("IR primitives: {error}"));
-    crate::typecheck::bind(engine.database_mut()).expect("typechecking primitives");
-    bind_native_ops(engine.database_mut());
-    ir_program::install_schema(engine.database_mut()).expect("IR schema");
-    bind_post_schema_primitives(engine.database_mut());
-    let keys = keys::install(engine.database_mut()).expect("IR entity keys");
-    let revisions = revisions::Revisions::new(engine.database());
-    (engine, keys, revisions)
+pub(crate) fn init_engine() -> (Database, keys::Keys, revisions::Revisions) {
+    let mut db = Database::new();
+    bind_ir_primitives(&mut db).unwrap_or_else(|error| panic!("IR primitives: {error}"));
+    crate::typecheck::bind(&mut db).expect("typechecking primitives");
+    bind_native_ops(&mut db);
+    ir_program::install_schema(&mut db).expect("IR schema");
+    bind_post_schema_primitives(&mut db);
+    let keys = keys::install(&mut db).expect("IR entity keys");
+    let revisions = revisions::Revisions::new(&db);
+    (db, keys, revisions)
 }
 
 pub(crate) fn put_row(db: &mut Database, table: TableId, key_len: usize, row: &[EggValue]) {

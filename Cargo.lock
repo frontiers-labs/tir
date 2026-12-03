@@ -2088,10 +2088,8 @@ dependencies = [
 name = "tir-egglog"
 version = "0.1.0"
 dependencies = [
- "criterion",
  "fearless_simd",
  "tir-adt",
- "tir-bench",
 ]
 
 [[package]]

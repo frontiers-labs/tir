@@ -1,10 +1,4 @@
 //! Generic Weighted Constraint Satisfaction / PBQP solver over database relations.
-//!
-//! Domain-independent combinatorial optimization step for [`crate::Executable`]:
-//! given typed relations for variable domains with unary costs, symmetric conflict
-//! graphs on variables and values, hard equalities, and soft mismatch penalties,
-//! solves each connected component via exact `Equal` contraction, PBQP `R0`/`R1`
-//! reductions, unit propagation with bounded backtracking, and 1-opt refinement.
 
 use std::collections::HashMap;
 
@@ -25,7 +19,6 @@ pub struct SolveSpec {
     pub output: &'static str,
 }
 
-/// Resolved table identifiers for one WCSP solve invocation.
 pub(crate) struct SolveTables {
     pub domain: TableId,
     pub conflict: TableId,
@@ -35,137 +28,101 @@ pub(crate) struct SolveTables {
     pub output: TableId,
 }
 
+type Dom = Vec<(usize, i64)>;
+type Elim = (usize, usize, Dom, bool, i64);
+
 struct Problem {
     orig_vars: Vec<Value>,
     orig_vals: Vec<Value>,
     var_group: Vec<usize>,
-    num_groups: usize,
-    orig_dom: Vec<Vec<(usize, i64)>>,
+    orig_dom: Vec<Dom>,
     val_conflicts: Vec<Vec<usize>>,
     conflict_free: Vec<bool>,
     conflict_adj: Vec<Vec<usize>>,
-    affinity_adj: Vec<Vec<(usize, i64)>>,
+    affinity_adj: Vec<Dom>,
 }
 
-struct R1Elim {
-    node: usize,
-    neighbor: usize,
-    saved_dom: Vec<(usize, i64)>,
-    has_conflict: bool,
-    affinity_weight: i64,
-}
-
-enum TrailOp {
-    RestoreDom {
-        node: usize,
-        prev: Vec<(usize, i64)>,
-    },
-    Unassign {
-        node: usize,
-    },
-}
-
-struct ComponentSolver<'a> {
+struct Solver<'a> {
     prob: &'a Problem,
     members: Vec<usize>,
-    dom: Vec<Vec<(usize, i64)>>,
+    dom: Vec<Dom>,
     alive: Vec<bool>,
     assigned: Vec<Option<usize>>,
-    trail: Vec<TrailOp>,
+    trail: Vec<(usize, Option<Dom>)>,
     backtracks: usize,
 }
 
-pub(crate) fn solve_wcsp(db: &mut Database, tables: &SolveTables) -> Result<(), Error> {
-    let Some(problem) = ingest_problem(db, tables) else {
+pub(crate) fn solve_wcsp(db: &mut Database, t: &SolveTables) -> Result<(), Error> {
+    let Some(prob) = ingest(db, t) else {
         return Ok(());
     };
-    if problem.num_groups == 0 {
-        return Ok(());
-    }
-    let Some(mut group_assign) = solve_all_components(&problem) else {
+    let Some(mut assign) = solve_all(&prob) else {
         return Ok(());
     };
-    refine_one_opt(&problem, &mut group_assign);
-
-    for (var_idx, &orig_var) in problem.orig_vars.iter().enumerate() {
-        let val_idx = group_assign[problem.var_group[var_idx]];
-        let orig_val = problem.orig_vals[val_idx];
-        db.insert(tables.output, &[orig_var, orig_val])?;
+    refine_one_opt(&prob, &mut assign);
+    for (i, &var) in prob.orig_vars.iter().enumerate() {
+        db.insert(t.output, &[var, prob.orig_vals[assign[prob.var_group[i]]]])?;
     }
     Ok(())
 }
 
-fn canonicalize(db: &Database, value: Value, is_eq: bool) -> Value {
-    if is_eq { db.find(value) } else { value }
-}
-
-fn is_eq_col(db: &Database, table: TableId, col: usize) -> bool {
-    let sort = db.schema().table(table).columns()[col];
-    db.schema().sort(sort).kind() == SortKind::Eq
-}
-
-fn collect_rows(db: &Database, table: TableId) -> Vec<Vec<Value>> {
-    let cols = db.schema().table(table).columns().to_vec();
-    let eq_flags: Vec<bool> = cols
+fn rows_of(db: &Database, table: TableId) -> Vec<Vec<Value>> {
+    let eqs: Vec<bool> = db
+        .schema()
+        .table(table)
+        .columns()
         .iter()
         .map(|&s| db.schema().sort(s).kind() == SortKind::Eq)
         .collect();
     db.rows(table)
-        .filter(|row| !row.is_subsumed())
-        .map(|row| {
-            row.values()
-                .zip(&eq_flags)
-                .map(|(v, &is_eq)| canonicalize(db, v, is_eq))
+        .filter(|r| !r.is_subsumed())
+        .map(|r| {
+            r.values()
+                .zip(&eqs)
+                .map(|(v, &eq)| if eq { db.find(v) } else { v })
                 .collect()
         })
         .collect()
 }
 
-fn ingest_problem(db: &Database, tables: &SolveTables) -> Option<Problem> {
-    let dom_rows = collect_rows(db, tables.domain);
+fn intern(vals: impl Iterator<Item = Value>) -> (Vec<Value>, HashMap<Value, usize, FxBuildHasher>) {
+    let mut vec: Vec<Value> = vals.collect();
+    vec.sort_unstable_by_key(|v| v.raw());
+    vec.dedup();
+    let map = vec.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    (vec, map)
+}
+
+fn ingest(db: &Database, t: &SolveTables) -> Option<Problem> {
+    let dom_rows = rows_of(db, t.domain);
     if dom_rows.is_empty() {
         return None;
     }
-    let conflict_rows = collect_rows(db, tables.conflict);
-    let val_conf_rows = collect_rows(db, tables.val_conflict);
-    let equal_rows = collect_rows(db, tables.equal);
-    let aff_rows = collect_rows(db, tables.affinity);
-
-    let mut orig_vars: Vec<Value> = dom_rows.iter().map(|r| r[0]).collect();
-    orig_vars.sort_unstable_by_key(|v| v.raw());
-    orig_vars.dedup();
-    let var_map: HashMap<Value, usize, FxBuildHasher> =
-        orig_vars.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-
-    let mut orig_vals: Vec<Value> = dom_rows.iter().map(|r| r[1]).collect();
-    for r in &val_conf_rows {
-        orig_vals.push(r[0]);
-        orig_vals.push(r[1]);
-    }
-    orig_vals.sort_unstable_by_key(|v| v.raw());
-    orig_vals.dedup();
-    let val_map: HashMap<Value, usize, FxBuildHasher> =
-        orig_vals.iter().enumerate().map(|(i, &v)| (v, i)).collect();
-
-    let num_vars = orig_vars.len();
-    let num_vals = orig_vals.len();
-
-    let mut var_dom: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_vars];
-    for row in &dom_rows {
-        let x = var_map[&row[0]];
-        let v = val_map[&row[1]];
-        let cost = db.base_value::<i64>(row[2]);
-        var_dom[x].push((v, cost));
+    let (conf_rows, vconf_rows, eq_rows, aff_rows) = (
+        rows_of(db, t.conflict),
+        rows_of(db, t.val_conflict),
+        rows_of(db, t.equal),
+        rows_of(db, t.affinity),
+    );
+    let (orig_vars, vmap) = intern(dom_rows.iter().map(|r| r[0]));
+    let (orig_vals, val_map) = intern(
+        dom_rows
+            .iter()
+            .map(|r| r[1])
+            .chain(vconf_rows.iter().flat_map(|r| [r[0], r[1]])),
+    );
+    let mut var_dom = vec![Vec::new(); orig_vars.len()];
+    for r in &dom_rows {
+        var_dom[vmap[&r[0]]].push((val_map[&r[1]], db.base_value::<i64>(r[2])));
     }
     for d in &mut var_dom {
-        d.sort_unstable_by_key(|&(v, c)| (v, c));
-        d.dedup_by_key(|entry| entry.0);
+        d.sort_unstable();
+        d.dedup_by_key(|e| e.0);
     }
 
-    let mut val_conflicts: Vec<Vec<usize>> = vec![Vec::new(); num_vals];
-    for row in &val_conf_rows {
-        let a = val_map[&row[0]];
-        let b = val_map[&row[1]];
+    let mut val_conflicts = vec![Vec::new(); orig_vals.len()];
+    for r in &vconf_rows {
+        let (a, b) = (val_map[&r[0]], val_map[&r[1]]);
         val_conflicts[a].push(b);
         val_conflicts[b].push(a);
     }
@@ -173,53 +130,48 @@ fn ingest_problem(db: &Database, tables: &SolveTables) -> Option<Problem> {
         vc.sort_unstable();
         vc.dedup();
     }
-    let conflict_free: Vec<bool> = val_conflicts.iter().map(Vec::is_empty).collect();
+    let conflict_free = val_conflicts.iter().map(Vec::is_empty).collect();
 
-    let mut uf: Vec<usize> = (0..num_vars).collect();
-    for row in &equal_rows {
-        if let (Some(&a), Some(&b)) = (var_map.get(&row[0]), var_map.get(&row[1])) {
-            uf_union(&mut uf, a, b);
+    let mut uf: Vec<usize> = (0..orig_vars.len()).collect();
+    for r in &eq_rows {
+        if let (Some(&a), Some(&b)) = (vmap.get(&r[0]), vmap.get(&r[1])) {
+            let (ra, rb) = (uf_find(&mut uf, a), uf_find(&mut uf, b));
+            uf[ra.max(rb)] = ra.min(rb);
         }
     }
-    let mut root_to_group: HashMap<usize, usize, FxBuildHasher> = HashMap::default();
-    let mut var_group = vec![0usize; num_vars];
-    let mut group_members: Vec<Vec<usize>> = Vec::new();
-    for (x, slot) in var_group.iter_mut().enumerate() {
-        let root = uf_find(&mut uf, x);
-        let g = *root_to_group.entry(root).or_insert_with(|| {
-            let id = group_members.len();
-            group_members.push(Vec::new());
-            id
-        });
-        *slot = g;
-        group_members[g].push(x);
-    }
-    let num_groups = group_members.len();
+    let mut roots: HashMap<usize, usize, FxBuildHasher> = HashMap::default();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let var_group: Vec<usize> = (0..orig_vars.len())
+        .map(|x| {
+            let g = *roots.entry(uf_find(&mut uf, x)).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[g].push(x);
+            g
+        })
+        .collect();
+    let mut orig_dom: Vec<_> = groups
+        .iter()
+        .map(|m| {
+            let d = intersect(m, &var_dom);
+            (!d.is_empty()).then_some(d)
+        })
+        .collect::<Option<_>>()?;
 
-    let mut orig_dom = Vec::with_capacity(num_groups);
-    for members in &group_members {
-        let merged = intersect_domains(members, &var_dom);
-        if merged.is_empty() {
-            return None;
-        }
-        orig_dom.push(merged);
-    }
-
-    let mut conflict_adj: Vec<Vec<usize>> = vec![Vec::new(); num_groups];
-    for row in &conflict_rows {
-        let (Some(&a), Some(&b)) = (var_map.get(&row[0]), var_map.get(&row[1])) else {
-            continue;
-        };
-        let ga = var_group[a];
-        let gb = var_group[b];
-        if ga == gb {
-            orig_dom[ga].retain(|&(v, _)| val_conflicts[v].binary_search(&v).is_err());
-            if orig_dom[ga].is_empty() {
-                return None;
+    let mut conflict_adj = vec![Vec::new(); groups.len()];
+    for r in &conf_rows {
+        if let (Some(&a), Some(&b)) = (vmap.get(&r[0]), vmap.get(&r[1])) {
+            let (ga, gb) = (var_group[a], var_group[b]);
+            if ga == gb {
+                orig_dom[ga].retain(|&(v, _)| val_conflicts[v].binary_search(&v).is_err());
+                if orig_dom[ga].is_empty() {
+                    return None;
+                }
+            } else {
+                conflict_adj[ga].push(gb);
+                conflict_adj[gb].push(ga);
             }
-        } else {
-            conflict_adj[ga].push(gb);
-            conflict_adj[gb].push(ga);
         }
     }
     for adj in &mut conflict_adj {
@@ -227,30 +179,21 @@ fn ingest_problem(db: &Database, tables: &SolveTables) -> Option<Problem> {
         adj.dedup();
     }
 
-    let mut affinity_adj: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_groups];
-    let _ = is_eq_col(db, tables.domain, 0);
-    for row in &aff_rows {
-        let (Some(&a), Some(&b)) = (var_map.get(&row[0]), var_map.get(&row[1])) else {
-            continue;
-        };
-        let weight = db.base_value::<i64>(row[2]);
-        if weight <= 0 {
-            continue;
-        }
-        let ga = var_group[a];
-        let gb = var_group[b];
-        if ga != gb {
-            affinity_adj[ga].push((gb, weight));
-            affinity_adj[gb].push((ga, weight));
+    let mut affinity_adj = vec![Vec::new(); groups.len()];
+    for r in &aff_rows {
+        if let (Some(&a), Some(&b)) = (vmap.get(&r[0]), vmap.get(&r[1])) {
+            let (w, ga, gb) = (db.base_value::<i64>(r[2]), var_group[a], var_group[b]);
+            if w > 0 && ga != gb {
+                affinity_adj[ga].push((gb, w));
+                affinity_adj[gb].push((ga, w));
+            }
         }
     }
     for adj in &mut affinity_adj {
         adj.sort_unstable_by_key(|&(g, _)| g);
-        let mut merged: Vec<(usize, i64)> = Vec::with_capacity(adj.len());
+        let mut merged: Dom = Vec::with_capacity(adj.len());
         for &(g, w) in adj.iter() {
-            if let Some(last) = merged.last_mut()
-                && last.0 == g
-            {
+            if let Some(last) = merged.last_mut().filter(|l| l.0 == g) {
                 last.1 = last.1.saturating_add(w);
             } else {
                 merged.push((g, w));
@@ -263,7 +206,6 @@ fn ingest_problem(db: &Database, tables: &SolveTables) -> Option<Problem> {
         orig_vars,
         orig_vals,
         var_group,
-        num_groups,
         orig_dom,
         val_conflicts,
         conflict_free,
@@ -280,24 +222,11 @@ fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-fn uf_union(uf: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(uf, a);
-    let rb = uf_find(uf, b);
-    if ra != rb {
-        if ra < rb {
-            uf[rb] = ra;
-        } else {
-            uf[ra] = rb;
-        }
-    }
-}
-
-fn intersect_domains(members: &[usize], var_dom: &[Vec<(usize, i64)>]) -> Vec<(usize, i64)> {
+fn intersect(members: &[usize], var_dom: &[Dom]) -> Dom {
     let mut acc = var_dom[members[0]].clone();
     for &m in &members[1..] {
         let other = &var_dom[m];
-        let mut next = Vec::with_capacity(acc.len().min(other.len()));
-        let (mut i, mut j) = (0, 0);
+        let (mut next, mut i, mut j) = (Vec::with_capacity(acc.len().min(other.len())), 0, 0);
         while i < acc.len() && j < other.len() {
             match acc[i].0.cmp(&other[j].0) {
                 std::cmp::Ordering::Less => i += 1,
@@ -317,110 +246,84 @@ fn intersect_domains(members: &[usize], var_dom: &[Vec<(usize, i64)>]) -> Vec<(u
     acc
 }
 
-fn solve_all_components(prob: &Problem) -> Option<Vec<usize>> {
-    let n = prob.num_groups;
-    let mut visited = vec![false; n];
-    let mut result = vec![0usize; n];
-    let mut queue = Vec::new();
+fn neighbors(p: &Problem, u: usize) -> impl Iterator<Item = usize> + '_ {
+    p.conflict_adj[u]
+        .iter()
+        .copied()
+        .chain(p.affinity_adj[u].iter().map(|&(w, _)| w))
+}
 
+fn solve_all(prob: &Problem) -> Option<Vec<usize>> {
+    let n = prob.orig_dom.len();
+    let (mut vis, mut res, mut q) = (vec![false; n], vec![0; n], Vec::new());
     for start in 0..n {
-        if visited[start] {
+        if vis[start] {
             continue;
         }
         let mut comp = Vec::new();
-        visited[start] = true;
-        queue.push(start);
-        while let Some(u) = queue.pop() {
+        vis[start] = true;
+        q.push(start);
+        while let Some(u) = q.pop() {
             comp.push(u);
-            for &w in &prob.conflict_adj[u] {
-                if !visited[w] {
-                    visited[w] = true;
-                    queue.push(w);
-                }
-            }
-            for &(w, _) in &prob.affinity_adj[u] {
-                if !visited[w] {
-                    visited[w] = true;
-                    queue.push(w);
+            for w in neighbors(prob, u) {
+                if !vis[w] {
+                    vis[w] = true;
+                    q.push(w);
                 }
             }
         }
         comp.sort_unstable();
-        solve_component(prob, comp, &mut result)?;
+        let (mut dom, mut alive) = (vec![Vec::new(); n], vec![false; n]);
+        for &u in &comp {
+            dom[u] = prob.orig_dom[u].clone();
+            alive[u] = true;
+        }
+        let mut s = Solver {
+            prob,
+            members: comp,
+            dom,
+            alive,
+            assigned: vec![None; n],
+            trail: Vec::new(),
+            backtracks: 0,
+        };
+        let mut elims = Vec::new();
+        s.reduce(&mut elims)?;
+        if !s.search() {
+            return None;
+        }
+        for (u, w, saved, conf, aff) in elims.into_iter().rev() {
+            s.assigned[u] = Some(s.best_compat(&saved, s.assigned[w]?, conf, aff)?.1);
+        }
+        for &u in &s.members {
+            res[u] = s.assigned[u]?;
+        }
     }
-    Some(result)
+    Some(res)
 }
 
-fn solve_component(prob: &Problem, members: Vec<usize>, result: &mut [usize]) -> Option<()> {
-    let mut dom = vec![Vec::new(); prob.num_groups];
-    let mut alive = vec![false; prob.num_groups];
-    for &u in &members {
-        dom[u] = prob.orig_dom[u].clone();
-        alive[u] = true;
-    }
-    let mut solver = ComponentSolver {
-        prob,
-        members,
-        dom,
-        alive,
-        assigned: vec![None; prob.num_groups],
-        trail: Vec::new(),
-        backtracks: 0,
-    };
-
-    let mut elim_stack = Vec::new();
-    solver.reduce_exact(&mut elim_stack)?;
-    if !solver.search_remaining() {
-        return None;
-    }
-    for elim in elim_stack.into_iter().rev() {
-        let val_w = solver.assigned[elim.neighbor]?;
-        let best = solver.best_compatible(
-            &elim.saved_dom,
-            val_w,
-            elim.has_conflict,
-            elim.affinity_weight,
-        )?;
-        solver.assigned[elim.node] = Some(best);
-    }
-    for &u in &solver.members {
-        result[u] = solver.assigned[u]?;
-    }
-    Some(())
-}
-
-impl<'a> ComponentSolver<'a> {
-    fn values_conflict(&self, a: usize, b: usize) -> bool {
+impl Solver<'_> {
+    fn conflicts(&self, a: usize, b: usize) -> bool {
         self.prob.val_conflicts[a].binary_search(&b).is_ok()
     }
 
-    fn best_compatible(
+    fn best_compat(
         &self,
-        dom_u: &[(usize, i64)],
-        val_w: usize,
-        has_conflict: bool,
-        affinity_weight: i64,
-    ) -> Option<usize> {
-        let mut best: Option<(i64, usize)> = None;
-        for &(val_u, cost_u) in dom_u {
-            if has_conflict && self.values_conflict(val_u, val_w) {
-                continue;
-            }
-            let edge = if val_u != val_w { affinity_weight } else { 0 };
-            let total = cost_u.saturating_add(edge);
-            if best.is_none_or(|(bc, bv)| (total, val_u) < (bc, bv)) {
-                best = Some((total, val_u));
-            }
-        }
-        best.map(|(_, v)| v)
+        dom: &[(usize, i64)],
+        vw: usize,
+        conf: bool,
+        aff: i64,
+    ) -> Option<(i64, usize)> {
+        dom.iter()
+            .filter(|&&(vu, _)| !conf || !self.conflicts(vu, vw))
+            .map(|&(vu, cu)| (cu.saturating_add(if vu != vw { aff } else { 0 }), vu))
+            .min()
     }
 
-    fn reduce_exact(&mut self, elim_stack: &mut Vec<R1Elim>) -> Option<()> {
-        let mut progress = true;
-        while progress {
-            progress = false;
-            let len = self.members.len();
-            for idx in 0..len {
+    fn reduce(&mut self, elims: &mut Vec<Elim>) -> Option<()> {
+        while {
+            let mut progress = false;
+            for idx in 0..self.members.len() {
                 let u = self.members[idx];
                 if !self.alive[u] {
                     continue;
@@ -430,130 +333,77 @@ impl<'a> ComponentSolver<'a> {
                 }
                 if self.dom[u].len() == 1 {
                     let val = self.dom[u][0].0;
-                    self.fix_exact(u, val)?;
+                    self.alive[u] = false;
+                    if !self.propagate(u, val, false) {
+                        return None;
+                    }
                     progress = true;
                     continue;
                 }
-                let (deg, sole) = self.alive_degree(u);
+                let (mut deg, mut sole) = (0, None);
+                for w in neighbors(self.prob, u) {
+                    if self.alive[w] && sole != Some(w) {
+                        deg += 1;
+                        sole = Some(w);
+                        if deg > 1 {
+                            break;
+                        }
+                    }
+                }
                 if deg == 0 {
-                    let val = self.dom[u]
-                        .iter()
-                        .copied()
-                        .min_by_key(|&(v, c)| (c, v))
-                        .map(|(v, _)| v)?;
-                    self.assigned[u] = Some(val);
+                    self.assigned[u] =
+                        Some(self.dom[u].iter().copied().min_by_key(|&(v, c)| (c, v))?.0);
                     self.alive[u] = false;
                     progress = true;
                 } else if deg == 1
                     && let Some(w) = sole
                 {
-                    self.eliminate_r1(u, w, elim_stack)?;
+                    let conf = self.prob.conflict_adj[u].binary_search(&w).is_ok();
+                    let aff = self.prob.affinity_adj[u]
+                        .binary_search_by_key(&w, |&(n, _)| n)
+                        .ok()
+                        .map_or(0, |i| self.prob.affinity_adj[u][i].1);
+                    let saved = std::mem::take(&mut self.dom[u]);
+                    self.alive[u] = false;
+                    let next: Vec<_> = self.dom[w]
+                        .iter()
+                        .filter_map(|&(vw, cw)| {
+                            Some((
+                                vw,
+                                cw.saturating_add(self.best_compat(&saved, vw, conf, aff)?.0),
+                            ))
+                        })
+                        .collect();
+                    if next.is_empty() {
+                        return None;
+                    }
+                    self.dom[w] = next;
+                    elims.push((u, w, saved, conf, aff));
                     progress = true;
                 }
             }
-        }
+            progress
+        } {}
         Some(())
     }
 
-    fn alive_degree(&self, u: usize) -> (usize, Option<usize>) {
-        let mut count = 0usize;
-        let mut sole = None;
-        for &w in &self.prob.conflict_adj[u] {
-            if self.alive[w] {
-                count += 1;
-                sole = Some(w);
-                if count > 1 {
-                    return (count, None);
-                }
-            }
-        }
-        for &(w, _) in &self.prob.affinity_adj[u] {
-            if self.alive[w] && sole != Some(w) {
-                count += 1;
-                sole = Some(w);
-                if count > 1 {
-                    return (count, None);
-                }
-            }
-        }
-        (count, sole)
-    }
-
-    fn fix_exact(&mut self, u: usize, val: usize) -> Option<()> {
-        self.assigned[u] = Some(val);
-        self.alive[u] = false;
-        let vc = &self.prob.val_conflicts[val];
-        for &w in &self.prob.conflict_adj[u] {
-            if self.alive[w] {
-                self.dom[w].retain(|&(vw, _)| vc.binary_search(&vw).is_err());
-                if self.dom[w].is_empty() {
-                    return None;
-                }
-            }
-        }
-        for &(w, weight) in &self.prob.affinity_adj[u] {
-            if self.alive[w] {
-                for entry in &mut self.dom[w] {
-                    if entry.0 != val {
-                        entry.1 = entry.1.saturating_add(weight);
-                    }
-                }
-            }
-        }
-        Some(())
-    }
-
-    fn eliminate_r1(&mut self, u: usize, w: usize, elim_stack: &mut Vec<R1Elim>) -> Option<()> {
-        let has_conflict = self.prob.conflict_adj[u].binary_search(&w).is_ok();
-        let affinity_weight = self.prob.affinity_adj[u]
-            .binary_search_by_key(&w, |&(n, _)| n)
-            .ok()
-            .map_or(0, |i| self.prob.affinity_adj[u][i].1);
-        let saved_dom = std::mem::take(&mut self.dom[u]);
-        self.alive[u] = false;
-
-        let mut next_w = Vec::with_capacity(self.dom[w].len());
-        for &(val_w, cost_w) in &self.dom[w] {
-            let mut best_u: Option<i64> = None;
-            for &(val_u, cost_u) in &saved_dom {
-                if has_conflict && self.values_conflict(val_u, val_w) {
-                    continue;
-                }
-                let edge = if val_u != val_w { affinity_weight } else { 0 };
-                let total = cost_u.saturating_add(edge);
-                best_u = Some(best_u.map_or(total, |b| b.min(total)));
-            }
-            if let Some(delta) = best_u {
-                next_w.push((val_w, cost_w.saturating_add(delta)));
-            }
-        }
-        if next_w.is_empty() {
-            return None;
-        }
-        self.dom[w] = next_w;
-        elim_stack.push(R1Elim {
-            node: u,
-            neighbor: w,
-            saved_dom,
-            has_conflict,
-            affinity_weight,
-        });
-        Some(())
-    }
-
-    fn search_remaining(&mut self) -> bool {
-        let Some(u) = self.pick_branch_var() else {
+    fn search(&mut self) -> bool {
+        let Some(u) = self.pick_var() else {
             return true;
         };
-        let mut candidates = self.dom[u].clone();
-        candidates.sort_unstable_by_key(|&(v, c)| (c, v));
-
-        for (val, _) in candidates {
+        let mut cands = self.dom[u].clone();
+        cands.sort_unstable_by_key(|&(v, c)| (c, v));
+        for (val, _) in cands {
             let mark = self.trail.len();
-            if self.assign_and_propagate(u, val) && self.search_remaining() {
+            if self.propagate(u, val, true) && self.search() {
                 return true;
             }
-            self.undo_to(mark);
+            while self.trail.len() > mark {
+                match self.trail.pop().expect("trail") {
+                    (n, Some(prev)) => self.dom[n] = prev,
+                    (n, None) => self.assigned[n] = None,
+                }
+            }
             self.backtracks += 1;
             if self.backtracks >= BACKTRACK_BUDGET {
                 return false;
@@ -562,7 +412,7 @@ impl<'a> ComponentSolver<'a> {
         false
     }
 
-    fn pick_branch_var(&self) -> Option<usize> {
+    fn pick_var(&self) -> Option<usize> {
         let mut best: Option<((u8, i64, usize), usize)> = None;
         for &u in &self.members {
             if !self.alive[u] || self.assigned[u].is_some() {
@@ -572,23 +422,19 @@ impl<'a> ComponentSolver<'a> {
             if d.len() == 1 {
                 return Some(u);
             }
-            let (mut min_conflict_cost, mut min_free_cost) = (i64::MAX, i64::MAX);
+            let (mut mc, mut mf) = (i64::MAX, i64::MAX);
             for &(v, c) in d {
                 if self.prob.conflict_free[v] {
-                    min_free_cost = min_free_cost.min(c);
+                    mf = mf.min(c);
                 } else {
-                    min_conflict_cost = min_conflict_cost.min(c);
+                    mc = mc.min(c);
                 }
             }
-            let key = if min_free_cost == i64::MAX && d.len() <= 2 {
-                (0, d.len() as i64, u)
-            } else if min_free_cost != i64::MAX && min_conflict_cost != i64::MAX {
-                let regret = min_free_cost.saturating_sub(min_conflict_cost);
-                (1, -regret, u)
-            } else if min_free_cost == i64::MAX {
-                (2, d.len() as i64, u)
-            } else {
-                (3, d.len() as i64, u)
+            let key = match (mf == i64::MAX, mc == i64::MAX) {
+                (true, _) if d.len() <= 2 => (0, d.len() as i64, u),
+                (false, false) => (1, -mf.saturating_sub(mc), u),
+                (true, _) => (2, d.len() as i64, u),
+                (false, true) => (3, d.len() as i64, u),
             };
             if best.is_none_or(|(bk, _)| key < bk) {
                 best = Some((key, u));
@@ -597,102 +443,96 @@ impl<'a> ComponentSolver<'a> {
         best.map(|(_, u)| u)
     }
 
-    fn assign_and_propagate(&mut self, start_u: usize, start_val: usize) -> bool {
-        let mut queue = vec![(start_u, start_val)];
-        while let Some((u, val)) = queue.pop() {
-            if let Some(existing) = self.assigned[u] {
-                if existing != val {
+    fn propagate(&mut self, start_u: usize, start_val: usize, rec: bool) -> bool {
+        let mut q = vec![(start_u, start_val)];
+        while let Some((u, val)) = q.pop() {
+            if let Some(ex) = self.assigned[u] {
+                if ex != val {
                     return false;
                 }
                 continue;
             }
             self.assigned[u] = Some(val);
-            self.trail.push(TrailOp::Unassign { node: u });
-
+            if rec {
+                self.trail.push((u, None));
+            }
             for &w in &self.prob.conflict_adj[u] {
                 if !self.alive[w] {
                     continue;
                 }
                 if let Some(vw) = self.assigned[w] {
-                    if self.values_conflict(val, vw) {
+                    if self.conflicts(val, vw) {
                         return false;
                     }
                     continue;
                 }
-                if self.dom[w]
-                    .iter()
-                    .any(|&(vw, _)| self.values_conflict(val, vw))
-                {
+                if self.dom[w].iter().any(|&(vw, _)| self.conflicts(val, vw)) {
                     let prev = std::mem::take(&mut self.dom[w]);
-                    let filtered: Vec<(usize, i64)> = prev
+                    let next: Vec<_> = prev
                         .iter()
                         .copied()
-                        .filter(|&(vw, _)| !self.values_conflict(val, vw))
+                        .filter(|&(vw, _)| !self.conflicts(val, vw))
                         .collect();
-                    self.trail.push(TrailOp::RestoreDom { node: w, prev });
-                    if filtered.is_empty() {
+                    if rec {
+                        self.trail.push((w, Some(prev)));
+                    }
+                    if next.is_empty() {
                         return false;
                     }
-                    if filtered.len() == 1 {
-                        queue.push((w, filtered[0].0));
+                    if rec && next.len() == 1 {
+                        q.push((w, next[0].0));
                     }
-                    self.dom[w] = filtered;
+                    self.dom[w] = next;
                 }
             }
             for &(w, weight) in &self.prob.affinity_adj[u] {
                 if !self.alive[w] || self.assigned[w].is_some() {
                     continue;
                 }
-                let prev = self.dom[w].clone();
-                self.trail.push(TrailOp::RestoreDom { node: w, prev });
-                for entry in &mut self.dom[w] {
-                    if entry.0 != val {
-                        entry.1 = entry.1.saturating_add(weight);
+                if rec {
+                    self.trail.push((w, Some(self.dom[w].clone())));
+                }
+                for e in &mut self.dom[w] {
+                    if e.0 != val {
+                        e.1 = e.1.saturating_add(weight);
                     }
                 }
             }
         }
         true
     }
-
-    fn undo_to(&mut self, mark: usize) {
-        while self.trail.len() > mark {
-            match self.trail.pop().expect("trail non-empty") {
-                TrailOp::RestoreDom { node, prev } => self.dom[node] = prev,
-                TrailOp::Unassign { node } => self.assigned[node] = None,
-            }
-        }
-    }
 }
 
 fn refine_one_opt(prob: &Problem, assigned: &mut [usize]) {
+    let cost = |a: &[usize], g: usize, v: usize, base: i64| {
+        prob.affinity_adj[g]
+            .iter()
+            .filter(|&&(w, _)| a[w] != v)
+            .fold(base, |acc, &(_, w)| acc.saturating_add(w))
+    };
     for _ in 0..2 {
         let mut improved = false;
-        for g in 0..prob.num_groups {
+        for g in 0..prob.orig_dom.len() {
             if prob.orig_dom[g].len() <= 1 {
                 continue;
             }
-            let cur_val = assigned[g];
-            let mut best_val = cur_val;
-            let mut best_cost = local_cost(prob, assigned, g, cur_val);
-            for &(cand, base_cost) in &prob.orig_dom[g] {
-                if cand == cur_val {
-                    continue;
-                }
-                if prob.conflict_adj[g]
-                    .iter()
-                    .any(|&w| prob.val_conflicts[cand].binary_search(&assigned[w]).is_ok())
+            let cur = assigned[g];
+            let cur_base = prob.orig_dom[g]
+                .binary_search_by_key(&cur, |&(v, _)| v)
+                .ok()
+                .map_or(i64::MAX / 4, |i| prob.orig_dom[g][i].1);
+            let mut best = (cost(assigned, g, cur, cur_base), cur);
+            for &(cand, base) in &prob.orig_dom[g] {
+                if cand != cur
+                    && !prob.conflict_adj[g]
+                        .iter()
+                        .any(|&w| prob.val_conflicts[cand].binary_search(&assigned[w]).is_ok())
                 {
-                    continue;
-                }
-                let cost = local_cost_with_base(prob, assigned, g, cand, base_cost);
-                if (cost, cand) < (best_cost, best_val) {
-                    best_cost = cost;
-                    best_val = cand;
+                    best = best.min((cost(assigned, g, cand, base), cand));
                 }
             }
-            if best_val != cur_val {
-                assigned[g] = best_val;
+            if best.1 != cur {
+                assigned[g] = best.1;
                 improved = true;
             }
         }
@@ -700,28 +540,4 @@ fn refine_one_opt(prob: &Problem, assigned: &mut [usize]) {
             break;
         }
     }
-}
-
-fn local_cost(prob: &Problem, assigned: &[usize], g: usize, val: usize) -> i64 {
-    let base = prob.orig_dom[g]
-        .binary_search_by_key(&val, |&(v, _)| v)
-        .ok()
-        .map_or(i64::MAX / 4, |i| prob.orig_dom[g][i].1);
-    local_cost_with_base(prob, assigned, g, val, base)
-}
-
-fn local_cost_with_base(
-    prob: &Problem,
-    assigned: &[usize],
-    g: usize,
-    val: usize,
-    base: i64,
-) -> i64 {
-    let mut total = base;
-    for &(w, weight) in &prob.affinity_adj[g] {
-        if assigned[w] != val {
-            total = total.saturating_add(weight);
-        }
-    }
-    total
 }

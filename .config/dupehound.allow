@@ -81,7 +81,3 @@ libs/adt/src/apint.rs::add_words libs/adt/src/apint.rs::sub_words
 # with 512-bit intrinsics. Each requires its own target feature and vector types.
 libs/adt/src/simd/x86.rs::and_words libs/adt/src/simd/x86.rs::and_words
 
-# rust_rule passes a write-only WriteState to seminaive matching callbacks.
-# rust_rule_full passes readable FullState to full matching callbacks. The
-# typed adapters preserve these capabilities; EGraph::rust_rule shares registration.
-libs/egglog/src/prelude.rs::rust_rule libs/egglog/src/prelude.rs::rust_rule_full

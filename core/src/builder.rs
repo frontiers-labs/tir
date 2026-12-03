@@ -4,7 +4,7 @@ use std::{
     sync::atomic::AtomicU32,
 };
 
-use tir_egglog::{Database, EGraph, Value as EggValue};
+use tir_egglog::{Database, Value as EggValue};
 
 use crate::{
     BlockId, InsertionPoint, NewOp, OpHandle, OpId, RegionId, TypeId, Value, ValueId,
@@ -27,7 +27,7 @@ mod fixups {
 /// Construction and mutation handle for the IR relations.
 #[derive(Clone, Copy)]
 pub struct IrBuilder<'a> {
-    engine: &'a RefCell<EGraph>,
+    engine: &'a RefCell<Database>,
     keys: &'a Keys,
     terms: &'a Terms,
     next_id: &'a AtomicU32,
@@ -36,7 +36,7 @@ pub struct IrBuilder<'a> {
 
 impl<'a> IrBuilder<'a> {
     pub(crate) fn new(
-        engine: &'a RefCell<EGraph>,
+        engine: &'a RefCell<Database>,
         keys: &'a Keys,
         terms: &'a Terms,
         next_id: &'a AtomicU32,
@@ -52,7 +52,7 @@ impl<'a> IrBuilder<'a> {
     }
 
     fn database_mut(&self) -> RefMut<'_, Database> {
-        RefMut::map(self.engine.borrow_mut(), EGraph::database_mut)
+        self.engine.borrow_mut()
     }
 
     fn view(&self) -> IrView<'_> {

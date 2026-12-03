@@ -110,14 +110,13 @@ pub(crate) fn bind(db: &mut tir_egglog::Database) -> Result<(), tir_egglog::Erro
 /// Check the signatures and contextual typing obligations in the current database.
 pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
     let (signatures, contextual) = {
-        let mut engine = context.egraph();
-        let db = engine.database_mut();
+        let mut db = context.database_mut();
         let diagnostics = (|| -> QueryResult<_> {
-            let contracts = contract::Contracts::bind(db)?;
-            let result = generated::check(db, &contracts.inputs())?;
+            let contracts = contract::Contracts::bind(&mut db)?;
+            let result = generated::check(&mut db, &contracts.inputs())?;
             Ok((
-                result.signatures(db)?.collect::<QueryResult<Vec<_>>>()?,
-                result.contextual(db)?.collect::<QueryResult<Vec<_>>>()?,
+                result.signatures(&db)?.collect::<QueryResult<Vec<_>>>()?,
+                result.contextual(&db)?.collect::<QueryResult<Vec<_>>>()?,
             ))
         })();
         db.collect_local_tables();

@@ -292,10 +292,8 @@ fn assert_scoped_scalars(db: &mut tir_egglog::Database) {
 
 #[test]
 fn scoped_values_and_queries_use_their_captured_inputs() {
-    use tir_egglog::Color;
-
-    let mut engine = tir_egglog::EGraph::default();
-    let db = engine.database_mut();
+    let mut db = tir_egglog::Database::new();
+    let db = &mut db;
     rules::install_schema(db).unwrap();
     assert_scoped_scalars(db);
 
@@ -311,7 +309,7 @@ fn scoped_values_and_queries_use_their_captured_inputs() {
     let input = program.lookup_probe_term_input().unwrap().unwrap();
     program.insert_probe_seen((original,)).unwrap();
     program.insert_probe_alternate((input,)).unwrap();
-    let color = program.color(&[Color::BASE]);
+    let color = program.color();
 
     let held = rules::scoped_query_in(db, color).unwrap();
     assert!(held.contains(db, original, true).unwrap());

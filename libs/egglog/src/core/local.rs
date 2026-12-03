@@ -5,40 +5,28 @@ use std::sync::{Arc, Weak};
 use tir_adt::FxBuildHasher;
 use tir_adt::simd::hash_row;
 
-use super::database::{RowIds, Write};
+use super::database::RowIds;
 use super::uf::ClassRoots;
 use super::{
-    Color, Database, DatabaseId, Error, IndexId, Rows, Table, TableId, TableKind, TableSchema,
-    Value,
+    Color, Database, DatabaseId, Error, IndexId, Rows, Table, TableId, TableSchema, Value,
 };
 use crate::{Extractor, TermDag, TermId};
 
-#[derive(Debug)]
-struct Lease {
-    database: DatabaseId,
-    table: TableId,
-}
+type MemoKey = (&'static str, Vec<Value>, Color);
+type MemoVal = (Vec<u64>, Box<dyn Any + Send + Sync>);
 
 /// Keeps the rows and indexes of a database-local table alive.
 #[derive(Clone, Debug)]
-pub struct LocalTable(Arc<Lease>);
+pub struct LocalTable(Arc<(DatabaseId, TableId)>);
 
 impl LocalTable {
-    /// Gets the table ID in the owning database. Keep a handle alive while using the ID.
     pub fn id(&self, db: &Database) -> Result<TableId, Error> {
-        if self.0.database != db.id() {
-            return Err(Error::ForeignLocalTable);
-        }
-        Ok(self.0.table)
+        (self.0.0 == db.id())
+            .then_some(self.0.1)
+            .ok_or(Error::ForeignLocalTable)
     }
 
-    /// Captures the current rows and e-class equality of the rebuilt color.
-    pub fn capture(&self, db: &Database, color: Color) -> Result<CapturedTable, Error> {
-        self.capture_with_terms(db, color, &[])
-    }
-
-    /// Also captures the extractable terms of the e-classes in `columns` of
-    /// the nonsubsumed rows.
+    /// Captures the visible rows, e-class equality, and extractable terms for `columns`.
     pub fn capture_with_terms(
         &self,
         db: &Database,
@@ -46,45 +34,41 @@ impl LocalTable {
         columns: &[usize],
     ) -> Result<CapturedTable, Error> {
         let id = self.id(db)?;
-        if !db.colors.contains(color) {
-            return Err(Error::Unsupported(
-                "cannot capture a table in a dropped color".to_owned(),
-            ));
-        }
+        let src = db.color_db(color).ok_or_else(|| {
+            Error::Unsupported("cannot capture a table in a dropped color".into())
+        })?;
         let schema = &db.tables[id.index()].schema;
-        if !columns.iter().all(|column| schema.ids.contains(column)) {
+        if !columns.iter().all(|c| schema.ids.contains(c)) {
             return Err(Error::Unsupported(
-                "captured term columns must hold e-classes".to_owned(),
+                "captured term columns must hold e-classes".into(),
             ));
         }
         let mut table = Table::new(schema.clone());
-        let mut cells = Vec::with_capacity(schema.columns.len());
-        let mut roots = BTreeSet::new();
+        let (mut cells, mut roots) = (Vec::with_capacity(schema.columns.len()), BTreeSet::new());
         for row in db.rows_in(color, id) {
             cells.clear();
             cells.extend(row.values().map(Value::raw));
-            let subsumed = row.is_subsumed();
-            if !subsumed {
-                roots.extend(columns.iter().map(|&column| db.find_in(color, row[column])));
+            let sub = row.is_subsumed();
+            if !sub {
+                roots.extend(columns.iter().map(|&c| src.find(row[c])));
             }
             table.push(
                 &cells,
                 hash_row(&cells[..schema.keys]),
                 row.timestamp(),
-                subsumed,
+                sub,
             );
         }
         let mut terms = TermDag::default();
         let term_roots = if roots.is_empty() {
             HashMap::default()
         } else {
-            Extractor::new_in(db, color).best_terms(&mut terms, roots)
+            Extractor::new(src).best_terms(&mut terms, roots)
         };
         Ok(CapturedTable(Arc::new(Captured {
             local: self.clone(),
             table,
-            base: db.uf.capture(),
-            color: db.colors.capture_classes(color),
+            roots: src.uf.capture(),
             terms,
             term_roots,
         })))
@@ -98,34 +82,25 @@ pub struct CapturedTable(Arc<Captured>);
 struct Captured {
     local: LocalTable,
     table: Table,
-    base: Arc<ClassRoots>,
-    color: ClassRoots,
+    roots: Arc<ClassRoots>,
     terms: TermDag,
     term_roots: HashMap<Value, TermId, FxBuildHasher>,
 }
 
 impl CapturedTable {
-    /// The live local table handle for binding the table to a compiled schedule.
     pub fn table(&self) -> &LocalTable {
         &self.0.local
     }
-
-    /// The captured rows, including subsumed rows.
     pub fn rows(&self) -> Rows<'_> {
         Rows {
             table: &self.0.table,
             ids: RowIds::Log(0..self.0.table.len() as u32),
         }
     }
-
-    /// Resolves an e-class in the equality view at capture time.
     pub fn find(&self, value: Value) -> Value {
         let id = value.raw();
-        let root = self.0.base.get(&id).copied().unwrap_or(id);
-        Value::new(self.0.color.get(&root).copied().unwrap_or(root))
+        Value::new(self.0.roots.get(&id).copied().unwrap_or(id))
     }
-
-    /// The captured term for an e-class in the requested columns.
     pub fn best(&self, value: Value) -> Result<(&TermDag, TermId), Error> {
         self.0
             .term_roots
@@ -135,31 +110,14 @@ impl CapturedTable {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct MemoKey {
-    function: &'static str,
-    args: Vec<Value>,
-    color: Color,
-}
-
-struct MemoEntry {
-    revision: Vec<u64>,
-    result: Box<dyn Any + Send + Sync>,
-}
-
-#[derive(Clone)]
-struct LocalSlot {
-    lease: Weak<Lease>,
-    dependencies: Vec<TableId>,
-}
+type LocalSlot = (Weak<(DatabaseId, TableId)>, Vec<TableId>);
 
 #[derive(Default)]
 pub(crate) struct LocalTables {
-    // A vacant slot stays out of the named schema until an anonymous table reuses it.
     slots: BTreeMap<TableId, Option<LocalSlot>>,
     pub(crate) vacant_tables: Vec<TableId>,
     pub(crate) vacant_indexes: Vec<IndexId>,
-    memo: HashMap<MemoKey, MemoEntry, FxBuildHasher>,
+    memo: HashMap<MemoKey, MemoVal, FxBuildHasher>,
 }
 
 impl Clone for LocalTables {
@@ -177,14 +135,11 @@ impl LocalTables {
     pub(crate) fn contains(&self, table: TableId) -> bool {
         self.slots.contains_key(&table)
     }
-
     fn vacant(&self, table: TableId) -> bool {
         matches!(self.slots.get(&table), Some(None))
     }
-
-    pub(crate) fn forget_colors(&mut self, gone: &[bool]) {
-        self.memo
-            .retain(|key, _| !gone.get(key.color.index()).is_some_and(|&dropped| dropped));
+    pub(crate) fn forget_color(&mut self, color: Color) {
+        self.memo.retain(|(_, _, c), _| *c != color);
     }
 }
 
@@ -201,22 +156,11 @@ impl Database {
         }
     }
 
-    pub(crate) fn lease_local_table(
-        &mut self,
-        table: TableId,
-        dependencies: Vec<TableId>,
-    ) -> LocalTable {
-        let lease = Arc::new(Lease {
-            database: self.id(),
-            table,
-        });
-        self.locals.slots.insert(
-            table,
-            Some(LocalSlot {
-                lease: Arc::downgrade(&lease),
-                dependencies,
-            }),
-        );
+    pub(crate) fn lease_local_table(&mut self, table: TableId, deps: Vec<TableId>) -> LocalTable {
+        let lease = Arc::new((self.id(), table));
+        self.locals
+            .slots
+            .insert(table, Some((Arc::downgrade(&lease), deps)));
         LocalTable(lease)
     }
 
@@ -228,28 +172,26 @@ impl Database {
         let mut pending: Vec<TableId> = slots
             .values()
             .flatten()
-            .filter_map(|slot| slot.lease.upgrade())
-            .filter(|lease| lease.database == owner)
-            .map(|lease| lease.table)
+            .filter_map(|(w, _)| w.upgrade().filter(|l| l.0 == owner))
+            .map(|l| l.1)
             .collect();
-        while let Some(table) = pending.pop() {
-            if retained.insert(table)
-                && let Some(Some(slot)) = slots.get(&table)
+        while let Some(t) = pending.pop() {
+            if retained.insert(t)
+                && let Some(Some((_, deps))) = slots.get(&t)
             {
-                pending.extend(&slot.dependencies);
+                pending.extend(deps);
             }
         }
         let mut collected = false;
         for (&id, slot) in slots {
-            if slot.is_none() || retained.contains(&id) {
-                continue;
+            if slot.is_some() && !retained.contains(&id) {
+                *slot = None;
+                collected = true;
+                self.locals.vacant_tables.push(id);
+                let schema = TableSchema::empty();
+                self.colors.reset_table(id, &schema);
+                self.tables[id.index()] = Table::new(schema);
             }
-            *slot = None;
-            collected = true;
-            self.locals.vacant_tables.push(id);
-            let schema = vacant_schema();
-            self.colors.reset_table(id, &schema);
-            self.tables[id.index()] = Table::new(schema);
         }
         if !collected {
             return;
@@ -260,17 +202,11 @@ impl Database {
                 self.locals.vacant_indexes.push(IndexId::new(i));
             }
         }
-        self.pending.retain(|write| {
-            let (Write::Insert(table, _) | Write::Remove(table, _) | Write::Subsume(table, _)) =
-                write;
-            !self.locals.vacant(*table)
-        });
-        self.predicted
-            .retain(|(table, _), _| !self.locals.vacant(*table));
+        self.pending.retain(|(t, _)| !self.locals.vacant(*t));
+        self.predicted.retain(|(t, _), _| !self.locals.vacant(*t));
     }
 
     /// Clones the database and retains the specified local tables in the clone.
-    /// The returned handles follow the order in `tables`.
     pub fn clone_with_local_tables(
         &self,
         tables: &[&LocalTable],
@@ -278,26 +214,27 @@ impl Database {
         for table in tables {
             table.id(self)?;
         }
-        let mut db = self.clone_storage();
+        let mut db = self.clone_inner(true);
         let mut retained = BTreeMap::new();
         let results = tables
             .iter()
-            .map(|table| {
-                let id = table.0.table;
-                let handle = retained.entry(id).or_insert_with(|| {
-                    let dependencies = self.locals.slots[&id]
-                        .as_ref()
-                        .map_or_else(Vec::new, |slot| slot.dependencies.clone());
-                    db.lease_local_table(id, dependencies)
-                });
-                handle.clone()
+            .map(|t| {
+                let id = t.0.1;
+                retained
+                    .entry(id)
+                    .or_insert_with(|| {
+                        let deps = self.locals.slots[&id]
+                            .as_ref()
+                            .map_or_else(Vec::new, |(_, d)| d.clone());
+                        db.lease_local_table(id, deps)
+                    })
+                    .clone()
             })
             .collect();
         db.collect_local_tables();
         Ok((db, results))
     }
 
-    /// Gets a memoized result for this view and drops any stale result for the same key.
     pub fn memo_result<T: Clone + Send + Sync + 'static>(
         &mut self,
         function: &'static str,
@@ -305,20 +242,14 @@ impl Database {
         color: Color,
         revision: &[u64],
     ) -> Option<T> {
-        let key = MemoKey {
-            function,
-            args: args.to_vec(),
-            color,
-        };
-        let entry = self.locals.memo.get(&key)?;
-        if entry.revision == revision {
-            return entry.result.downcast_ref::<T>().cloned();
+        let key = (function, args.to_vec(), color);
+        if self.locals.memo.get(&key)?.0 == revision {
+            return self.locals.memo[&key].1.downcast_ref::<T>().cloned();
         }
         self.locals.memo.remove(&key);
         None
     }
 
-    /// Keeps a function's result alive while it is memoized.
     pub fn store_memo_result<T: Send + Sync + 'static>(
         &mut self,
         function: &'static str,
@@ -327,34 +258,9 @@ impl Database {
         revision: Vec<u64>,
         result: T,
     ) {
-        let key = MemoKey {
-            function,
-            args: args.to_vec(),
-            color,
-        };
         self.locals.memo.insert(
-            key,
-            MemoEntry {
-                revision,
-                result: Box::new(result),
-            },
+            (function, args.to_vec(), color),
+            (revision, Box::new(result)),
         );
-    }
-}
-
-fn vacant_schema() -> TableSchema {
-    TableSchema {
-        name: String::new(),
-        kind: TableKind::Relation,
-        columns: Vec::new(),
-        keys: 0,
-        merge: None,
-        shapes: Vec::new(),
-        ids: Vec::new(),
-        native: Vec::new(),
-        symmetries: Vec::new(),
-        cost: None,
-        unextractable: true,
-        default: None,
     }
 }

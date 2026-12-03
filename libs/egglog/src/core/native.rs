@@ -94,17 +94,4 @@ impl Database {
             }
         })
     }
-
-    /// Admit a declaration for a Rust witness that owns a checked contract.
-    pub fn admit_declaration<W: 'static>(&mut self, declaration: NativeIdentity) {
-        self.base
-            .admissions
-            .insert((TypeId::of::<W>(), declaration));
-    }
-
-    pub fn admits_declaration<W: 'static>(&self, declaration: NativeIdentity) -> bool {
-        self.base
-            .admissions
-            .contains(&(TypeId::of::<W>(), declaration))
-    }
 }

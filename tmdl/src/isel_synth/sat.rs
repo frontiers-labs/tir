@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use tir_cdsl::CheckedProgram;
 use tir_cdsl::erase::{EraseMode, MlDecl, MlStep};
 use tir_cdsl::tegg::IrSchedule;
-use tir_egglog::{Color, Database, EGraph, Program, Schedule};
+use tir_egglog::{Color, Database, Program, Schedule};
 
 use crate::error::TMDLError;
 
@@ -161,11 +161,10 @@ pub(crate) fn synthesize_rules(
 
     let matcher = compile_matcher(&canon, isa, &comp)?;
     for batch in batches.values() {
-        let mut eng = EGraph::default();
-        let db = eng.database_mut();
-        let _ = Program::from_bytes(&matcher.catalog, db).map_err(ce)?;
+        let mut db = Database::new();
+        let _ = Program::load(&matcher.catalog, &mut db).map_err(ce)?;
         let nb = {
-            let mut p = SynthProg::load(db).map_err(ce)?;
+            let mut p = SynthProg::load(&mut db).map_err(ce)?;
             let nb = p.entry_sem_no_bind(0).map_err(ce)?;
             for s in batch {
                 let r = ins_sem(&mut p, &s.sem)?;
@@ -173,12 +172,12 @@ pub(crate) fn synthesize_rules(
             }
             nb.value().raw()
         };
-        let mut prog = Program::from_bytes(&matcher.code, db).map_err(ce)?;
+        let mut prog = Program::load(&matcher.code, &mut db).map_err(ce)?;
         for sched in &matcher.schedules {
-            prog.run(db, sched, &[]).map_err(ce)?;
+            prog.run(&mut db, sched, &[]).map_err(ce)?;
             db.rebuild().map_err(ce)?;
         }
-        for r in extract_covers(db, nb, batch, isa, &comp)? {
+        for r in extract_covers(&mut db, nb, batch, isa, &comp)? {
             cov.insert(r.0.id.clone());
             all.push(r);
         }
@@ -311,18 +310,17 @@ fn passthrough(s: &SourceOp, isa: &TargetIsa) -> Option<SynthRule> {
 }
 
 fn canon_targets(items: &[(usize, Sem)]) -> Result<Vec<(usize, CSem)>, TMDLError> {
-    let mut eng = EGraph::default();
-    let db = eng.database_mut();
-    synth_cdsl::install_schema(db).map_err(ce)?;
+    let mut db = Database::new();
+    synth_cdsl::install_schema(&mut db).map_err(ce)?;
     {
-        let mut p = SynthProg::load(db).map_err(ce)?;
+        let mut p = SynthProg::load(&mut db).map_err(ce)?;
         for (i, (_, s)) in items.iter().enumerate() {
             let c = ins_sem(&mut p, s)?;
             p.insert_target_root((i as i64, c)).map_err(ce)?;
         }
     }
-    synth_cdsl::run_normalize(()).run(db).map_err(ce)?;
-    let p = SynthProg::load(db).map_err(ce)?;
+    synth_cdsl::run_normalize(()).run(&mut db).map_err(ce)?;
+    let p = SynthProg::load(&mut db).map_err(ce)?;
     let mut dec: HashMap<usize, CSem> =
         collect_res(p.target_root().map(|r| r.map(|(i, c)| (i as usize, c))))?;
     Ok(items

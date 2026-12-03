@@ -43,8 +43,6 @@ modules = [
 [selectors.egglog_engine]
 modules = [
     "tir_egglog::core::**",
-    "tir_egglog::exec_state::**",
-    "tir_egglog::plan::**",
     "tir_egglog::sort::**",
     "tir_egglog::termdag::**",
 ]

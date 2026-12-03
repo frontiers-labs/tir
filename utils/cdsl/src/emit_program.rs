@@ -64,7 +64,7 @@ fn container_kind_path(kind: ContainerKind) -> &'static str {
     match kind {
         ContainerKind::Vec => "::tir_egglog::sort::VecKind",
         ContainerKind::Set => "::tir_egglog::sort::SetKind",
-        ContainerKind::MultiSet => "::tir_egglog::sort::MultiSetKind",
+        ContainerKind::MultiSet => unreachable!("MultiSet is unsupported"),
         ContainerKind::Map => "::tir_egglog::sort::MapKind",
         ContainerKind::Pair => "::tir_egglog::sort::PairKind",
     }
@@ -387,37 +387,37 @@ fn codec_decode_cell(c: &MlCodec, db: &str, val: &str, captured: Option<&str>) -
 fn codec_decode_term(c: &MlCodec, arg: &str, box_enum: bool) -> String {
     match c {
         MlCodec::Int => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => *v, _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Int(v)) => *v, _ => return Err(invalid()) }}"
         ),
         MlCodec::Bool => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Bool(v)) => *v, _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Bool(v)) => *v, _ => return Err(invalid()) }}"
         ),
         MlCodec::Str => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::String(v)) => v.clone(), _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::String(v)) => v.clone(), _ => return Err(invalid()) }}"
         ),
         MlCodec::Unit => "()".to_owned(),
         MlCodec::BigInt => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if (tag == \"from-string\" || tag == \"from_string\") && xs.len() == 1 => match terms.get(xs[0]) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::String(s)) => s.parse::<::tir_egglog::sort::BigInt>().map_err(|_| invalid())?, _ => return Err(invalid()) }}, ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => ::tir_egglog::sort::BigInt::new(*v), _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::App(tag, xs) if (tag == \"from-string\" || tag == \"from_string\") && xs.len() == 1 => match terms.get(xs[0]) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::String(s)) => s.parse::<::tir_egglog::sort::BigInt>().map_err(|_| invalid())?, _ => return Err(invalid()) }}, ::tir_egglog::Term::Lit(::tir_egglog::Literal::Int(v)) => ::tir_egglog::sort::BigInt::new(*v), _ => return Err(invalid()) }}"
         ),
         MlCodec::NativeId => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => *v, _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Native(v)) => *v, _ => return Err(invalid()) }}"
         ),
         MlCodec::NewtypeInt {
             rust_name,
             wide: true,
             ..
         } => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => {rust_name}::from_raw(*v), _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Int(v)) => {rust_name}::from_raw(*v), _ => return Err(invalid()) }}"
         ),
         MlCodec::NewtypeInt {
             rust_name,
             wide: false,
             ..
         } => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Int(v)) => {rust_name}::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Int(v)) => {rust_name}::from_raw(u32::try_from(*v)?), _ => return Err(invalid()) }}"
         ),
         MlCodec::NewtypeNative { rust_name } => format!(
-            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::prelude::Literal::Native(v)) => {rust_name}::decode(_db, *v)?, _ => return Err(invalid()) }}"
+            "match terms.get(*{arg}) {{ ::tir_egglog::Term::Lit(::tir_egglog::Literal::Native(v)) => {rust_name}::decode(_db, *v)?, _ => return Err(invalid()) }}"
         ),
         MlCodec::NewtypeEq {
             rust_name,
@@ -1505,7 +1505,7 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
             let locals_lit: Vec<String> = memo.locals.iter().map(|s| format!("{s:?}")).collect();
             let _ = writeln!(
                 out,
-                "    let (mut prog, tables) = ::tir_egglog::Program::from_static_with_tables({frame_const}, db, &[{}], &[])\n\
+                "    let (mut prog, tables) = ::tir_egglog::Program::load_with_tables({frame_const}, db, &[{}], &[])\n\
                  \x20       .map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?;",
                 locals_lit.join(", ")
             );
@@ -1540,7 +1540,7 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
             let locals_lit: Vec<String> = memo.locals.iter().map(|s| format!("{s:?}")).collect();
             let _ = writeln!(
                 out,
-                "    let (mut prog, tables) = ::tir_egglog::Program::from_static_with_tables(FRAME_BYTES, db, &[{}], &[])\n\
+                "    let (mut prog, tables) = ::tir_egglog::Program::load_with_tables(FRAME_BYTES, db, &[{}], &[])\n\
                  \x20       .map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?;",
                 locals_lit.join(", ")
             );
@@ -1580,7 +1580,7 @@ fn emit_program_memo(sig: &Signature, memo: &MlProgramMemo, out: &mut String, is
                     memo.locals.iter().map(|s| format!("{s:?}")).collect();
                 let _ = writeln!(
                     out,
-                    "    let (mut prog, tables) = ::tir_egglog::Program::from_static_with_tables(FRAME_BYTES, db, &[{}], &[])\n\
+                    "    let (mut prog, tables) = ::tir_egglog::Program::load_with_tables(FRAME_BYTES, db, &[{}], &[])\n\
                      \x20       .map_err(|e| ::tir_egglog::Error::Unsupported(e.to_string()))?;",
                     locals_lit.join(", ")
                 );
@@ -1667,12 +1667,12 @@ fn emit_isolated_query(
     let _ = writeln!(
         out,
         "pub fn {name}_input_tables(db: &mut ::tir_egglog::Database) -> DecodeResult<Vec<(String, ::tir_egglog::LocalTable)>> {{\n\
-         \x20   let (_, tables) = ::tir_egglog::Program::from_static_local({frame}, db, &[])?;\n\
+         \x20   let (_, tables) = ::tir_egglog::Program::load_local({frame}, db, &[])?;\n\
          \x20   Ok(tables)\n\
          }}\n\
          pub fn {name}(db: &mut ::tir_egglog::Database, inputs: &[(&str, &::tir_egglog::LocalTable)]) -> DecodeResult<{ret_ty}> {{\n\
          \x20   let names = [{}];\n\
-         \x20   let (mut program, tables) = ::tir_egglog::Program::from_static_with_tables({frame}, db, &names, inputs)?;\n\
+         \x20   let (mut program, tables) = ::tir_egglog::Program::load_with_tables({frame}, db, &names, inputs)?;\n\
          \x20   let color = ::tir_egglog::Color::BASE;\n\
          \x20   program.run_in(db, color, &{schedule}(), &[])?;",
         locals.join(", ")
@@ -1695,7 +1695,6 @@ fn emit_isolated_query(
 fn emit_schedule_items(s: &MlScheduleDecl, top_out: &mut String, methods_out: &mut String) {
     let sname = &s.rust_name;
     let sched_fn = format!("schedule_{sname}");
-    let run_fn = format!("run_{sname}");
     let method_name = escape_rust_ident(sname);
 
     let _ = write!(top_out, "pub fn {sched_fn}() -> ::tir_egglog::Schedule {{ ");
@@ -1703,15 +1702,8 @@ fn emit_schedule_items(s: &MlScheduleDecl, top_out: &mut String, methods_out: &m
     top_out.push_str(" }\n\n");
 
     let _ = writeln!(
-        top_out,
-        "pub fn {run_fn}(engine: &mut ::tir_egglog::EGraph) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {{\n\
-         \x20   engine.run_schedule(&{sched_fn}())\n\
-         }}\n"
-    );
-
-    let _ = writeln!(
         methods_out,
-        "    pub fn {method_name}(&mut self) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {{\n\
+        "    pub fn {method_name}(&mut self) -> Result<bool, ::tir_egglog::Error> {{\n\
          \x20       self.code.run(self.db, &{sched_fn}(), &[])\n\
          \x20   }}"
     );
@@ -1835,8 +1827,7 @@ fn emit_executable(sig: &Signature, executable: &MlExecutable, out: &mut String)
                     let _ = write!(out, "], &{carries:?}, {refines:?}, ");
                     match cost {
                         MlCostModel::Expr(expr) => {
-                            let _ =
-                                write!(out, "::tir_egglog::CostSpec::Additive({expr}.0.node_cost)");
+                            out.push_str(expr);
                         }
                         MlCostModel::KeyedTable {
                             ctor_table,
@@ -1890,7 +1881,7 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
     out.push_str(";\n\n");
     out.push_str(
         "#[allow(clippy::cognitive_complexity)]\npub fn install_schema(db: &mut ::tir_egglog::Database) -> DecodeResult<()> {\n\
-         \x20   let _ = ::tir_egglog::Program::from_static(CATALOG, db)?;\n",
+         \x20   let _ = ::tir_egglog::Program::load(CATALOG, db)?;\n",
     );
     for (i, op) in b.linked_ops.iter().enumerate() {
         let _ = writeln!(
@@ -1902,7 +1893,7 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
     out.push_str("    Ok(())\n}\n\n");
     out.push_str(
         "#[allow(dead_code, clippy::cognitive_complexity)]\nfn __install_schema_load(db: &mut ::tir_egglog::Database) -> Result<(), ::tir_egglog::LoadError> {\n\
-         \x20   let _ = ::tir_egglog::Program::from_static(CATALOG, db)?;\n",
+         \x20   let _ = ::tir_egglog::Program::load(CATALOG, db)?;\n",
     );
     for (i, op) in b.linked_ops.iter().enumerate() {
         let _ = writeln!(
@@ -1938,12 +1929,7 @@ fn emit_bundle(sig: &Signature, b: &MlProgramBundle, catalog_only: bool, isolate
         emit_byte_literal(code_bytes, &mut out);
         out.push_str(";\n\n");
         out.push_str(
-            "pub fn attach(engine: &mut ::tir_egglog::EGraph) -> Result<(), Box<dyn std::error::Error>> {\n\
-             \x20   install_schema(engine.database_mut())?;\n\
-             \x20   engine.attach_program(CODE)?;\n\
-             \x20   Ok(())\n\
-             }\n\n\
-             pub fn executable() -> ::tir_egglog::Executable {\n\
+            "pub fn executable() -> ::tir_egglog::Executable {\n\
              \x20   ::tir_egglog::Executable::from_static_local(CODE, Some(__bind_linked_ops))\n\
              }\n\n",
         );
@@ -2056,7 +2042,7 @@ fn emit_program_struct(
     );
     if has_code {
         out.push_str(
-            "        let (code, _) = ::tir_egglog::Program::from_static_with_tables(CODE, db, &[], inputs)?;\n",
+            "        let (code, _) = ::tir_egglog::Program::load_with_tables(CODE, db, &[], inputs)?;\n",
         );
     }
     if !exported_tables.is_empty() {
@@ -2090,7 +2076,7 @@ fn emit_program_struct(
              \x20       db: &'db mut ::tir_egglog::Database,\n\
              \x20       inputs: &[(&str, &::tir_egglog::LocalTable)],\n\
              \x20   ) -> DecodeResult<Self> {\n\
-             \x20       let (code, locals) = ::tir_egglog::Program::from_static_local(CODE, db, inputs)?;\n",
+             \x20       let (code, locals) = ::tir_egglog::Program::load_local(CODE, db, inputs)?;\n",
         );
         if !exported_tables.is_empty() {
             out.push_str(
@@ -2124,7 +2110,7 @@ fn emit_program_struct(
     // Common utility methods
     out.push_str(
         "    pub fn rebuild(&mut self) -> Result<(), ::tir_egglog::Error> { self.db.rebuild() }\n\
-         \x20   pub fn color(&mut self, parents: &[::tir_egglog::Color]) -> ::tir_egglog::Color { self.db.color(parents) }\n\
+         \x20   pub fn color(&mut self) -> ::tir_egglog::Color { self.db.color() }\n\
          \x20   pub fn union_in<T>(&mut self, color: ::tir_egglog::Color, a: Class<T>, b: Class<T>) -> Result<(), ::tir_egglog::Error> {\n\
          \x20       let av = a.value_for(self.db.id())?;\n\
          \x20       let bv = b.value_for(self.db.id())?;\n\
@@ -2142,23 +2128,14 @@ fn emit_program_struct(
 
     if has_code {
         out.push_str(
-            "    pub fn run_schedule(&mut self, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
+            "    pub fn run_schedule(&mut self, schedule: &::tir_egglog::Schedule) -> Result<bool, ::tir_egglog::Error> {\n\
              \x20       self.code.run(self.db, schedule, &[])\n\
              \x20   }\n\
              \x20   pub fn load_rules(&mut self, collection: &::tir_egglog::RuleCollection) -> Result<(::tir_egglog::Program, &'static str), ::tir_egglog::LoadError> {\n\
              \x20       collection.load(self.db)\n\
              \x20   }\n\
-             \x20   pub fn run_rules(&mut self, program: &mut ::tir_egglog::Program, schedule: &::tir_egglog::Schedule) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
+             \x20   pub fn run_rules(&mut self, program: &mut ::tir_egglog::Program, schedule: &::tir_egglog::Schedule) -> Result<bool, ::tir_egglog::Error> {\n\
              \x20       program.run(self.db, schedule, &[])\n\
-             \x20   }\n\
-             \x20   pub fn run_schedule_with_after(\n\
-             \x20       &mut self,\n\
-             \x20       schedule: &::tir_egglog::Schedule,\n\
-             \x20       phase: &str,\n\
-             \x20       extras: &mut [(&mut ::tir_egglog::Program, &str)],\n\
-             \x20       after: impl FnMut(&mut ::tir_egglog::Database) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error>,\n\
-             \x20   ) -> Result<::tir_egglog::RunReport, ::tir_egglog::Error> {\n\
-             \x20       self.code.run_with_after(self.db, schedule, &[], phase, extras, after)\n\
              \x20   }\n",
         );
     }
