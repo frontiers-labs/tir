@@ -57,7 +57,7 @@ use scheduler::SchedulerRecord;
 pub use sort::Sort;
 use sort::{EqSort, MkSort, PROBE, Presort};
 pub use termdag::{OrdTerm, Term, TermDag, TermId};
-pub use vm::{AnalysisSpec, Executable, LoadError, Program, RootSpec, SeedValue};
+pub use vm::{AnalysisSpec, CostSpec, Executable, LoadError, Program, RootSpec, SeedValue};
 
 pub const GLOBAL_NAME_PREFIX: &str = "$";
 

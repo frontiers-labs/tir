@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=riscv64 --stage=isel %s | filecheck %s
 
 // `remw` is defined as `rs1 - (rs1 / rs2) * rs2`, which reads both operands
@@ -19,8 +17,8 @@ module {
   module_end
 }
 
-// CHECK-LABEL: name = "f"
+// CHECK-LABEL: func.func @f(
 // CHECK: riscv.divw
 // CHECK: riscv.mulw
-// CHECK: riscv.subw
+// CHECK: riscv.{{(c\.)?}}subw
 // CHECK-NOT: riscv.rem

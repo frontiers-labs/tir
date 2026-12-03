@@ -18,9 +18,9 @@ use crate::{
     check::Signature,
     core::{Lit, PrimOp, Sym, Term},
     erase::{
-        MlCodec, MlDecl, MlEqEnum, MlExecutable, MlExpr, MlExtern, MlExtractRoot, MlLinkedOp,
-        MlMemoBody, MlProgram, MlProgramBundle, MlProgramMemo, MlRuleCollection, MlScheduleDecl,
-        MlStep, MlTable, MlValueTy, to_snake,
+        MlCodec, MlCostModel, MlDecl, MlEqEnum, MlExecutable, MlExpr, MlExtern, MlExtractRoot,
+        MlLinkedOp, MlMemoBody, MlProgram, MlProgramBundle, MlProgramMemo, MlRuleCollection,
+        MlScheduleDecl, MlStep, MlTable, MlValueTy, to_snake,
     },
     tegg::{ContainerKind, IrSchedule},
 };
@@ -1809,18 +1809,50 @@ fn emit_executable(sig: &Signature, executable: &MlExecutable, out: &mut String)
             MlStep::Extract {
                 roots,
                 carries,
+                refines,
                 cost,
-            } => {
-                out.push_str("\n        .extract(&[");
-                for root in roots {
-                    let (variant, table) = match root {
-                        MlExtractRoot::Rows(table) => ("Table", table),
-                        MlExtractRoot::Keys(table) => ("TableKeys", table),
-                    };
-                    let _ = write!(out, "::tir_egglog::RootSpec::{variant}({table:?}), ");
+            } => match (refines, cost) {
+                (None, MlCostModel::Expr(cost)) => {
+                    out.push_str("\n        .extract(&[");
+                    for root in roots {
+                        let (variant, table) = match root {
+                            MlExtractRoot::Rows(table) => ("Table", table),
+                            MlExtractRoot::Keys(table) => ("TableKeys", table),
+                        };
+                        let _ = write!(out, "::tir_egglog::RootSpec::{variant}({table:?}), ");
+                    }
+                    let _ = write!(out, "], &{carries:?}, {cost})");
                 }
-                let _ = write!(out, "], &{carries:?}, {cost})");
-            }
+                (refines, cost) => {
+                    out.push_str("\n        .extract_with(&[");
+                    for root in roots {
+                        let (variant, table) = match root {
+                            MlExtractRoot::Rows(table) => ("Table", table),
+                            MlExtractRoot::Keys(table) => ("TableKeys", table),
+                        };
+                        let _ = write!(out, "::tir_egglog::RootSpec::{variant}({table:?}), ");
+                    }
+                    let _ = write!(out, "], &{carries:?}, {refines:?}, ");
+                    match cost {
+                        MlCostModel::Expr(expr) => {
+                            let _ =
+                                write!(out, "::tir_egglog::CostSpec::Additive({expr}.0.node_cost)");
+                        }
+                        MlCostModel::KeyedTable {
+                            ctor_table,
+                            key_col,
+                            cost_table,
+                            missing_cost,
+                        } => {
+                            let _ = write!(
+                                out,
+                                "::tir_egglog::CostSpec::KeyedTable {{ ctor_table: {ctor_table:?}, key_col: {key_col}, cost_table: {cost_table:?}, missing_cost: {missing_cost} }}"
+                            );
+                        }
+                    }
+                    out.push(')');
+                }
+            },
         }
     }
     out.push_str("\n}\n\n");

@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
 module {
@@ -12,6 +10,8 @@ module {
   module_end
 }
 
-// CHECK: arm64.store_float_double {ft = %[[V0:[0-9]+]]:FPR64, rn = %[[V1:[0-9]+]]:GPRsp, imm = 0}
-// CHECK: arm64.load_float_double {ft = %[[V2:[0-9]+]]:FPR64, rn = %[[V1]]:GPRsp, imm = 0}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @roundtrip(%[[V0:[0-9]+]]: !f64) -> !f64
+// CHECK: %[[V1:[0-9]+]] = ptr.alloca
+// CHECK: arm64.store_float_double %[[V0]], %[[V1]] {imm = 0}
+// CHECK: %[[V2:[0-9]+]] = arm64.load_float_double %[[V1]] {imm = 0} : !arm64.FPR64
+// CHECK: func.return %[[V2]]

@@ -1,19 +1,103 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // A freeze is a value: selection reads it as its operand's register, which
 // never holds poison.
 
 module {
+  %fn_callee = func.declare @callee(!i64) -> !i64
   %fn_f = func.func @f(%0: !i32, %1: !i32) -> !i32 {
     %2 = addi %0, %1 {nsw = true} : !i32
     %3 = freeze %2 : !i32
     func.return %3
   }
+  %fn_unselected_shift = func.func @freeze_unselected_shift(%0: !i32, %1: !i32) -> !i32 {
+    %2 = shli %0, %1 : !i32
+    %3 = freeze %2 : !i32
+    func.return %3
+  }
+  %fn_unselected_trunc = func.func @unselected_trunc_boundary(%0: !i64, %1: !i64) -> !i24 {
+    %2 = addi %0, %1 : !i64
+    %3 = trunci %2 : !i24
+    func.return %3
+  }
+  %fn_assume = func.func @assume_keeps_i1(%0: !i64, %1: !i64) -> !i64 {
+    %c = cmpi %0, %1 {predicate = "slt"} : !i1
+    assume %c
+    func.return %0
+  }
+  %fn_cond_args = func.func @cond_br_args_keeps_i1(%0: !i64, %1: !i64) -> !i64 {
+    %c = cmpi %0, %1 {predicate = "slt"} : !i1
+    cfg.cond_br %c, ^b1(%0 : !i64), ^b2(%1 : !i64)
+  ^b1(%a: !i64):
+    func.return %a
+  ^b2(%b: !i64):
+    func.return %b
+  }
+  %fn_disjoint = func.func @disjoint_keeps_i64(%0: !ptr.p, %1: !ptr.p, %2: !i64, %3: !i64) -> !i1 {
+    %sz = addi %2, %3 : !i64
+    %d = ptr.disjoint %0, %sz, %1, %sz : !i1
+    func.return %d
+  }
+  %fn_fp_assume = func.func @fp_cmp_assume(%0: !f64, %1: !f64) -> !i1 {
+    %c = fp.cmp %0, %1 {predicate = "olt"} : !i1
+    assume %c
+    func.return %c
+  }
+  %fn_call = func.func @call_keeps_i64(%0: !i64, %1: !i64) -> !i64 {
+    %s = addi %0, %1 : !i64
+    %r = func.call %fn_callee(%s : !i64) -> !i64
+    func.return %r
+  }
+  %fn_tuple = func.func @make_tuple_keeps_i64(%0: !i64, %1: !i64) -> !tuple<!i64, !i64> {
+    %s = addi %0, %1 : !i64
+    %t = make_tuple %s, %1 : !tuple<!i64, !i64>
+    func.return %t
+  }
   module_end
 }
 
-// CHECK: asm.symbol {name = "f"
-// CHECK: x86_64.add32 {dst = [[SUM:%[0-9]+]]
-// CHECK-NEXT: asm.vret [[SUM]]
+// CHECK-LABEL: func.func @f(
+// CHECK: [[SUM:%[0-9]+]] = x86_64.add32
+// CHECK-NEXT: func.return [[SUM]]
+
+// CHECK-LABEL: func.func @freeze_unselected_shift(
+// CHECK: [[SH:%[0-9]+]] = x86_64.shl_cl32
+// CHECK-NEXT: func.return [[SH]]
+
+// CHECK-LABEL: func.func @unselected_trunc_boundary(
+// CHECK-NOT: x86_64.add
+// CHECK: [[ADD:%[0-9]+]] = addi
+// CHECK-NEXT: [[TR:%[0-9]+]] = trunci [[ADD]] : !i24
+// CHECK-NEXT: func.return [[TR]]
+
+// CHECK-LABEL: func.func @assume_keeps_i1(
+// CHECK-NOT: x86_64.setl
+// CHECK: [[AC:%[0-9]+]] = cmpi {{.*}} : !i1
+// CHECK-NEXT: assume [[AC]]
+
+// CHECK-LABEL: func.func @cond_br_args_keeps_i1(
+// CHECK-NOT: x86_64.setl
+// CHECK: x86_64.cmp
+// CHECK-NEXT: x86_64.jl %{{[0-9]+}}, %{{[0-9]+}} {{.*}}imm = ^bb1} ^bb2
+
+// CHECK-LABEL: func.func @disjoint_keeps_i64(
+// CHECK-NOT: x86_64.add
+// CHECK: [[SZ:%[0-9]+]] = addi {{.*}} : !i64
+// CHECK-NEXT: [[DJ:%[0-9]+]] = ptr.disjoint %{{[0-9]+}}, [[SZ]], %{{[0-9]+}}, [[SZ]] : !i1
+// CHECK-NEXT: func.return [[DJ]]
+
+// CHECK-LABEL: func.func @fp_cmp_assume(
+// CHECK: [[FC:%[0-9]+]] = fp.cmp {{.*}} : !i1
+// CHECK-NEXT: assume [[FC]]
+// CHECK-NEXT: func.return [[FC]]
+
+// CHECK-LABEL: func.func @call_keeps_i64(
+// CHECK: [[CS:%[0-9]+]] = x86_64.add {{.*}} : !x86_64.GPR
+// CHECK-NEXT: [[CR:%[0-9]+]] = func.call %{{[0-9]+}}([[CS]] : !x86_64.GPR) -> !i64
+// CHECK-NEXT: func.return [[CR]]
+
+// CHECK-LABEL: func.func @make_tuple_keeps_i64(
+// CHECK-NOT: x86_64.add
+// CHECK: [[TS:%[0-9]+]] = addi {{.*}} : !i64
+// CHECK-NEXT: [[TT:%[0-9]+]] = make_tuple [[TS]], %{{[0-9]+}} : !tuple<!i64, !i64>
+// CHECK-NEXT: func.return [[TT]]

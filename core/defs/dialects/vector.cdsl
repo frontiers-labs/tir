@@ -1,4 +1,5 @@
 use std::core::*;
+use std::vec;
 use ir::types::{Index, Vector};
 
 pub let vector_len = op {
@@ -9,15 +10,18 @@ pub let vector_len = op {
 
 pub let add<N: Nat, T> = op {
     signature: (lhs: Vector<N, T>, rhs: Vector<N, T>, vl: Option<Index>) -> (result: Vector<N, T>),
+    exec: |lhs, rhs, vl| vec::concat(vec::map2(vec::split(lhs, vl), vec::split(rhs, vl), |a: T, b: T| vec::lane_add(a, b))),
     macro_def: true,
 };
 
 pub let sub<N: Nat, T> = op {
     signature: (lhs: Vector<N, T>, rhs: Vector<N, T>, vl: Option<Index>) -> (result: Vector<N, T>),
+    exec: |lhs, rhs, vl| vec::concat(vec::map2(vec::split(lhs, vl), vec::split(rhs, vl), |a: T, b: T| vec::lane_sub(a, b))),
     macro_def: true,
 };
 
 pub let mul<N: Nat, T> = op {
     signature: (lhs: Vector<N, T>, rhs: Vector<N, T>, vl: Option<Index>) -> (result: Vector<N, T>),
+    exec: |lhs, rhs, vl| vec::concat(vec::map2(vec::split(lhs, vl), vec::split(rhs, vl), |a: T, b: T| vec::lane_mul(a, b))),
     macro_def: true,
 };

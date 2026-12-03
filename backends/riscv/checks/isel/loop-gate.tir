@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s
 
 // Selection preserves the loop-header parameter through the merge and back
@@ -22,11 +20,12 @@ module {
   module_end
 }
 
-// CHECK:      asm.symbol {name = "count"
-// CHECK:      asm.vbr %{{[0-9]+}} ^[[HDR:bb[0-9]+]]
-// CHECK:      ^[[HDR]](%[[IV:[0-9]+]]: !riscv.GPR):
-// CHECK:      riscv.blt {rs1 = %[[IV]]:GPR
-// CHECK:      riscv.addi {rd = %[[NEXT:[0-9]+]]:GPR, rs1 = %[[IV]]:GPR, imm = 1}
+// CHECK-LABEL: func.func @count(
+// CHECK:       riscv.jal %{{[0-9]+}} {{.*}}imm = ^[[HDR:bb[0-9]+]]}
+// CHECK:       ^[[HDR]](%[[IV:[0-9]+]]: !i64):
+// CHECK:       riscv.blt %[[IV]], %{{[0-9]+}} {imm = ^[[BODY:bb[0-9]+]]}
+// CHECK:       ^[[BODY]]:
+// CHECK:       %[[NEXT:[0-9]+]] = riscv.addi %[[IV]] {imm = 1} : !riscv.GPR
 // The latch value returns directly to the header without a repeated test.
-// CHECK-NEXT: asm.vbr %[[NEXT]] ^[[HDR]]
-// CHECK-NOT: riscv.blt
+// CHECK-NEXT:  riscv.jal %[[NEXT]] {{.*}}imm = ^[[HDR]]}
+// CHECK-NOT:   riscv.blt

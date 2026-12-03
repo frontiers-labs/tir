@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // A counted loop counts through the type its counter carries. A 32-bit counter
@@ -26,11 +24,11 @@ module {layout.spec = #layout_spec} {
 }
 
 // CHECK-NOT: scf.
-// The header holds the counter in a 32-bit register and tests it at that width.
-// CHECK: ^{{bb[0-9]+}}(%[[IV:[0-9]+]]: !x86_64.GPR32, %{{[0-9]+}}: !x86_64.GPR):
-// CHECK-NEXT: x86_64.cmp32 {dst = %[[IV]]:GPR32, src = %[[UB:[0-9]+]]:GPR}
+// The header holds the counter in a 32-bit value and tests it at that width.
+// CHECK: ^{{bb[0-9]+}}(%[[IV:[0-9]+]]: !i32, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: x86_64.cmp32 %[[IV]], %[[UB:[0-9]+]]
 // The body advances it 32 bits wide; the accumulator's tile sits beside it, as
 // no dependence orders the two.
 // CHECK: x86_64.lea_base_disp
-// CHECK-NEXT: x86_64.add32 {dst = %{{[0-9]+}}:GPR32, dst_tied = %{{[0-9]+}}:GPR, src = %[[IV]]:GPR32}
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.add32 %[[IV]], %{{[0-9]+}} : !x86_64.GPR32
 // CHECK-NOT: scf.

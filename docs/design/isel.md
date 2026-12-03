@@ -46,15 +46,45 @@ excluded because a self-move can still change the rest of the register.
 
 ```mermaid
 flowchart TD
-	D["Target instruction descriptions"] --> S["Rules synthesized once, when the pass is created"]
-	S --> A["Selection automaton: row key to state, state to instruction tree"]
-	IR["Function IR with explicit dependencies"] --> G["The function's e-graph"]
+	D["TMDL target instructions + CDSL dialect exec specs"] --> S["Build-time synthesis (tmdl isel-synth / build.rs)"]
+	S --> A["Compiled TEGG refinement pass (*_isel.rs)"]
+	IR["CFG + typed SSA function IR"] --> G["Speculative e-graph with directed Refines edges"]
 	A --> G
-	G --> X["Cheapest state per class"]
-	X --> E["Machine IR and control-flow blocks"]
+	G --> X["Keyed TableCostModel Bellman-Ford extraction"]
+	X --> E["CFG + typed SSA machine IR"]
 	E --> R["Register allocation"]
 	R --> B["Final lowering and encoding"]
 ```
+
+## Build-time synthesis and directed refinement
+
+Instruction selection rules are synthesized offline at build time rather than
+constructed dynamically per pass creation. The `tmdl isel-synth` CLI command
+and its `build.rs` counterpart `tmdl::build_backend_package_with_isel` take a
+TMDL target package and a list of CDSL source-dialect globs (such as
+`core::dialects::builtin::*`, `core::dialects::fp::*`,
+`core::dialects::ptr::*`, `core::dialects::vector::*`, and
+`core::dialects::cfg::*`):
+
+1. **Uniform reflection:** Source dialect operations are reflected from their
+   CDSL `exec:` closures and target instructions from their TMDL `behavior`
+   graphs into one shared `SymKind` semantic tree across integer, pointer,
+   floating-point, vector, and control-flow domains.
+2. **Semantic saturation and Pareto extraction:** An in-memory Egglog program
+   applies algebraic and bitvector identities over the shared semantic tree and
+   matches target instructions (including multi-instruction covers, flag
+   def/use pairs, and hardwired-zero pinned operands). Bellman-Ford extraction
+   keeps Pareto-minimal covers keyed by feature set, clobbers, and immediate
+   encoding constraints, priced from TMDL schedule latency and encoding width.
+3. **Compiled TEGG refinement pass:** Synthesized rules are emitted as a
+   self-contained CDSL v3 pass and compiled into TEGG bytecode. At runtime,
+   `InstructionSelectPass` seeds target feature flags, register-class type IDs,
+   and hardwired-zero register attributes, saturates projected CFG operations,
+   algebraic equivalences, and synthesized selection rules together in a
+   speculative e-graph to populate directed `Refines(source_expr, target_expr)`
+   edges, extracts minimum-cost covers via `TableCostModel`, commits selected
+   machine operations in CFG + typed SSA form, and sweeps replaced pure source
+   and folded target operations.
 
 Before selection, the affine pass replaces supported modular address recurrences
 with loop-carried values. Dead-code elimination removes the replaced arithmetic.
@@ -999,6 +1029,39 @@ allocation. Later target passes can make choices that depend on those
 assignments. For example, RISC-V compression can replace an instruction with a
 shorter encoding when its actual registers and immediates meet the compressed
 form's restrictions.
+
+## Refinement ISel: control flow, speculative liveness, and fixed-register synthesis
+
+In the CDSL refinement ISel pipeline (`tmdl/src/isel_synth/`), target-independent
+`cfg.switch` lowering expands switches into `cmpi eq` + `cfg.cond_br` chains before
+selection so every comparison and branch goes through the e-graph. Every candidate
+operation emitted by a selection rule is marked `SpeculativeOp`; after
+`extract_refined`, liveness starts from non-speculative roots and the ops owned by
+winning `SelectedStmt` entries (walking operand definitions and `FlagPartner` edges)
+and sweeps every unselected candidate op together with its operands, results,
+attributes, `Successor` rows, and `SuccessorArgument` rows. Selected branches and jumps remain the single terminator of their basic block: a
+conditional branch carries both its taken successor (`Successor(_, 0, tbb)`,
+stored in its immediate target attribute) and its fallthrough successor
+(`Successor(_, 1, fbb)`), and copies both edges' successor arguments onto the
+same terminator (`EdgeArgCopy`). Only post-allocation assembly finalization
+(`native_branches::publish`) materializes a linear fallthrough jump when
+lowering into `asm.symbol` (which `fallthrough_branch` elides whenever the
+fallthrough block is next in layout order).
+
+Instructions whose TMDL behavior reads an allocatable fixed register (for example,
+variable-count shifts reading `GPR::rcx`) reflect that read as an implicit operand
+slot in `instruction_values` order and emit a `pins` dictionary attribute binding
+the slot to its physical register (preserving sub-register width compatibility when
+every read of the register extracts a low bit slice `[hi..0]`). Instructions that
+define an allocatable fixed register (`FixedDef`, e.g. `cqo`, `cdq`, `xor edx, edx`)
+compose structurally with instructions whose behavior guards fixed-register outputs
+on an equality check against that register (`GuardedFixedDef`, e.g. `idiv`, `div`):
+when the definer's semantics match the consumer's guard expression after aligning
+shared fixed-register inputs, synthesis emits a `FixedPair` covering each output
+register (`returned_in`) with the definer feeding the guarded operand slot. Register
+allocation honors `pins` and `returned_in` against `OpImplicitUse` /
+`OpImplicitClobber`, and native lowering verifies and drops those implicit SSA ports
+without emitting explicit assembly register operands.
 
 ## Diagnostics
 

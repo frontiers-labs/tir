@@ -91,6 +91,7 @@ macro_rules! impl_target_machine {
         pointer_bits: $pointer_bits:expr,
         abis: $abis:path,
         sources: $sources:expr,
+        isel: $isel:expr,
         $($extra:item)*
     ) => {
         impl $crate::backend::TargetMachine for $target {
@@ -147,9 +148,21 @@ macro_rules! impl_target_machine {
 
             fn isel_pass(
                 &self,
-                _context: &$crate::Context,
+                context: &$crate::Context,
             ) -> $crate::backend::isel::InstructionSelectPass {
-                $crate::backend::isel::InstructionSelectPass::new()
+                let features: Vec<&'static str> = self
+                    .config
+                    .features()
+                    .iter()
+                    .map(Feature::name)
+                    .collect();
+                $crate::backend::isel::InstructionSelectPass::for_target(
+                    context,
+                    $isel,
+                    features,
+                    register_info().classes,
+                    hardwired_zero_registers(),
+                )
             }
 
             fn register_info(&self) -> $crate::backend::regalloc::RegisterInfo {

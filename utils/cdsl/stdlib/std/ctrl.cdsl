@@ -1,0 +1,6 @@
+// Control-flow denotational primitives.
+
+use std::core::Bits;
+
+pub let br<B>: B -> ();
+pub let cond_br<B>: (Bits<1>, B, B) -> ();

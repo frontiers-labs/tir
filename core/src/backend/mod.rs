@@ -540,6 +540,9 @@ pub fn print_machine_op<T: tir::Operation + MachineInstruction>(
     if !first {
         fmt.write("}")?;
     }
+    if let Some((fallthrough, _)) = context.view().op_successors(handle.id).get(1) {
+        fmt.write(format!(" ^bb{}", fmt.region_block_number(*fallthrough)))?;
+    }
     for (index, result) in handle.value_results().iter().enumerate() {
         fmt.write(if index == 0 { " : " } else { ", " })?;
         context
@@ -684,6 +687,10 @@ pub fn print_branch<T: tir::Operation>(
 /// register-indirect or return transfer references no block and so has no static
 /// successors. Shared by the generated `Terminator` impls.
 pub fn branch_successors(op: &dyn tir::Operation) -> Vec<tir::BlockId> {
+    let edges = op.handle().context.view().op_successors(op.id());
+    if !edges.is_empty() {
+        return edges.into_iter().map(|(block, _)| block).collect();
+    }
     op.attributes()
         .iter()
         .filter_map(|attr| match &attr.value {

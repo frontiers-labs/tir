@@ -10,6 +10,7 @@
 //! replaces the cost of one row of its constructor in the default model. An
 //! e-class of a sort that no constructor makes is a leaf, printed `Sort#id`.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use tir_adt::FxBuildHasher;
@@ -181,6 +182,49 @@ impl DagCostModel<DefaultCost> for AdditiveCostModel {
     }
 }
 
+/// Cost model pricing rows of one constructor from a keyed `Int` table.
+///
+/// Rows of `ctor_table` read their cost from `cost_table[enode.children[key_col]]`,
+/// falling back to `missing_cost` when absent. Other constructors cost `node_cost`,
+/// and base values cost `0` so immediate counts do not skew op costs.
+#[derive(Clone, Debug)]
+pub struct TableCostModel {
+    pub ctor_table: TableId,
+    pub key_col: usize,
+    pub cost_table: TableId,
+    pub color: Color,
+    pub missing_cost: DefaultCost,
+    pub node_cost: DefaultCost,
+}
+
+impl DagCostModel<DefaultCost> for TableCostModel {
+    fn base_value_cost(&self, _: &Database, _: &ArcSort, _: Value) -> DefaultCost {
+        0
+    }
+
+    fn enode_cost(&self, db: &Database, func: &TableSchema, enode: &Enode<'_>) -> DefaultCost {
+        let ctor_schema = db.schema().table(self.ctor_table);
+        if ctor_schema.name() == func.name()
+            && let Some(&raw_key) = enode.children.get(self.key_col)
+        {
+            let key_sort = ctor_schema.columns()[self.key_col];
+            let key = if db.schema().sort(key_sort).kind() == SortKind::Eq {
+                db.find_in(self.color, raw_key)
+            } else {
+                raw_key
+            };
+            return db.lookup_in(self.color, self.cost_table, &[key]).map_or(
+                self.missing_cost,
+                |val| {
+                    let cost: i64 = db.base_values().unwrap(val);
+                    u64::try_from(cost).unwrap_or(0)
+                },
+            );
+        }
+        func.cost().unwrap_or(self.node_cost)
+    }
+}
+
 /// One extracted root or variant: its cost and its term in the termdag of
 /// the result.
 #[derive(Clone, Debug)]
@@ -210,6 +254,9 @@ pub struct TreeExtractor<'g, C: Cost> {
     db: &'g Database,
     // The color whose e-classes and rows it reads.
     color: Color,
+    // Optional directed refinement relation `(spec, impl)`: `spec` may extract
+    // as `impl` without merging their e-classes.
+    refines: Option<TableId>,
     model: Box<dyn TotalCost<C> + 'g>,
     tables: Vec<TableId>,
     // The Eq sorts some constructor makes; e-classes of others are leaves.
@@ -229,7 +276,7 @@ impl<'g> TreeExtractor<'g, DefaultCost> {
 
     /// The cheapest terms of the e-classes of `color`, from its rows.
     pub fn new_in(db: &'g Database, color: Color) -> Self {
-        Self::build(db, color, DEFAULT_COST_MODEL)
+        Self::build(db, color, None, DEFAULT_COST_MODEL)
     }
 }
 
@@ -244,7 +291,18 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         color: Color,
         model: impl TreeCostModel<C> + 'g,
     ) -> Self {
-        Self::build(db, color, model)
+        Self::build(db, color, None, model)
+    }
+
+    /// The cheapest terms of the e-classes of `color` under `model`, allowing
+    /// directed extraction across `(spec, impl)` pairs in `refines`.
+    pub fn with_refines_in(
+        db: &'g Database,
+        color: Color,
+        refines: Option<TableId>,
+        model: impl TreeCostModel<C> + 'g,
+    ) -> Self {
+        Self::build(db, color, refines, model)
     }
 
     /// The best term of the e-class `value`.
@@ -297,7 +355,12 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         Some(self.term(termdag, class, sort, cache))
     }
 
-    fn build(db: &'g Database, color: Color, model: impl TreeCostModel<C> + 'g) -> Self {
+    fn build(
+        db: &'g Database,
+        color: Color,
+        refines: Option<TableId>,
+        model: impl TreeCostModel<C> + 'g,
+    ) -> Self {
         let schema = db.schema();
         let constructors = schema
             .tables()
@@ -316,6 +379,7 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         let mut extractor = Self {
             db,
             color,
+            refines,
             model: Box::new(model),
             tables,
             made,
@@ -369,20 +433,47 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         }
     }
 
-    // The cost of a row, from the costs of its children.
+    // Fast path when `SortId` is already known (avoids string-keyed sort lookup).
+    fn cost_by_id(&self, value: Value, sort_id: SortId) -> Option<C> {
+        let sort = self.sort(sort_id);
+        if sort.is_container_sort() {
+            let value = self.container_value(value, sort);
+            let elements = sort.inner_values(self.db.container_values(), value);
+            let costs: Option<Vec<C>> = elements.iter().map(|(s, v)| self.cost(*v, s)).collect();
+            Some(self.model.container(self.db, sort, value, &costs?))
+        } else if sort.is_eq_sort() && self.made.contains(&sort_id) {
+            self.costs.get(&self.db.find_in(self.color, value)).cloned()
+        } else {
+            Some(self.model.base(self.db, sort, value))
+        }
+    }
+
     fn row_cost(&self, table: TableId, row: &[Value], subsumed: bool) -> Option<C> {
+        let mut buf = Vec::new();
+        self.row_cost_with_buf(table, row, subsumed, &mut buf)
+    }
+
+    // The cost of a row, from the costs of its children, reusing `child_buf`.
+    fn row_cost_with_buf(
+        &self,
+        table: TableId,
+        row: &[Value],
+        subsumed: bool,
+        child_buf: &mut Vec<C>,
+    ) -> Option<C> {
         let schema = self.db.schema().table(table);
         let keys = schema.key_arity();
-        let children: Option<Vec<C>> = (row[..keys].iter().zip(schema.columns()))
-            .map(|(&value, &sort)| self.cost(value, self.sort(sort)))
-            .collect();
+        child_buf.clear();
+        for (&value, &sort_id) in row[..keys].iter().zip(schema.columns()) {
+            child_buf.push(self.cost_by_id(value, sort_id)?);
+        }
         let enode = Enode {
             name: schema.name(),
             children: &row[..keys],
             eclass: row[keys],
             subsumed,
         };
-        Some(self.model.enode(self.db, schema, &enode, &children?))
+        Some(self.model.enode(self.db, schema, &enode, child_buf))
     }
 
     fn has_term(&self, value: Value, sort: &ArcSort) -> bool {
@@ -404,33 +495,79 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
         }
     }
 
+    fn has_term_by_id(&self, value: Value, sort_id: SortId) -> bool {
+        let sort = self.sort(sort_id);
+        if sort.is_container_sort() {
+            let value = self.container_value(value, sort);
+            sort.inner_values(self.db.container_values(), value)
+                .iter()
+                .all(|(sort, value)| self.has_term(*value, sort))
+        } else if sort.is_eq_sort() && self.made.contains(&sort_id) {
+            self.parent
+                .contains_key(&self.db.find_in(self.color, value))
+        } else {
+            true
+        }
+    }
+
     fn children_have_terms(&self, table: TableId, row: &[Value]) -> bool {
         let schema = self.db.schema().table(table);
         row[..schema.key_arity()]
             .iter()
             .zip(schema.columns())
-            .all(|(&value, &sort)| self.has_term(value, self.sort(sort)))
+            .all(|(&value, &sort_id)| self.has_term_by_id(value, sort_id))
     }
 
     // Settle costs before choosing witnesses. Children must already have terms,
     // so equal-cost cycles cannot displace a finite derivation.
     fn bellman_ford(&mut self) {
-        let mut row = Vec::new();
+        // Snapshot non-subsumed rows once so `rows_in` / `Colors::visible` does
+        // not re-run on every relaxation pass.
+        struct SnapTable {
+            table: TableId,
+            arity: usize,
+            data: Vec<Value>,
+        }
+        let mut snaps: Vec<SnapTable> = Vec::with_capacity(self.tables.len());
+        for &table in &self.tables {
+            let arity = self.db.schema().table(table).columns().len();
+            let mut data = Vec::new();
+            for found in self
+                .db
+                .rows_in(self.color, table)
+                .filter(|r| !r.is_subsumed())
+            {
+                data.extend(found.values());
+            }
+            if !data.is_empty() {
+                snaps.push(SnapTable { table, arity, data });
+            }
+        }
+        let refine_edges: Vec<(Value, Value)> = self
+            .refines
+            .into_iter()
+            .flat_map(|refines| {
+                self.db
+                    .rows_in(self.color, refines)
+                    .filter(|r| !r.is_subsumed())
+                    .map(|found| {
+                        (
+                            self.db.find_in(self.color, found[0]),
+                            self.db.find_in(self.color, found[1]),
+                        )
+                    })
+            })
+            .collect();
+
+        let mut child_buf = Vec::new();
         let mut changed = true;
         while changed {
             changed = false;
-            for &table in &self.tables {
-                for found in self
-                    .db
-                    .rows_in(self.color, table)
-                    .filter(|r| !r.is_subsumed())
-                {
-                    row.clear();
-                    row.extend(found.values());
-                    let (eclass, Some(cost)) = (
-                        *row.last().expect("an output"),
-                        self.row_cost(table, &row, false),
-                    ) else {
+            for snap in &snaps {
+                for row in snap.data.chunks_exact(snap.arity) {
+                    let eclass = *row.last().expect("an output");
+                    let Some(cost) = self.row_cost_with_buf(snap.table, row, false, &mut child_buf)
+                    else {
                         continue;
                     };
                     if self.costs.get(&eclass).is_none_or(|old| cost < *old) {
@@ -439,27 +576,41 @@ impl<'g, C: Cost> TreeExtractor<'g, C> {
                     }
                 }
             }
+            for &(spec, target) in &refine_edges {
+                if let Some(cost) = self.costs.get(&target).cloned()
+                    && self.costs.get(&spec).is_none_or(|old| cost < *old)
+                {
+                    self.costs.insert(spec, cost);
+                    changed = true;
+                }
+            }
         }
         changed = true;
         while changed {
             changed = false;
-            for &table in &self.tables {
-                for found in self
-                    .db
-                    .rows_in(self.color, table)
-                    .filter(|r| !r.is_subsumed())
-                {
-                    let row: Vec<Value> = found.values().collect();
+            for snap in &snaps {
+                for row in snap.data.chunks_exact(snap.arity) {
                     let eclass = *row.last().expect("an output");
-                    let best =
-                        self.costs.get(&eclass) == self.row_cost(table, &row, false).as_ref();
-                    if best
-                        && !self.parent.contains_key(&eclass)
-                        && self.children_have_terms(table, &row)
-                    {
-                        self.parent.insert(eclass, (table, row));
+                    if self.parent.contains_key(&eclass) {
+                        continue;
+                    }
+                    let best = self.costs.get(&eclass)
+                        == self
+                            .row_cost_with_buf(snap.table, row, false, &mut child_buf)
+                            .as_ref();
+                    if best && self.children_have_terms(snap.table, row) {
+                        self.parent.insert(eclass, (snap.table, row.to_vec()));
                         changed = true;
                     }
+                }
+            }
+            for &(spec, target) in &refine_edges {
+                if !self.parent.contains_key(&spec)
+                    && self.costs.get(&spec) == self.costs.get(&target)
+                    && let Some(witness) = self.parent.get(&target).cloned()
+                {
+                    self.parent.insert(spec, witness);
+                    changed = true;
                 }
             }
         }
@@ -738,6 +889,7 @@ enum ExtractedNode {
     Ctor {
         table: TableId,
         old: Value,
+        origin: Value,
         children: Vec<usize>,
     },
 }
@@ -761,6 +913,7 @@ enum RootPlan {
     },
 }
 
+#[derive(Clone)]
 enum CarryCell {
     Raw(Value),
     Eq(Value),
@@ -805,6 +958,20 @@ impl Database {
         carried: &[TableId],
         model: M,
     ) -> Result<(), Error> {
+        self.commit_extracted_with_refines_in(color, mark, roots, carried, None, model)
+    }
+
+    /// Like [`Database::commit_extracted_in`], additionally allowing directed
+    /// extraction across `(spec, impl)` pairs in `refines`.
+    pub fn commit_extracted_with_refines_in<C: Cost, M: TreeCostModel<C>>(
+        &mut self,
+        color: Color,
+        mark: u32,
+        roots: &[ExtractRoot],
+        carried: &[TableId],
+        refines: Option<TableId>,
+        model: M,
+    ) -> Result<(), Error> {
         assert_ne!(color, Color::BASE, "the base is no color to commit");
         if !self.colors.contains(color) {
             return Err(Error::Unsupported(
@@ -817,7 +984,7 @@ impl Database {
         self.rebuild_colors()?;
         self.check_commit_bounds(color, mark);
 
-        let plan = self.build_commit_plan(color, mark, roots, carried, model)?;
+        let plan = self.build_commit_plan(color, mark, roots, carried, refines, model)?;
         let old_base_eclasses = self.collect_base_reachable(&plan.old_roots);
 
         self.drop_color(color);
@@ -852,9 +1019,10 @@ impl Database {
         mark: u32,
         roots: &[ExtractRoot],
         carried: &[TableId],
+        refines: Option<TableId>,
         model: M,
     ) -> Result<CommitPlan, Error> {
-        let extractor = TreeExtractor::with_cost_model_in(self, color, model);
+        let extractor = TreeExtractor::with_refines_in(self, color, refines, model);
         let mut nodes = Vec::new();
         let mut memo = Map::default();
         let mut root_plans = Vec::with_capacity(roots.len());
@@ -971,8 +1139,12 @@ impl Database {
         let mut planned_eqs = IdSet::default();
         for node in &nodes {
             match node {
-                ExtractedNode::Leaf { old, .. } | ExtractedNode::Ctor { old, .. } => {
+                ExtractedNode::Leaf { old, .. } => {
                     planned_eqs.insert(old.raw());
+                }
+                ExtractedNode::Ctor { old, origin, .. } => {
+                    planned_eqs.insert(old.raw());
+                    planned_eqs.insert(origin.raw());
                 }
                 _ => {}
             }
@@ -984,6 +1156,26 @@ impl Database {
             carried: carried_rows,
             old_roots,
         })
+    }
+
+    fn build_base_ctor_index(&self, ctors: &[TableId]) -> Map<u32, Vec<(TableId, u32)>> {
+        let mut index: Map<u32, Vec<(TableId, u32)>> = Map::default();
+        for &tid in ctors {
+            let table = &self.tables[tid.index()];
+            if table.live_len() == 0 {
+                continue;
+            }
+            let keys = table.schema.keys;
+            for row in 0..table.len() as u32 {
+                if table.is_live(row) {
+                    index
+                        .entry(table.cell(row, keys))
+                        .or_default()
+                        .push((tid, row));
+                }
+            }
+        }
+        index
     }
 
     fn collect_base_reachable(&self, roots: &[(SortId, Value)]) -> IdSet {
@@ -998,19 +1190,9 @@ impl Database {
             .filter(|(_, t)| t.kind() == TableKind::Constructor)
             .map(|(id, _)| id)
             .collect();
+        let ctor_index = self.build_base_ctor_index(&ctors);
         while let Some(class) = stack.pop() {
-            for &table in &ctors {
-                let schema = self.schema().table(table);
-                let keys = schema.key_arity();
-                let cols = schema.columns();
-                for row in self.rows(table) {
-                    if row[keys].raw() == class {
-                        for col in 0..keys {
-                            self.push_base_eqs(cols[col], row[col], &mut seen, &mut stack);
-                        }
-                    }
-                }
-            }
+            self.push_ctor_children(class, &ctor_index, &mut seen, &mut stack);
         }
         seen
     }
@@ -1080,11 +1262,15 @@ impl Database {
                 ExtractedNode::Ctor {
                     table,
                     old,
+                    origin,
                     children,
                 } => {
                     let key: Vec<Value> = children.iter().map(|&idx| values[idx]).collect();
                     let v = self.entry(*table, &key)?;
                     color_to_base.insert(old.raw(), v);
+                    if origin != old {
+                        color_to_base.insert(origin.raw(), v);
+                    }
                     new_live.insert(v.raw());
                     v
                 }
@@ -1222,6 +1408,7 @@ impl Database {
             }
         }
 
+        let ctor_index = self.build_base_ctor_index(ctors);
         let carried_fns: Vec<TableId> = carried_set
             .iter()
             .copied()
@@ -1229,14 +1416,14 @@ impl Database {
             .collect();
         loop {
             while let Some(class) = stack.pop() {
-                self.push_ctor_children(class, ctors, &mut protected, &mut stack);
+                self.push_ctor_children(class, &ctor_index, &mut protected, &mut stack);
             }
             let before = protected.len();
             for &tid in &carried_fns {
                 self.protect_live_fn_outputs(
                     tid,
                     dead_candidates,
-                    ctors,
+                    &ctor_index,
                     &mut protected,
                     &mut stack,
                 );
@@ -1251,21 +1438,20 @@ impl Database {
     fn push_ctor_children(
         &self,
         class: u32,
-        ctors: &[TableId],
+        ctor_index: &Map<u32, Vec<(TableId, u32)>>,
         seen: &mut IdSet,
         stack: &mut Vec<u32>,
     ) {
-        for &tid in ctors {
+        let Some(entries) = ctor_index.get(&class) else {
+            return;
+        };
+        for &(tid, row) in entries {
             let table = &self.tables[tid.index()];
             let keys = table.schema.keys;
             let cols = &table.schema.columns;
-            for row in 0..table.len() as u32 {
-                if table.is_live(row) && table.cell(row, keys) == class {
-                    for (col, &sort) in cols[..keys].iter().enumerate() {
-                        let cell = Value::new(table.cell(row, col));
-                        self.push_base_eqs(sort, cell, seen, stack);
-                    }
-                }
+            for (col, &sort) in cols[..keys].iter().enumerate() {
+                let cell = Value::new(table.cell(row, col));
+                self.push_base_eqs(sort, cell, seen, stack);
             }
         }
     }
@@ -1274,7 +1460,7 @@ impl Database {
         &self,
         tid: TableId,
         dead_candidates: &IdSet,
-        ctors: &[TableId],
+        ctor_index: &Map<u32, Vec<(TableId, u32)>>,
         protected: &mut IdSet,
         stack: &mut Vec<u32>,
     ) {
@@ -1300,7 +1486,7 @@ impl Database {
                             Value::new(table.cell(row, col)),
                             dead_candidates,
                             protected,
-                            ctors,
+                            ctor_index,
                         )
                     })
             })
@@ -1396,7 +1582,7 @@ impl Database {
         value: Value,
         dead_candidates: &IdSet,
         protected: &IdSet,
-        ctors: &[TableId],
+        ctor_index: &Map<u32, Vec<(TableId, u32)>>,
     ) -> bool {
         let mut seen = IdSet::default();
         let mut stack = Vec::new();
@@ -1405,7 +1591,7 @@ impl Database {
             if dead_candidates.contains(&class) && !protected.contains(&class) {
                 return false;
             }
-            self.push_ctor_children(class, ctors, &mut seen, &mut stack);
+            self.push_ctor_children(class, ctor_index, &mut seen, &mut stack);
         }
         true
     }
@@ -1514,10 +1700,14 @@ fn plan_value<C: Cost>(
             {
                 children.push(plan_value(extractor, child_val, child_sort, nodes, memo)?);
             }
+            let origin = extractor
+                .db
+                .find_in(extractor.color, *row.last().expect("an output"));
             let idx = nodes.len();
             nodes.push(ExtractedNode::Ctor {
                 table: *table,
                 old: canon,
+                origin,
                 children,
             });
             memo.insert((canon, sort), idx);
@@ -1543,6 +1733,8 @@ fn plan_value<C: Cost>(
     Ok(idx)
 }
 
+type CarryCtorIndex = Map<(SortId, u32), Vec<(TableId, Vec<Value>)>>;
+
 fn snapshot_carried(
     db: &Database,
     color: Color,
@@ -1556,6 +1748,8 @@ fn snapshot_carried(
         .filter(|(_, t)| t.kind() == TableKind::Constructor && !t.is_unextractable())
         .map(|(id, _)| id)
         .collect();
+    let by_out: OnceCell<CarryCtorIndex> = OnceCell::new();
+    let mut memo: Map<(SortId, u32), Option<CarryCell>> = Map::default();
     let mut rows = Vec::new();
     let mut visiting = IdSet::default();
     for &table in carried {
@@ -1566,7 +1760,19 @@ fn snapshot_carried(
                 .values()
                 .zip(&cols)
                 .map(|(v, &s)| {
-                    snapshot_carry_cell(db, color, mark, v, s, planned_eqs, &ctors, &mut visiting)
+                    snapshot_carry_cell(
+                        db,
+                        color,
+                        mark,
+                        v,
+                        s,
+                        planned_eqs,
+                        &ctors,
+                        &by_out,
+                        &mut memo,
+                        &mut visiting,
+                    )
+                    .0
                 })
                 .collect();
             if let Some(cells) = cells {
@@ -1586,11 +1792,15 @@ fn snapshot_carry_cell(
     sort: SortId,
     planned_eqs: &IdSet,
     ctors: &[TableId],
+    by_out: &OnceCell<CarryCtorIndex>,
+    memo: &mut Map<(SortId, u32), Option<CarryCell>>,
     visiting: &mut IdSet,
-) -> Option<CarryCell> {
+) -> (Option<CarryCell>, bool) {
     let arcsort = db.schema().sort(sort).arcsort();
     if arcsort.is_container_sort() {
-        let _ = crate::sort::rebuilt(arcsort)?;
+        if crate::sort::rebuilt(arcsort).is_none() {
+            return (None, false);
+        }
         let canon = db.find_in(color, value);
         let mapped = arcsort
             .value_type()
@@ -1600,54 +1810,102 @@ fn snapshot_carry_cell(
             })
             .unwrap_or(canon);
         let inner = arcsort.inner_values(db.container_values(), mapped);
-        let elems = inner
-            .into_iter()
-            .map(|(s, v)| {
-                let sid = db.schema().sort_named(s.name())?;
-                snapshot_carry_cell(db, color, mark, v, sid, planned_eqs, ctors, visiting)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        return Some(CarryCell::Container(sort, elems));
+        let mut elems = Vec::with_capacity(inner.len());
+        let mut hit_cycle = false;
+        for (s, v) in inner {
+            let Some(sid) = db.schema().sort_named(s.name()) else {
+                return (None, hit_cycle);
+            };
+            let (cell, cyc) = snapshot_carry_cell(
+                db,
+                color,
+                mark,
+                v,
+                sid,
+                planned_eqs,
+                ctors,
+                by_out,
+                memo,
+                visiting,
+            );
+            hit_cycle |= cyc;
+            match cell {
+                Some(c) => elems.push(c),
+                None => return (None, hit_cycle),
+            }
+        }
+        return (Some(CarryCell::Container(sort, elems)), false);
     }
     if arcsort.is_eq_sort() {
         let canon = db.find_in(color, value);
         if canon.raw() < mark || planned_eqs.contains(&canon.raw()) {
-            return Some(CarryCell::Eq(canon));
+            return (Some(CarryCell::Eq(canon)), false);
+        }
+        if let Some(cached) = memo.get(&(sort, canon.raw())) {
+            return (cached.clone(), false);
         }
         if !visiting.insert(canon.raw()) {
-            return None;
+            return (None, true);
         }
-        let mut found = None;
-        for &table in ctors {
-            let schema = db.schema().table(table);
-            let keys = schema.key_arity();
-            let cols = schema.columns();
-            if cols[keys] != sort {
-                continue;
-            }
-            for row in db.rows_in(color, table).filter(|r| !r.is_subsumed()) {
-                if db.find_in(color, row[keys]) != canon {
-                    continue;
+        let index = by_out.get_or_init(|| {
+            let mut map: CarryCtorIndex = Map::default();
+            for &table in ctors {
+                let schema = db.schema().table(table);
+                let keys = schema.key_arity();
+                let out_sort = schema.columns()[keys];
+                for row in db.rows_in(color, table).filter(|r| !r.is_subsumed()) {
+                    let out = db.find_in(color, row[keys]).raw();
+                    if out >= mark && !planned_eqs.contains(&out) {
+                        let key_vals: Vec<Value> = row.values().take(keys).collect();
+                        map.entry((out_sort, out))
+                            .or_default()
+                            .push((table, key_vals));
+                    }
                 }
-                if let Some(children) = row
-                    .values()
-                    .take(keys)
-                    .zip(&cols[..keys])
-                    .map(|(v, &s)| {
-                        snapshot_carry_cell(db, color, mark, v, s, planned_eqs, ctors, visiting)
-                    })
-                    .collect::<Option<Vec<_>>>()
-                {
-                    found = Some(CarryCell::Ctor(table, children));
+            }
+            map
+        });
+        let mut found = None;
+        let mut hit_cycle = false;
+        if let Some(candidates) = index.get(&(sort, canon.raw())) {
+            for (table, key_vals) in candidates {
+                let cols = db.schema().table(*table).columns();
+                let mut children = Vec::with_capacity(key_vals.len());
+                let mut ok = true;
+                for (&v, &s) in key_vals.iter().zip(cols) {
+                    let (cell, cyc) = snapshot_carry_cell(
+                        db,
+                        color,
+                        mark,
+                        v,
+                        s,
+                        planned_eqs,
+                        ctors,
+                        by_out,
+                        memo,
+                        visiting,
+                    );
+                    hit_cycle |= cyc;
+                    match cell {
+                        Some(c) => children.push(c),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    found = Some(CarryCell::Ctor(*table, children));
                     break;
                 }
             }
-            if found.is_some() {
-                break;
-            }
         }
         visiting.remove(&canon.raw());
-        return found;
+        let cycle_out = found.is_none() && hit_cycle;
+        if found.is_some() || !hit_cycle {
+            memo.insert((sort, canon.raw()), found.clone());
+        }
+        return (found, cycle_out);
     }
-    Some(CarryCell::Raw(value))
+    (Some(CarryCell::Raw(value)), false)
 }

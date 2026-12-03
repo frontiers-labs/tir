@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64ifd --stage=isel %s | filecheck %s --implicit-check-not=riscv.csr
 // RUN: tir mc --march=rv32ifd --stage=isel %s | filecheck %s --implicit-check-not=riscv.csr
 // RUN: not tir mc --march=rv64i --stage=isel %s
@@ -11,98 +9,104 @@
 
 module {
   %fn_fp32 = func.func @fp32(%0: !f32, %1: !f32) -> !f32 {
-    %2 = fp.add %0, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f32
-    %3 = fp.sub %2, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f32
-    %4 = fp.mul %3, %0 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f32
-    %5 = fp.div %4, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f32
-    func.return %5
+    %c0 = fp.capture %0 : !fp.computation<!f32, nearest_even, separate>
+    %c1 = fp.capture %1 : !fp.computation<!f32, nearest_even, separate>
+    %2 = fp.add %c0, %c1 : !fp.computation<!f32, nearest_even, separate>
+    %3 = fp.sub %2, %c1 : !fp.computation<!f32, nearest_even, separate>
+    %4 = fp.mul %3, %c0 : !fp.computation<!f32, nearest_even, separate>
+    %5 = fp.div %4, %c1 : !fp.computation<!f32, nearest_even, separate>
+    %6 = fp.materialize %5 : !f32
+    func.return %6
   }
   %fn_fp64 = func.func @fp64(%0: !f64, %1: !f64) -> !f64 {
-    %2 = fp.add %0, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
-    %3 = fp.sub %2, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
-    %4 = fp.mul %3, %0 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
-    %5 = fp.div %4, %1 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
-    func.return %5
+    %c0 = fp.capture %0 : !fp.computation<!f64, nearest_even, separate>
+    %c1 = fp.capture %1 : !fp.computation<!f64, nearest_even, separate>
+    %2 = fp.add %c0, %c1 : !fp.computation<!f64, nearest_even, separate>
+    %3 = fp.sub %2, %c1 : !fp.computation<!f64, nearest_even, separate>
+    %4 = fp.mul %3, %c0 : !fp.computation<!f64, nearest_even, separate>
+    %5 = fp.div %4, %c1 : !fp.computation<!f64, nearest_even, separate>
+    %6 = fp.materialize %5 : !f64
+    func.return %6
   }
   %fn_convert = func.func @convert(%0: !i32) -> !f64 {
-    %1 = fp.from_si %0 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
+    %1 = fp.from_si %0 : !f64
     func.return %1
   }
   %fn_convert_unsigned = func.func @convert_unsigned(%0: !i32) -> !f64 {
-    %1 = fp.from_ui %0 {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "after_rounding"}} : !f64
+    %1 = fp.from_ui %0 : !f64
     func.return %1
   }
   %fn_convert_to_signed = func.func @convert_to_signed(%0: !f64) -> !i32 {
-    %1 = fp.to_si %0 {semantics = {exceptions = "ignore", invalid = "indeterminate", kind = "to_integer", rounding = "toward_zero", subnormals = "gradual"}} : !i32
+    %1 = fp.to_si %0 : !i32
     func.return %1
   }
   %fn_convert_to_unsigned = func.func @convert_to_unsigned(%0: !f64) -> !i32 {
-    %1 = fp.to_ui %0 {semantics = {exceptions = "ignore", invalid = "indeterminate", kind = "to_integer", rounding = "toward_zero", subnormals = "gradual"}} : !i32
+    %1 = fp.to_ui %0 : !i32
     func.return %1
   }
   %fn_less = func.func @less(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "olt", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
     func.return %2
   }
   %fn_less_equal = func.func @less_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ole", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "ole"} : !i1
     func.return %2
   }
   %fn_greater = func.func @greater(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ogt", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "ogt"} : !i1
     func.return %2
   }
   %fn_greater_equal = func.func @greater_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oge", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "oge"} : !i1
     func.return %2
   }
   %fn_equal = func.func @equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oeq", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
     func.return %2
   }
   %fn_not_equal = func.func @not_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "une", semantics = {behavior = "quiet", exceptions = "ignore", kind = "comparison", subnormals = "gradual"}} : !i1
+    %2 = fp.cmp %0, %1 {predicate = "une"} : !i1
     func.return %2
   }
   module_end
 }
 
-// CHECK: asm.symbol {name = "fp32", arg_regs = [%[[V0:[0-9]+]]:FPR32, %[[V1:[0-9]+]]:FPR32]
-// CHECK: riscv.fadd.s.rne {fd = %[[V2:[0-9]+]]:FPR32, fs1 = %[[V0]]:FPR32, fs2 = %[[V1]]:FPR32}
-// CHECK: riscv.fsub.s.rne {fd = %[[V3:[0-9]+]]:FPR32, fs1 = %[[V2]]:FPR32, fs2 = %[[V1]]:FPR32}
-// CHECK: riscv.fmul.s.rne {fd = %[[V4:[0-9]+]]:FPR32, fs1 = %[[V3]]:FPR32, fs2 = %[[V0]]:FPR32}
-// CHECK: riscv.fdiv.s.rne {fd = %[[V5:[0-9]+]]:FPR32, fs1 = %[[V4]]:FPR32, fs2 = %[[V1]]:FPR32}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @fp32(%[[V0:[0-9]+]]: !f32, %[[V1:[0-9]+]]: !f32) -> !f32
+// CHECK: %[[V2:[0-9]+]] = riscv.fadd.s.rne %[[V0]], %[[V1]] : !riscv.FPR32
+// CHECK: %[[V3:[0-9]+]] = riscv.fsub.s.rne %[[V2]], %[[V1]] : !riscv.FPR32
+// CHECK: %[[V4:[0-9]+]] = riscv.fmul.s.rne %[[V3]], %[[V0]] : !riscv.FPR32
+// CHECK: %[[V5:[0-9]+]] = riscv.fdiv.s.rne %[[V4]], %[[V1]] : !riscv.FPR32
+// CHECK: func.return %[[V5]]
 
-// CHECK: asm.symbol {name = "fp64", arg_regs = [%{{[0-9]+}}:FPR64, %{{[0-9]+}}:FPR64]
-// CHECK: riscv.fadd.d.rne {fd = %{{[0-9]+}}:FPR64, fs1 = %{{[0-9]+}}:FPR64, fs2 = %{{[0-9]+}}:FPR64}
+// CHECK-LABEL: func.func @fp64(%[[D0:[0-9]+]]: !f64, %[[D1:[0-9]+]]: !f64) -> !f64
+// CHECK: riscv.fadd.d.rne %[[D0]], %[[D1]] : !riscv.FPR64
 // CHECK: riscv.fsub.d.rne
 // CHECK: riscv.fmul.d.rne
 // CHECK: riscv.fdiv.d.rne
-// CHECK: asm.vret
+// CHECK: func.return
 
-// CHECK: asm.symbol {name = "convert", arg_regs = [%{{[0-9]+}}:GPR]
-// CHECK: riscv.fcvt.d.w.rne {fd = %{{[0-9]+}}:FPR64, rs1 = %{{[0-9]+}}:GPR}
-// CHECK: asm.vret
-// CHECK: asm.symbol {name = "convert_unsigned", arg_regs = [%{{[0-9]+}}:GPR]
-// CHECK: riscv.fcvt.d.wu.rne {fd = %{{[0-9]+}}:FPR64, rs1 = %{{[0-9]+}}:GPR}
-// CHECK: asm.vret
-// CHECK: asm.symbol {name = "convert_to_signed", arg_regs = [%{{[0-9]+}}:FPR64]
-// CHECK: riscv.fcvt.w.d.rtz {rd = %{{[0-9]+}}:GPR, fs1 = %{{[0-9]+}}:FPR64}
-// CHECK: asm.vret
-// CHECK: asm.symbol {name = "convert_to_unsigned"
-// CHECK: riscv.fcvt.wu.d.rtz {rd = %{{[0-9]+}}:GPR, fs1 = %{{[0-9]+}}:FPR64}
-// CHECK: asm.vret
-// CHECK-LABEL: asm.symbol {name = "less"
+// CHECK-LABEL: func.func @convert(
+// CHECK: riscv.fcvt.d.w.rne {{.*}} : !riscv.FPR64
+// CHECK: func.return
+// CHECK-LABEL: func.func @convert_unsigned(
+// CHECK: riscv.fcvt.d.wu.rne {{.*}} : !riscv.FPR64
+// CHECK: func.return
+// CHECK-LABEL: func.func @convert_to_signed(
+// CHECK: riscv.fcvt.w.d.rtz {{.*}} : !riscv.GPR
+// CHECK: func.return
+// CHECK-LABEL: func.func @convert_to_unsigned(
+// CHECK: riscv.fcvt.wu.d.rtz {{.*}} : !riscv.GPR
+// CHECK: func.return
+// CHECK-LABEL: func.func @less(
 // CHECK: riscv.flt.d
-// CHECK-LABEL: asm.symbol {name = "less_equal"
+// CHECK-LABEL: func.func @less_equal(
 // CHECK: riscv.f{{le|lt}}.d
-// CHECK-LABEL: asm.symbol {name = "greater"
+// CHECK-LABEL: func.func @greater(
 // CHECK: riscv.flt.d
-// CHECK-LABEL: asm.symbol {name = "greater_equal"
+// CHECK-LABEL: func.func @greater_equal(
 // CHECK: riscv.f{{le|lt}}.d
-// CHECK-LABEL: asm.symbol {name = "equal"
+// CHECK-LABEL: func.func @equal(
 // CHECK: riscv.feq.d
-// CHECK-LABEL: asm.symbol {name = "not_equal"
+// CHECK-LABEL: func.func @not_equal(
 // CHECK: riscv.f{{eq|le}}.d
 // CHECK: riscv.xori

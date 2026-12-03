@@ -1,0 +1,27 @@
+// IEEE 754 binary floating-point denotational primitives.
+
+use std::core::{Bits, Nat};
+
+pub let capture<F, C>: F -> C;
+pub let materialize<C, F>: C -> F;
+pub let add<F>: (F, F) -> F;
+pub let sub<F>: (F, F) -> F;
+pub let mul<F>: (F, F) -> F;
+pub let div<F>: (F, F) -> F;
+pub let add_round<F, R>: (F, F, R) -> F;
+pub let sub_round<F, R>: (F, F, R) -> F;
+pub let mul_round<F, R>: (F, F, R) -> F;
+pub let div_round<F, R>: (F, F, R) -> F;
+pub let fma_round<F, R>: (F, F, F, R) -> F;
+pub let sqrt_round<F, R>: (F, R) -> F;
+pub let eq<F>: (F, F) -> Bool;
+pub let ne<F>: (F, F) -> Bool;
+pub let lt<F>: (F, F) -> Bool;
+pub let le<F>: (F, F) -> Bool;
+pub let gt<F>: (F, F) -> Bool;
+pub let ge<F>: (F, F) -> Bool;
+pub let from_si<w: Nat, F>: Bits<w> -> F;
+pub let from_ui<w: Nat, F>: Bits<w> -> F;
+pub let to_si<F, w: Nat>: F -> Bits<w>;
+pub let to_ui<F, w: Nat>: F -> Bits<w>;
+pub let convert<A, B>: A -> B;

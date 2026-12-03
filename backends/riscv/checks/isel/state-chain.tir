@@ -1,24 +1,25 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=riscv64 --stage=isel %s | filecheck %s
 
-// The mid-end's chain reaches encoding. Load, store, load of one address: the
-// store takes the state the first load published — that is the WAR edge — and
-// the second load takes the state the store left, which is why it is a second
-// load and not the first one reused.
+// Load, store, load of one address with explicit memory state threading:
+// the store observes the first load's output state and the second load observes
+// the store's output state, preserving every state SSA edge through selection.
 
 module {
   %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !i32) -> !i32 {
-    %2 = ptr.load %0 : !i32
-    ptr.store %1, %0
-    %3 = ptr.load %0 : !i32
+    %s0 = state.entry_state : !state<memory>
+    %2, %s1 = ptr.load %0 state(%s0) : !i32
+    %s2 = ptr.store %1, %0 state(%s1)
+    %3, %s3 = ptr.load %0 state(%s2) : !i32
     %4 = addi %2, %3 : !i32
-    func.return %4
+    func.return %4 state(%s3)
   }
   module_end
 }
 
+// CHECK-LABEL: func.func @f(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32) -> !i32
 // CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[READ:[0-9]+]] = riscv.lw {{.*}} state(%[[ENTRY]])
-// CHECK-NEXT: %[[WRITTEN:[0-9]+]] = riscv.sw {{.*}} state(%[[READ]])
-// CHECK-NEXT: %{{[0-9]+}} = riscv.lw {{.*}} state(%[[WRITTEN]])
+// CHECK-NEXT: %[[L1:[0-9]+]], %[[S1:[0-9]+]] = riscv.{{(c\.)?}}lw %[[P]] state(%[[ENTRY]]) {imm = 0} : !riscv.GPR{{C?}}
+// CHECK-NEXT: %[[S2:[0-9]+]] = riscv.{{(c\.)?}}sw %[[P]], %[[V]] state(%[[S1]]) {imm = 0}
+// CHECK-NEXT: %[[L2:[0-9]+]], %[[S3:[0-9]+]] = riscv.{{(c\.)?}}lw %[[P]] state(%[[S2]]) {imm = 0} : !riscv.GPR{{C?}}
+// CHECK-NEXT: %[[SUM:[0-9]+]] = riscv.{{(c\.)?}}addw %[[L1]], %[[L2]] : !riscv.GPR{{C?}}
+// CHECK-NEXT: func.return %[[SUM]] state(%[[S3]])

@@ -1,4 +1,5 @@
 use std::core::*;
+use std::mem;
 use ir::types::{PointerPred, Predicate, Ptr, TypeAttr, UInt};
 
 pub let alloca<P> = op {
@@ -10,6 +11,7 @@ pub let alloca<P> = op {
 
 pub let null<P> = op {
     signature: () -> (result: Ptr<P>),
+    exec: || mem::null(),
     interfaces: (ConstantLike,),
     macro_def: true,
 };
@@ -17,12 +19,14 @@ pub let null<P> = op {
 pub let cmp<P0, P1> = op {
     signature: (lhs: Ptr<P0>, rhs: Ptr<P1>) -> (result: Bits<1>),
     attributes: { predicate: Predicate<PointerPred> },
+    exec: |self, lhs, rhs| mem::cmp(self.predicate, lhs, rhs),
     macro_def: true,
 };
 
 pub let ptradd<P0, W: Nat, P1> = op {
     rust_name: "PtrAddOp",
     signature: (base: Ptr<P0>, offset: Bits<W>) -> (result: Ptr<P1>),
+    exec: |base, offset| mem::ptradd(base, offset),
     interfaces: (Additive,),
     macro_def: true,
 };
@@ -30,6 +34,7 @@ pub let ptradd<P0, W: Nat, P1> = op {
 pub let ptrdiff<P0, P1, W: Nat> = op {
     rust_name: "PtrDiffOp",
     signature: (lhs: Ptr<P0>, rhs: Ptr<P1>) -> (result: Bits<W>),
+    exec: |lhs, rhs| mem::ptrdiff(lhs, rhs),
     interfaces: (Subtractive,),
     macro_def: true,
 };
@@ -41,12 +46,14 @@ pub let disjoint<P0, W0: Nat, P1, W1: Nat> = op {
 
 pub let load<P, T> = op {
     signature: (ptr: Ptr<P>, state: ..State) -> (result: T, out_state: ..State),
+    exec: |ptr, state| mem::load(ptr, state),
     interfaces: (MemoryRead, ResourceEffects),
     macro_def: true,
 };
 
 pub let store<T, P> = op {
     signature: (value: T, ptr: Ptr<P>, state: ..State) -> (out_state: ..State),
+    exec: |value, ptr, state| mem::store(value, ptr, state),
     interfaces: (MemoryWrite, ResourceEffects),
     macro_def: true,
 };

@@ -28,6 +28,31 @@ enum PackageCommand {
     Compile(Cli),
     /// Build a TMDL module tree.
     Build(BuildArgs),
+    /// Synthesize a CDSL/Egglog instruction selection pass from TMDL + CDSL source ops.
+    IselSynth(IselSynthArgs),
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("source").required(true)))]
+struct IselSynthArgs {
+    /// Cargo workspace member with an isa_defs/mod.tmdl file.
+    #[arg(short, long, group = "source")]
+    package: Option<String>,
+    /// Directory containing the root mod.tmdl.
+    #[arg(long, group = "source")]
+    path: Option<PathBuf>,
+    /// Dialect name (defaults to package metadata or directory name).
+    #[arg(long)]
+    dialect: Option<String>,
+    /// Path to CDSL package root (defaults to `core/defs/lib.cdsl` in workspace).
+    #[arg(long)]
+    cdsl_root: Option<PathBuf>,
+    /// Source operation module globs (e.g. "core::dialects::builtin::*").
+    #[arg(long = "ops", required = true)]
+    ops: Vec<String>,
+    /// Output path (.cdsl emits CDSL source; .rs compiles to TEGG Rust module).
+    #[arg(short, long)]
+    output: PathBuf,
 }
 
 #[derive(Args)]
@@ -135,7 +160,81 @@ pub fn package_main() -> Result<(), Box<dyn std::error::Error>> {
     match PackageCli::parse().command {
         PackageCommand::Compile(args) => compile_command(args, rust_writer),
         PackageCommand::Build(args) => Ok(build(args)?),
+        PackageCommand::IselSynth(args) => Ok(isel_synth(args)?),
     }
+}
+
+fn resolve_cdsl_root(explicit: Option<PathBuf>) -> Result<PathBuf, TMDLError> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let member = workspace_member("tir")?;
+    let parent = member
+        .manifest_path
+        .parent()
+        .ok_or_else(|| TMDLError::Codegen("missing Cargo package directory for `tir`".into()))?;
+    Ok(parent.join("defs").join("lib.cdsl"))
+}
+
+fn isel_synth(args: IselSynthArgs) -> Result<(), TMDLError> {
+    let (root, metadata, name) = match (args.package, args.path) {
+        (Some(name), None) => {
+            let member = workspace_member(&name)?;
+            let parent = member.manifest_path.parent().ok_or_else(|| {
+                TMDLError::Codegen(format!("missing Cargo package directory for `{name}`"))
+            })?;
+            let metadata = if member.metadata.is_null() {
+                Metadata::default()
+            } else {
+                serde_json::from_value(member.metadata)?
+            };
+            (parent.join(ISA_DEFS), metadata, name)
+        }
+        (None, Some(path)) => {
+            let absolute = path.canonicalize()?;
+            let name = absolute
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("tmdl"))
+                .to_string_lossy()
+                .into_owned();
+            (path, Metadata::default(), name)
+        }
+        _ => unreachable!("the CLI requires one source selector"),
+    };
+    let dialect = args
+        .dialect
+        .or_else(|| metadata.tmdl.map(|c| c.dialect))
+        .unwrap_or(name);
+    let cdsl_root = resolve_cdsl_root(args.cdsl_root)?;
+
+    let tree = ModuleTree::load(&ModuleSource::Directory(root))?;
+    let files = check_modules(&tree, Names::Backend, false)?;
+    let (cdsl, report) =
+        crate::isel_synth::synthesize_isel_cdsl(&files, &dialect, &cdsl_root, &args.ops)?;
+
+    if let Some(parent) = args.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    if args.output.extension().and_then(|e| e.to_str()) == Some("rs") {
+        let cdsl_path = args.output.with_extension("cdsl");
+        fs::write(&cdsl_path, &cdsl)?;
+        crate::isel_synth::compile_isel_cdsl(&cdsl_path, &cdsl_root, &args.output)?;
+    } else {
+        fs::write(&args.output, &cdsl)?;
+    }
+
+    eprintln!(
+        "isel-synth [{dialect}]: {} target instrs, {}/{} source patterns covered, {} Pareto rules -> {}",
+        report.target_instrs,
+        report.covered_sources,
+        report.source_ops,
+        report.synthesized_rules,
+        args.output.display()
+    );
+    Ok(())
 }
 
 fn build(args: BuildArgs) -> Result<(), TMDLError> {
@@ -177,7 +276,7 @@ fn build(args: BuildArgs) -> Result<(), TMDLError> {
 
     let tree = ModuleTree::load(&ModuleSource::Directory(root))?;
     match args.output {
-        BuildOutput::Compiler => emit_backend(&tree, &dialect, &args.output_path),
+        BuildOutput::Compiler => emit_backend(&tree, &dialect, &args.output_path).map(|_| ()),
         BuildOutput::Docs => {
             let files = check_modules(&tree, Names::Documentation, false)?;
             crate::markdown::generate_markdown_book(
@@ -193,6 +292,22 @@ fn build(args: BuildArgs) -> Result<(), TMDLError> {
 
 /// Generate native backend artifacts in Cargo's OUT_DIR from isa_defs/mod.tmdl.
 pub fn build_backend_package() -> Result<(), Box<dyn std::error::Error>> {
+    build_backend_package_inner(None)
+}
+
+/// Generate native backend artifacts PLUS a synthesized TEGG ISel pass
+/// (`{dialect}_isel.rs`) in Cargo's OUT_DIR from `isa_defs/mod.tmdl` and CDSL
+/// source operation globs (e.g. `"core::dialects::builtin::*"`).
+pub fn build_backend_package_with_isel(
+    cdsl_root_rel: impl AsRef<Path>,
+    op_globs: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    build_backend_package_inner(Some((cdsl_root_rel.as_ref(), op_globs)))
+}
+
+fn build_backend_package_inner(
+    isel: Option<(&Path, &[&str])>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let directory = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is required")?,
     );
@@ -207,7 +322,24 @@ pub fn build_backend_package() -> Result<(), Box<dyn std::error::Error>> {
     for module in tree.modules() {
         println!("cargo:rerun-if-changed={}", module.source_key.display());
     }
-    emit_backend(&tree, &dialect, &output)?;
+    let files = emit_backend(&tree, &dialect, &output)?;
+    if let Some((cdsl_rel, globs)) = isel {
+        let cdsl_root = if cdsl_rel.is_absolute() {
+            cdsl_rel.to_path_buf()
+        } else {
+            directory.join(cdsl_rel)
+        };
+        if let Some(defs_dir) = cdsl_root.parent() {
+            println!("cargo:rerun-if-changed={}", defs_dir.display());
+        }
+        let op_globs: Vec<String> = globs.iter().map(|s| (*s).to_owned()).collect();
+        let (cdsl, _report) =
+            crate::isel_synth::synthesize_isel_cdsl(&files, &dialect, &cdsl_root, &op_globs)?;
+        let cdsl_path = output.join(format!("{dialect}_isel.cdsl"));
+        let rs_path = output.join(format!("{dialect}_isel.rs"));
+        fs::write(&cdsl_path, &cdsl)?;
+        crate::isel_synth::compile_isel_cdsl(&cdsl_path, &cdsl_root, &rs_path)?;
+    }
     Ok(())
 }
 
@@ -215,7 +347,11 @@ fn rust_writer(source: &str, package: &str) -> Result<String, Box<dyn std::error
     Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
 }
 
-fn emit_backend(tree: &ModuleTree, dialect: &str, output: &Path) -> Result<(), TMDLError> {
+fn emit_backend(
+    tree: &ModuleTree,
+    dialect: &str,
+    output: &Path,
+) -> Result<Vec<crate::ast::File>, TMDLError> {
     let files = check_modules(tree, Names::Backend, false)?;
     fs::create_dir_all(output)?;
     for (action, suffix) in [
@@ -238,7 +374,7 @@ fn emit_backend(tree: &ModuleTree, dialect: &str, output: &Path) -> Result<(), T
     }
     sources.push_str("];\n");
     fs::write(output.join("model_check_sources.rs"), sources)?;
-    Ok(())
+    Ok(files)
 }
 
 #[cfg(feature = "json")]

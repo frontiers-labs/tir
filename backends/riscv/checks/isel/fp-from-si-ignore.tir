@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64ifd --stage=isel %s | filecheck %s
 
 module {
@@ -10,6 +8,6 @@ module {
   module_end
 }
 
-// CHECK-LABEL: asm.symbol {name = "main"
+// CHECK-LABEL: func.func @main(
 // CHECK: riscv.fcvt.d.l.rne
 // CHECK-NOT: riscv.fcvt.d.l

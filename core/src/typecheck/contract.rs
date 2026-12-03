@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use tir_egglog::{Color, Database, LocalTable, TableId, Value};
+use tir_adt::FxBuildHasher;
+use tir_egglog::{Color, Database, LocalTable, NativeIdentity, TableId, Value};
 
-use crate::schema::OP_SCHEMAS;
+use crate::registry::schema_for_kind;
+use crate::schema::OpSchema;
 
 /// The cardinality and value class of one declared port segment.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,35 +79,63 @@ const CONTRACT_TABLES: [&str; 6] = [
 ];
 
 #[derive(Clone)]
-pub(super) struct Contracts(BTreeMap<String, LocalTable>);
+pub(super) struct Contracts {
+    tables: BTreeMap<String, LocalTable>,
+    loaded: Arc<Mutex<(HashSet<NativeIdentity, FxBuildHasher>, i64)>>,
+}
 
 impl Contracts {
     pub(super) fn bind(db: &mut Database) -> super::QueryResult<Self> {
         const MEMO: &str = "TIR typing contracts";
-        if let Some(tables) = db.memo_result(MEMO, &[], Color::BASE, &[]) {
-            return Ok(tables);
-        }
-        let all = super::generated::check_input_tables(db)?;
-        let contracts = Self(
-            all.into_iter()
+        let contracts = if let Some(existing) = db.memo_result::<Self>(MEMO, &[], Color::BASE, &[])
+        {
+            existing
+        } else {
+            let all = super::generated::check_input_tables(db)?;
+            let tables = all
+                .into_iter()
                 .filter(|(name, _)| CONTRACT_TABLES.contains(&name.as_str()))
-                .collect(),
-        );
-        db.collect_local_tables();
-        let mut ids = BTreeMap::new();
-        for name in CONTRACT_TABLES {
-            let handle = contracts.0.get(name).ok_or_else(|| {
-                tir_egglog::Error::Unsupported(format!("missing compiled typing input {name}"))
-            })?;
-            ids.insert(name, handle.id(db)?);
+                .collect();
+            db.collect_local_tables();
+            let created = Self {
+                tables,
+                loaded: Arc::new(Mutex::new((HashSet::default(), 0))),
+            };
+            db.store_memo_result(MEMO, &[], Color::BASE, Vec::new(), created.clone());
+            created
+        };
+
+        // Collect only operation kinds actually present in the database that
+        // have not yet had their typing contracts materialized.
+        let op_table = crate::db::table_operation(db)?;
+        let mut missing: Vec<&'static OpSchema> = Vec::new();
+        {
+            let mut state = contracts.loaded.lock().expect("contracts mutex");
+            for row in db.rows(op_table) {
+                let kind: NativeIdentity = db.base_values().unwrap(row[1]);
+                if state.0.insert(kind)
+                    && let Some(schema) = schema_for_kind(kind)
+                {
+                    missing.push(schema);
+                }
+            }
         }
-        insert_contracts(db, &ids)?;
-        db.store_memo_result(MEMO, &[], Color::BASE, Vec::new(), contracts.clone());
+        if !missing.is_empty() {
+            let mut ids = BTreeMap::new();
+            for name in CONTRACT_TABLES {
+                let handle = contracts.tables.get(name).ok_or_else(|| {
+                    tir_egglog::Error::Unsupported(format!("missing compiled typing input {name}"))
+                })?;
+                ids.insert(name, handle.id(db)?);
+            }
+            let mut state = contracts.loaded.lock().expect("contracts mutex");
+            insert_contracts(db, &ids, &missing, &mut state.1)?;
+        }
         Ok(contracts)
     }
 
     pub(super) fn inputs(&self) -> Vec<(&str, &LocalTable)> {
-        self.0
+        self.tables
             .iter()
             .map(|(name, table)| (name.as_str(), table))
             .collect()
@@ -114,9 +145,10 @@ impl Contracts {
 fn insert_contracts(
     db: &mut Database,
     tables: &BTreeMap<&str, TableId>,
+    schemas: &[&'static OpSchema],
+    base: &mut i64,
 ) -> Result<(), tir_egglog::Error> {
-    let mut base = 0;
-    for schema in OP_SCHEMAS {
+    for &schema in schemas {
         let kind = db.base((schema.declaration)());
         for (dir, ports) in [(0, schema.typing.operands), (1, schema.typing.results)] {
             let required = ports.iter().filter(|p| p.arity == SignatureArity::Fixed);
@@ -154,7 +186,7 @@ fn insert_contracts(
                         field as i64,
                         arity,
                         fixed_after as i64,
-                        base + port.root as i64,
+                        *base + port.root as i64,
                     ],
                 )?;
             }
@@ -162,7 +194,7 @@ fn insert_contracts(
         for (node, pattern) in schema.typing.nodes.iter().enumerate() {
             let (parent, arg) = pattern
                 .parent
-                .map_or((-1, 0), |(p, a)| (base + p as i64, a as i64));
+                .map_or((-1, 0), |(p, a)| (*base + p as i64, a as i64));
             let (test, a, b, dialect, name) = match pattern.test {
                 TypeTest::Any => (0, 0, 0, "", ""),
                 TypeTest::Bind(binder, kind) => {
@@ -182,7 +214,7 @@ fn insert_contracts(
                 TypeTest::Natural(value) => (3, value, 0, "", ""),
                 TypeTest::Carrier => (4, 0, 0, "", ""),
             };
-            let row = [base + node as i64, parent, arg, test, a, b].map(|n| db.base(n));
+            let row = [*base + node as i64, parent, arg, test, a, b].map(|n| db.base(n));
             db.insert(
                 tables["TypingPattern"],
                 &[
@@ -237,7 +269,7 @@ fn insert_contracts(
                 ],
             )?;
         }
-        base += schema.typing.nodes.len() as i64;
+        *base += schema.typing.nodes.len() as i64;
     }
     Ok(())
 }

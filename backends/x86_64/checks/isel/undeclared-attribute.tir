@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
 // An attribute the op does not declare is no part of what it computes, so
@@ -10,7 +8,20 @@ module {
     %c = muli %a, %b {debug = 1} : !i32
     func.return %c
   }
+
+  %fn_value_attr = func.func @value_attr_not_constant(%a: !i64, %b: !i64, %c: !i64) -> !i64 {
+    %x = addi %b, %c {value = 7} : !i64
+    %y = addi %a, %x : !i64
+    func.return %y
+  }
   module_end
 }
 
+// CHECK-LABEL: func.func @f(
 // CHECK: x86_64.imul32
+// CHECK-LABEL: func.func @value_attr_not_constant(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64, %[[C:[0-9]+]]: !i64) -> !i64
+// CHECK-NOT: x86_64.add_imm
+// CHECK-NOT: x86_64.lea_base_disp
+// CHECK: %[[X:[0-9]+]] = x86_64.add %[[B]], %[[C]] : !x86_64.GPR
+// CHECK: %[[Y:[0-9]+]] = x86_64.add %[[A]], %[[X]] : !x86_64.GPR
+// CHECK: func.return %[[Y]]

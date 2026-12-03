@@ -1226,3 +1226,214 @@ pub let run: Schedule = Schedule::Seq(List(
         .collect();
     assert_eq!(sums, vec![110]);
 }
+
+#[test]
+fn refined_extraction_is_directed_transitive_cycle_safe_and_cost_driven() {
+    let mut checked = compile_source(
+        r#"
+use std::core::*;
+
+pub enum Expr {
+    Leaf(Int),
+    Op(String, Expr, Expr),
+}
+extract egglog Expr => "Expr";
+
+pub let Root: Table<Int, Expr, Merge::Unique>;
+pub let OpCost: Table<String, Int, Merge::Min>;
+pub let Refines: Relation<(Expr, Expr)>;
+pub let ReverseFired: Relation<Int>;
+
+let seed_costs: Rule(() -> (
+    OpCost("isa.fast", 10),
+    OpCost("isa.slow", 40)
+));
+
+let select_add<a, b, e>: Rule(Expr::Op("ir.add", a, b) == e -> (
+    Refines(e, Expr::Op("isa.slow", a, b)),
+    Refines(Expr::Op("isa.slow", a, b), Expr::Op("isa.fast", a, b)),
+    Refines(Expr::Op("isa.fast", a, b), Expr::Op("isa.slow", a, b))
+));
+
+// Must NEVER fire because Refines is directed (no union with ir.add).
+let reverse_check<a, b, e>: Rule((
+    Expr::Op("isa.fast", a, b) == e,
+    Expr::Op("ir.add", a, b) == e
+) -> ReverseFired(1));
+
+pub let run = || executable(List(
+    saturate(List(seed_costs, select_add, reverse_check)),
+    extract_refined(
+        List(table_keys(Root)),
+        List(),
+        Refines,
+        keyed_cost("Expr::Op", 0, OpCost, 1000000000)
+    )
+));
+"#,
+    )
+    .unwrap();
+    let ml = checked
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bundle = ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut engine = EGraph::default();
+    let db = engine.database_mut();
+    let _ = Program::from_bytes(&bundle.catalog_bytes, db).unwrap();
+    let leaf_tbl = db.table("Expr::Leaf").unwrap();
+    let op_tbl = db.table("Expr::Op").unwrap();
+    let root_tbl = db.table("Root").unwrap();
+
+    let x = db.entry(leaf_tbl, &[db.base(1_i64)]).unwrap();
+    let y = db.entry(leaf_tbl, &[db.base(2_i64)]).unwrap();
+    let ir_add = db
+        .entry(op_tbl, &[db.base("ir.add".to_owned()), x, y])
+        .unwrap();
+    let key0 = db.base(0_i64);
+    db.insert(root_tbl, &[key0, ir_add]).unwrap();
+
+    let ruleset = match &bundle.executables[0].steps[0] {
+        tir_cdsl::erase::MlStep::Saturate(name) => Box::leak(name.clone().into_boxed_str()),
+        other => panic!("unexpected first step: {other:?}"),
+    };
+    assert!(matches!(
+        &bundle.executables[0].steps[1],
+        tir_cdsl::erase::MlStep::Extract {
+            refines: Some(r),
+            cost: tir_cdsl::erase::MlCostModel::KeyedTable {
+                ctor_table,
+                key_col: 0,
+                cost_table,
+                missing_cost: 1_000_000_000,
+            },
+            ..
+        } if r == "Refines" && ctor_table == "Expr::Op" && cost_table == "OpCost"
+    ));
+
+    let code = Box::leak(bundle.code_bytes.clone().unwrap().into_boxed_slice());
+    let exec = tir_egglog::Executable::from_static_local(code, None)
+        .saturate(ruleset)
+        .extract_with(
+            &[tir_egglog::RootSpec::TableKeys("Root")],
+            &[],
+            Some("Refines"),
+            tir_egglog::CostSpec::KeyedTable {
+                ctor_table: "Expr::Op",
+                key_col: 0,
+                cost_table: "OpCost",
+                missing_cost: 1_000_000_000,
+            },
+        );
+    exec.run(db).unwrap();
+
+    let selected = db.lookup(root_tbl, &[key0]).unwrap();
+    let expected = db
+        .lookup(
+            op_tbl,
+            &[db.base("isa.fast".to_owned()), db.find(x), db.find(y)],
+        )
+        .expect("isa.fast must be materialized into base");
+    assert_eq!(db.find(selected), db.find(expected));
+    assert_eq!(db.rows(db.table("ReverseFired").unwrap()).count(), 0);
+
+    // Reject multi-column `keyed_cost` tables at CDSL erase time instead of panicking at runtime.
+    let mut bad_cost = tir_cdsl::CheckedProgram::from_source(
+        r#"
+use std::core::*;
+pub enum Expr { Leaf(Int), Op(String, Expr) }
+extract egglog Expr => "Expr";
+pub let Root: Table<Int, Expr, Merge::Unique>;
+pub let MultiCost: Table<(String, Int), Int, Merge::Min>;
+pub let Refines: Relation<(Expr, Expr)>;
+pub let run = || executable(List(
+    extract_refined(
+        List(table_keys(Root)),
+        List(),
+        Refines,
+        keyed_cost("Expr::Op", 0, MultiCost, 1000)
+    )
+));
+"#,
+    )
+    .unwrap();
+    let err = bad_cost
+        .erase_for_mode(None, tir_cdsl::erase::EraseMode::Program)
+        .expect_err("multi-column keyed_cost must be rejected");
+    assert!(err.to_string().contains("1 key column"), "got: {err}");
+
+    // Reject local `table_keys` roots containing speculative eq-sort keys.
+    let mut bad_local = tir_cdsl::CheckedProgram::from_source(
+        r#"
+mod ir {
+    use std::core::*;
+    pub enum Expr { Leaf(Int), Op(String, Expr) }
+    extract egglog Expr => "Expr";
+}
+mod pass {
+    use std::core::*;
+    use ir::Expr;
+    let LocalRoot: Table<Expr, Expr, Merge::Unique>;
+    let seed: Rule(() -> LocalRoot(Expr::Leaf(99), Expr::Leaf(99)));
+    pub let run = || executable(List(
+        saturate(List(seed)),
+        extract(List(table_keys(LocalRoot)), List(), default_cost)
+    ));
+}
+"#,
+    )
+    .unwrap();
+    let mut cat_prog = bad_local.clone();
+    let cat_ml = cat_prog
+        .erase_for_mode(Some("ir"), tir_cdsl::erase::EraseMode::Catalog)
+        .unwrap();
+    let cat_bundle = cat_ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+    let bad_ml = bad_local
+        .erase_for_mode(Some("pass"), tir_cdsl::erase::EraseMode::Program)
+        .unwrap();
+    let bad_bundle = bad_ml
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            tir_cdsl::erase::MlDecl::ProgramBundle(b) => Some(b),
+            _ => None,
+        })
+        .unwrap();
+    let bad_ruleset = match &bad_bundle.executables[0].steps[0] {
+        tir_cdsl::erase::MlStep::Saturate(name) => Box::leak(name.clone().into_boxed_str()),
+        other => panic!("unexpected step: {other:?}"),
+    };
+    let mut bad_engine = EGraph::default();
+    let bad_db = bad_engine.database_mut();
+    let _ = Program::from_bytes(&cat_bundle.catalog_bytes, bad_db).unwrap();
+    let bad_code = Box::leak(bad_bundle.code_bytes.clone().unwrap().into_boxed_slice());
+    let bad_exec = tir_egglog::Executable::from_static_local(bad_code, None)
+        .saturate(bad_ruleset)
+        .extract_with(
+            &[tir_egglog::RootSpec::TableKeys("LocalRoot")],
+            &[],
+            None,
+            tir_egglog::CostSpec::Additive(1),
+        );
+    let err = bad_exec
+        .run(bad_db)
+        .expect_err("speculative eq-sort local root key must be rejected");
+    assert!(
+        err.to_string().contains("speculative eq-sort key"),
+        "got: {err}"
+    );
+}

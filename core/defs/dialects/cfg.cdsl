@@ -1,10 +1,12 @@
 use std::core::*;
+use std::ctrl;
 use ir::types::Block;
 
 pub let br = op {
     rust_name: "BranchOp",
     signature: (dest_args: ..Any) -> (),
     attributes: { dest: Block },
+    exec: |self, dest_args| ctrl::br(self.dest),
     interfaces: (Terminator, BranchTerminator),
     custom_format: true,
     macro_def: true,
@@ -14,6 +16,7 @@ pub let cond_br = op {
     rust_name: "CondBranchOp",
     signature: (condition: Bits<1>, true_args: ..Any, false_args: ..Any) -> (),
     attributes: { true_dest: Block, false_dest: Block },
+    exec: |self, condition, true_args, false_args| ctrl::cond_br(condition, self.true_dest, self.false_dest),
     interfaces: (Terminator, BranchTerminator, BranchGuard),
     custom_format: true,
     macro_def: true,

@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=arm64 --stage=isel %s | filecheck %s
 
 // Conditional branches select through the TMDL-derived flag-branch rules: the
@@ -17,10 +15,9 @@ module {
     %4 = constant {value = 0} : !i64
     func.return %4
   }
-  // CHECK: asm.symbol {name = "slt_branch"
-  // CHECK: arm64.cmp {rn = %[[V28:[0-9]+]]:GPR, rm = %[[V29:[0-9]+]]:GPR}
-  // CHECK-NEXT: arm64.b.lt {imm = ^bb2}
-  // CHECK-NEXT: asm.vbr ^bb1
+  // CHECK-LABEL: func.func @slt_branch(%[[A0:[0-9]+]]: !i64, %[[A1:[0-9]+]]: !i64) -> !i64
+  // CHECK: arm64.cmp %[[A0]], %[[A1]]
+  // CHECK-NEXT: arm64.b.lt {imm = ^bb1} ^bb2
 
   %fn_sle_branch = func.func @sle_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "sle"} : !i1
@@ -33,9 +30,9 @@ module {
     func.return %4
   }
   // a <= b canonicalizes to b >= a: cmp with swapped operands, then b.ge.
-  // CHECK: asm.symbol {name = "sle_branch"
-  // CHECK: arm64.cmp {rn = %[[V32:[0-9]+]]:GPR, rm = %[[V31:[0-9]+]]:GPR}
-  // CHECK-NEXT: arm64.b.ge {imm = ^bb2}
+  // CHECK-LABEL: func.func @sle_branch(%[[B0:[0-9]+]]: !i64, %[[B1:[0-9]+]]: !i64) -> !i64
+  // CHECK: arm64.cmp %[[B1]], %[[B0]]
+  // CHECK-NEXT: arm64.b.ge {imm = ^bb1} ^bb2
 
   %fn_ult_branch = func.func @ult_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "ult"} : !i1
@@ -48,9 +45,9 @@ module {
     func.return %4
   }
   // Unsigned below reads the carry flag: b.lo.
-  // CHECK: asm.symbol {name = "ult_branch"
+  // CHECK-LABEL: func.func @ult_branch(
   // CHECK: arm64.cmp
-  // CHECK-NEXT: arm64.b.lo {imm = ^bb2}
+  // CHECK-NEXT: arm64.b.lo {imm = ^bb1} ^bb2
 
   %fn_eq_branch = func.func @eq_branch(%0: !i64, %1: !i64) -> !i64 {
     %2 = cmpi %0, %1 {predicate = "eq"} : !i1
@@ -62,9 +59,9 @@ module {
     %4 = constant {value = 0} : !i64
     func.return %4
   }
-  // CHECK: asm.symbol {name = "eq_branch"
+  // CHECK-LABEL: func.func @eq_branch(
   // CHECK: arm64.cmp
-  // CHECK-NEXT: arm64.b.eq {imm = ^bb2}
+  // CHECK-NEXT: arm64.b.eq {imm = ^bb1} ^bb2
 
   %fn_fallback = func.func @fallback(%0: !i1) -> !i64 {
     cfg.cond_br %0, ^bb1, ^bb2
@@ -75,15 +72,19 @@ module {
     %2 = constant {value = 0} : !i64
     func.return %2
   }
-  // A bare i1 condition has no comparison to fuse, and a width-1 value only
-  // defines the low bit of its register, so the branch must read that bit
-  // alone: mask it out by anding with a materialized 1, then compare that
-  // against zero.
-  // CHECK: asm.symbol {name = "fallback"
-  // CHECK: arm64.movz {rd = %{{[0-9]+}}:GPR, imm = 1}
-  // CHECK-NEXT: arm64.and {rd = %{{[0-9]+}}:GPR, rn = %{{[0-9]+}}:GPR, rm = %{{[0-9]+}}:GPR}
-  // CHECK-NEXT: arm64.cbnz {rt = %{{[0-9]+}}:GPR, imm = ^bb2}
-  // CHECK-NEXT: asm.vbr ^bb1
+  // A bare i1 condition only defines its low bit, so mask with 1 before `cbnz`.
+  // CHECK-LABEL: func.func @fallback(%[[C0:[0-9]+]]: !i1) -> !i64
+  // CHECK: %[[ONE:[0-9]+]] = arm64.movz_w {imm = 1} : !arm64.GPR32
+  // CHECK-NEXT: %[[MASK:[0-9]+]] = arm64.and_w %[[C0]], %[[ONE]] : !arm64.GPR32
+  // CHECK-NEXT: arm64.cbnz_w %[[MASK]] {imm = ^bb1} ^bb2
+
+  %fn_jump = func.func @jump(%0: !i64) -> !i64 {
+    cfg.br ^bb1
+  ^bb1:
+    func.return %0
+  }
+  // CHECK-LABEL: func.func @jump(%[[J0:[0-9]+]]: !i64) -> !i64
+  // CHECK: arm64.b {imm = ^bb1}
 
   module_end
 }

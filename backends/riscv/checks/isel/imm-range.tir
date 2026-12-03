@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s
 
 // Immediate operands carry their encoding range (12-bit signed for I-type):
@@ -21,11 +19,11 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "upper", arg_regs = [%[[V0:[0-9]+]]:GPR]
+// CHECK-LABEL: func.func @upper(%[[V0:[0-9]+]]: !i64) -> !i64
 // CHECK-NOT: constant
-// CHECK: riscv.addi {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0]]:GPR, imm = 2047}
-// CHECK: asm.vret
-// CHECK: asm.symbol {name = "lower", arg_regs = [%[[V1:[0-9]+]]:GPR]
+// CHECK: %[[V2:[0-9]+]] = riscv.addi %[[V0]] {imm = 2047} : !riscv.GPR
+// CHECK: func.return %[[V2]]
+// CHECK-LABEL: func.func @lower(%[[V1:[0-9]+]]: !i64) -> !i64
 // CHECK-NOT: constant
-// CHECK: riscv.addi {rd = %[[V4:[0-9]+]]:GPR, rs1 = %[[V1]]:GPR, imm = -2048}
-// CHECK: asm.vret
+// CHECK: %[[V4:[0-9]+]] = riscv.addi %[[V1]] {imm = -2048} : !riscv.GPR
+// CHECK: func.return %[[V4]]

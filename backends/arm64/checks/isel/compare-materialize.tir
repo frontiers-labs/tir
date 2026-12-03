@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=arm64 --stage=isel %s | filecheck %s
 
 // A comparison used as a value (returned, not folded into a branch) materializes
@@ -13,50 +11,98 @@ module {
     %2 = cmpi %0, %1 {predicate = "eq"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "eq_val"
-  // CHECK: arm64.cmp {rn = %[[V0:[0-9]+]]:GPR, rm = %[[V1:[0-9]+]]:GPR}
-  // CHECK-NEXT: arm64.cset_eq {rd = %[[V2:[0-9]+]]:GPR}
-  // CHECK-NEXT: asm.vret
+  // CHECK: func.func @eq_val(
+  // CHECK: arm64.cmp %[[V0:[0-9]+]], %[[V1:[0-9]+]]
+  // CHECK-NEXT: %[[V2:[0-9]+]] = arm64.cset_eq : !arm64.GPR
+  // CHECK-NEXT: func.return
 
   %fn_ne_val = func.func @ne_val(%0: !i64, %1: !i64) -> !i1 {
     %2 = cmpi %0, %1 {predicate = "ne"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "ne_val"
+  // CHECK: func.func @ne_val(
   // CHECK: arm64.cmp
-  // CHECK-NEXT: arm64.cset_ne {rd = %{{[0-9]+}}:GPR}
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ne : !arm64.GPR
 
   %fn_slt_val = func.func @slt_val(%0: !i64, %1: !i64) -> !i1 {
     %2 = cmpi %0, %1 {predicate = "slt"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "slt_val"
+  // CHECK: func.func @slt_val(
   // CHECK: arm64.cmp
-  // CHECK-NEXT: arm64.cset_lt {rd = %{{[0-9]+}}:GPR}
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lt : !arm64.GPR
 
   %fn_ult_val = func.func @ult_val(%0: !i64, %1: !i64) -> !i1 {
     %2 = cmpi %0, %1 {predicate = "ult"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "ult_val"
+  // CHECK: func.func @ult_val(
   // CHECK: arm64.cmp
-  // CHECK-NEXT: arm64.cset_lo {rd = %{{[0-9]+}}:GPR}
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
 
   %fn_eq_val_i32 = func.func @eq_val_i32(%0: !i32, %1: !i32) -> !i1 {
     %2 = cmpi %0, %1 {predicate = "eq"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "eq_val_i32"
+  // CHECK: func.func @eq_val_i32(
   // CHECK: arm64.cmp_w
-  // CHECK-NEXT: arm64.cset_eq {rd = %{{[0-9]+}}:GPR}
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_eq : !arm64.GPR
 
   %fn_ult_val_i32 = func.func @ult_val_i32(%0: !i32, %1: !i32) -> !i1 {
     %2 = cmpi %0, %1 {predicate = "ult"} : !i1
     func.return %2
   }
-  // CHECK: asm.symbol {name = "ult_val_i32"
+  // CHECK: func.func @ult_val_i32(
   // CHECK: arm64.cmp_w
-  // CHECK-NEXT: arm64.cset_lo {rd = %{{[0-9]+}}:GPR}
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
+
+  %fn_fp_olt = func.func @fp_olt_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_olt_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
+
+  %fn_fp_ole = func.func @fp_ole_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "ole"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_ole_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ls : !arm64.GPR
+
+  %fn_fp_ogt = func.func @fp_ogt_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "ogt"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_ogt_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_gt : !arm64.GPR
+
+  %fn_fp_oge = func.func @fp_oge_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "oge"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_oge_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ge : !arm64.GPR
+
+  %fn_fp_oeq = func.func @fp_oeq_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_oeq_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_eq : !arm64.GPR
+
+  %fn_fp_une = func.func @fp_une_f64(%0: !f64, %1: !f64) -> !i1 {
+    %2 = fp.cmp %0, %1 {predicate = "une"} : !i1
+    func.return %2
+  }
+  // CHECK: func.func @fp_une_f64(
+  // CHECK: arm64.fcmp_d
+  // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ne : !arm64.GPR
 
   module_end
 }

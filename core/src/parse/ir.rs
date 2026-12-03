@@ -227,21 +227,21 @@ fn parse_located_op<'src>(
     // so later operands resolve by name rather than by a literal id.
     let result_names = parse_result_prefix(parser)?;
 
-    if let Some(name) = parser.parse_ident() {
+    if let Some(first) = parser.parse_ident() {
         let (dialect, name) = if parser.parse_token(".") {
-            if let Some(op_name) = parser.parse_ident() {
-                (name, op_name)
+            if let Some(op_name) = parser.parse_attribute_name() {
+                (first, op_name)
             } else {
                 return Err((parser.span(), Error::ExpectedOpName));
             }
         } else {
-            ("builtin", name)
+            ("builtin", first.to_string())
         };
 
         parser.skip_trivia();
         let op_parser = context
             .registry()
-            .get_parser(dialect, name)
+            .get_parser(dialect, &name)
             .map_err(|e| (parser.span(), e))?;
 
         let op = op_parser(parser, context)?;
@@ -694,23 +694,32 @@ impl<'src> TextParser<'src> {
         // A forward branch may have allocated placeholders. The definition
         // supplies their declared types.
         if let Some(id) = state.labels.get(label).copied() {
+            let already_defined = state.defined.contains(label);
             let block = context.get_block(id);
             let arguments = block.arguments();
-            if !named_args.is_empty() && named_args.len() != arguments.len() {
-                return Err((
-                    self.span(),
-                    Error::VerificationError(format!(
-                        "block ^{label} declares {} arguments after a reference with {}",
-                        named_args.len(),
-                        arguments.len(),
-                    )),
-                ));
-            }
-            for (index, ((name, ty), arg)) in named_args.iter().zip(arguments).enumerate() {
-                if arg.ty() != *ty {
-                    context.builder().retype_block_argument(id, index, *ty);
+            if !named_args.is_empty() && arguments.is_empty() && !already_defined {
+                let builder = context.builder();
+                for (index, (name, ty)) in named_args.iter().enumerate() {
+                    let arg = builder.append_block_argument(id, index, *ty);
+                    self.define_value(name, arg.id());
                 }
-                self.define_value(name, arg.id());
+            } else {
+                if !named_args.is_empty() && named_args.len() != arguments.len() {
+                    return Err((
+                        self.span(),
+                        Error::VerificationError(format!(
+                            "block ^{label} declares {} arguments after a reference with {}",
+                            named_args.len(),
+                            arguments.len(),
+                        )),
+                    ));
+                }
+                for (index, ((name, ty), arg)) in named_args.iter().zip(arguments).enumerate() {
+                    if arg.ty() != *ty {
+                        context.builder().retype_block_argument(id, index, *ty);
+                    }
+                    self.define_value(name, arg.id());
+                }
             }
             let state = self.region_parse.as_mut().expect("scope checked above");
             if state.defined.insert(label.to_string()) {

@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s
 
 // The selected instruction for an unused computation is pure and defines a
@@ -14,6 +12,6 @@ module {
   module_end
 }
 
-// CHECK-LABEL: asm.symbol {name = "dead"
+// CHECK-LABEL: func.func @dead(
 // CHECK-NOT: addw
 // CHECK-NOT: riscv.add

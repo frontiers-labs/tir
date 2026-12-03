@@ -1,0 +1,47 @@
+// RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
+
+// Target-independent vector arithmetic lowers directly to AdvSIMD (NEON)
+// instructions through the same generic semantic-graph matching as scalars.
+
+module {
+  %fn_vadd_i32 = func.func @vadd_i32(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
+    %2 = vector.add %0, %1 : !vector.vec<4xi32>
+    func.return %2
+  }
+  %fn_vsub_i32 = func.func @vsub_i32(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
+    %2 = vector.sub %0, %1 : !vector.vec<4xi32>
+    func.return %2
+  }
+  %fn_vmul_i32 = func.func @vmul_i32(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
+    %2 = vector.mul %0, %1 : !vector.vec<4xi32>
+    func.return %2
+  }
+  %fn_vfadd_f32 = func.func @vfadd_f32(%0: !vector.vec<4xf32>, %1: !vector.vec<4xf32>) -> !vector.vec<4xf32> {
+    %2 = vector.add %0, %1 : !vector.vec<4xf32>
+    func.return %2
+  }
+  %fn_vfsub_f32 = func.func @vfsub_f32(%0: !vector.vec<4xf32>, %1: !vector.vec<4xf32>) -> !vector.vec<4xf32> {
+    %2 = vector.sub %0, %1 : !vector.vec<4xf32>
+    func.return %2
+  }
+  %fn_vfmul_f32 = func.func @vfmul_f32(%0: !vector.vec<4xf32>, %1: !vector.vec<4xf32>) -> !vector.vec<4xf32> {
+    %2 = vector.mul %0, %1 : !vector.vec<4xf32>
+    func.return %2
+  }
+  module_end
+}
+
+// CHECK-LABEL: func.func @vadd_i32(%[[A0:[0-9]+]]: !vector.vec<4xi32>, %[[A1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
+// CHECK: %[[R0:[0-9]+]] = arm64.add_v4s %[[A0]], %[[A1]] : !arm64.VPR4S
+// CHECK-NEXT: func.return %[[R0]]
+// CHECK-LABEL: func.func @vsub_i32(
+// CHECK: arm64.sub_v4s {{.*}} : !arm64.VPR4S
+// CHECK-LABEL: func.func @vmul_i32(
+// CHECK: arm64.mul_v4s {{.*}} : !arm64.VPR4S
+// CHECK-LABEL: func.func @vfadd_f32(
+// CHECK: arm64.fadd_v4s {{.*}} : !arm64.VPR4S
+// CHECK-LABEL: func.func @vfsub_f32(
+// CHECK: arm64.fsub_v4s {{.*}} : !arm64.VPR4S
+// CHECK-LABEL: func.func @vfmul_f32(
+// CHECK-NOT: arm64.fmulx
+// CHECK: arm64.fmul_v4s {{.*}} : !arm64.VPR4S

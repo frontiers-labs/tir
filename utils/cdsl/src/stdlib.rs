@@ -27,6 +27,22 @@ pub(crate) fn embedded_std() -> ModuleNode {
         leaf(include_str!("../stdlib/std/bits.cdsl"), "<std>/bits.cdsl"),
     );
     std_children.insert(
+        "fp".to_owned(),
+        leaf(include_str!("../stdlib/std/fp.cdsl"), "<std>/fp.cdsl"),
+    );
+    std_children.insert(
+        "vec".to_owned(),
+        leaf(include_str!("../stdlib/std/vec.cdsl"), "<std>/vec.cdsl"),
+    );
+    std_children.insert(
+        "mem".to_owned(),
+        leaf(include_str!("../stdlib/std/mem.cdsl"), "<std>/mem.cdsl"),
+    );
+    std_children.insert(
+        "ctrl".to_owned(),
+        leaf(include_str!("../stdlib/std/ctrl.cdsl"), "<std>/ctrl.cdsl"),
+    );
+    std_children.insert(
         "bigint".to_owned(),
         leaf(
             include_str!("../stdlib/std/bigint.cdsl"),

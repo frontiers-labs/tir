@@ -3,7 +3,11 @@
 //! Matches `libs/egglog/src/vm/file.rs` (`MAGIC = "TEGG"`, `VERSION = 15`) exactly,
 //! so emitted bytes load directly via `tir_egglog::Program::from_bytes`.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    hash::{Hash, Hasher},
+};
 
 use crate::{
     error::Error,
@@ -377,7 +381,7 @@ enum VmLit {
     Arg(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum VmStep {
     Scan(usize, usize, Vec<Bind>),
     Lookup(usize, usize, Vec<usize>, Option<Bind>),
@@ -386,6 +390,77 @@ enum VmStep {
     Absent(usize, Vec<usize>),
     Same(usize, usize),
     Prim(usize, usize, Vec<usize>, Bind),
+}
+
+fn hash_bind<H: Hasher>(b: Bind, state: &mut H) {
+    match b {
+        Bind::New(r) => {
+            0u8.hash(state);
+            r.hash(state);
+        }
+        Bind::Same(r) => {
+            1u8.hash(state);
+            r.hash(state);
+        }
+    }
+}
+
+impl Hash for VmStep {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Scan(tbl, sl, cols) => {
+                0u8.hash(state);
+                tbl.hash(state);
+                sl.hash(state);
+                cols.len().hash(state);
+                for &b in cols {
+                    hash_bind(b, state);
+                }
+            }
+            Self::Lookup(tbl, sl, key, out) => {
+                1u8.hash(state);
+                tbl.hash(state);
+                sl.hash(state);
+                key.hash(state);
+                out.is_some().hash(state);
+                if let Some(b) = *out {
+                    hash_bind(b, state);
+                }
+            }
+            Self::Expand(idx, sl, key, outs) => {
+                2u8.hash(state);
+                idx.hash(state);
+                sl.hash(state);
+                key.hash(state);
+                outs.len().hash(state);
+                for &b in outs {
+                    hash_bind(b, state);
+                }
+            }
+            Self::Check(idx, key) => {
+                3u8.hash(state);
+                idx.hash(state);
+                key.hash(state);
+            }
+            Self::Absent(idx, key) => {
+                4u8.hash(state);
+                idx.hash(state);
+                key.hash(state);
+            }
+            Self::Same(a, b) => {
+                5u8.hash(state);
+                a.hash(state);
+                b.hash(state);
+            }
+            Self::Prim(p, ctx, args, out) => {
+                6u8.hash(state);
+                p.hash(state);
+                ctx.hash(state);
+                args.hash(state);
+                hash_bind(*out, state);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1622,12 +1697,191 @@ fn is_polymorphic_zero_ary_prim(op: &str, args_len: usize) -> bool {
 struct RuleCompiler<'a, 'b> {
     env: &'b mut SchemaEnv<'a>,
     const_map: &'b HashMap<VmLit, usize>,
+    num_consts: usize,
     vars: HashMap<String, usize>,
     reg_sorts: Vec<usize>,
     next_reg: usize,
     steps: Vec<VmStep>,
     action_links: Vec<NodePayload>,
     used_idxs: &'b mut Vec<usize>,
+}
+
+fn is_literal_atom(atom: &IrAtom) -> bool {
+    matches!(
+        atom,
+        IrAtom::Int(_) | IrAtom::Bool(_) | IrAtom::Str(_) | IrAtom::Unit | IrAtom::Arg(_)
+    )
+}
+
+struct ConstPlan {
+    is_const_prim: Vec<bool>,
+    prim_of: HashMap<String, usize>,
+    eq_of: HashMap<String, (usize, String)>,
+    const_vars: HashSet<String>,
+    decl_vars: HashSet<String>,
+}
+
+impl ConstPlan {
+    fn build(flat_cmp: &[CmpItem]) -> Self {
+        let mut is_const_prim = vec![false; flat_cmp.len()];
+        let mut prim_of: HashMap<String, usize> = HashMap::new();
+        let mut eq_of: HashMap<String, (usize, String)> = HashMap::new();
+        let mut const_vars: HashSet<String> = HashSet::new();
+        let mut decl_vars: HashSet<String> = HashSet::new();
+
+        loop {
+            let mut changed = false;
+            for (i, item) in flat_cmp.iter().enumerate() {
+                match item {
+                    CmpItem::Prim(op, args, IrAtom::Var(v), exp)
+                        if !is_const_prim[i] && v != "_" =>
+                    {
+                        if is_polymorphic_zero_ary_prim(op, args.len()) && exp.is_none() {
+                            continue;
+                        }
+                        let all_const = args.iter().all(|a| {
+                            is_literal_atom(a)
+                                || matches!(a, IrAtom::Var(av) if const_vars.contains(av))
+                        });
+                        if all_const {
+                            is_const_prim[i] = true;
+                            prim_of.entry(v.clone()).or_insert(i);
+                            const_vars.insert(v.clone());
+                            if op.starts_with("@cdsl:decl:")
+                                || args
+                                    .iter()
+                                    .any(|a| matches!(a, IrAtom::Var(av) if decl_vars.contains(av)))
+                            {
+                                decl_vars.insert(v.clone());
+                            }
+                            changed = true;
+                        }
+                    }
+                    CmpItem::Eq(IrAtom::Var(v), other) | CmpItem::Eq(other, IrAtom::Var(v))
+                        if v != "_" && is_literal_atom(other) =>
+                    {
+                        if const_vars.insert(v.clone()) {
+                            changed = true;
+                        }
+                    }
+                    CmpItem::Eq(IrAtom::Var(a), IrAtom::Var(b)) if a != "_" && b != "_" => {
+                        if const_vars.contains(a) && !const_vars.contains(b) {
+                            eq_of.insert(b.clone(), (i, a.clone()));
+                            const_vars.insert(b.clone());
+                            if decl_vars.contains(a) {
+                                decl_vars.insert(b.clone());
+                            }
+                            changed = true;
+                        } else if const_vars.contains(b) && !const_vars.contains(a) {
+                            eq_of.insert(a.clone(), (i, b.clone()));
+                            const_vars.insert(a.clone());
+                            if decl_vars.contains(b) {
+                                decl_vars.insert(a.clone());
+                            }
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        Self {
+            is_const_prim,
+            prim_of,
+            eq_of,
+            const_vars,
+            decl_vars,
+        }
+    }
+}
+
+fn collect_ctor_output_vars(
+    env: &SchemaEnv<'_>,
+    flat_pos: &[(String, Vec<IrAtom>)],
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (tbl, args) in flat_pos {
+        if let Some(&tid) = env.table_ids.get(tbl) {
+            let vt = &env.vtables[tid];
+            if vt.kind != 0
+                && vt.keys + 1 == vt.cols.len()
+                && let Some(IrAtom::Var(v)) = args.get(vt.keys)
+                && v != "_"
+            {
+                out.insert(v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn propagate_eq_var_set(
+    flat_cmp: &[CmpItem],
+    cmp_done: &[bool],
+    vars: &HashMap<String, usize>,
+    set: &mut HashSet<String>,
+) {
+    loop {
+        let mut changed = false;
+        for (i, item) in flat_cmp.iter().enumerate() {
+            if cmp_done[i] {
+                continue;
+            }
+            if let CmpItem::Eq(IrAtom::Var(a), IrAtom::Var(b)) = item
+                && a != "_"
+                && b != "_"
+            {
+                if set.contains(a) && !vars.contains_key(b) && set.insert(b.clone()) {
+                    changed = true;
+                }
+                if set.contains(b) && !vars.contains_key(a) && set.insert(a.clone()) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn collect_prim_io(
+    flat_cmp: &[CmpItem],
+    cmp_done: &[bool],
+    const_plan: &ConstPlan,
+    vars: &HashMap<String, usize>,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut prim_in = HashSet::new();
+    let mut prim_out = HashSet::new();
+    for (i, item) in flat_cmp.iter().enumerate() {
+        if cmp_done[i] || const_plan.is_const_prim[i] {
+            continue;
+        }
+        if let CmpItem::Prim(_, args, out, _) = item {
+            if let IrAtom::Var(v) = out
+                && v != "_"
+                && !vars.contains_key(v)
+            {
+                prim_out.insert(v.clone());
+            }
+            for a in args {
+                if let IrAtom::Var(v) = a
+                    && v != "_"
+                    && !vars.contains_key(v)
+                    && !const_plan.const_vars.contains(v)
+                {
+                    prim_in.insert(v.clone());
+                }
+            }
+        }
+    }
+    propagate_eq_var_set(flat_cmp, cmp_done, vars, &mut prim_out);
+    propagate_eq_var_set(flat_cmp, cmp_done, vars, &mut prim_in);
+    (prim_in, prim_out)
 }
 
 fn infer_arg_sorts(env: &SchemaEnv<'_>, rules: &[IrRule]) -> HashMap<u32, usize> {
@@ -1731,6 +1985,7 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         Self {
             env,
             const_map,
+            num_consts: next_reg,
             vars: HashMap::new(),
             reg_sorts,
             next_reg,
@@ -1838,15 +2093,27 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             }
         }
 
-        // Case 1: Function/Constructor with all key columns known -> Lookup (no extra index)
-        if kind != 0 && keys + 1 == arity && (0..keys).all(|c| self.known_reg(&args[c]).is_some()) {
-            let key_regs: Vec<usize> = (0..keys)
-                .map(|c| self.known_reg(&args[c]).unwrap())
-                .collect();
-            let out_bind = self.bind_atoms(std::slice::from_ref(&args[keys]), &[cols[keys]])?[0];
-            self.steps
-                .push(VmStep::Lookup(tid, slice, key_regs, Some(out_bind)));
-            return Ok(());
+        // Case 1: Table with all key columns known -> O(1) hash Lookup (no extra index).
+        // Handles both Functions/Constructors (`keys + 1 == arity`, `out = Some(...)`)
+        // and Relations (`keys > 0 && keys == arity`, `out = None`) across all slices.
+        if (0..keys).all(|c| self.known_reg(&args[c]).is_some()) {
+            if kind != 0 && keys + 1 == arity {
+                let key_regs: Vec<usize> = (0..keys)
+                    .map(|c| self.known_reg(&args[c]).unwrap())
+                    .collect();
+                let out_bind =
+                    self.bind_atoms(std::slice::from_ref(&args[keys]), &[cols[keys]])?[0];
+                self.steps
+                    .push(VmStep::Lookup(tid, slice, key_regs, Some(out_bind)));
+                return Ok(());
+            }
+            if kind == 0 && keys > 0 && keys == arity {
+                let key_regs: Vec<usize> = (0..keys)
+                    .map(|c| self.known_reg(&args[c]).unwrap())
+                    .collect();
+                self.steps.push(VmStep::Lookup(tid, slice, key_regs, None));
+                return Ok(());
+            }
         }
 
         // Case 2: All columns known & Slice::All -> Check on full-row index
@@ -1880,10 +2147,111 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         Ok(())
     }
 
+    fn is_dyn_bound(&self, atom: &IrAtom, const_plan: &ConstPlan) -> bool {
+        matches!(
+            atom,
+            IrAtom::Var(v)
+                if v != "_"
+                    && self.vars.get(v).is_some_and(|&r| r >= self.num_consts)
+                    && !const_plan.const_vars.contains(v)
+        )
+    }
+
+    fn is_avail(&self, atom: &IrAtom, const_plan: &ConstPlan) -> bool {
+        self.known_reg(atom).is_some()
+            || matches!(atom, IrAtom::Var(v) if const_plan.const_vars.contains(v))
+    }
+
+    fn emit_prim_item(
+        &mut self,
+        prim_idx: usize,
+        flat_cmp: &[CmpItem],
+        cmp_done: &mut [bool],
+        const_plan: &ConstPlan,
+    ) -> Result<(), Error> {
+        if cmp_done[prim_idx] {
+            return Ok(());
+        }
+        let CmpItem::Prim(op, args, out, exp) = &flat_cmp[prim_idx] else {
+            return Ok(());
+        };
+        for a in args {
+            self.materialize_atom(a, flat_cmp, cmp_done, const_plan)?;
+        }
+        let resolved_exp = exp.or_else(|| {
+            self.known_reg(out)
+                .and_then(|r| self.reg_sorts.get(r).copied())
+        });
+        let rargs: Vec<usize> = args
+            .iter()
+            .map(|x| self.resolve_bound(x))
+            .collect::<Result<_, _>>()?;
+        let arg_sorts: Vec<usize> = rargs
+            .iter()
+            .map(|&r| self.reg_sorts.get(r).copied().unwrap_or(self.env.s_i64))
+            .collect();
+        let (p, out_sort) = self.env.resolve_prim_expected(op, &arg_sorts, resolved_exp);
+        let b = self.bind_atoms(std::slice::from_ref(out), &[out_sort])?[0];
+        self.steps.push(VmStep::Prim(p, 0, rargs, b));
+        cmp_done[prim_idx] = true;
+        Ok(())
+    }
+
+    fn materialize_atom(
+        &mut self,
+        atom: &IrAtom,
+        flat_cmp: &[CmpItem],
+        cmp_done: &mut [bool],
+        const_plan: &ConstPlan,
+    ) -> Result<bool, Error> {
+        let IrAtom::Var(v) = atom else {
+            return Ok(false);
+        };
+        if v == "_" || self.vars.contains_key(v) {
+            return Ok(false);
+        }
+        if let Some((eq_idx, src)) = const_plan.eq_of.get(v) {
+            self.materialize_atom(&IrAtom::Var(src.clone()), flat_cmp, cmp_done, const_plan)?;
+            if !cmp_done[*eq_idx]
+                && let Some(&r) = self.vars.get(src)
+            {
+                if let Some(&existing) = self.vars.get(v) {
+                    self.steps.push(VmStep::Same(existing, r));
+                } else {
+                    self.vars.insert(v.clone(), r);
+                }
+                cmp_done[*eq_idx] = true;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if let Some(&prim_idx) = const_plan.prim_of.get(v)
+            && !cmp_done[prim_idx]
+        {
+            self.emit_prim_item(prim_idx, flat_cmp, cmp_done, const_plan)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn materialize_needed(
+        &mut self,
+        atoms: &[IrAtom],
+        flat_cmp: &[CmpItem],
+        cmp_done: &mut [bool],
+        const_plan: &ConstPlan,
+    ) -> Result<(), Error> {
+        for a in atoms {
+            self.materialize_atom(a, flat_cmp, cmp_done, const_plan)?;
+        }
+        Ok(())
+    }
+
     fn drain_ready_cmps(
         &mut self,
         flat_cmp: &[CmpItem],
         cmp_done: &mut [bool],
+        deferred_const_prims: Option<&[bool]>,
     ) -> Result<(), Error> {
         loop {
             let mut progressed = false;
@@ -1924,6 +2292,9 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
                         }
                     }
                     CmpItem::Prim(op, args, out, exp) => {
+                        if deferred_const_prims.is_some_and(|d| d[i]) {
+                            continue;
+                        }
                         if args.iter().all(|x| self.known_reg(x).is_some()) {
                             let resolved_exp = exp.or_else(|| {
                                 self.known_reg(out)
@@ -1955,6 +2326,159 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             }
         }
         Ok(())
+    }
+
+    fn drain_deferred_for_cmps(
+        &mut self,
+        flat_cmp: &[CmpItem],
+        cmp_done: &mut [bool],
+        const_plan: &ConstPlan,
+    ) -> Result<(), Error> {
+        loop {
+            let mut materialized = false;
+            for (i, item) in flat_cmp.iter().enumerate() {
+                if cmp_done[i] || const_plan.is_const_prim[i] {
+                    continue;
+                }
+                match item {
+                    CmpItem::Eq(a, b) => {
+                        let a_known = self.known_reg(a).is_some();
+                        let b_known = self.known_reg(b).is_some();
+                        if a_known && !b_known {
+                            materialized |=
+                                self.materialize_atom(b, flat_cmp, cmp_done, const_plan)?;
+                        } else if b_known && !a_known {
+                            materialized |=
+                                self.materialize_atom(a, flat_cmp, cmp_done, const_plan)?;
+                        }
+                    }
+                    CmpItem::Cmp(_, a, b) => {
+                        materialized |= self.materialize_atom(a, flat_cmp, cmp_done, const_plan)?;
+                        materialized |= self.materialize_atom(b, flat_cmp, cmp_done, const_plan)?;
+                    }
+                    CmpItem::Prim(_, args, _, _) => {
+                        for a in args {
+                            materialized |=
+                                self.materialize_atom(a, flat_cmp, cmp_done, const_plan)?;
+                        }
+                    }
+                }
+            }
+            self.drain_ready_cmps(flat_cmp, cmp_done, Some(&const_plan.is_const_prim))?;
+            if !materialized {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_pos_row(
+        &self,
+        tbl: &str,
+        args: &[IrAtom],
+        ctor_output_vars: &HashSet<String>,
+        prim_in: &HashSet<String>,
+        prim_out: &HashSet<String>,
+        const_plan: &ConstPlan,
+    ) -> (u8, usize, usize, usize, usize, usize) {
+        let arity = args.len();
+        let arity_div = arity.max(1);
+        let dyn_cols = args
+            .iter()
+            .filter(|a| self.is_dyn_bound(a, const_plan))
+            .count();
+        let avail_cols = args.iter().filter(|a| self.is_avail(a, const_plan)).count();
+        let all_avail = avail_cols == arity;
+        let uses_decl_prim = args
+            .iter()
+            .any(|a| matches!(a, IrAtom::Var(v) if const_plan.decl_vars.contains(v)));
+        let waits_on_prim_out = args
+            .iter()
+            .any(|a| matches!(a, IrAtom::Var(v) if prim_out.contains(v)));
+        let feeds_prim_in = args
+            .iter()
+            .any(|a| matches!(a, IrAtom::Var(v) if prim_in.contains(v)));
+
+        let (kind, keys) = self
+            .env
+            .table_ids
+            .get(tbl)
+            .map(|&tid| (self.env.vtables[tid].kind, self.env.vtables[tid].keys))
+            .unwrap_or((0, arity));
+        let is_func_like = kind != 0 && keys + 1 == arity;
+        let all_keys_avail =
+            is_func_like && keys > 0 && (0..keys).all(|c| self.is_avail(&args[c], const_plan));
+        let out_dyn_bound = is_func_like && self.is_dyn_bound(&args[keys], const_plan);
+        let has_edge_dyn = args.iter().any(|a| {
+            self.is_dyn_bound(a, const_plan)
+                && matches!(a, IrAtom::Var(v) if ctor_output_vars.contains(v))
+        });
+
+        if all_avail && dyn_cols > 0 {
+            (7, dyn_cols, avail_cols, 0, 0, 0)
+        } else if all_avail && dyn_cols == 0 && !uses_decl_prim {
+            (6, avail_cols, 0, 0, 0, 0)
+        } else if all_keys_avail && dyn_cols > 0 {
+            (5, dyn_cols, avail_cols, 0, 0, 0)
+        } else if out_dyn_bound {
+            (4, dyn_cols, avail_cols, 0, 0, 0)
+        } else if has_edge_dyn {
+            (
+                3,
+                usize::from(!waits_on_prim_out),
+                dyn_cols * 100 / arity_div,
+                avail_cols,
+                0,
+                0,
+            )
+        } else if dyn_cols > 0 && !waits_on_prim_out && (dyn_cols * 2 >= arity || arity <= 3) {
+            (
+                2,
+                usize::from(feeds_prim_in),
+                dyn_cols * 100 / arity_div,
+                avail_cols,
+                0,
+                0,
+            )
+        } else if avail_cols > 0 {
+            let uses_decl_only_lookup = all_avail && dyn_cols == 0 && uses_decl_prim;
+            (
+                1,
+                usize::from(!uses_decl_only_lookup),
+                usize::from(!waits_on_prim_out),
+                usize::from(feeds_prim_in),
+                dyn_cols,
+                avail_cols * 100 / arity_div,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        }
+    }
+
+    fn pick_next_pos(
+        &self,
+        flat_pos: &[(String, Vec<IrAtom>)],
+        done: &[bool],
+        ctor_output_vars: &HashSet<String>,
+        prim_in: &HashSet<String>,
+        prim_out: &HashSet<String>,
+        const_plan: &ConstPlan,
+    ) -> usize {
+        let mut best = None;
+        let mut best_score = (0u8, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for (i, (tbl, args)) in flat_pos.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            let score =
+                self.score_pos_row(tbl, args, ctor_output_vars, prim_in, prim_out, const_plan);
+            if best.is_none() || score > best_score {
+                best = Some(i);
+                best_score = score;
+            }
+        }
+        best.unwrap()
     }
 
     fn infer_act_atom_sort(&self, atom: &IrAtom) -> Option<usize> {
@@ -2044,20 +2568,21 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
         flat: &FlatFacts,
         rule_actions: &[IrAction],
         slices: &[usize],
-        nodes: &mut Vec<VmNode<NodePayload>>,
-    ) -> Result<usize, Error> {
+    ) -> Result<Vec<NodePayload>, Error> {
         let flat_pos = &flat.pos;
         let flat_neg = &flat.neg;
         let flat_cmp = &flat.cmp;
         let mut cmp_done = vec![false; flat_cmp.len()];
+        let const_plan = ConstPlan::build(flat_cmp);
+        let ctor_output_vars = collect_ctor_output_vars(self.env, flat_pos);
 
-        // 1. Evaluate 0-ary ready primitives (e.g. NativeIdentity declarations, known-sort vec-empty)
-        //    so they can serve as lookup keys!
-        self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
+        // 1. Drain immediate literal equalities/comparisons, keeping const-computable
+        //    primitives deferred until a chosen table/negation/guard references them.
+        self.drain_ready_cmps(flat_cmp, &mut cmp_done, Some(&const_plan.is_const_prim))?;
 
-        // 2. Plan positive table joins in greedy bound-first order (starting with Slice::New fact),
-        //    interleaving ready primitives (like `vec-get`) and equalities after each join so
-        //    dependent joins use O(1) indexed `Expand`/`Lookup` instead of Cartesian scans.
+        // 2. Plan positive table joins in top-down selectivity order (starting with
+        //    Slice::New fact when present), materializing needed deferred const-prims
+        //    right before each row and draining non-const primitives right after.
         let mut done = vec![false; flat_pos.len()];
         for step_i in 0..flat_pos.len() {
             let pick = if step_i == 0
@@ -2065,43 +2590,30 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             {
                 new_idx
             } else {
-                let mut best = None;
-                let mut best_score = 0usize;
-                for (i, (_, args)) in flat_pos.iter().enumerate() {
-                    if done[i] {
-                        continue;
-                    }
-                    let known = args.iter().filter(|a| self.known_reg(a).is_some()).count();
-                    let score = if known == args.len() {
-                        1000 + known
-                    } else if known > 0 {
-                        100 + known
-                    } else {
-                        1
-                    };
-                    if best.is_none() || score > best_score {
-                        best = Some(i);
-                        best_score = score;
-                    }
-                }
-                best.unwrap()
+                let (prim_in, prim_out) =
+                    collect_prim_io(flat_cmp, &cmp_done, &const_plan, &self.vars);
+                self.pick_next_pos(
+                    flat_pos,
+                    &done,
+                    &ctor_output_vars,
+                    &prim_in,
+                    &prim_out,
+                    &const_plan,
+                )
             };
             done[pick] = true;
             let (tbl, args) = &flat_pos[pick];
+            self.materialize_needed(args, flat_cmp, &mut cmp_done, &const_plan)?;
             self.plan_positive_row(tbl, args, slices[pick])?;
-            self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
+            self.drain_ready_cmps(flat_cmp, &mut cmp_done, Some(&const_plan.is_const_prim))?;
         }
 
-        // 3. Verify all comparisons & primitives resolved.
-        self.drain_ready_cmps(flat_cmp, &mut cmp_done)?;
-        if let Some(idx) = cmp_done.iter().position(|&d| !d) {
-            return Err(Error(format!(
-                "TEGG planner: unresolved comparison/primitive #{idx} in rule {rule_name}"
-            )));
-        }
+        // 3. Materialize deferred const-prims needed by remaining comparisons/equalities.
+        self.drain_deferred_for_cmps(flat_cmp, &mut cmp_done, &const_plan)?;
 
-        // 4. Negated table checks (`Absent`)
+        // 4. Negated table checks (`Absent`), materializing any needed deferred const-prims.
         for (tbl, args) in flat_neg {
+            self.materialize_needed(args, flat_cmp, &mut cmp_done, &const_plan)?;
             let tid = *self
                 .env
                 .table_ids
@@ -2117,6 +2629,21 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
                 .map(|x| self.resolve_bound(x))
                 .collect::<Result<_, _>>()?;
             self.steps.push(VmStep::Absent(idx, key));
+        }
+
+        // 4b. Materialize any remaining deferred const-prims (e.g. action-only or bare
+        //     0-ary primitives such as `invocation_root(true) == root`) and verify all
+        //     comparisons/primitives resolved.
+        for (i, &is_cp) in const_plan.is_const_prim.iter().enumerate() {
+            if is_cp && !cmp_done[i] {
+                self.emit_prim_item(i, flat_cmp, &mut cmp_done, &const_plan)?;
+            }
+        }
+        self.drain_ready_cmps(flat_cmp, &mut cmp_done, None)?;
+        if let Some(idx) = cmp_done.iter().position(|&d| !d) {
+            return Err(Error(format!(
+                "TEGG planner: unresolved comparison/primitive #{idx} in rule {rule_name}"
+            )));
         }
 
         // Empty-fact `once` rule: synthesize a trivial valid query step `Same(unit_reg, unit_reg)`.
@@ -2230,7 +2757,7 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             }
         }
 
-        // 6. Build bottom-up chain via formally verified `tegg_core::build_chain`
+        // 6. Return top-down chain for prefix-trie merging across rules in the ruleset.
         let mut all_payloads: Vec<NodePayload> = self
             .steps
             .into_iter()
@@ -2241,13 +2768,325 @@ impl<'a, 'b> RuleCompiler<'a, 'b> {
             })
             .collect();
         all_payloads.extend(self.action_links);
-        let leaf_payload = all_payloads.pop().unwrap();
-        all_payloads.reverse();
-        let taken = std::mem::take(nodes);
-        let (next_nodes, root_id) = tegg_core::build_chain(taken, leaf_payload, all_payloads);
-        *nodes = next_nodes;
-        Ok(root_id)
+        Ok(all_payloads)
     }
+}
+
+fn collect_schedule_rulesets<'a>(sched: &'a IrSchedule, out: &mut HashSet<&'a str>) {
+    match sched {
+        IrSchedule::Run(name, _) => {
+            out.insert(name.as_str());
+        }
+        IrSchedule::Seq(steps) => {
+            for s in steps {
+                collect_schedule_rulesets(s, out);
+            }
+        }
+        IrSchedule::Repeat(_, inner) => collect_schedule_rulesets(inner, out),
+    }
+}
+
+fn scan_schedule_usage(
+    sched: &IrSchedule,
+    target: &str,
+    runs: &mut usize,
+    mixed_repeat: &mut bool,
+) {
+    match sched {
+        IrSchedule::Run(name, _) => {
+            if name == target {
+                *runs += 1;
+            }
+        }
+        IrSchedule::Seq(steps) => {
+            for s in steps {
+                scan_schedule_usage(s, target, runs, mixed_repeat);
+            }
+        }
+        IrSchedule::Repeat(_, inner) => {
+            let mut inside = HashSet::new();
+            collect_schedule_rulesets(inner, &mut inside);
+            if inside.contains(target) && inside.len() > 1 {
+                *mixed_repeat = true;
+            }
+            scan_schedule_usage(inner, target, runs, mixed_repeat);
+        }
+    }
+}
+
+fn ruleset_needs_all_mutable(prog: &IrProgram, rs: &IrRuleset) -> bool {
+    if rs.colored {
+        return true;
+    }
+    if prog
+        .rulesets
+        .iter()
+        .any(|other| other.members.iter().any(|m| m == &rs.name))
+    {
+        return true;
+    }
+    let mut runs = 0usize;
+    let mut mixed_repeat = false;
+    scan_schedule_usage(&prog.schedule, &rs.name, &mut runs, &mut mixed_repeat);
+    runs > 1 || mixed_repeat
+}
+
+fn collect_written_tables_in_atom(atom: &IrAtom, env: &SchemaEnv<'_>, out: &mut HashSet<String>) {
+    if let IrAtom::Call(f, args) = atom {
+        if env.table_ids.contains_key(f) {
+            out.insert(f.clone());
+        }
+        for a in args {
+            collect_written_tables_in_atom(a, env, out);
+        }
+    }
+}
+
+fn infer_atom_eq_sort(
+    atom: &IrAtom,
+    flat_pos: &[(String, Vec<IrAtom>)],
+    env: &SchemaEnv<'_>,
+) -> Option<usize> {
+    match atom {
+        IrAtom::Call(tbl, _) => env
+            .table_ids
+            .get(tbl)
+            .and_then(|&tid| env.vtables[tid].cols.last().copied()),
+        IrAtom::Var(v) => {
+            for (tbl, args) in flat_pos {
+                if let Some(&tid) = env.table_ids.get(tbl) {
+                    for (c, a) in args.iter().enumerate() {
+                        if matches!(a, IrAtom::Var(av) if av == v) {
+                            return env.vtables[tid].cols.get(c).copied();
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn sort_affected_by_union(
+    env: &SchemaEnv<'_>,
+    sort_id: usize,
+    unioned_sorts: &HashSet<usize>,
+    union_any_eq: bool,
+) -> bool {
+    let (_, cls, ref args) = env.sorts[sort_id];
+    match cls {
+        0 => union_any_eq || unioned_sorts.contains(&sort_id),
+        1 => false,
+        2 => union_any_eq || !unioned_sorts.is_empty(),
+        _ => args
+            .iter()
+            .any(|&a| sort_affected_by_union(env, a, unioned_sorts, union_any_eq)),
+    }
+}
+
+fn compute_mutable_tables(
+    env: &SchemaEnv<'_>,
+    prog: &IrProgram,
+    rs: &IrRuleset,
+    flats: &[FlatFacts],
+) -> (HashSet<String>, HashSet<String>, bool) {
+    if ruleset_needs_all_mutable(prog, rs) {
+        let all: HashSet<String> = env.table_ids.keys().cloned().collect();
+        return (all.clone(), all, true);
+    }
+
+    let mut mutable: HashSet<String> = HashSet::new();
+    let mut deleted: HashSet<String> = HashSet::new();
+    let mut unioned_sorts: HashSet<usize> = HashSet::new();
+    let mut union_any_eq = false;
+
+    for (r, flat) in rs.rules.iter().zip(flats) {
+        for act in &r.actions {
+            match act {
+                IrAction::Insert(tbl, args) => {
+                    mutable.insert(tbl.clone());
+                    if let Some(&tid) = env.table_ids.get(tbl) {
+                        let vt = &env.vtables[tid];
+                        if vt.kind == 1
+                            && matches!(vt.merge, Some(VmMerge::Union))
+                            && let Some(&out_s) = vt.cols.last()
+                            && env.sorts[out_s].1 == 0
+                        {
+                            unioned_sorts.insert(out_s);
+                        }
+                    }
+                    for a in args {
+                        collect_written_tables_in_atom(a, env, &mut mutable);
+                    }
+                }
+                IrAction::Delete(tbl, args) | IrAction::Subsume(tbl, args) => {
+                    mutable.insert(tbl.clone());
+                    deleted.insert(tbl.clone());
+                    for a in args {
+                        collect_written_tables_in_atom(a, env, &mut mutable);
+                    }
+                }
+                IrAction::Union(a, b) => {
+                    collect_written_tables_in_atom(a, env, &mut mutable);
+                    collect_written_tables_in_atom(b, env, &mut mutable);
+                    let s = infer_atom_eq_sort(a, &flat.pos, env)
+                        .or_else(|| infer_atom_eq_sort(b, &flat.pos, env));
+                    if let Some(sid) = s
+                        && env.sorts[sid].1 == 0
+                    {
+                        unioned_sorts.insert(sid);
+                    } else {
+                        union_any_eq = true;
+                    }
+                }
+                IrAction::Call(_, args) => {
+                    for a in args {
+                        collect_written_tables_in_atom(a, env, &mut mutable);
+                    }
+                }
+                IrAction::Panic(_) => {}
+            }
+        }
+    }
+
+    if union_any_eq || !unioned_sorts.is_empty() {
+        loop {
+            let mut changed = false;
+            for vt in &env.vtables {
+                if vt
+                    .cols
+                    .iter()
+                    .any(|&s| sort_affected_by_union(env, s, &unioned_sorts, union_any_eq))
+                    && matches!(vt.merge, Some(VmMerge::Union))
+                    && let Some(&out_s) = vt.cols.last()
+                    && env.sorts[out_s].1 == 0
+                    && unioned_sorts.insert(out_s)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for vt in &env.vtables {
+            if vt
+                .cols
+                .iter()
+                .any(|&s| sort_affected_by_union(env, s, &unioned_sorts, union_any_eq))
+            {
+                mutable.insert(vt.name.clone());
+            }
+        }
+    }
+
+    (mutable, deleted, false)
+}
+
+enum TrieNode {
+    Shared {
+        step: VmStep,
+        shared_idx: HashMap<VmStep, usize>,
+        children: Vec<TrieNode>,
+    },
+    Direct {
+        payload: NodePayload,
+        children: Vec<TrieNode>,
+    },
+}
+
+fn insert_trie_chain(
+    siblings: &mut Vec<TrieNode>,
+    shared_idx: &mut HashMap<VmStep, usize>,
+    mut chain: std::vec::IntoIter<NodePayload>,
+) {
+    let Some(head) = chain.next() else {
+        return;
+    };
+    if head.actions.is_empty() && head.rules.is_empty() {
+        let idx = if let Some(&existing) = shared_idx.get(&head.step) {
+            existing
+        } else {
+            let idx = siblings.len();
+            shared_idx.insert(head.step.clone(), idx);
+            siblings.push(TrieNode::Shared {
+                step: head.step,
+                shared_idx: HashMap::new(),
+                children: Vec::new(),
+            });
+            idx
+        };
+        if let TrieNode::Shared {
+            shared_idx: child_idx,
+            children,
+            ..
+        } = &mut siblings[idx]
+        {
+            insert_trie_chain(children, child_idx, chain);
+        }
+    } else {
+        let mut node = TrieNode::Direct {
+            payload: head,
+            children: Vec::new(),
+        };
+        let mut cur = &mut node;
+        for next in chain {
+            if let TrieNode::Direct { children, .. } = cur {
+                children.push(TrieNode::Direct {
+                    payload: next,
+                    children: Vec::new(),
+                });
+                cur = children.last_mut().unwrap();
+            }
+        }
+        siblings.push(node);
+    }
+}
+
+fn emit_trie_node(node: TrieNode, nodes: &mut Vec<VmNode<NodePayload>>) -> usize {
+    match node {
+        TrieNode::Shared { step, children, .. } => {
+            let child_ids: Vec<usize> = children
+                .into_iter()
+                .map(|c| emit_trie_node(c, nodes))
+                .collect();
+            let id = nodes.len();
+            nodes.push(VmNode {
+                payload: NodePayload {
+                    step,
+                    actions: Vec::new(),
+                    rules: Vec::new(),
+                },
+                children: child_ids,
+            });
+            id
+        }
+        TrieNode::Direct { payload, children } => {
+            let child_ids: Vec<usize> = children
+                .into_iter()
+                .map(|c| emit_trie_node(c, nodes))
+                .collect();
+            let id = nodes.len();
+            nodes.push(VmNode {
+                payload,
+                children: child_ids,
+            });
+            id
+        }
+    }
+}
+
+fn build_trie(chains: Vec<Vec<NodePayload>>, nodes: &mut Vec<VmNode<NodePayload>>) -> Vec<usize> {
+    let mut roots = Vec::new();
+    let mut root_idx = HashMap::new();
+    for chain in chains {
+        insert_trie_chain(&mut roots, &mut root_idx, chain.into_iter());
+    }
+    roots
+        .into_iter()
+        .map(|r| emit_trie_node(r, nodes))
+        .collect()
 }
 
 /// Compiles a ground `IrProgram` into TEGG v15 binary bytecode loadable by
@@ -2276,34 +3115,42 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
 
         let (consts, const_map) = collect_ruleset_consts(&rs.rules);
         let arg_sorts = infer_arg_sorts(&env, &rs.rules);
+        let flats: Vec<FlatFacts> = rs
+            .rules
+            .iter()
+            .map(|r| flatten_facts(&r.facts, &env))
+            .collect();
+        let (mutable_tables, deleted_tables, all_mutable) = if rs.once && !rs.colored {
+            (HashSet::new(), HashSet::new(), false)
+        } else {
+            compute_mutable_tables(&env, prog, rs, &flats)
+        };
         let mut used_idxs: Vec<usize> = Vec::new();
-        let mut roots = Vec::with_capacity(rs.rules.len());
-        let mut first = Vec::with_capacity(rs.rules.len());
+        let mut root_chains = Vec::with_capacity(rs.rules.len());
+        let mut first_chains = Vec::with_capacity(rs.rules.len());
         let mut all_factless = !rs.rules.is_empty();
 
-        for (i, r) in rs.rules.iter().enumerate() {
-            let flat = flatten_facts(&r.facts, &env);
+        for (i, (r, flat)) in rs.rules.iter().zip(&flats).enumerate() {
             if !flat.pos.is_empty() || !flat.neg.is_empty() {
                 all_factless = false;
             }
-            // Seminaive variants for `roots`
-            if flat.pos.is_empty() {
-                let rc =
-                    RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
-                roots.push(rc.compile_variant(i, &r.name, &flat, &r.actions, &[], &mut nodes)?);
-            } else {
-                for v in 0..flat.pos.len() {
-                    let slices: Vec<usize> = (0..flat.pos.len())
-                        .map(|j| {
-                            if j < v {
-                                1
-                            } else if j == v {
-                                0
-                            } else {
-                                2
-                            }
-                        })
-                        .collect();
+            // Seminaive variants for `roots` (unused for non-colored `once` rulesets,
+            // which always run their naive `first` plan and never re-run incrementally).
+            if !(rs.once && !rs.colored) {
+                let neg_can_unblock = flat.neg.iter().any(|(t, _)| deleted_tables.contains(t));
+                if flat.pos.is_empty() {
+                    if all_mutable || neg_can_unblock {
+                        let rc = RuleCompiler::new(
+                            &mut env,
+                            &consts,
+                            &const_map,
+                            &arg_sorts,
+                            &mut used_idxs,
+                        );
+                        root_chains.push(rc.compile_variant(i, &r.name, flat, &r.actions, &[])?);
+                    }
+                } else if neg_can_unblock {
+                    let all_slices = vec![2usize; flat.pos.len()];
                     let rc = RuleCompiler::new(
                         &mut env,
                         &consts,
@@ -2311,24 +3158,52 @@ pub fn compile(prog: &IrProgram) -> Result<Vec<u8>, Error> {
                         &arg_sorts,
                         &mut used_idxs,
                     );
-                    roots.push(
-                        rc.compile_variant(i, &r.name, &flat, &r.actions, &slices, &mut nodes)?,
-                    );
+                    root_chains.push(rc.compile_variant(
+                        i,
+                        &r.name,
+                        flat,
+                        &r.actions,
+                        &all_slices,
+                    )?);
+                } else {
+                    for v in 0..flat.pos.len() {
+                        if !mutable_tables.contains(&flat.pos[v].0) {
+                            continue;
+                        }
+                        let slices: Vec<usize> = (0..flat.pos.len())
+                            .map(|j| {
+                                if !mutable_tables.contains(&flat.pos[j].0) {
+                                    2
+                                } else if j < v {
+                                    1
+                                } else if j == v {
+                                    0
+                                } else {
+                                    2
+                                }
+                            })
+                            .collect();
+                        let rc = RuleCompiler::new(
+                            &mut env,
+                            &consts,
+                            &const_map,
+                            &arg_sorts,
+                            &mut used_idxs,
+                        );
+                        root_chains
+                            .push(rc.compile_variant(i, &r.name, flat, &r.actions, &slices)?);
+                    }
                 }
             }
             // Naive variant (`Slice::All`) for `first`
             let all_slices = vec![2usize; flat.pos.len()];
             let rc = RuleCompiler::new(&mut env, &consts, &const_map, &arg_sorts, &mut used_idxs);
-            first.push(rc.compile_variant(
-                i,
-                &r.name,
-                &flat,
-                &r.actions,
-                &all_slices,
-                &mut nodes,
-            )?);
+            first_chains.push(rc.compile_variant(i, &r.name, flat, &r.actions, &all_slices)?);
         }
+        let roots = build_trie(root_chains, &mut nodes);
+        let first = build_trie(first_chains, &mut nodes);
         used_idxs.sort_unstable();
+        used_idxs.dedup();
         let rule_names: Vec<String> = rs.rules.iter().map(|r| r.name.clone()).collect();
         vrulesets.push(VmRuleset {
             name: rs.name.clone(),

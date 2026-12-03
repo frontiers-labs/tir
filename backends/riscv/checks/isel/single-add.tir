@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
@@ -13,5 +11,5 @@ module {
 
 // On RV64 an i32 add selects the word op; on RV32 the word ops do not exist
 // and plain add is the 32-bit add.
-// RV64: riscv.addw {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0:[0-9]+]]:GPR, rs2 = %[[V1:[0-9]+]]:GPR}
-// RV32: riscv.add {rd = %[[V2:[0-9]+]]:GPR, rs1 = %[[V0:[0-9]+]]:GPR, rs2 = %[[V1:[0-9]+]]:GPR}
+// RV64: %[[V2:[0-9]+]] = riscv.addw %[[V0:[0-9]+]], %[[V1:[0-9]+]] : !riscv.GPR
+// RV32: %[[V2:[0-9]+]] = riscv.add %[[V0:[0-9]+]], %[[V1:[0-9]+]] : !riscv.GPR

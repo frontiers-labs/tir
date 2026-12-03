@@ -16,6 +16,8 @@ pub let type_align_bytes: (OperationId, TypeId) -> Int;
 pub let bool_attribute: AttrHandle -> Bool;
 pub let case_attribute: AttrHandle -> String;
 pub let int_attribute: (Int, Int) -> AttrHandle;
+pub let signed_int_attribute: Int -> AttrHandle;
+pub let block_ref_attribute: BlockId -> AttrHandle;
 pub let predicate_attribute: String -> AttrHandle;
 pub let type_attribute: AttrHandle -> TypeId;
 pub let case_at: (AttrHandle, Int) -> String;
@@ -28,9 +30,13 @@ pub let layout_index_option: AttrHandle -> Int;
 pub let layout_opaque_pointer_width: AttrHandle -> Int;
 pub let int_aligned: (Int, Int) -> Bool;
 pub let inc_last_segment: AttrHandle -> AttrHandle;
+pub let operand_segments: (Int, Int, Int) -> AttrHandle;
 pub let segments_1: Int -> AttrHandle;
 pub let segments_2: (Int, Int) -> AttrHandle;
 pub let segments_4: (Int, Int, Int, Int) -> AttrHandle;
+pub let attr_dict_1: (String, AttrHandle) -> AttrHandle;
+pub let attr_dict_insert: (AttrHandle, String, AttrHandle) -> AttrHandle;
+pub let attr_array_1: AttrHandle -> AttrHandle;
 
 pub enum Place {
     Root,

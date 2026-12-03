@@ -1,7 +1,7 @@
 //! Self-contained, unbound compiled egglog executables.
 
 use crate::ast::Schedule;
-use crate::extract::{AdditiveCostModel, DefaultCost, TreeCostModelFromDag};
+use crate::extract::{AdditiveCostModel, DefaultCost, TableCostModel, TreeCostModelFromDag};
 use crate::{
     Color, Database, Error, ExtractRoot, LoadError, LocalTable, NativeIdentity, Program, SortKind,
     TableId, Value,
@@ -52,6 +52,21 @@ pub enum RootSpec {
     TableKeys(&'static str),
 }
 
+/// Declarative cost model for in-place extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostSpec {
+    /// Uniform additive cost per constructor and value.
+    Additive(DefaultCost),
+    /// Lookup cost of `ctor_table` by `children[key_col]` in `cost_table`,
+    /// falling back to `missing_cost` when absent.
+    KeyedTable {
+        ctor_table: &'static str,
+        key_col: usize,
+        cost_table: &'static str,
+        missing_cost: DefaultCost,
+    },
+}
+
 /// Callback that binds static schema or native declarations into a database.
 pub type BindFn = fn(&mut Database) -> Result<(), LoadError>;
 
@@ -89,7 +104,8 @@ enum Step {
     Extract {
         roots: Vec<RootSpec>,
         carried: Vec<&'static str>,
-        node_cost: DefaultCost,
+        refines: Option<&'static str>,
+        cost: CostSpec,
     },
 }
 
@@ -147,6 +163,25 @@ impl Executable {
         self
     }
 
+    /// Insert a bound row into a named local or base table right after loading
+    /// the program, before any schedules or saturation steps run.
+    pub fn seed_input(mut self, table: &'static str, row: &[SeedValue]) -> Self {
+        let step = Step::Seed {
+            table,
+            row: row.to_vec(),
+        };
+        if let Some(pos) = self
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::LoadLocal { .. }))
+        {
+            self.steps.insert(pos + 1, step);
+        } else {
+            self.steps.push(step);
+        }
+        self
+    }
+
     /// Run a schedule against the loaded program and rebuild the database.
     pub fn run_schedule(mut self, schedule: Schedule) -> Self {
         self.steps.push(Step::RunSchedule(schedule));
@@ -176,7 +211,26 @@ impl Executable {
         self.steps.push(Step::Extract {
             roots: roots.to_vec(),
             carried: carried.to_vec(),
-            node_cost: cost.0.node_cost,
+            refines: None,
+            cost: CostSpec::Additive(cost.0.node_cost),
+        });
+        self
+    }
+
+    /// Extract optimal terms from the active speculative color with optional
+    /// directed refinement relation and custom cost specification.
+    pub fn extract_with(
+        mut self,
+        roots: &[RootSpec],
+        carried: &[&'static str],
+        refines: Option<&'static str>,
+        cost: CostSpec,
+    ) -> Self {
+        self.steps.push(Step::Extract {
+            roots: roots.to_vec(),
+            carried: carried.to_vec(),
+            refines,
+            cost,
         });
         self
     }
@@ -228,8 +282,12 @@ impl Executable {
                         let (program, _) = loaded.as_mut().ok_or_else(|| {
                             Error::Unsupported("executable has no loaded program".into())
                         })?;
-                        program.run(db, schedule, &[])?;
-                        db.rebuild()?;
+                        if let Some((active, _)) = speculation {
+                            program.run_in(db, active, schedule, &[])?;
+                        } else {
+                            program.run(db, schedule, &[])?;
+                            db.rebuild()?;
+                        }
                     }
                     Step::RejectNonEmpty { table, template } => {
                         let table_id = resolve_table(db, &inputs, loaded.as_ref(), table)?;
@@ -247,25 +305,60 @@ impl Executable {
                     Step::Extract {
                         roots,
                         carried,
-                        node_cost,
+                        refines,
+                        cost,
                     } => {
                         let (active, mark) = speculative_color(db, &mut speculation);
                         let table = |name| resolve_table(db, &inputs, loaded.as_ref(), name);
-                        let resolved_roots = extract_roots(db, roots, table)?;
+                        let is_local = |name: &str| {
+                            loaded
+                                .as_ref()
+                                .is_some_and(|(_, locals)| locals.iter().any(|(a, _)| a == name))
+                        };
+                        let resolved_roots =
+                            extract_roots(db, active, mark, roots, table, is_local)?;
                         let resolved_carried = carried
                             .iter()
                             .copied()
                             .map(table)
                             .collect::<Result<Vec<_>, _>>()?;
-                        db.commit_extracted_in(
-                            active,
-                            mark,
-                            &resolved_roots,
-                            &resolved_carried,
-                            TreeCostModelFromDag(AdditiveCostModel {
-                                node_cost: *node_cost,
-                            }),
-                        )?;
+                        let resolved_refines = refines.map(table).transpose()?;
+                        match *cost {
+                            CostSpec::Additive(node_cost) => {
+                                db.commit_extracted_with_refines_in(
+                                    active,
+                                    mark,
+                                    &resolved_roots,
+                                    &resolved_carried,
+                                    resolved_refines,
+                                    TreeCostModelFromDag(AdditiveCostModel { node_cost }),
+                                )?;
+                            }
+                            CostSpec::KeyedTable {
+                                ctor_table,
+                                key_col,
+                                cost_table,
+                                missing_cost,
+                            } => {
+                                let ctor_table = table(ctor_table)?;
+                                let cost_table = table(cost_table)?;
+                                db.commit_extracted_with_refines_in(
+                                    active,
+                                    mark,
+                                    &resolved_roots,
+                                    &resolved_carried,
+                                    resolved_refines,
+                                    TreeCostModelFromDag(TableCostModel {
+                                        ctor_table,
+                                        key_col,
+                                        cost_table,
+                                        color: active,
+                                        missing_cost,
+                                        node_cost: 1,
+                                    }),
+                                )?;
+                            }
+                        }
                         speculation = None;
                     }
                 }
@@ -291,20 +384,51 @@ impl Executable {
 
 fn extract_roots(
     db: &Database,
+    color: Color,
+    mark: u32,
     roots: &[RootSpec],
     table: impl Fn(&'static str) -> Result<TableId, Error>,
+    is_local: impl Fn(&str) -> bool,
 ) -> Result<Vec<ExtractRoot>, Error> {
     let mut resolved = Vec::new();
     for root in roots {
         match *root {
             RootSpec::Table(name) => resolved.push(ExtractRoot::Table(table(name)?)),
             RootSpec::TableKeys(name) => {
-                let table = table(name)?;
-                let arity = db.schema().table(table).key_arity();
-                resolved.extend(
-                    db.rows(table)
-                        .map(|row| ExtractRoot::Key(table, row.values().take(arity).collect())),
-                );
+                let id = table(name)?;
+                let tbl_schema = db.schema().table(id);
+                let arity = tbl_schema.key_arity();
+                if is_local(name) {
+                    let key_sorts = &tbl_schema.columns()[..arity];
+                    for row in db.rows_in(color, id).filter(|row| !row.is_subsumed()) {
+                        let mut key = Vec::with_capacity(arity);
+                        for (val, &sort) in row.values().take(arity).zip(key_sorts) {
+                            match db.schema().sort(sort).kind() {
+                                crate::SortKind::Base(_) => key.push(val),
+                                crate::SortKind::Eq => {
+                                    let canon = db.find_in(color, val);
+                                    if canon.raw() >= mark {
+                                        return Err(Error::Unsupported(format!(
+                                            "local table_keys root `{name}` contains speculative eq-sort key"
+                                        )));
+                                    }
+                                    key.push(canon);
+                                }
+                                crate::SortKind::Container(_) => {
+                                    return Err(Error::Unsupported(format!(
+                                        "local table_keys root `{name}` cannot use container keys"
+                                    )));
+                                }
+                            }
+                        }
+                        resolved.push(ExtractRoot::Key(id, key));
+                    }
+                } else {
+                    resolved.extend(
+                        db.rows(id)
+                            .map(|row| ExtractRoot::Key(id, row.values().take(arity).collect())),
+                    );
+                }
             }
         }
     }

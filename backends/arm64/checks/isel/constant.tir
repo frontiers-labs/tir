@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=arm64 --stage=isel %s | filecheck %s
 
 module {
@@ -15,8 +13,8 @@ module {
   module_end
 }
 
-// CHECK: asm.symbol {name = "constant"
+// CHECK: func.func @constant(
 // CHECK: arm64.movz
-// CHECK: asm.symbol {name = "negative_i16"
+// CHECK: func.func @negative_i16(
 // CHECK: arm64.movz
 // CHECK-NOT: constant

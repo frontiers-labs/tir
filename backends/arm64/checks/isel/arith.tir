@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
 module {
@@ -22,17 +20,17 @@ module {
 }
 
 // i32 arithmetic selects the w-register forms.
-// CHECK: asm.symbol {name = "chain", arg_regs = [%[[V0:[0-9]+]]:GPR, %[[V1:[0-9]+]]:GPR]
-// CHECK: arm64.add_w {rd = %[[V2:[0-9]+]]:GPR32, rn = %[[V0]]:GPR, rm = %[[V1]]:GPR}
-// CHECK: arm64.sub_w {rd = %[[V3:[0-9]+]]:GPR32, rn = %[[V2]]:GPR32, rm = %[[V1]]:GPR}
-// CHECK: arm64.and_w {rd = %[[V4:[0-9]+]]:GPR32, rn = %[[V0]]:GPR, rm = %[[V3]]:GPR32}
-// CHECK: arm64.orr_w {rd = %[[V5:[0-9]+]]:GPR32, rn = %[[V1]]:GPR, rm = %[[V4]]:GPR32}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @chain(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
+// CHECK: %[[V2:[0-9]+]] = arm64.add_w %[[V0]], %[[V1]] : !arm64.GPR32
+// CHECK: %[[V3:[0-9]+]] = arm64.sub_w %[[V2]], %[[V1]] : !arm64.GPR32
+// CHECK: %[[V4:[0-9]+]] = arm64.and_w %[[V3]], %[[V0]] : !arm64.GPR32
+// CHECK: %[[V5:[0-9]+]] = arm64.orr_w %[[V4]], %[[V1]] : !arm64.GPR32
+// CHECK: func.return %[[V5]]
 
 // i64 arithmetic selects the x-register forms.
-// CHECK: asm.symbol {name = "chain64", arg_regs = [%[[V7:[0-9]+]]:GPR, %[[V8:[0-9]+]]:GPR, %[[V9:[0-9]+]]:GPR]
-// CHECK: arm64.add {rd = %[[V10:[0-9]+]]:GPR, rn = %[[V7]]:GPR, rm = %[[V8]]:GPR}
-// CHECK: arm64.sub {rd = %[[V11:[0-9]+]]:GPR, rn = %[[V10]]:GPR, rm = %[[V9]]:GPR}
-// CHECK: arm64.and {rd = %[[V12:[0-9]+]]:GPR, rn = %[[V7]]:GPR, rm = %[[V11]]:GPR}
-// CHECK: arm64.orr {rd = %[[V13:[0-9]+]]:GPR, rn = %[[V8]]:GPR, rm = %[[V12]]:GPR}
-// CHECK: asm.vret
+// CHECK-LABEL: func.func @chain64(%[[V7:[0-9]+]]: !i64, %[[V8:[0-9]+]]: !i64, %[[V9:[0-9]+]]: !i64) -> !i64
+// CHECK: %[[V10:[0-9]+]] = arm64.add %[[V7]], %[[V8]] : !arm64.GPR
+// CHECK: %[[V11:[0-9]+]] = arm64.sub %[[V10]], %[[V9]] : !arm64.GPR
+// CHECK: %[[V12:[0-9]+]] = arm64.and %[[V11]], %[[V7]] : !arm64.GPR
+// CHECK: %[[V13:[0-9]+]] = arm64.orr %[[V12]], %[[V8]] : !arm64.GPR
+// CHECK: func.return %[[V13]]

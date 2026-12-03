@@ -32,6 +32,11 @@ enum Key {
     },
     Predicate(crate::attributes::Predicate),
     Segments(Vec<u64>),
+    SignedInt(i64),
+    BlockRef(u32),
+    Array1(u32),
+    Dict1(String, u32),
+    DictInsert(u32, String, u32),
 }
 
 impl PartialEq for Payload {
@@ -162,6 +167,39 @@ pub(super) fn int_literal(context: &PrimCtx<'_>, width: i64, value: i64) -> Opti
     literal(context, width, bits)
 }
 
+pub(super) fn signed_int(context: &PrimCtx<'_>, value: i64) -> Option<i64> {
+    Some(intern_payload(
+        context,
+        Key::SignedInt(value),
+        AttributeValue::Int(value),
+    ))
+}
+
+pub(super) fn block_ref(context: &PrimCtx<'_>, block: u32) -> Option<i64> {
+    Some(intern_payload(
+        context,
+        Key::BlockRef(block),
+        AttributeValue::Block(crate::BlockId::new(block)),
+    ))
+}
+
+pub(super) fn operand_segments(
+    context: &PrimCtx<'_>,
+    value_count: i64,
+    pinned_mask: i64,
+    state_count: i64,
+) -> Option<i64> {
+    let values = usize::try_from(value_count).ok()?;
+    let states = u64::try_from(state_count).ok()?;
+    let mask = u64::try_from(pinned_mask).ok()?;
+    let mut sizes = Vec::with_capacity(values + 1);
+    for i in 0..values {
+        sizes.push(if (mask >> i) & 1 != 0 { 0 } else { 1 });
+    }
+    sizes.push(states);
+    Some(intern_segments(context, sizes))
+}
+
 pub(super) fn predicate(context: &PrimCtx<'_>, name: String) -> Option<i64> {
     let pred = crate::attributes::Predicate::parse(&name)?;
     Some(intern_payload(
@@ -274,6 +312,45 @@ pub(super) fn segments_2(context: &PrimCtx<'_>, a: i64, b: i64) -> Option<i64> {
 
 pub(super) fn segments_4(context: &PrimCtx<'_>, a: i64, b: i64, c: i64, d: i64) -> Option<i64> {
     segments(context, &[a, b, c, d])
+}
+
+pub(super) fn attr_array_1(context: &PrimCtx<'_>, item: i64) -> Option<i64> {
+    let val = payload(context, item)?.as_ref().clone();
+    Some(intern_payload(
+        context,
+        Key::Array1(u32::try_from(item).ok()?),
+        AttributeValue::Array(vec![val].into()),
+    ))
+}
+
+pub(super) fn attr_dict_1(context: &PrimCtx<'_>, key: String, val: i64) -> Option<i64> {
+    let v = payload(context, val)?.as_ref().clone();
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(key.clone(), v);
+    Some(intern_payload(
+        context,
+        Key::Dict1(key, u32::try_from(val).ok()?),
+        AttributeValue::Dict(entries.into()),
+    ))
+}
+
+pub(super) fn attr_dict_insert(
+    context: &PrimCtx<'_>,
+    dict: i64,
+    key: String,
+    val: i64,
+) -> Option<i64> {
+    let value = payload(context, dict)?;
+    let AttributeValue::Dict(entries) = value.as_ref() else {
+        return None;
+    };
+    let mut entries = entries.as_ref().clone();
+    entries.insert(key.clone(), payload(context, val)?.as_ref().clone());
+    Some(intern_payload(
+        context,
+        Key::DictInsert(u32::try_from(dict).ok()?, key, u32::try_from(val).ok()?),
+        AttributeValue::Dict(entries.into()),
+    ))
 }
 
 pub(crate) fn layout_spec(

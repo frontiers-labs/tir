@@ -2010,6 +2010,7 @@ name = "tir-arm64"
 version = "0.1.0"
 dependencies = [
  "tir",
+ "tir-egglog",
  "tmdl",
 ]
 
@@ -2175,6 +2176,7 @@ name = "tir-riscv"
 version = "0.1.0"
 dependencies = [
  "tir",
+ "tir-egglog",
  "tmdl",
 ]
 
@@ -2241,6 +2243,7 @@ name = "tir-x86_64"
 version = "0.1.0"
 dependencies = [
  "tir",
+ "tir-egglog",
  "tmdl",
 ]
 
@@ -2262,6 +2265,7 @@ dependencies = [
  "tir-adt",
  "tir-bench",
  "tir-cdsl",
+ "tir-egglog",
  "tir-symbolic",
  "toml 0.9.12+spec-1.1.0",
 ]

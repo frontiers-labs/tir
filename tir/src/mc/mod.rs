@@ -114,6 +114,9 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     let imported = started.elapsed();
     let backend_started = std::time::Instant::now();
 
+    if args.shuffle_machine_order {
+        return Err("--shuffle-machine-order is unavailable during the IR migration".into());
+    }
     let oracles = Oracles {
         shuffle_machine_order: args.shuffle_machine_order,
     };

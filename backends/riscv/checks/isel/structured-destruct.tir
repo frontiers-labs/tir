@@ -1,5 +1,3 @@
-// IR migration: instruction selection and backend lowering are unavailable.
-// XFAIL: *
 // RUN: tir mc --march=riscv64 --stage=isel %s | filecheck %s
 
 // Destruction is target-independent: the arms become blocks, what each yields
@@ -18,17 +16,26 @@ module {
   ^bb3(%r: !i64):
     func.return %r
   }
+  %fn_jump = func.func @jump(%x: !i64) -> !i64 {
+    cfg.br ^bb1
+  ^bb1:
+    func.return %x
+  }
   module_end
 }
 
 // CHECK-NOT: scf.
-// CHECK: riscv.andi {rd = %{{[0-9]+}}:GPR, rs1 = %[[V0:[0-9]+]]:GPR, imm = 1}
-// CHECK-NEXT: riscv.bne {rs1 = %{{[0-9]+}}:GPR, rs2 = x0, imm = ^[[THEN:bb[0-9]+]]}
-// CHECK-NEXT: asm.vbr ^[[ELSE:bb[0-9]+]]
-// CHECK: ^[[ELSE]]:
-// CHECK-NEXT: riscv.sub {rd = %[[SUB:[0-9]+]]:GPR
-// CHECK-NEXT: asm.vret %[[SUB]]
+// CHECK-LABEL: func.func @pick(%[[C:[0-9]+]]: !i1, %[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64) -> !i64
+// CHECK: %[[MASK:[0-9]+]] = riscv.{{(c\.)?}}andi %[[C]] {imm = 1} : !riscv.GPR{{C?}}
+// CHECK-NEXT: riscv.{{(c\.bnez|bne)}} %[[MASK]] {{.*}}imm = ^[[THEN:bb[0-9]+]]} ^[[ELSE:bb[0-9]+]]
 // CHECK: ^[[THEN]]:
-// CHECK-NEXT: riscv.add {rd = %[[ADD:[0-9]+]]:GPR
-// CHECK-NEXT: asm.vret %[[ADD]]
+// CHECK-NEXT: %[[ADD:[0-9]+]] = riscv.{{(c\.)?}}add %[[A]], %[[B]] : !riscv.GPR
+// CHECK-NEXT: riscv.jal %[[ADD]] {{.*}}imm = ^[[MERGE:bb[0-9]+]]}
+// CHECK: ^[[ELSE]]:
+// CHECK-NEXT: %[[SUB:[0-9]+]] = riscv.{{(c\.)?}}sub %[[A]], %[[B]] : !riscv.GPR{{C?}}
+// CHECK-NEXT: riscv.jal %[[SUB]] {{.*}}imm = ^[[MERGE]]}
+// CHECK: ^[[MERGE]](%[[R:[0-9]+]]: !i64):
+// CHECK-NEXT: func.return %[[R]]
+// CHECK-LABEL: func.func @jump(
+// CHECK: riscv.jal {rd = x0, imm = ^bb1}
 // CHECK-NOT: scf.

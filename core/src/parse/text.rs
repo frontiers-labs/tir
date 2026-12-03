@@ -275,6 +275,11 @@ impl<'src> Parser<'src> {
                 entries.into_iter().collect(),
             ))));
         }
+        if let Some(label) = self.parse_block_label() {
+            let label = label.to_string();
+            let block = self.resolve_region_block_label(context, &label, &[])?;
+            return Ok(Some(AttributeValue::Block(block)));
+        }
         if let Some(value) = self.parse_register_attribute(context)? {
             return Ok(Some(value));
         }
