@@ -1,0 +1,292 @@
+use std::{
+    String, Nat, Int, Bool, List, Option, Bits, State, Any, Pass,
+    bits, mem, map, append, saturate, extract,
+};
+use std::target::{Rust, Lean, rust, lean};
+
+// ── 1. Traits (Rocq Type Classes, Rust `trait`/`impl`) ──────────────────────
+
+// Declares a type's egglog hash-consing key and non-key merge policy.
+// Every `type`/`enum` has a default instance (`Key = Self`, all fields hashed);
+// overriding `merge` customizes how non-key fields combine on key collision (egglog `:merge`).
+pub trait HashCons {
+    type Key: Set;
+    fn key(self) -> Self::Key;
+    fn merge(old: Self, _new: Self) -> Self { old }
+}
+
+// Target backend for code/proof extraction (replaces CDSL `extract rust/lean`).
+pub trait Target {
+    type TypeDecl: Set;
+    type Expr: Set;
+}
+
+// Maps a type's definition (`emit_def`) and value instantiations (`emit_inst`) to `T`.
+pub trait Emit<T: Target> {
+    fn emit_def() -> T::TypeDecl;
+    fn emit_inst(self) -> T::Expr;
+}
+
+// ── 2. Types (TIR `TypeTerm`, core/defs/ir/mod.cdsl) ────────────────────────
+
+pub enum TypeArg {
+    Nat(Nat),
+    Symbol(String),
+    Child(Type),
+    List(List<TypeArg>),
+}
+
+// Uses default `HashCons` (`Key = Self`, so equal `name` and `args` yield one e-node).
+pub type Type {
+    name: String,
+    args: List<TypeArg>,
+}
+
+impl Emit<Rust> for Type {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::TypeId") }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::Type::intern", [
+            Emit::<Rust>::emit_inst(self.name),
+            Emit::<Rust>::emit_inst(self.args),
+        ])
+    }
+}
+
+impl Emit<Lean> for Type {
+    fn emit_def() -> Lean::TypeDecl { lean::inductive("Tir.Ty", ["name", "args"]) }
+    fn emit_inst(self) -> Lean::Expr {
+        lean::app("Tir.Ty.mk", [
+            Emit::<Lean>::emit_inst(self.name),
+            Emit::<Lean>::emit_inst(self.args),
+        ])
+    }
+}
+
+// Types are values: each `let` evaluates to a hash-consed `Type` e-node.
+pub let Integer<w: Nat> = Type { name: "builtin.int", args: [TypeArg::Nat(w)] };
+pub let Ptr = Type { name: "ptr.p", args: [] };
+pub let Memory = Type { name: "builtin.state", args: [TypeArg::Symbol("memory")] };
+
+// ── 3. Attribute-Free IR Graph (Operands + Metadata + Regions/Blocks) ───────
+
+pub type Block {
+    args: List<Type>,
+    ops: List<OpNode>,
+    terminator: OpNode,
+}
+
+// RVSDG unordered region (`Nodes`) or CFG ordered blocks (`Blocks`).
+pub enum Region {
+    Nodes { ports: List<Type>, results: List<DynExpr> },
+    Blocks { blocks: List<Block> },
+}
+
+// Named typed metadata; excluded from `OpNode`'s `HashCons::Key`.
+pub type Meta {
+    name: String,
+    value: DynExpr,
+}
+
+pub type OpNode {
+    op: String,
+    operands: List<DynExpr>,
+    results: List<Type>,
+    meta: List<Meta>,
+}
+
+// Override `HashCons`: key on `(op, operands, results)` only; inherits default `merge` for `meta`.
+impl HashCons for OpNode {
+    type Key = (String, List<DynExpr>, List<Type>);
+    fn key(self) -> Self::Key { (self.op, self.operands, self.results) }
+}
+
+// SSA value of IR type `t` (Rocq Sortclass coercion: `x: Integer<w>` is `Operand<Integer<w>>`).
+// `depth` is de Bruijn depth into enclosing regions so open regions hash-cons.
+pub enum Operand<t: Type> {
+    Result { op: OpNode, index: Nat },
+    RegionPort { depth: Nat, index: Nat },
+    BlockArg { block: Nat, index: Nat },
+}
+
+// Runtime-tagged typed expression for heterogeneous operands and metadata.
+pub enum DynExpr {
+    Val { ty: Type, val: Operand<ty> },
+    Int(Int),
+    Bool(Bool),
+    String(String),
+    Type(Type),
+    Region(Region),
+    Option(Option<DynExpr>),
+    List(List<DynExpr>),
+}
+
+// ── 4. Operation Schema & Ops (No Attributes: Typed Operands Only) ──────────
+
+// Tarski universe for operand/metadata types (Rocq coercion `Ir : Type >-> ExprTy`).
+pub enum ExprTy {
+    Ir(Type),
+    Int,
+    Bool,
+    String,
+    Type,
+    Region,
+    Option(ExprTy),
+    List(ExprTy),
+}
+
+// Large elimination (Rocq): maps `ExprTy` to its `exec` semantic domain.
+pub fn sem(e: ExprTy) -> Set {
+    match e {
+        ExprTy::Ir(Type { name: "builtin.int", args: [TypeArg::Nat(w)] }) => Bits<w>,
+        ExprTy::Ir(Type { name: "builtin.state", args: _ }) => State,
+        ExprTy::Ir(_) => Any,
+        ExprTy::Int => Int,
+        ExprTy::Bool => Bool,
+        ExprTy::String => String,
+        ExprTy::Type => Type,
+        ExprTy::Region => Region,
+        ExprTy::Option(inner) => Option<sem(inner)>,
+        ExprTy::List(inner) => List<sem(inner)>,
+    }
+}
+
+pub type Port { name: String, ty: ExprTy }
+
+pub enum Interface {
+    ConstantLike, Speculatable, Commutative, OpCost(Nat),
+    MemoryRead, MemoryWrite, ResourceEffects, Terminator, ExitScope, Gamma, Theta,
+}
+
+pub fn result_sem(outs: List<Type>) -> Set {
+    match outs {
+        List::Nil => (),
+        List::Cons(t, List::Nil) => sem(t),
+        List::Cons(t, rest) => (sem(t), result_sem(rest)),
+    }
+}
+
+pub fn sem_fn(ins: List<Port>, ret: Set) -> Set {
+    match ins {
+        List::Nil => ret,
+        List::Cons(p, rest) => sem(p.ty) -> sem_fn(rest, ret),
+    }
+}
+
+// Dependent record (Rocq telescope); Funclass coercion lets `op(..)` build an `OpNode`.
+pub type Operation {
+    name: String,
+    operands: List<Port>,
+    results: List<Type>,
+    interfaces: List<Interface>,
+    exec: Option<sem_fn(operands, result_sem(results))>,
+}
+
+pub let op = Operation {
+    name: "", operands: [], results: [], interfaces: [], exec: Option::None,
+};
+pub let port = |name: String, ty: ExprTy| Port { name, ty };
+pub let ports = |name: String, ts: List<Type>| map(|t| Port { name, ty: t }, ts);
+
+pub let constant<w: Nat> = Operation {
+    name: "builtin.constant",
+    operands: [port("value", ExprTy::Int)],
+    results: [Integer<w>],
+    interfaces: [Interface::ConstantLike, Interface::Speculatable],
+    exec: Option::Some(|value| bits::from_int(value)),
+    ..op
+};
+
+// `nsw` is an `Option<Bool>` operand: load-bearing and part of hash-consing.
+pub let addi<w: Nat> = Operation {
+    name: "builtin.addi",
+    operands: [
+        port("lhs", Integer<w>),
+        port("rhs", Integer<w>),
+        port("nsw", ExprTy::Option(ExprTy::Bool)),
+    ],
+    results: [Integer<w>],
+    interfaces: [Interface::Commutative, Interface::Speculatable],
+    exec: Option::Some(|lhs, rhs, _nsw| bits::add_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let muli<w: Nat> = Operation {
+    name: "builtin.muli",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [Interface::Commutative, Interface::Speculatable, Interface::OpCost(4)],
+    exec: Option::Some(|lhs, rhs| bits::mul_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let load<t: Type> = Operation {
+    name: "ptr.load",
+    operands: [port("ptr", Ptr), port("state", Memory)],
+    results: [t, Memory],
+    interfaces: [Interface::MemoryRead, Interface::ResourceEffects],
+    exec: Option::Some(|ptr, state| (mem::load(ptr, state), state)),
+    ..op
+};
+
+pub let store<t: Type> = Operation {
+    name: "ptr.store",
+    operands: [port("value", t), port("ptr", Ptr), port("state", Memory)],
+    results: [Memory],
+    interfaces: [Interface::MemoryWrite, Interface::ResourceEffects],
+    exec: Option::Some(|value, ptr, state| mem::store(value, ptr, state)),
+    ..op
+};
+
+// `cases: List<Int>` and `arms: List<Region>` are typed operands; no separate attr/region lists.
+pub let switch<w: Nat, ts: List<Type>, us: List<Type>> = Operation {
+    name: "scf.switch",
+    operands: append(
+        [port("pred", Integer<w>), port("cases", ExprTy::List(ExprTy::Int))],
+        append(ports("in", ts), [port("arms", ExprTy::List(ExprTy::Region))]),
+    ),
+    results: us,
+    interfaces: [Interface::ExitScope, Interface::Gamma],
+    ..op
+};
+
+// ── 5. Rules & EqSat Pass (HOAS `Forall`, Monadic `Pass` Schedule) ──────────
+
+pub let defined<t: Type>(x: t): Prop;
+
+pub enum Rewrite {
+    Forall<A: Set>(A -> Rewrite),
+    Uncond<t: Type>(lhs: t, rhs: t),
+    Cond<t: Type>(guard: Prop, lhs: t, rhs: t),
+    Infer<t: Type>(pattern: t, fact: Prop),
+    Fold(op: Operation),
+}
+
+pub let rule1<w: Nat> = |x: Integer<w>, nsw: Option<Bool>| {
+    Rewrite::Uncond(addi(x, constant(0), nsw), x)
+};
+
+pub let const_defined<w: Nat> = |k: Int| Rewrite::Infer(constant<w>(k), defined(constant<w>(k)));
+
+pub let mul_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Cond(defined(x), muli(x, constant(0)), constant(0))
+};
+
+pub let store_load<t: Type> = |v: t, p: Ptr, m: Memory| {
+    Rewrite::Uncond(load<t>(p, store(v, p, m)).0, v)
+};
+
+pub let switch_id<w: Nat, t: Type> = |p: Integer<w>, cs: List<Int>, x: t| {
+    let id = Region::Nodes {
+        ports: [t],
+        results: [DynExpr::Val { ty: t, val: Operand::RegionPort { depth: 0, index: 0 } }],
+    };
+    Rewrite::Uncond(switch<w, [t], [t]>(p, cs, x, [id, id]), x)
+};
+
+pub let fold_addi<w: Nat> = Rewrite::Fold(addi<w>);
+
+// `Pass<T>` is a monadic egglog schedule (CDSL `executable`), run on `root`'s e-graph.
+pub fn run(root: OpNode) -> Pass<OpNode> {
+    saturate([rule1, const_defined, mul_zero, store_load, switch_id, fold_addi]);
+    extract(root)
+}
