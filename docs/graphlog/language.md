@@ -1,30 +1,50 @@
 # Graphlog language manual
 
-Graphlog is a dependently typed language for defining compiler IRs, operation semantics, equality saturation rules, optimization passes, and Rust and Lean extraction targets. Its type theory is Rocq's Calculus of Inductive Constructions (CIC). Its syntax uses Rust tokens. Its runtime is an egglog e-graph database.
+Graphlog is a dependently typed language for defining compiler IRs, rewrite rules, schedules, graph analyses, constraint problems, and bitvector SMT checks. Its type theory follows Rocq's Calculus of Inductive Constructions (CIC), its lexical grammar follows Rust edition 2024, and its compiler lowers checked passes into `GLOG` v1 bitcode for the `graphlog-core` virtual machine.
 
-Every Graphlog program runs in two stages. At compile time, normalization by evaluation (NbE) reduces definitions, closures, trait resolution, and target emission to normal values. At run time, the e-graph engine executes the resulting hash-consed tables, relation tables, rewrite rules, schedules, and extraction queries.
+The [Tutorial](tutorial.md) introduces these features through worked passes. The [Standard library manual](stdlib.md) lists all symbols in `std`. This manual defines the language syntax, static semantics, lowering behavior, and current implementation boundaries.
 
-[tir.glog](../../libs/graphlog/examples/tir.glog) contains a complete worked example covering TIR types, operations, rules, traits, and an equality saturation pass.
+## Two stages of execution
+
+Every Graphlog program runs in two stages:
+
+1. **Compile time (`graphlog-lang`).** The frontend lexes and parses the source, resolves modules and `std`, elaborates declarations into a dependently typed kernel, and checks types using normalization by evaluation (NbE). Lowering then translates operations, relations, rewrite rules, and `Pass` schedules into an optimized `Program` in `GLOG` v1 bitcode.
+2. **Run time (`graphlog-core`).** The host instantiates a `Database` from the bitcode, binds any external callbacks in `ExternRegistry`, seeds initial data into tables, and executes the compiled schedule on the vectorized virtual machine.
+
+Accepting a declaration in the parser or type checker does not mean every construct has a runtime lowering path. The [Current implementation boundaries](#current-implementation-boundaries) section marks these limits explicitly.
 
 ## Lexical rules
 
-Graphlog uses the Rust edition 2024 lexical grammar. Any valid Graphlog file tokenizes cleanly under `rustc` and Rust procedural macros.
+Graphlog uses Rust edition 2024 tokens so Graphlog source can live either in standalone `.glog` files or inside Rust procedural macros (`graphlog!`, `graphlog_bitcode!`).
 
-Whitespace separates tokens and has no other meaning. Comments follow Rust syntax (`//` to end of line and `/* ... */` block comments).
+Whitespace separates tokens and has no other meaning. Line comments begin with `//` and extend to the end of the line. Block comments use `/* ... */` and nest arbitrarily; an unterminated block comment is a lexical error. Attributes (`#` or `#[...]`) are not part of the language.
 
-Identifiers start with an ASCII letter or underscore and continue with letters, digits, or underscores. Raw identifiers use the `r#` prefix to escape Rust keywords (such as `r#loop`).
+Identifiers follow Unicode `XID_Start` (or `_`) followed by `XID_Continue` characters, excluding U+200C and U+200D. A lone `_` is the wildcard token. Raw identifiers use `r#` to escape keywords (for example, `r#loop`), and reject `_`, `crate`, `self`, `super`, and `Self`.
 
-The reserved words are `use`, `pub`, `type`, `enum`, `trait`, `impl`, `for`, `let`, `fn`, `match`, `self`, and `Self`.
+The 16 reserved keywords are:
 
-Literals use Rust decimal, hexadecimal (`0x`), and binary (`0b`) integers, double-quoted strings, and booleans (`true`, `false`).
+```text
+as  enum  false  fn  for  impl  let  match  mod  pub  self  Self  trait  true  type  use
+```
+
+Graphlog has no `if`, `else`, `where`, `struct`, `mut`, `return`, `while`, `loop`, `const`, `crate`, or `super` keywords. Universe names (`Prop`, `Set`, `Type_1`, `Type_2`, and so on) are ordinary identifiers recognized during elaboration.
+
+Literals take three forms:
+
+- **Integers** parse into signed 64-bit values (`i64`) with optional `_` separators after the first digit. Decimal (`42`, `1_000`), lowercase hexadecimal (`0xff`), and lowercase binary (`0b1010`) are supported. Octal literals, floating-point literals, character literals, and type suffixes (`42u32`) are not supported.
+- **Booleans** are `true` and `false`.
+- **Strings** use double quotes and support `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, ASCII `\xHH` (`<= 0x7f`), Unicode `\u{...}` (1 to 6 hex digits, `_` allowed after the first digit), and `\` followed by a line break to strip leading indentation on the next line. `\r\n` normalizes to `\n`; a bare `\r` inside a string is rejected. Raw and byte string literals are not supported.
+
+The lexer recognizes `::`, `->`, `=>`, `..`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, and single-character punctuation. Shift operators `<<` and `>>` are lexed as pairs of `<` and `>` tokens and joined during binary expression parsing so nested generic arguments like `Expr<Bits<8>>` parse without ambiguity.
 
 ## Grammar
 
-The grammar below describes the top-level items, types, expressions, and patterns accepted by Graphlog.
+A Graphlog source file is a sequence of top-level items:
 
 ```ebnf
 file        = { item } ;
 item        = use_item
+            | mod_item
             | type_item
             | enum_item
             | trait_item
@@ -33,16 +53,21 @@ item        = use_item
             | fn_item ;
 
 vis         = [ "pub" ] ;
-mod_path    = ident { "::" ident } ;
 path_seg    = ident [ "::" ty_args | ty_args ] ;
 path        = path_seg { "::" path_seg } ;
-ty_params   = "<" binder { "," binder } [ "," ] ">" ;
-binder      = ident [ ":" expr ] ;
+mod_path    = ident { "::" ident } ;
+ty_params   = "<" [ binder { "," binder } [ "," ] ] ">" ;
+binder      = ( ident | "_" ) [ ":" expr ] ;
 params      = "(" [ binder { "," binder } [ "," ] ] ")" ;
-param_or_ty = [ ident ":" ] expr ;
+param_or_ty = [ ( ident | "_" ) ":" ] expr ;
+self_params = "(" [ ( "self" | binder ) { "," binder } [ "," ] ] ")" ;
 
 use_item    = vis "use" use_tree ";" ;
-use_tree    = mod_path [ "::" ( "*" | "{" use_tree { "," use_tree } [ "," ] "}" ) ] ;
+use_tree    = mod_path [ "as" ident
+                       | "::" "*"
+                       | "::" "{" [ use_tree { "," use_tree } [ "," ] ] "}" ] ;
+
+mod_item    = vis "mod" ident ( ";" | "{" { item } "}" ) ;
 
 type_item   = vis "type" ident [ ty_params ]
               ( ";" | "{" [ field_decl { "," field_decl } [ "," ] ] "}" ) ;
@@ -62,30 +87,36 @@ impl_item   = "impl" [ ty_params ] path "for" expr "{" { impl_mem } "}" ;
 impl_mem    = "type" ident "=" expr ";"
             | "fn" ident [ ty_params ] self_params [ "->" expr ] block ;
 
-self_params = "(" [ ( "self" | binder ) { "," binder } [ "," ] ] ")" ;
-
 let_item    = vis "let" ident [ ty_params ] [ params ]
               [ ":" expr ] ( "=" expr ";" | ";" ) ;
 fn_item     = vis "fn" ident [ ty_params ] params "->" expr block ;
+```
 
+Expressions and patterns follow this grammar:
+
+```ebnf
 block       = "{" { "let" pattern [ ":" expr ] "=" expr ";" | expr ";" } [ expr ] "}" ;
 
 expr        = closure
             | match_expr
             | block
-            | bin_expr ;
-closure     = "|" [ binder { "," binder } [ "," ] ] "|" expr ;
-match_expr  = "match" expr "{" { pattern "=>" expr "," } [ pattern "=>" expr ] "}" ;
-bin_expr    = app_expr [ ( "->" | "==" ) expr ] ;
-app_expr    = atom { call_args | "." ( ident | int_lit ) } ;
+            | arrow_expr ;
+
+closure     = ( "||" | "|" [ binder { "," binder } [ "," ] ] "|" ) expr ;
+match_expr  = "match" expr "{" [ match_arm { "," match_arm } [ "," ] ] "}" ;
+match_arm   = pattern "=>" expr ;
+
+arrow_expr  = bin_expr [ "->" arrow_expr ] ;
+unary_expr  = ( "!" | "-" ) unary_expr | postfix ;
+postfix     = atom { call_args | "." ( ident | int_lit ) } ;
 call_args   = "(" [ expr { "," expr } [ "," ] ] ")" ;
-ty_args     = "<" expr { "," expr } [ "," ] ">" ;
+ty_args     = "<" [ expr { "," expr } [ "," ] ] ">" ;
 
 atom        = literal
             | path [ struct_lit ]
             | "(" [ expr { "," expr } [ "," ] ] ")"
             | "[" [ expr { "," expr } [ "," ] ] "]" ;
-struct_lit  = "{" [ field_init { "," field_init } [ "," ] ] [ ".." expr ] "}" ;
+struct_lit  = "{" [ field_init { "," field_init } [ "," ] ] [ ".." expr [ "," ] ] "}" ;
 field_init  = ident [ ":" expr ] ;
 
 pattern     = "_"
@@ -97,129 +128,228 @@ pattern     = "_"
 field_pat   = ident [ ":" pattern ] ;
 ```
 
+### Operator precedence
+
+Operators bind from lowest to highest precedence as shown below:
+
+| Precedence | Operators | Associativity | Notes |
+| --- | --- | --- | --- |
+| 1 (lowest) | `->` | Right | Function type arrow |
+| 2 | `\|\|` | Left | `std::ops::LogicOr` |
+| 3 | `&&` | Left | `Prop` conjunction or `std::ops::LogicAnd` |
+| 4 | `==` `!=` `<` `<=` `>` `>=` | Left | `Prop` equality or `std::ops::PartialEq` / `PartialOrd` |
+| 5 | `\|` | Left | `std::ops::BitOr` |
+| 6 | `^` | Left | `std::ops::BitXor` |
+| 7 | `&` | Left | `std::ops::BitAnd` |
+| 8 | `<<` `>>` | Left | `std::ops::Shl` / `Shr` |
+| 9 | `+` `-` | Left | `std::ops::Add` / `Sub` |
+| 10 | `*` `/` `%` | Left | `std::ops::Mul` / `Div` / `Rem` |
+| 11 | `!` `-` (unary) | Right | `std::ops::Not` / `Neg` |
+| 12 (highest) | `f(...)` `e.field` `e.0` | Left | Calls and field or tuple projections |
+
+### Syntax notes
+
+- **Modules and imports.** `mod foo { ... }` defines an inline module. `mod foo;` loads `foo.glog` or `foo/mod.glog` relative to the enclosing file. `use` supports aliases (`use std::sem::Expr as SemExpr;`), globs (`use std::sem::*;`), and nested groups.
+- **No `pub` on `impl`.** Trait implementations cannot carry `pub`. Inherent `impl Type { ... }` blocks are not supported.
+- **No `if`/`else` expression.** Branch on booleans and enums with `match`.
+- **No receiver method-call syntax.** `x.f(a)` parses as projecting field `f` from `x` and calling it with `a`. Call trait methods through qualified paths (`Trait::<Args>::method(args)`), or use overloaded operators for `std::ops`.
+- **Generic argument disambiguation.** Unqualified `<...>` after a path segment parses speculatively as type arguments only when followed by a delimiter or token that can follow a path (such as `(`, `{`, `,`, `;`, `::`, `->`, `=>`, `.`, `|`, `for`, `==`, `!=`, or `>`). Use turbofish (`bv_const::<8>(8, 100)`) whenever `<` could otherwise parse as less-than.
+- **Match arm separators.** Every match arm except the last requires a trailing comma, even when the arm body is a `{ ... }` block.
+- **Pattern rules.** A single-identifier path in a pattern (such as `x` or `None`) always binds a variable. Qualify nullary enum constructors with their enum name (`Option::None`, `List::Nil`). Struct and list patterns do not support `..` rest syntax. A parenthesized single pattern `(p)` parses as a 1-tuple pattern rather than grouping.
+
 ## Type system and universes
 
-Graphlog uses Rocq's Calculus of Inductive Constructions with predicative universe stratification.
+Graphlog's static semantics follow Rocq's Calculus of Inductive Constructions with predicative universe stratification.
 
 ### Universes
 
-Two built-in sorts classify types:
+Three sorts classify types:
 
-- `Set` classifies computational data types, such as `Nat`, `Int`, `String`, `Type`, `OpNode`, and `Operation`.
-- `Prop` classifies logical guards and e-graph relations, such as `defined(x)` and equality `a == b`.
+- `Prop` classifies logical propositions, guards, and runtime e-graph relations (such as `defined(x)` and `a == b`).
+- `Set` (equivalent to `Type_0`) classifies computational data types (such as `Int`, `Nat`, `Bool`, `Type`, `OpNode`, and `Operation`).
+- `Type_1`, `Type_2`, and higher `Type_k` classify types that quantify over lower universes.
 
-Higher universes (`Type_1`, and so on) classify types that quantify over `Set`. In particular, `Rewrite` quantifies over `A: Set` in `Rewrite::Forall<A: Set>(A -> Rewrite)`, so `Rewrite` lives in `Type_1`. This stratification keeps `Rewrite` strictly positive and sound without impredicativity.
+Universe typing and cumulativity follow these rules:
+
+- `Prop : Type_1`, `Set : Type_1`, and `Type_k : Type_{k+1}`.
+- Cumulativity holds for `Prop <= Type_k`, `Set <= Type_k`, and `Type_a <= Type_b` when `a <= b`. `Prop` is not a subtype of `Set`.
+- Function types into `Prop` are impredicative: `Pi(x: A, B)` lives in `Prop` whenever `B : Prop`, regardless of `A`'s universe.
+- Eliminating a `Prop` value into `Set` or `Type_k` is rejected by `match` checking. Logical predicates cannot leak into computational values.
+
+An `enum` starts in `Set` and rises to the universe needed by its constructors' type parameters. For example, `Rewrite::Forall<A: Set>(A -> Rewrite)` quantifies over `A: Set`, so `Rewrite` lives in `Type_1`.
 
 ### Dependent records and inductive types
 
-A `type` declaration defines a dependent record (a Rocq `Record`, or Martin-Löf sigma telescope). Earlier fields are in scope in the types of later fields. In `Operation`, `exec` has type `Option<sem_fn(operands, result_sem(results))>`, so the type checker derives the signature of `exec` directly from the operation's `operands` and `results` fields.
+A `type` declaration with no body (`pub type Foo;`) introduces an opaque type parameter in `Set` (like a Rocq `Parameter`).
 
-A `type` declaration with no body (`pub type Foo;`) is an opaque type parameter (a Rocq `Parameter`).
-
-An `enum` declaration defines an inductive type (a Rocq `Inductive`). Inductive families may be indexed by values (such as `Operand<t: Type>`) and may be mutually recursive (such as `Block`, `Region`, `OpNode`, `Meta`, `Operand`, and `DynExpr`). Every inductive occurrence must be strictly positive, meaning the inductive type never appears to the left of a function arrow in its own constructor arguments.
-
-Record literals support Rust field shorthand (`name` for `name: name`) and struct update syntax (`..base` copies omitted fields from `base`).
-
-### Functions, currying, and large elimination
-
-Every `fn` declaration and closure `|a, b| e` is a pure CIC function. Multi-parameter definitions and calls are curried as in Rocq, so `fn f(a: A, b: B) -> C` has type `A -> B -> C` and `f(x, y)` applies `f` to `x` and then to `y`.
-
-Recursive functions terminate by structural recursion on an inductive argument (Rocq `Fixpoint`). Functions may return a type in `Set` by matching on a value in `Set` (Rocq large elimination). For example, `sem(e: ExprTy) -> Set` computes the constant-evaluation domain of an operand type, mapping `Integer<w>` to `Bits<w>` and `Memory` to `State`.
-
-CIC forbids pattern matching on an arbitrary type in `Set`. Computation over types therefore matches on an inductive universe of codes (`Type` or `ExprTy`) rather than on `Set` directly.
-
-### Types as values and values as types
-
-Graphlog combines Martin-Löf Tarski universes with three standard Rocq coercions:
-
-1. **Types are values.** `Type` is an ordinary record in `Set` holding a constructor name and a list of `TypeArg` values. Definitions such as `Integer<w: Nat>` evaluate to `Type` values and hash-cons like any other e-node.
-2. **Sortclass coercion (`Type >-> Sortclass`).** `Operand<t: Type>` is an inductive family indexed by a `Type` value. Whenever a value `t: Type` appears in a type position (such as `x: Integer<w>`), the elaborator inserts `Operand<t>`. Rewrite rules such as `|x: Integer<w>| Rewrite::Uncond(addi(x, constant(0), nsw), x)` are therefore statically type-checked against TIR types.
-3. **Universe coercion (`ExprTy::Ir : Type >-> ExprTy`).** Wherever an operand port expects an `ExprTy`, a `Type` value coerces to `ExprTy::Ir(t)`. This allows `port("lhs", Integer<w>)` alongside `port("value", ExprTy::Int)` and `port("nsw", ExprTy::Option(ExprTy::Bool))`.
-4. **Funclass coercion (`Operation >-> Funclass`).** Calling a value `op: Operation` constructs an `OpNode` whose operands match `op.operands` (decoded through `ExprTy`). The call returns `Operand<t>` when `op.results` has one type, a tuple of `Operand` values when it has several, and `OpNode` when it has none.
-
-## Traits and instances
-
-Traits use Rust `trait` and `impl ... for ...` syntax and follow Rocq's first-class type classes (Sozeau and Oury 2008). A `trait` defines a dependent record of associated types and methods. An `impl` registers an instance value that type-class search resolves automatically. Traits may provide default method bodies, and callers may disambiguate instances with Rust path syntax (`Emit::<Rust>::emit_inst(x)`).
-
-### Hash-consing and merge policy
-
-The `HashCons` trait controls how a `type` or `enum` maps to an egglog constructor table:
+A `type` declaration with fields defines a dependent record (a Rocq `Record`). Earlier fields are in scope in the types of later fields. In `examples/tir.glog`, `Operation` declares:
 
 ```rust
-pub trait HashCons {
-    type Key: Set;
-    fn key(self) -> Self::Key;
-    fn merge(old: Self, _new: Self) -> Self { old }
+pub type Operation {
+    name: String,
+    operands: List<Port>,
+    results: List<Type>,
+    interfaces: List<Interface>,
+    exec: Option<sem_fn(operands, result_sem(results))>,
 }
 ```
 
-Every `type` and `enum` has a default low-priority `HashCons` instance with `Key = Self` (all fields form the lookup key). Constructing two values with equal keys produces one e-node.
+When you construct an `Operation` record, the checker evaluates `sem_fn(operands, result_sem(results))` using that record's concrete `operands` and `results` values and checks `exec` against the resulting function type. Record literals support field shorthand (`name` for `name: name`) and update syntax (`..base` copies omitted fields from `base`).
 
-A type can override `HashCons` to exclude non-semantic fields from its key. In TIR, `OpNode` keys on `(self.op, self.operands, self.results)` and leaves `self.meta` out of `Key`. Two operations that differ only in metadata hash-cons to the same e-node.
+An `enum` declaration defines an inductive type (a Rocq `Inductive`). Variants can carry unnamed tuple arguments, named tuple arguments (`Val(ty: Type, val: Operand<ty>)`), or struct fields (`Result { op: OpNode, index: Nat }`), which desugar to positional constructor arguments. Families may be indexed by values (such as `Operand<t: Type>`) and may reference one another recursively. Every constructor parameter is checked for direct strict positivity, so an inductive type cannot appear to the left of `->` in its own constructor arguments.
 
-When two insertions share a `Key` with different non-key fields, the engine calls `merge(old, new)`. The default implementation returns `old` (take-either, matching egglog `:merge old`). A type can override `merge` in its `impl HashCons` block to combine non-key payloads (for example, merging metadata lists).
+### Functions, currying, and normalization by evaluation
 
-### Rust and Lean extraction
+Every `fn` and closure `|a, b| e` is a curried function: `fn f(a: A, b: B) -> C` has type `A -> B -> C`, and `f(x, y)` applies `f` to `x` and then to `y`. Leading type parameters (`<w: Nat>`) are also curried `Pi` binders. When a caller omits leading generic arguments, the elaborator inserts metavariable holes and solves them by unification from the remaining arguments.
 
-The `Target` and `Emit<T>` traits replace ad-hoc compiler extraction directives with type-checked compile-time definitions:
+Functions may compute types in `Set` by matching on inductive values (large elimination). For example, `sem(e: ExprTy) -> Set` maps `ExprTy::Int` to `Int` and `ExprTy::Ir(Integer<w>)` to `Bits<w>`. Because CIC does not allow pattern matching on an arbitrary type in `Set`, compile-time type computation matches on an inductive universe of codes such as `Type` or `ExprTy`.
+
+Type equivalence uses normalization by evaluation (NbE), which unfolds definitions, evaluates `match` expressions, folds built-in operations on integer and boolean literals, and compares normal forms up to beta-eta conversion.
+
+### Coercions
+
+Graphlog supports four domain coercions that let IR dialects and rewrite rules read cleanly while remaining strongly typed. The checker activates the first four when the root module declares types with the corresponding names (`Type`, `Operand`, `ExprTy`, `Operation`, `Rewrite`):
+
+1. **Sortclass coercion (`Type >-> Sortclass`).** When a value `t` of type `Type` appears in a type position (such as `|x: Integer<w>|`), the checker elaborates it to `Operand<t>`.
+2. **Operand universe coercion (`Type >-> ExprTy`).** When a value of type `Type` appears where `ExprTy` is expected (such as `port("lhs", Integer<w>)`), the checker wraps it in `ExprTy::Ir(t)`.
+3. **Funclass coercion (`Operation >-> Funclass`).** Calling a value `op: Operation` checks that the argument count matches `op.operands` and produces an `OpNode` (when `op.results` is empty), `Operand<t>` (when `op.results` has one type), or a tuple of `Operand`s (when `op.results` has two or more types).
+4. **HOAS rule closure (`Pi -> Rewrite`).** When a function or generic definition returning `Rewrite` appears where `Rewrite` is expected (such as an element of `saturate([...])`), the checker accepts it as `Rewrite` and lowering peels its leading binders into pattern variables.
+
+Three additional coercions are built into type compatibility everywhere:
+
+- `std::Int` coerces to `std::Nat`.
+- Any type coerces to `std::Any`.
+- `std::sem::Sym<T>` coerces to `std::sem::Expr<T>`.
+
+## Traits and operator overloading
+
+Traits use `trait` and `impl ... for ...` syntax with associated types (`type Output: Set;`) and methods. Associated types resolve through `Self::Output` inside an `impl` block or `Target::Assoc` (such as `Rust::TypeDecl`) when a matching `impl` exists.
+
+### Operator traits (`std::ops`)
+
+All binary and unary operators except `->` resolve through traits in `std::ops`:
+
+- Scalar expressions (`Int`, `Nat`, `Bool`) stay built-in operations so NbE can constant-fold them.
+- `Prop && Prop` stays a logical `Prop` conjunction for rule guards.
+- `a == b` stays a `Prop` equality when `Prop` is expected (for example, inside a rule guard), unless the left-hand side has type `std::sem::Expr<...>` or `std::sem::Sym<...>`.
+- On any other type, including `std::sem::Expr<Bits<w>>`, `std::sem::Expr<Bool>`, and user-defined records, the checker searches `impl` declarations for the operator's trait in `std::ops`, instantiates the `impl` parameters, and rewrites the expression to the method body in place.
+
+For example, implementing `std::ops::Add` for a record lets you write `a + b`:
 
 ```rust
-pub trait Target {
-    type TypeDecl: Set;
-    type Expr: Set;
+use std::Int;
+use std::ops::Add;
+
+pub type Vec2 {
+    x: Int,
+    y: Int,
 }
 
-pub trait Emit<T: Target> {
-    fn emit_def() -> T::TypeDecl;
-    fn emit_inst(self) -> T::Expr;
+impl Add<Vec2> for Vec2 {
+    type Output = Vec2;
+    fn add(self, rhs: Vec2) -> Vec2 {
+        Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }
+    }
+}
+
+pub fn add_vecs(a: Vec2, b: Vec2) -> Vec2 {
+    a + b
 }
 ```
 
-`std::target` supplies `Rust` and `Lean` implementations of `Target`, whose associated types are Rust and Lean syntax ASTs. For any Graphlog type `X` implementing `Emit<T>`:
+### `HashCons`, `Target`, and `Emit`
 
-- `emit_def()` produces the target type declaration or type path for `X` (such as `::tir::TypeId` in Rust or `inductive Tir.Ty` in Lean).
-- `emit_inst(self)` converts a concrete Graphlog value of type `X` into a target expression (such as `::tir::Type::intern(...)` in Rust or `Tir.Ty.mk ...` in Lean).
+`examples/tir.glog` uses two trait patterns to declare storage and extraction intent:
 
-During compilation, NbE reduces `emit_def` and `emit_inst` to AST values, and the backend prints those ASTs to `.rs` and `.lean` files.
+- `HashCons` specifies which fields form a type's hash-consing key (`type Key: Set; fn key(self) -> Self::Key;`) and how non-key fields combine on collision (`fn merge(old: Self, _new: Self) -> Self`). For example, `OpNode` keys on `(self.op, self.operands, self.results)` and leaves `self.meta` out of the key.
+- `Target` (in `std::target`) and user-defined `Emit<T: Target>` represent Rust and Lean type declarations and value expressions as AST values.
 
-## E-graph execution model
+See [Current implementation boundaries](#current-implementation-boundaries) for what the compiler enforces and lowers for these traits today.
 
-Every Graphlog declaration maps to either compile-time NbE or a specific egglog construct.
+## Rewrite rules and schedules
 
-| Graphlog construct | Stage | Engine lowering |
-|---|---|---|
-| `type` / `enum` with `HashCons` | Run time | Egglog sort and hash-consed constructor table keyed by `HashCons::Key` with merge rule `HashCons::merge`. |
-| Bodyless `let r<..>(..): Prop;` | Run time | Egglog relation table storing ground facts. |
-| `let x = e;` and pure `fn` | Compile time | Evaluated by NbE. Constructors inside the result emit e-node inserts or patterns. |
-| `Operation` value | Compile time and run time | Specializes `OpNode` into a fixed-arity constructor table per operation kind. `exec` compiles to a host function called by `Rewrite::Fold`. |
-| `Rewrite` value | Compile time to run time | Leading `<..>` and `\|..\|` binders close into HOAS `Rewrite::Forall`. Lowering peels `Forall` into pattern variables and emits egglog e-matching rules. |
-| `fn` returning `Pass<T>` | Compile time to run time | Monadic `do`-block sequencing `saturate` and `extract` into an egglog schedule. |
+To compile a pass to VM bitcode, a file defines an entry `fn` returning `Pass<T>`.
 
-### Rewrite rules
+### How declarations map to tables
 
-Rules use a higher-order abstract syntax (HOAS, Pfenning and Elliot 1988) `Rewrite` enum:
+Lowering builds one `TableDecl` (`TableId(0)`, named `"EGraph"`) containing constructors from four sources:
 
-- `Forall<A: Set>(A -> Rewrite)` binds a universally quantified pattern variable. When a definition of type `forall <a: A>, B -> Rewrite` is used where a `Rewrite` is expected (such as inside `saturate([...])`), the elaborator closes all leading generic and closure binders into `Forall`. Every rule therefore has the single monomorphic type `Rewrite`, and `saturate` accepts a homogeneous `List<Rewrite>`.
-- `Uncond<t: Type>(lhs: t, rhs: t)` matches `lhs`, constructs `rhs`, and unions their e-classes. Because both sides share the index `t`, ill-typed rewrites fail type checking.
-- `Cond<t: Type>(guard: Prop, lhs: t, rhs: t)` applies the union only when `guard` holds (either a relation lookup such as `defined(x)` or a computed predicate such as `b == true`).
-- `Infer<t: Type>(pattern: t, fact: Prop)` matches `pattern` and inserts `fact` into a relation table.
-- `Fold(op: Operation)` generates a constant-folding rule from `op.exec`. When every IR operand of `op` is a `constant`, the rule invokes the compiled `exec` function and unions the result with `constant(res)`.
+- **Operations (`Operation` definitions with a non-empty `name`).** Each becomes a constructor table with `out_type = Some(Type::Node)`, `Covariant` keys, and `MergeKind::Old`. Operand `Port.ty` values map to core column types (`Node`, `Int`, `Bool`, `String`, `NodeOption`, `ScalarOption`, `NodeList`). `Interface::Commutative` registers the first two `Node` columns as a commutative pair. `Interface::OpCost(n)` sets the extraction cost. If `exec` is `Option::Some(_)`, lowering registers an external function named `"{op.name}::exec"`.
+- **Relations (bodyless `let r(...): Prop;` outside `std`).** Each becomes a relation table with `out_type = None` and `Invariant` keys. Leading sort, `Type`, and `Nat` type parameters are stripped from runtime key columns.
+- **Enum constructors.** Any user `enum` variant referenced inside a rule registers lazily as `"{Enum}::{Variant}"` with `out_type = Some(Type::Node)`.
+- **Semantic ops (`std::sem::*`).** Any `std::sem` constructor referenced in rules or schedules registers lazily as `"sem.{Op}"` and populates `TableDecl::smt_schema`. Commutative SMT operations (`and`, `or`, `xor`, `eq`, `ne`, `bv_add`, `bv_mul`) enable commutative canonicalization automatically.
 
-### Schedules and extraction
+### Rewrite constructors
 
-`Pass<T>` is a monad of egglog schedule commands. Inside a `fn` returning `Pass<T>`, semicolon-separated statements desugar to monadic bind:
+Lowering recognizes a root-level `Rewrite` enum with these variant names:
 
-- `saturate(rules: List<Rewrite>)` runs the compiled ruleset and congruence-closure rebuilding until a fixpoint is reached.
-- `extract(root: OpNode)` extracts the minimum-cost term from `root`'s e-class, summing `Interface::OpCost(n)` (default cost `1`).
+| Variant | Lowering behavior |
+| --- | --- |
+| `Forall<A: Set>(A -> Rewrite)` | Peels pattern variables (also peeled from leading closures and generic binders). |
+| `Uncond(lhs, rhs)` | Matches `lhs`, builds `rhs`, and unions their e-classes. |
+| `Cond(guard, lhs, rhs)` | Matches `guard` and `lhs`, builds `rhs`, and unions `lhs` with `rhs`. |
+| `Infer(pattern, fact)` | Matches `pattern` and executes `fact` on the right-hand side. |
+| `InferCond(guard, fact)` | Matches `guard` and executes `fact` on the right-hand side. |
+| `Fold(op)` | Matches `op` when every `Node` operand is a `constant`, calls `"{op.name}::exec"`, inserts `constant(result)`, and unions it with `op`. |
 
-## Attribute-free TIR representation
+In a guard (`Prop` on the left-hand side), lowering accepts:
 
-Graphlog omits IR attributes completely. Every piece of data attached to an operation falls into one of two categories:
+- Conjunctions `p && q`
+- Equalities `a == b` (`VmGuard::Eq`)
+- Refinement checks `std::refine(spec, refined)` (`VmGuard::Refines`)
+- SMT checks `std::smt::is_sat(q)`, `std::smt::is_unsat(q)`, and `std::smt::is_valid(q)` (`VmGuard::SmtCheck`)
+- Relation atoms `rel(a, b, ...)`
 
-- **Operands (`OpNode.operands`)** are typed expressions over `ExprTy`, supporting SSA values (`Operand<t>`), scalar values (`Int`, `Bool`, `String`, `Type`), nested regions (`Region`), `Option`, and `List`. Operands belong to `OpNode::Key` and participate in hash-consing and `exec`. For example, `builtin.constant` takes an `Int` operand, `builtin.addi` takes an `Option<Bool>` overflow flag `nsw`, and `scf.switch` takes `cases: List<Int>` and `arms: List<Region>`.
-- **Metadata (`OpNode.meta`)** is a list of named typed expressions (`Meta { name, value }`). Metadata is excluded from `OpNode::Key`, so source offsets, debug names, and display hints never split e-nodes.
+In a right-hand side `fact` (`Prop`), lowering accepts `a == b` (union), `std::refine(spec, refined)` (directed refinement), and relation insertions `rel(a, b, ...)`. Conjunction (`&&`) is not accepted on the right-hand side; write separate rules instead.
 
-Regions support both TIR graph forms inside one mutually inductive `Region` enum:
+For SMT guards, `is_valid(implies(a, b))` splits into assumption `a` and goal `b`, and `is_sat(and(a, b))` / `is_unsat(and(a, b))` splits into assumptions and query. A bare-variable check like `is_valid(p)` lowers to a late `QueryTrie` guard (`PlanOp::Guard(SmtCheck)`). A compound formula like `is_valid((a + b) == (b + a))` emits constructor inserts followed by a post-construction `VmAction::Guard(SmtCheck)`.
 
-- `Region::Nodes` represents an RVSDG unordered region with input port types and exported results. Operations are ordered strictly by value and state (`Memory`) dependencies. `Operand::RegionPort { depth, index }` uses de Bruijn depth into enclosing regions so nested regions can read outer ports while still hash-consing by structure.
-- `Region::Blocks` represents a CFG region as a list of `Block` records, each holding block argument types, ordered operations, and a terminator.
+### SMT stratification
+
+If a ruleset contains any `Union` action (`Uncond`, `Cond`, `Fold`, or `==` in a fact) and also guards a rule with `std::smt::is_sat(...)` when the program uses `std::sem::sym` with a `Type::Node` tag, lowering rejects the ruleset. Merging e-classes adds equalities and can turn a `Sat` result into `Unsat`, making fixpoint saturation non-monotone. `is_valid` and `is_unsat` are monotone under unions and are always permitted.
+
+### Schedules (`Pass<T>`)
+
+Inside an entry `fn` returning `Pass<T>`, semicolon-separated calls lower sequentially into `ScheduleOp` instructions:
+
+- `std::saturate([r1, r2, ...])` runs fixpoint saturation (up to 32 rounds).
+- `std::run_once([r1, r2, ...])` runs one rule round and rebuilds.
+- `std::repeat(n, body)` repeats a schedule block `n` times.
+- `std::extract(root)` extracts the minimum-cost term for `root` (bound from an entry function argument).
+- `std::smt::assume(cond, body)` runs `body` inside a forked scope with `cond` added as an SMT assumption.
+- `std::smt::eval_fingerprint`, `std::smt::check_obligations`, and `std::smt::add_samples_from_models` run CEGIS fingerprinting and bulk obligation proving.
+- `std::graph::interval_overlap` and `std::wcsp::solve` run the 1D sweep-line and bitmask PBQP/WCSP solvers.
+
+## Compiling from Rust
+
+`graphlog-lang` exposes two entry points:
+
+- `graphlog_lang::compile_file(path)` and `graphlog_lang::compile_source(src)` return a `CheckedProgram`.
+- `CheckedProgram::compile_program(entry_fn)` returns `(graphlog_core::Program, OptStats)`. `CheckedProgram::compile_bitcode(entry_fn)` serializes that program to `GLOG` v1 bytes.
+
+`graphlog-macros` exposes two procedural macros:
+
+- `graphlog! { ... }` checks the source at Rust compile time and expands to a `&'static str` rendering of the typed program.
+- `graphlog_bitcode! { ... }` compiles the `run` entry function at Rust compile time and expands to a `&'static [u8]` slice of `GLOG` v1 bitcode.
+
+## Current implementation boundaries
+
+The table below distinguishes what the frontend accepts, what the checker enforces, and what lowering currently emits:
+
+| Feature | Parser | Type checker | Lowering and VM |
+| --- | --- | --- | --- |
+| `type`, `enum`, `let`, `fn`, `mod`, `use` | Full | Bidirectional + NbE | Lowers ops, relations, enum ctors, rules, schedules |
+| Direct strict positivity (`enum`) | Full | Enforced for direct self-references; mutual/nested positivity not checked | N/A |
+| `Prop`-into-`Set` elimination guard | Full | Enforced on `match` | N/A |
+| Recursive `fn` termination | Full | Not checked (no structural guardedness check yet) | N/A |
+| Static `match` exhaustiveness | Full | Not checked statically (fails during NbE if unmatched) | N/A |
+| Visibility (`pub`) | Parsed | Not enforced across modules | N/A |
+| `std::ops::*` operator traits | Full | Resolved and inlined for non-scalar types | Lowers desugared body |
+| General `trait` / `impl` dispatch | Full | `Trait` declarations and `impl` completeness are unchecked; `Trait::<Args>::m()` stays neutral in NbE | Not dispatched |
+| `HashCons` key and merge override | Full | Parsed and recorded in `Signature::hash_cons` | Not read by lowering yet (all keys hashed, `MergeKind::Old`) |
+| `Target` and `Emit<Rust/Lean>` | Full | Associated types resolve via `impl Target` | No `.rs` or `.lean` file emitter yet |
+| `Operation` Funclass calls | Full | Checks operand count and computes return type; does not check individual operand types against `Port.ty` | Lowers to constructor rows |
+| `Operation.exec` and `Rewrite::Fold` | Full | Checks `exec` closure against `sem_fn(operands, result_sem(results))` | Emits `ExternDecl` (`"{op}::exec"`); host registers callback in `ExternRegistry` |
+| Computed rule lists and `let` in `Pass` | Full | Checked | Lowering reads raw AST terms, so `saturate(append(a, b))` and `let` bindings inside `Pass` bodies are not expanded before lowering |
+| `std::graph` / `std::wcsp` / `std::smt` | Full | Checked | `interval_overlap`, `wcsp::solve`, `is_sat`/`is_unsat`/`is_valid`, `assume`, `eval_fingerprint`, `check_obligations`, `add_samples_from_models` lower end-to-end |
+| `DomTree`, `SCC`, `BitsetDataflow`, `ProveInductive` | N/A | N/A | Implemented in `graphlog-core` bytecode and VM, not yet exposed in `std` |
