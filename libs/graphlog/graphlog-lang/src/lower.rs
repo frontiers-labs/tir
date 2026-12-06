@@ -1,0 +1,2013 @@
+//! Lowering from checked/normalized Graphlog CIC programs into relational IR
+//! ready for Oatlog-style optimization.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use graphlog_core::{
+    ClassDomainSpec, ConstVal, CtorDecl, CtorId, ExternDecl, ExternId, MergeKind, PointMatch,
+    SmtBudget, SmtExpect, SmtOpKind, SmtSchema, TableDecl, TableId, Type, Variance,
+};
+
+use crate::check::Signature;
+use crate::core::{Decl, Lit, Neutral, Sym, Term, Value};
+use crate::error::Error;
+use crate::nbe;
+
+/// Term inside an unoptimized relational rule.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RawTerm {
+    /// Pattern variable ID.
+    Var(u32),
+    /// Constant pool value.
+    Const(ConstVal),
+    /// Constructed `List<Node>`.
+    NodeList(Vec<RawTerm>),
+    /// Constructed `Option<Node>`.
+    NodeOption(Option<Box<RawTerm>>),
+    /// Constructed `Option<Scalar>`.
+    ScalarOption(Option<Box<RawTerm>>),
+}
+
+/// One LHS query atom matching `ctor` columns (`key_0..key_{k-1}` plus optional `out`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawAtom {
+    /// Partition ID.
+    pub ctor: CtorId,
+    /// Column terms in schema order.
+    pub cols: Vec<RawTerm>,
+}
+
+/// Guard inside a relational rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawGuard {
+    /// Equality constraint `a == b`.
+    Eq(RawTerm, RawTerm),
+    /// Disequality constraint `a != b`.
+    Neq(RawTerm, RawTerm),
+    /// Directed refinement check `spec ⊒* refined`.
+    Refines {
+        /// Specification e-class.
+        spec: RawTerm,
+        /// Refined e-class.
+        refined: RawTerm,
+    },
+    /// External host predicate.
+    ExternPred {
+        /// Extern function ID.
+        func: ExternId,
+        /// Argument terms.
+        args: Vec<RawTerm>,
+    },
+    /// Standalone SIMD SMT check guard.
+    SmtCheck {
+        /// Boolean formula term.
+        query: RawTerm,
+        /// Additional local assumption terms.
+        assumptions: Vec<RawTerm>,
+        /// Required verdict (`Sat`, `Unsat`, or `Valid`).
+        expect: SmtExpect,
+    },
+}
+
+/// RHS action inside a relational rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawAction {
+    /// Insert or hash-cons merge into `ctor`.
+    Insert {
+        /// Target partition.
+        ctor: CtorId,
+        /// Key terms.
+        keys: Vec<RawTerm>,
+        /// Optional explicit output.
+        out: Option<RawTerm>,
+        /// Non-key payload terms.
+        payload: Vec<RawTerm>,
+        /// Optional destination variable ID.
+        bind_out: Option<u32>,
+    },
+    /// Union two e-classes.
+    Union {
+        /// First e-class.
+        lhs: RawTerm,
+        /// Second e-class.
+        rhs: RawTerm,
+    },
+    /// Assert directed refinement `spec ⊒ refined`.
+    Refine {
+        /// Specification e-class.
+        spec: RawTerm,
+        /// Refined e-class.
+        refined: RawTerm,
+    },
+    /// Call host extern and bind output to `bind`.
+    CallExtern {
+        /// Extern function ID.
+        func: ExternId,
+        /// Argument terms.
+        args: Vec<RawTerm>,
+        /// Destination variable ID.
+        bind: u32,
+    },
+    /// Post-construction guard evaluated inside an action sequence (e.g. an SMT check
+    /// over a freshly hash-consed semantic formula).
+    Guard(RawGuard),
+}
+
+/// One unoptimized relational rewrite/inference rule.
+#[derive(Clone, Debug)]
+pub struct RawRule {
+    /// Human-readable rule name.
+    pub name: String,
+    /// LHS query atoms.
+    pub atoms: Vec<RawAtom>,
+    /// LHS guards.
+    pub guards: Vec<RawGuard>,
+    /// RHS actions.
+    pub actions: Vec<RawAction>,
+}
+
+/// Unoptimized ruleset targeting `table`.
+#[derive(Clone, Debug)]
+pub struct RawRuleset {
+    /// Ruleset name.
+    pub name: String,
+    /// Target table.
+    pub table: TableId,
+    /// Rules in this ruleset.
+    pub rules: Vec<RawRule>,
+}
+
+/// Unoptimized schedule operation.
+#[derive(Clone, Debug)]
+pub enum RawSchedule {
+    /// Saturate `ruleset` up to `max_iters`.
+    Saturate {
+        /// Index into `LoweredProgram::rulesets`.
+        ruleset: usize,
+        /// Maximum iterations.
+        max_iters: u32,
+    },
+    /// Run `ruleset` once.
+    RunOnce {
+        /// Index into `LoweredProgram::rulesets`.
+        ruleset: usize,
+    },
+    /// Repeat `body` `count` times.
+    Repeat {
+        /// Repetition count.
+        count: u32,
+        /// Repeated schedule steps.
+        body: Vec<RawSchedule>,
+    },
+    /// Extract minimum-cost term for `root_reg`.
+    Extract {
+        /// Target table.
+        table: TableId,
+        /// Schedule register holding root e-class ID.
+        root_reg: u32,
+    },
+    /// Scoped SMT assumption block (`std::smt::assume`).
+    SmtAssume {
+        /// Target table.
+        table: TableId,
+        /// Schedule register holding boolean formula e-class ID.
+        cond_reg: u32,
+        /// Nested schedule body.
+        body: Vec<RawSchedule>,
+    },
+    /// SIMD concrete fingerprinting (`std::smt::eval_fingerprint`).
+    EvalFingerprint {
+        /// Target table.
+        table: TableId,
+        /// Relation listing expressions to fingerprint.
+        root_ctor: CtorId,
+        /// Optional ternary sample bank relation.
+        sample_ctor: Option<CtorId>,
+        /// Output fingerprint relation/function.
+        out_fp_ctor: CtorId,
+    },
+    /// Bulk obligation verification (`std::smt::check_obligations`).
+    CheckObligations {
+        /// Target table.
+        table: TableId,
+        /// Ternary `(id, pre, goal)` obligation relation.
+        obligation_ctor: CtorId,
+        /// Output `(id, verdict)` relation/function.
+        verdict_ctor: CtorId,
+        /// Optional output `(id, model_id)` counterexample relation/function.
+        model_ctor: Option<CtorId>,
+        /// Per-query solver resource cap.
+        budget: SmtBudget,
+    },
+    /// CEGIS sample feedback (`std::smt::add_samples_from_models`).
+    AddSamplesFromModels {
+        /// Target table.
+        table: TableId,
+        /// Source counterexample model relation/function.
+        model_ctor: CtorId,
+        /// Destination sample bank relation.
+        sample_ctor: CtorId,
+    },
+    /// 1D interval-overlap and point-containment sweep (`std::graph::interval_overlap`).
+    IntervalOverlap {
+        /// Target table.
+        table: TableId,
+        /// 4-key interval relation `(scope, id, start, end)`.
+        interval_ctor: CtorId,
+        /// Optional 3-key point event relation `(scope, pt, tag)`.
+        point_ctor: Option<CtorId>,
+        /// Point-vs-interval containment mode.
+        point_match: PointMatch,
+        /// Optional binary output relation `(a, b)` for overlapping intervals.
+        conflict_ctor: Option<CtorId>,
+        /// Optional binary output relation `(interval_id, point_tag)` for point hits.
+        point_hit_ctor: Option<CtorId>,
+    },
+    /// Bitmask PBQP / Weighted CSP solver (`std::wcsp::solve`).
+    SolveWcsp {
+        /// Target table.
+        table: TableId,
+        /// Optional explicit domain relation `(var, val, cost)`.
+        domain_ctor: Option<CtorId>,
+        /// Optional compressed class-based domain specification.
+        class_domain: Option<ClassDomainSpec>,
+        /// Binary variable conflict relation `(var_a, var_b)`.
+        conflict_ctor: CtorId,
+        /// Binary value conflict / aliasing relation `(val_a, val_b)`.
+        val_conflict_ctor: CtorId,
+        /// Optional binary hard-equality relation `(var_a, var_b)`.
+        equal_ctor: Option<CtorId>,
+        /// Optional ternary coalescing affinity relation `(var_a, var_b, weight)`.
+        affinity_ctor: Option<CtorId>,
+        /// Output relation `(var, assigned_val)` or function `sol(var) -> val`.
+        output_ctor: CtorId,
+    },
+}
+
+/// Output of lowering a checked Graphlog pass before Oatlog optimization.
+#[derive(Clone, Debug)]
+pub struct LoweredProgram {
+    /// Constant 64-bit integer pool.
+    pub ints: Vec<i64>,
+    /// Constant UTF-8 string pool.
+    pub strings: Vec<String>,
+    /// Table schemas (currently 1 unified e-graph table `TableId(0)`).
+    pub tables: Vec<TableDecl>,
+    /// Unoptimized rulesets.
+    pub rulesets: Vec<RawRuleset>,
+    /// Number of schedule arguments (`entry_fn` parameter count).
+    pub n_args: u32,
+    /// Total schedule registers.
+    pub n_schedule_regs: u32,
+    /// Lowered schedule instructions.
+    pub schedule: Vec<RawSchedule>,
+}
+
+struct LowerCtx<'a> {
+    sig: &'a Signature,
+    ints: Vec<i64>,
+    int_map: HashMap<i64, u32>,
+    strings: Vec<String>,
+    str_map: HashMap<String, u32>,
+    ctors: Vec<CtorDecl>,
+    ctor_by_name: HashMap<String, CtorId>,
+    // Maps Graphlog `let addi` symbol -> (CtorId, Option<ExternId>, op_name)
+    op_by_sym: HashMap<Sym, OpEntry>,
+    // Maps bodyless Prop relation symbol -> CtorId
+    rel_by_sym: HashMap<Sym, CtorId>,
+    // Maps enum variant `(enum_sym, ctor_sym)` -> CtorId
+    enum_ctor_map: HashMap<(Sym, Sym), CtorId>,
+    externs: Vec<ExternDecl>,
+    constant_ctor: Option<CtorId>,
+    rulesets: Vec<RawRuleset>,
+    smt_schema: SmtSchema,
+    sem_ctor_map: HashMap<(SmtOpKind, Option<Type>), CtorId>,
+    has_node_keyed_sym: bool,
+}
+
+#[derive(Clone)]
+struct OpEntry {
+    ctor: CtorId,
+    exec: Option<ExternId>,
+    n_keys: usize,
+    n_results: usize,
+    key_types: Vec<Type>,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(sig: &'a Signature) -> Self {
+        Self {
+            sig,
+            ints: Vec::new(),
+            int_map: HashMap::new(),
+            strings: Vec::new(),
+            str_map: HashMap::new(),
+            ctors: Vec::new(),
+            ctor_by_name: HashMap::new(),
+            op_by_sym: HashMap::new(),
+            rel_by_sym: HashMap::new(),
+            enum_ctor_map: HashMap::new(),
+            externs: Vec::new(),
+            constant_ctor: None,
+            rulesets: Vec::new(),
+            smt_schema: SmtSchema::new(),
+            sem_ctor_map: HashMap::new(),
+            has_node_keyed_sym: false,
+        }
+    }
+
+    fn intern_int(&mut self, v: i64) -> ConstVal {
+        if let Some(&id) = self.int_map.get(&v) {
+            return ConstVal::IntPool(id);
+        }
+        let id = self.ints.len() as u32;
+        self.ints.push(v);
+        self.int_map.insert(v, id);
+        ConstVal::IntPool(id)
+    }
+
+    fn intern_str(&mut self, s: &str) -> ConstVal {
+        if let Some(&id) = self.str_map.get(s) {
+            return ConstVal::StrPool(id);
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(s.to_owned());
+        self.str_map.insert(s.to_owned(), id);
+        ConstVal::StrPool(id)
+    }
+
+    fn add_ctor(&mut self, decl: CtorDecl) -> CtorId {
+        if let Some(&existing) = self.ctor_by_name.get(&decl.name) {
+            return existing;
+        }
+        let id = CtorId(self.ctors.len() as u32);
+        self.ctor_by_name.insert(decl.name.clone(), id);
+        self.ctors.push(decl);
+        id
+    }
+
+    fn collect_schema(&mut self) {
+        let op_rec_sym = self.sig.interner.lookup("Operation");
+        for d in &self.sig.decl_order {
+            match d {
+                Decl::Def(sym, _, _) => {
+                    if let Some(op_sym) = op_rec_sym
+                        && self.def_returns_record(*sym, op_sym)
+                    {
+                        self.register_operation(*sym);
+                    }
+                }
+                Decl::Axiom(sym, ty) => {
+                    let name = self.sig.interner.resolve(*sym);
+                    if !name.starts_with("std::") && self.is_prop_axiom(ty) {
+                        self.register_relation(*sym, ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn def_returns_record(&self, sym: Sym, target_rec: Sym) -> bool {
+        let Some(mut ty) = self.sig.types.get(&sym).cloned() else {
+            return false;
+        };
+        let mut lvl = 0u32;
+        while let Value::Pi(x, _, cod) = ty.as_ref() {
+            let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
+            let Ok(next) = nbe::apply_closure(&self.sig.values, &self.sig.interner, cod, var)
+            else {
+                return false;
+            };
+            ty = next;
+            lvl += 1;
+        }
+        matches!(ty.as_ref(), Value::Ind(s, _) if *s == target_rec)
+    }
+
+    fn is_prop_axiom(&self, ty: &Term) -> bool {
+        let mut cur = ty;
+        while let Term::Pi(_, _, cod) = cur {
+            cur = cod;
+        }
+        matches!(cur, Term::Sort(crate::core::Sort::Prop))
+    }
+
+    fn register_relation(&mut self, sym: Sym, ty: &Term) {
+        let name = self.sig.interner.resolve(sym).to_owned();
+        let mut key_types = Vec::new();
+        let mut cur = ty;
+        while let Term::Pi(param_sym, dom, cod) = cur {
+            let is_ty_param = match dom.as_ref() {
+                Term::Sort(_) => true,
+                Term::Ind(s, _) if matches!(self.sig.interner.resolve(*s), "Type" | "std::Nat") => {
+                    term_mentions_var(cod, *param_sym)
+                }
+                _ => false,
+            };
+            if !is_ty_param {
+                key_types.push(self.term_to_col_type(dom));
+            }
+            cur = cod;
+        }
+        let n = key_types.len();
+        let ctor = self.add_ctor(CtorDecl {
+            name,
+            key_types,
+            key_variance: vec![Variance::Invariant; n],
+            commutative: None,
+            out_type: None,
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 1,
+        });
+        self.rel_by_sym.insert(sym, ctor);
+    }
+
+    fn register_operation(&mut self, sym: Sym) {
+        let Some(mut val) = self.sig.values.get(&sym).cloned() else {
+            return;
+        };
+        let mut lvl = 0u32;
+        while let Value::Lam(x, clos) = val.as_ref() {
+            let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
+            let Ok(next) = nbe::apply_closure(&self.sig.values, &self.sig.interner, clos, var)
+            else {
+                return;
+            };
+            val = next;
+            lvl += 1;
+        }
+        let Value::Rec(_, fields) = val.as_ref() else {
+            return;
+        };
+        let name = self
+            .find_field(fields, "name")
+            .and_then(|v| match v.as_ref() {
+                Value::Lit(Lit::Str(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if name.is_empty() {
+            // Skip empty base template (`pub let op = Operation { name: "", ... }`).
+            return;
+        }
+
+        let mut key_types = Vec::new();
+        if let Some(ops_val) = self.find_field(fields, "operands") {
+            self.collect_operand_types(ops_val, &mut key_types);
+        }
+
+        let n_results = self
+            .find_field(fields, "results")
+            .and_then(|rv| self.collect_list_len(rv))
+            .unwrap_or(1);
+
+        let mut is_comm = false;
+        let mut cost = 1u32;
+        if let Some(ifaces_val) = self.find_field(fields, "interfaces") {
+            for iface in self.collect_list_elems(ifaces_val) {
+                if let Value::Ctor(_, cname, args) = iface.as_ref() {
+                    match self.sig.interner.resolve(*cname) {
+                        "Commutative" => is_comm = true,
+                        "OpCost" => {
+                            if let Some(Value::Lit(Lit::Int(c))) = args.first().map(Rc::as_ref) {
+                                cost = (*c).max(0) as u32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let commutative = if is_comm {
+            let node_cols: Vec<u8> = key_types
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| (*t == Type::Node).then_some(i as u8))
+                .collect();
+            if node_cols.len() >= 2 {
+                Some((node_cols[0], node_cols[1]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let has_exec = self
+            .find_field(fields, "exec")
+            .is_some_and(|v| matches!(v.as_ref(), Value::Ctor(_, c, _) if self.sig.interner.resolve(*c) == "Some"));
+
+        let exec_id = if has_exec {
+            let id = ExternId(self.externs.len() as u32);
+            // Constant-folding externs take scalarized arguments (Int for IR int operands) and return Int.
+            let arg_types = key_types
+                .iter()
+                .map(|&t| if t == Type::Node { Type::Int } else { t })
+                .collect();
+            self.externs.push(ExternDecl {
+                name: format!("{name}::exec"),
+                arg_types,
+                ret_type: Type::Int,
+            });
+            Some(id)
+        } else {
+            None
+        };
+
+        let n_keys = key_types.len();
+        let ctor = self.add_ctor(CtorDecl {
+            name: name.clone(),
+            key_types: key_types.clone(),
+            key_variance: vec![Variance::Covariant; n_keys],
+            commutative,
+            out_type: Some(Type::Node),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost,
+        });
+
+        if name == "builtin.constant" || name == "const" || name == "constant" {
+            self.constant_ctor = Some(ctor);
+        }
+
+        self.op_by_sym.insert(
+            sym,
+            OpEntry {
+                ctor,
+                exec: exec_id,
+                n_keys,
+                n_results,
+                key_types,
+            },
+        );
+    }
+
+    fn find_field<'b>(&self, fields: &'b [(Sym, Rc<Value>)], name: &str) -> Option<&'b Rc<Value>> {
+        let s = self.sig.interner.lookup(name)?;
+        fields.iter().find(|(k, _)| *k == s).map(|(_, v)| v)
+    }
+
+    fn collect_list_elems(&self, v: &Rc<Value>) -> Vec<Rc<Value>> {
+        let mut out = Vec::new();
+        let mut cur = v.clone();
+        while let Value::Ctor(_, cname, args) = cur.as_ref() {
+            if self.sig.interner.resolve(*cname) == "Cons" && args.len() >= 2 {
+                let drop = args.len() - 2;
+                out.push(args[drop].clone());
+                cur = args[drop + 1].clone();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn collect_list_len(&self, v: &Rc<Value>) -> Option<usize> {
+        let mut n = 0usize;
+        let mut cur = v.clone();
+        loop {
+            match cur.as_ref() {
+                Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
+                    "Nil" => return Some(n),
+                    "Cons" if args.len() >= 2 => {
+                        n += 1;
+                        cur = args[args.len() - 1].clone();
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    fn collect_operand_types(&self, v: &Rc<Value>, out: &mut Vec<Type>) {
+        let mut cur = v.clone();
+        loop {
+            match cur.as_ref() {
+                Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
+                    "Nil" => break,
+                    "Cons" if args.len() >= 2 => {
+                        let drop = args.len() - 2;
+                        out.push(self.port_val_to_type(&args[drop]));
+                        cur = args[drop + 1].clone();
+                    }
+                    _ => break,
+                },
+                Value::Neutral(_) => {
+                    // Variadic operand tail (e.g. `append(ports("in", ts), ...)` in `switch`).
+                    out.push(Type::Node);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn port_val_to_type(&self, port: &Rc<Value>) -> Type {
+        if let Value::Rec(_, fields) = port.as_ref()
+            && let Some(ty_val) = self.find_field(fields, "ty")
+        {
+            return self.expr_ty_val_to_col(ty_val);
+        }
+        Type::Node
+    }
+
+    fn expr_ty_val_to_col(&self, v: &Rc<Value>) -> Type {
+        match v.as_ref() {
+            Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
+                "Ir" | "Type" | "Region" => Type::Node,
+                "Int" => Type::Int,
+                "Bool" => Type::Bool,
+                "String" => Type::String,
+                "Option" => match args.last().map(|a| self.expr_ty_val_to_col(a)) {
+                    Some(Type::Node) => Type::NodeOption,
+                    _ => Type::ScalarOption,
+                },
+                "List" => Type::NodeList,
+                _ => Type::Node,
+            },
+            _ => Type::Node,
+        }
+    }
+
+    fn term_to_col_type(&self, t: &Term) -> Type {
+        match t {
+            Term::Ind(s, _) => match self.sig.interner.resolve(*s) {
+                "std::Nat" | "std::smt::SatResult" => Type::Nat,
+                "std::Int" => Type::Int,
+                "std::Bool" => Type::Bool,
+                "std::String" => Type::String,
+                "std::Bits" => Type::Bits,
+                "std::smt::Model" => Type::Model,
+                _ => Type::Node,
+            },
+            _ => Type::Node,
+        }
+    }
+
+    fn ensure_enum_ctor(&mut self, enum_sym: Sym, ctor_sym: Sym, arity: usize) -> CtorId {
+        if let Some(&id) = self.enum_ctor_map.get(&(enum_sym, ctor_sym)) {
+            return id;
+        }
+        let ename = self.sig.interner.resolve(enum_sym);
+        let cname = self.sig.interner.resolve(ctor_sym);
+        let mut key_types = Vec::with_capacity(arity);
+        if let Some(ind) = self.sig.inds.get(&enum_sym)
+            && let Some(cdecl) = ind.ictors.iter().find(|c| c.cname == ctor_sym)
+        {
+            for (_, pty) in &cdecl.cparams {
+                key_types.push(self.term_to_col_type(pty));
+            }
+        }
+        while key_types.len() < arity {
+            key_types.push(Type::Node);
+        }
+        key_types.truncate(arity);
+        let n = key_types.len();
+        let id = self.add_ctor(CtorDecl {
+            name: format!("{ename}::{cname}"),
+            key_types,
+            key_variance: vec![Variance::Covariant; n],
+            commutative: None,
+            out_type: Some(Type::Node),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 1,
+        });
+        self.enum_ctor_map.insert((enum_sym, ctor_sym), id);
+        id
+    }
+
+    // ── Schedule & Rule lowering ────────────────────────────────────────────
+
+    fn lower_entry(&mut self, entry_name: &str) -> Result<LoweredProgram, Error> {
+        let entry_sym = self
+            .sig
+            .interner
+            .lookup(entry_name)
+            .ok_or_else(|| Error(format!("pass entry function `{entry_name}` not found")))?;
+        let def_body = self
+            .sig
+            .decl_order
+            .iter()
+            .find_map(|d| match d {
+                Decl::Def(s, _, b) if *s == entry_sym => Some(b.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| Error(format!("`{entry_name}` is not a function definition")))?;
+
+        let mut arg_regs: HashMap<Sym, u32> = HashMap::new();
+        let mut cur = &def_body;
+        let mut n_args = 0u32;
+        while let Term::Lam(param, _, body) = cur {
+            arg_regs.insert(*param, n_args);
+            n_args += 1;
+            cur = body;
+        }
+
+        let mut schedule = Vec::new();
+        self.lower_schedule_term(cur, &arg_regs, &mut schedule)?;
+
+        if !self.smt_schema.is_empty() && self.smt_schema.ctor_of(SmtOpKind::Sym).is_none() {
+            self.ensure_sem_ctor(SmtOpKind::Sym, None);
+        }
+
+        let table = TableDecl {
+            name: "EGraph".into(),
+            ctors: self.ctors.clone(),
+            externs: self.externs.clone(),
+            smt_schema: self.smt_schema.clone(),
+        };
+
+        Ok(LoweredProgram {
+            ints: self.ints.clone(),
+            strings: self.strings.clone(),
+            tables: vec![table],
+            rulesets: self.rulesets.clone(),
+            n_args,
+            n_schedule_regs: n_args,
+            schedule,
+        })
+    }
+
+    fn lower_schedule_term(
+        &mut self,
+        term: &Term,
+        arg_regs: &HashMap<Sym, u32>,
+        out: &mut Vec<RawSchedule>,
+    ) -> Result<(), Error> {
+        match term {
+            Term::Seq(first, second) => {
+                self.lower_schedule_term(first, arg_regs, out)?;
+                self.lower_schedule_term(second, arg_regs, out)?;
+                Ok(())
+            }
+            Term::App(_, _) => {
+                let (head, args) = peel_app(term);
+                let Term::Global(hsym) = head else {
+                    return Err(Error("unsupported schedule call target".into()));
+                };
+                match self.sig.interner.resolve(*hsym) {
+                    "std::saturate" => {
+                        let list_arg = args
+                            .last()
+                            .ok_or_else(|| Error("saturate missing rules list".into()))?;
+                        let rs_idx = self.lower_ruleset_list("saturate", list_arg)?;
+                        out.push(RawSchedule::Saturate {
+                            ruleset: rs_idx,
+                            max_iters: 32,
+                        });
+                        Ok(())
+                    }
+                    "std::run_once" => {
+                        let list_arg = args
+                            .last()
+                            .ok_or_else(|| Error("run_once missing rules list".into()))?;
+                        let rs_idx = self.lower_ruleset_list("run_once", list_arg)?;
+                        out.push(RawSchedule::RunOnce { ruleset: rs_idx });
+                        Ok(())
+                    }
+                    "std::repeat" => {
+                        let n = args
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .and_then(|t| match t {
+                                Term::Lit(Lit::Int(k)) => Some((*k).max(0) as u32),
+                                _ => None,
+                            })
+                            .unwrap_or(1);
+                        let body_term = args
+                            .last()
+                            .ok_or_else(|| Error("repeat missing body".into()))?;
+                        let mut body = Vec::new();
+                        self.lower_schedule_term(body_term, arg_regs, &mut body)?;
+                        out.push(RawSchedule::Repeat { count: n, body });
+                        Ok(())
+                    }
+                    "std::extract" => {
+                        let root_term = args
+                            .last()
+                            .ok_or_else(|| Error("extract missing root".into()))?;
+                        let root_reg = match root_term {
+                            Term::Var(v) => arg_regs.get(v).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        out.push(RawSchedule::Extract {
+                            table: TableId(0),
+                            root_reg,
+                        });
+                        Ok(())
+                    }
+                    "std::smt::assume" => {
+                        let cond_term = args
+                            .iter()
+                            .rev()
+                            .nth(1)
+                            .ok_or_else(|| Error("smt::assume missing cond".into()))?;
+                        let cond_reg = match cond_term {
+                            Term::Var(v) => arg_regs.get(v).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let body_term = args
+                            .last()
+                            .ok_or_else(|| Error("smt::assume missing body".into()))?;
+                        let mut body = Vec::new();
+                        self.lower_schedule_term(body_term, arg_regs, &mut body)?;
+                        out.push(RawSchedule::SmtAssume {
+                            table: TableId(0),
+                            cond_reg,
+                            body,
+                        });
+                        Ok(())
+                    }
+                    "std::smt::eval_fingerprint" if args.len() >= 3 => {
+                        let n = args.len();
+                        let root_ctor =
+                            self.resolve_rel_arg(args[n - 3], "eval_fingerprint roots")?;
+                        let sample_ctor =
+                            self.resolve_opt_rel_arg(args[n - 2], "eval_fingerprint samples")?;
+                        let out_fp_ctor =
+                            self.resolve_rel_arg(args[n - 1], "eval_fingerprint out")?;
+                        out.push(RawSchedule::EvalFingerprint {
+                            table: TableId(0),
+                            root_ctor,
+                            sample_ctor,
+                            out_fp_ctor,
+                        });
+                        Ok(())
+                    }
+                    "std::smt::check_obligations" if args.len() >= 3 => {
+                        let n = args.len();
+                        let obligation_ctor =
+                            self.resolve_rel_arg(args[n - 3], "check_obligations obligations")?;
+                        let verdict_ctor =
+                            self.resolve_rel_arg(args[n - 2], "check_obligations verdicts")?;
+                        let model_ctor =
+                            self.resolve_opt_rel_arg(args[n - 1], "check_obligations models")?;
+                        out.push(RawSchedule::CheckObligations {
+                            table: TableId(0),
+                            obligation_ctor,
+                            verdict_ctor,
+                            model_ctor,
+                            budget: SmtBudget::default(),
+                        });
+                        Ok(())
+                    }
+                    "std::smt::add_samples_from_models" if args.len() >= 2 => {
+                        let n = args.len();
+                        let model_ctor =
+                            self.resolve_rel_arg(args[n - 2], "add_samples_from_models models")?;
+                        let sample_ctor =
+                            self.resolve_rel_arg(args[n - 1], "add_samples_from_models samples")?;
+                        out.push(RawSchedule::AddSamplesFromModels {
+                            table: TableId(0),
+                            model_ctor,
+                            sample_ctor,
+                        });
+                        Ok(())
+                    }
+                    "std::graph::interval_overlap" if args.len() >= 5 => {
+                        let n = args.len();
+                        let interval_ctor =
+                            self.resolve_rel_arg(args[n - 5], "interval_overlap intervals")?;
+                        let point_ctor =
+                            self.resolve_opt_rel_arg(args[n - 4], "interval_overlap points")?;
+                        let point_match = self.resolve_point_match(args[n - 3])?;
+                        let conflict_ctor =
+                            self.resolve_opt_rel_arg(args[n - 2], "interval_overlap conflicts")?;
+                        let point_hit_ctor =
+                            self.resolve_opt_rel_arg(args[n - 1], "interval_overlap point_hits")?;
+                        out.push(RawSchedule::IntervalOverlap {
+                            table: TableId(0),
+                            interval_ctor,
+                            point_ctor,
+                            point_match,
+                            conflict_ctor,
+                            point_hit_ctor,
+                        });
+                        Ok(())
+                    }
+                    "std::wcsp::solve" if args.len() >= 7 => {
+                        let n = args.len();
+                        let domain_ctor =
+                            self.resolve_opt_rel_arg(args[n - 7], "wcsp::solve domain")?;
+                        let class_domain = self.resolve_opt_class_domain(args[n - 6])?;
+                        if domain_ctor.is_none() && class_domain.is_none() {
+                            return Err(Error(
+                                "wcsp::solve requires at least one of `domain` or `class_domain`"
+                                    .into(),
+                            ));
+                        }
+                        let conflict_ctor =
+                            self.resolve_rel_arg(args[n - 5], "wcsp::solve conflict")?;
+                        let val_conflict_ctor =
+                            self.resolve_rel_arg(args[n - 4], "wcsp::solve val_conflict")?;
+                        let equal_ctor =
+                            self.resolve_opt_rel_arg(args[n - 3], "wcsp::solve equal")?;
+                        let affinity_ctor =
+                            self.resolve_opt_rel_arg(args[n - 2], "wcsp::solve affinity")?;
+                        let output_ctor =
+                            self.resolve_rel_arg(args[n - 1], "wcsp::solve output")?;
+                        out.push(RawSchedule::SolveWcsp {
+                            table: TableId(0),
+                            domain_ctor,
+                            class_domain,
+                            conflict_ctor,
+                            val_conflict_ctor,
+                            equal_ctor,
+                            affinity_ctor,
+                            output_ctor,
+                        });
+                        Ok(())
+                    }
+                    other => Err(Error(format!("unsupported schedule operation `{other}`"))),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn lower_ruleset_list(&mut self, prefix: &str, list_term: &Term) -> Result<usize, Error> {
+        let mut elems = Vec::new();
+        collect_term_list(list_term, &self.sig.interner, &mut elems);
+        let mut rules = Vec::new();
+        for elem in elems {
+            self.lower_rule_ref(elem, &mut rules)?;
+        }
+        // Monotonicity stratification check: `is_sat` over e-class-keyed symbols is anti-monotone
+        // under `Union` and must be placed in a separate schedule phase after equality saturation.
+        let has_union = rules.iter().any(|r| {
+            r.actions
+                .iter()
+                .any(|a| matches!(a, RawAction::Union { .. }))
+        });
+        let has_is_sat = rules.iter().any(|r| {
+            r.guards.iter().any(|g| {
+                matches!(
+                    g,
+                    RawGuard::SmtCheck {
+                        expect: SmtExpect::Sat,
+                        ..
+                    }
+                )
+            }) || r.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    RawAction::Guard(RawGuard::SmtCheck {
+                        expect: SmtExpect::Sat,
+                        ..
+                    })
+                )
+            })
+        });
+        if has_union && has_is_sat && self.has_node_keyed_sym {
+            return Err(Error(
+                "stratification violation: `std::smt::is_sat` on e-class-keyed symbols cannot run in a ruleset that unions e-classes; split into a separate schedule phase".into(),
+            ));
+        }
+        let idx = self.rulesets.len();
+        self.rulesets.push(RawRuleset {
+            name: format!("{prefix}_{idx}"),
+            table: TableId(0),
+            rules,
+        });
+        Ok(idx)
+    }
+
+    fn lower_rule_ref(&mut self, term: &Term, out: &mut Vec<RawRule>) -> Result<(), Error> {
+        let (rule_name, body) = match term {
+            Term::Global(sym) => {
+                let name = self.sig.interner.resolve(*sym).to_owned();
+                let def = self
+                    .sig
+                    .decl_order
+                    .iter()
+                    .find_map(|d| match d {
+                        Decl::Def(s, _, b) if *s == *sym => Some(b.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(|| Error(format!("rule `{name}` not found")))?;
+                (name, def)
+            }
+            other => ("inline_rule".to_owned(), other.clone()),
+        };
+
+        let mut env: HashMap<Sym, RuleBinding> = HashMap::new();
+        let mut next_var = 0u32;
+        let mut cur = &body;
+        // Peel leading generic and closure binders (`Forall` variables).
+        loop {
+            match cur {
+                Term::Lam(x, ty_opt, inner) => {
+                    let is_sort_param = ty_opt
+                        .as_deref()
+                        .is_some_and(|t| matches!(t, Term::Sort(_)));
+                    if !is_sort_param {
+                        env.insert(*x, RuleBinding::Var(next_var));
+                        next_var += 1;
+                    }
+                    cur = inner;
+                }
+                Term::Ctor(_, cname, args) if self.sig.interner.resolve(*cname) == "Forall" => {
+                    if let Some(last) = args.last() {
+                        cur = last;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        // Handle local `let id = ...;` bindings inside rules (e.g. `switch_id`).
+        while let Term::Let(x, _, rhs, inner) = cur {
+            env.insert(*x, RuleBinding::InlineTerm((**rhs).clone()));
+            cur = inner;
+        }
+
+        self.lower_rewrite_body(&rule_name, cur, &env, &mut next_var, out)
+    }
+
+    fn lower_rewrite_body(
+        &mut self,
+        rule_name: &str,
+        body: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        out: &mut Vec<RawRule>,
+    ) -> Result<(), Error> {
+        let Term::Ctor(_, cname, args) = body else {
+            return Err(Error(format!(
+                "rule `{rule_name}` did not reduce to a `Rewrite` constructor"
+            )));
+        };
+        match self.sig.interner.resolve(*cname) {
+            "Uncond" if args.len() >= 2 => {
+                let lhs_term = &args[args.len() - 2];
+                let rhs_term = &args[args.len() - 1];
+                let mut atoms = Vec::new();
+                let guards = Vec::new();
+                let lhs_v = self.flatten_lhs(lhs_term, env, next_var, &mut atoms)?;
+                let mut actions = Vec::new();
+                let rhs_v = self.flatten_rhs(rhs_term, env, next_var, &mut actions)?;
+                actions.push(RawAction::Union {
+                    lhs: lhs_v,
+                    rhs: rhs_v,
+                });
+                out.push(RawRule {
+                    name: rule_name.to_owned(),
+                    atoms,
+                    guards,
+                    actions,
+                });
+                Ok(())
+            }
+            "Cond" if args.len() >= 3 => {
+                let guard_term = &args[args.len() - 3];
+                let lhs_term = &args[args.len() - 2];
+                let rhs_term = &args[args.len() - 1];
+                let mut atoms = Vec::new();
+                let mut guards = Vec::new();
+                let mut actions = Vec::new();
+                self.lower_prop_lhs(
+                    guard_term,
+                    env,
+                    next_var,
+                    &mut atoms,
+                    &mut guards,
+                    &mut actions,
+                )?;
+                let lhs_v = self.flatten_lhs(lhs_term, env, next_var, &mut atoms)?;
+                let rhs_v = self.flatten_rhs(rhs_term, env, next_var, &mut actions)?;
+                actions.push(RawAction::Union {
+                    lhs: lhs_v,
+                    rhs: rhs_v,
+                });
+                out.push(RawRule {
+                    name: rule_name.to_owned(),
+                    atoms,
+                    guards,
+                    actions,
+                });
+                Ok(())
+            }
+            "Infer" if args.len() >= 2 => {
+                let pat_term = &args[args.len() - 2];
+                let fact_term = &args[args.len() - 1];
+                let mut atoms = Vec::new();
+                let guards = Vec::new();
+                let _ = self.flatten_lhs(pat_term, env, next_var, &mut atoms)?;
+                let mut actions = Vec::new();
+                self.lower_prop_rhs(fact_term, env, next_var, &mut actions)?;
+                out.push(RawRule {
+                    name: rule_name.to_owned(),
+                    atoms,
+                    guards,
+                    actions,
+                });
+                Ok(())
+            }
+            "InferCond" if args.len() >= 2 => {
+                let guard_term = &args[args.len() - 2];
+                let fact_term = &args[args.len() - 1];
+                let mut atoms = Vec::new();
+                let mut guards = Vec::new();
+                let mut actions = Vec::new();
+                self.lower_prop_lhs(
+                    guard_term,
+                    env,
+                    next_var,
+                    &mut atoms,
+                    &mut guards,
+                    &mut actions,
+                )?;
+                self.lower_prop_rhs(fact_term, env, next_var, &mut actions)?;
+                out.push(RawRule {
+                    name: rule_name.to_owned(),
+                    atoms,
+                    guards,
+                    actions,
+                });
+                Ok(())
+            }
+            "Fold" if !args.is_empty() => {
+                let op_term = &args[args.len() - 1];
+                self.lower_fold_rule(rule_name, op_term, out)
+            }
+            other => Err(Error(format!("unsupported Rewrite variant `{other}`"))),
+        }
+    }
+
+    fn lower_fold_rule(
+        &mut self,
+        rule_name: &str,
+        op_term: &Term,
+        out: &mut Vec<RawRule>,
+    ) -> Result<(), Error> {
+        let (head, _) = peel_app(op_term);
+        let Term::Global(op_sym) = head else {
+            return Err(Error(format!(
+                "Rewrite::Fold in `{rule_name}` requires a concrete Operation"
+            )));
+        };
+        let Some(entry) = self.op_by_sym.get(op_sym).cloned() else {
+            return Err(Error(format!(
+                "unknown Operation `{}` in Rewrite::Fold",
+                self.sig.interner.resolve(*op_sym)
+            )));
+        };
+        let Some(const_ctor) = self.constant_ctor else {
+            return Err(Error(
+                "Rewrite::Fold requires a `builtin.constant` operation".into(),
+            ));
+        };
+        let Some(exec_id) = entry.exec else {
+            return Err(Error(format!(
+                "Operation `{}` has no `exec` body for Rewrite::Fold",
+                self.sig.interner.resolve(*op_sym)
+            )));
+        };
+
+        let mut next_var = 0u32;
+        let mut atoms = Vec::new();
+        let mut op_cols = Vec::with_capacity(entry.n_keys + 1);
+        let mut extern_args = Vec::with_capacity(entry.n_keys);
+
+        for &kt in &entry.key_types {
+            if kt == Type::Node {
+                let k_var = next_var;
+                next_var += 1;
+                let node_var = next_var;
+                next_var += 1;
+                atoms.push(RawAtom {
+                    ctor: const_ctor,
+                    cols: vec![RawTerm::Var(k_var), RawTerm::Var(node_var)],
+                });
+                op_cols.push(RawTerm::Var(node_var));
+                extern_args.push(RawTerm::Var(k_var));
+            } else {
+                let v = next_var;
+                next_var += 1;
+                op_cols.push(RawTerm::Var(v));
+                extern_args.push(RawTerm::Var(v));
+            }
+        }
+        let op_out = next_var;
+        next_var += 1;
+        op_cols.push(RawTerm::Var(op_out));
+        atoms.push(RawAtom {
+            ctor: entry.ctor,
+            cols: op_cols,
+        });
+
+        let res_scalar = next_var;
+        next_var += 1;
+        let res_const = next_var;
+        let actions = vec![
+            RawAction::CallExtern {
+                func: exec_id,
+                args: extern_args,
+                bind: res_scalar,
+            },
+            RawAction::Insert {
+                ctor: const_ctor,
+                keys: vec![RawTerm::Var(res_scalar)],
+                out: None,
+                payload: Vec::new(),
+                bind_out: Some(res_const),
+            },
+            RawAction::Union {
+                lhs: RawTerm::Var(op_out),
+                rhs: RawTerm::Var(res_const),
+            },
+        ];
+
+        out.push(RawRule {
+            name: rule_name.to_owned(),
+            atoms,
+            guards: Vec::new(),
+            actions,
+        });
+        Ok(())
+    }
+
+    fn lower_prop_lhs(
+        &mut self,
+        prop: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        atoms: &mut Vec<RawAtom>,
+        guards: &mut Vec<RawGuard>,
+        pre_actions: &mut Vec<RawAction>,
+    ) -> Result<(), Error> {
+        match prop {
+            Term::Prim(crate::core::PrimOp::And, args) if args.len() == 2 => {
+                self.lower_prop_lhs(&args[0], env, next_var, atoms, guards, pre_actions)?;
+                self.lower_prop_lhs(&args[1], env, next_var, atoms, guards, pre_actions)
+            }
+            Term::Eq(a, b) => {
+                let va = self.flatten_lhs(a, env, next_var, atoms)?;
+                let vb = self.flatten_lhs(b, env, next_var, atoms)?;
+                guards.push(RawGuard::Eq(va, vb));
+                Ok(())
+            }
+            Term::App(_, _) => {
+                let (head, args) = peel_app(prop);
+                let Term::Global(hsym) = head else {
+                    return Err(Error("unsupported guard predicate".into()));
+                };
+                let hname = self.sig.interner.resolve(*hsym);
+                if hname == "std::refine" && args.len() >= 2 {
+                    let s = self.flatten_lhs(args[args.len() - 2], env, next_var, atoms)?;
+                    let r = self.flatten_lhs(args[args.len() - 1], env, next_var, atoms)?;
+                    guards.push(RawGuard::Refines {
+                        spec: s,
+                        refined: r,
+                    });
+                    return Ok(());
+                }
+                if let Some(expect) = match hname {
+                    "std::smt::is_sat" => Some(SmtExpect::Sat),
+                    "std::smt::is_unsat" => Some(SmtExpect::Unsat),
+                    "std::smt::is_valid" => Some(SmtExpect::Valid),
+                    _ => None,
+                } && let Some(q_term) = args.last()
+                {
+                    return self.lower_smt_guard(
+                        q_term,
+                        expect,
+                        env,
+                        next_var,
+                        guards,
+                        pre_actions,
+                    );
+                }
+                if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
+                    let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &args[args.len().saturating_sub(arity)..];
+                    let mut cols = Vec::with_capacity(val_args.len());
+                    for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                        cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
+                    }
+                    atoms.push(RawAtom {
+                        ctor: rel_ctor,
+                        cols,
+                    });
+                    return Ok(());
+                }
+                Err(Error(format!("unknown relation `{hname}` in Cond guard")))
+            }
+            _ => Err(Error("unsupported Prop guard expression".into())),
+        }
+    }
+
+    fn lower_prop_rhs(
+        &mut self,
+        prop: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+    ) -> Result<(), Error> {
+        match prop {
+            Term::Eq(a, b) => {
+                let va = self.flatten_rhs(a, env, next_var, actions)?;
+                let vb = self.flatten_rhs(b, env, next_var, actions)?;
+                actions.push(RawAction::Union { lhs: va, rhs: vb });
+                Ok(())
+            }
+            Term::App(_, _) => {
+                let (head, args) = peel_app(prop);
+                let Term::Global(hsym) = head else {
+                    return Err(Error("unsupported Infer fact".into()));
+                };
+                if self.sig.interner.resolve(*hsym) == "std::refine" && args.len() >= 2 {
+                    let s = self.flatten_rhs(args[args.len() - 2], env, next_var, actions)?;
+                    let r = self.flatten_rhs(args[args.len() - 1], env, next_var, actions)?;
+                    actions.push(RawAction::Refine {
+                        spec: s,
+                        refined: r,
+                    });
+                    return Ok(());
+                }
+                if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
+                    let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &args[args.len().saturating_sub(arity)..];
+                    let mut keys = Vec::with_capacity(val_args.len());
+                    for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                        keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
+                    }
+                    actions.push(RawAction::Insert {
+                        ctor: rel_ctor,
+                        keys,
+                        out: None,
+                        payload: Vec::new(),
+                        bind_out: None,
+                    });
+                    return Ok(());
+                }
+                Err(Error(format!(
+                    "unknown relation `{}` in Infer fact",
+                    self.sig.interner.resolve(*hsym)
+                )))
+            }
+            _ => Err(Error("unsupported Infer fact expression".into())),
+        }
+    }
+
+    fn flatten_lhs(
+        &mut self,
+        term: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        atoms: &mut Vec<RawAtom>,
+    ) -> Result<RawTerm, Error> {
+        match term {
+            Term::Var(s) => match env.get(s) {
+                Some(RuleBinding::Var(v)) => Ok(RawTerm::Var(*v)),
+                Some(RuleBinding::InlineTerm(inlined)) => {
+                    let cloned = inlined.clone();
+                    self.flatten_lhs(&cloned, env, next_var, atoms)
+                }
+                None => Err(Error(format!(
+                    "unbound variable `{}` in LHS pattern",
+                    self.sig.interner.resolve(*s)
+                ))),
+            },
+            Term::Lit(Lit::Int(n)) => Ok(RawTerm::Const(self.intern_int(*n))),
+            Term::Lit(Lit::Bool(b)) => Ok(RawTerm::Const(ConstVal::Raw(u32::from(*b)))),
+            Term::Lit(Lit::Str(s)) => Ok(RawTerm::Const(self.intern_str(s))),
+            Term::Lit(Lit::Unit) => Ok(RawTerm::Const(ConstVal::Raw(0))),
+            Term::TupleProj(inner, _idx) => self.flatten_lhs(inner, env, next_var, atoms),
+            Term::Ctor(esym, csym, args) => {
+                let ename = self.sig.interner.resolve(*esym);
+                let cname = self.sig.interner.resolve(*csym);
+                if ename == "std::smt::SatResult" {
+                    return match cname {
+                        "Sat" => Ok(RawTerm::Const(ConstVal::Raw(0))),
+                        "Unsat" => Ok(RawTerm::Const(ConstVal::Raw(1))),
+                        "Unknown" => Ok(RawTerm::Const(ConstVal::Raw(2))),
+                        _ => Err(Error(format!("unknown SatResult ctor `{cname}`"))),
+                    };
+                }
+                if ename == "std::Option" {
+                    return match cname {
+                        "None" => Ok(RawTerm::Const(ConstVal::ScalarOptionNone)),
+                        "Some" => {
+                            let inner =
+                                self.flatten_lhs(&args[args.len() - 1], env, next_var, atoms)?;
+                            Ok(RawTerm::ScalarOption(Some(Box::new(inner))))
+                        }
+                        _ => Err(Error(format!("unknown Option ctor `{cname}`"))),
+                    };
+                }
+                if ename == "std::List" {
+                    let mut elems = Vec::new();
+                    collect_term_list(term, &self.sig.interner, &mut elems);
+                    if elems.is_empty() {
+                        return Ok(RawTerm::Const(ConstVal::EmptyNodeList));
+                    }
+                    let mut r_elems = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        r_elems.push(self.flatten_lhs(e, env, next_var, atoms)?);
+                    }
+                    return Ok(RawTerm::NodeList(r_elems));
+                }
+                let ctor_id = self.ensure_enum_ctor(*esym, *csym, args.len());
+                let mut cols = Vec::with_capacity(args.len() + 1);
+                for a in args {
+                    cols.push(self.flatten_lhs(a, env, next_var, atoms)?);
+                }
+                let out_v = *next_var;
+                *next_var += 1;
+                cols.push(RawTerm::Var(out_v));
+                atoms.push(RawAtom {
+                    ctor: ctor_id,
+                    cols,
+                });
+                Ok(RawTerm::Var(out_v))
+            }
+            Term::App(_, _) => {
+                let (head, args) = peel_app(term);
+                if let Term::Global(op_sym) = head {
+                    if let Some(sem_kind) = sem_op_of_name(self.sig.interner.resolve(*op_sym)) {
+                        return self.flatten_sem_lhs(sem_kind, &args, env, next_var, atoms);
+                    }
+                    if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
+                        let n_skip = args.len().saturating_sub(entry.n_keys);
+                        let mut op_args = &args[n_skip..];
+                        if op_args.len() > entry.n_keys {
+                            op_args = &op_args[..entry.n_keys];
+                        }
+                        let mut cols = Vec::with_capacity(entry.n_keys + 1);
+                        for (a, &ty) in op_args.iter().zip(entry.key_types.iter()) {
+                            cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
+                        }
+                        while cols.len() < entry.n_keys {
+                            let v = *next_var;
+                            *next_var += 1;
+                            cols.push(RawTerm::Var(v));
+                        }
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        cols.push(RawTerm::Var(out_v));
+                        atoms.push(RawAtom {
+                            ctor: entry.ctor,
+                            cols,
+                        });
+                        let _ = entry.n_results;
+                        return Ok(RawTerm::Var(out_v));
+                    }
+                }
+                // Fallback for opaque type constructors (`Integer<w>`, `Ptr`) used inside patterns:
+                let v = *next_var;
+                *next_var += 1;
+                Ok(RawTerm::Var(v))
+            }
+            _ => {
+                let v = *next_var;
+                *next_var += 1;
+                Ok(RawTerm::Var(v))
+            }
+        }
+    }
+
+    fn flatten_rhs(
+        &mut self,
+        term: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+    ) -> Result<RawTerm, Error> {
+        match term {
+            Term::Var(s) => match env.get(s) {
+                Some(RuleBinding::Var(v)) => Ok(RawTerm::Var(*v)),
+                Some(RuleBinding::InlineTerm(inlined)) => {
+                    let cloned = inlined.clone();
+                    self.flatten_rhs(&cloned, env, next_var, actions)
+                }
+                None => Err(Error(format!(
+                    "unbound variable `{}` in RHS action",
+                    self.sig.interner.resolve(*s)
+                ))),
+            },
+            Term::Lit(Lit::Int(n)) => Ok(RawTerm::Const(self.intern_int(*n))),
+            Term::Lit(Lit::Bool(b)) => Ok(RawTerm::Const(ConstVal::Raw(u32::from(*b)))),
+            Term::Lit(Lit::Str(s)) => Ok(RawTerm::Const(self.intern_str(s))),
+            Term::Lit(Lit::Unit) => Ok(RawTerm::Const(ConstVal::Raw(0))),
+            Term::TupleProj(inner, _) => self.flatten_rhs(inner, env, next_var, actions),
+            Term::Ctor(esym, csym, args) => {
+                let ename = self.sig.interner.resolve(*esym);
+                let cname = self.sig.interner.resolve(*csym);
+                if ename == "std::smt::SatResult" {
+                    return match cname {
+                        "Sat" => Ok(RawTerm::Const(ConstVal::Raw(0))),
+                        "Unsat" => Ok(RawTerm::Const(ConstVal::Raw(1))),
+                        "Unknown" => Ok(RawTerm::Const(ConstVal::Raw(2))),
+                        _ => Err(Error(format!("unknown SatResult ctor `{cname}`"))),
+                    };
+                }
+                if ename == "std::Option" {
+                    return match cname {
+                        "None" => Ok(RawTerm::Const(ConstVal::ScalarOptionNone)),
+                        "Some" => {
+                            let inner =
+                                self.flatten_rhs(&args[args.len() - 1], env, next_var, actions)?;
+                            Ok(RawTerm::ScalarOption(Some(Box::new(inner))))
+                        }
+                        _ => Err(Error(format!("unknown Option ctor `{cname}`"))),
+                    };
+                }
+                if ename == "std::List" {
+                    let mut elems = Vec::new();
+                    collect_term_list(term, &self.sig.interner, &mut elems);
+                    if elems.is_empty() {
+                        return Ok(RawTerm::Const(ConstVal::EmptyNodeList));
+                    }
+                    let mut r_elems = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        r_elems.push(self.flatten_rhs(e, env, next_var, actions)?);
+                    }
+                    return Ok(RawTerm::NodeList(r_elems));
+                }
+                let ctor_id = self.ensure_enum_ctor(*esym, *csym, args.len());
+                let mut keys = Vec::with_capacity(args.len());
+                for a in args {
+                    keys.push(self.flatten_rhs(a, env, next_var, actions)?);
+                }
+                let out_v = *next_var;
+                *next_var += 1;
+                actions.push(RawAction::Insert {
+                    ctor: ctor_id,
+                    keys,
+                    out: None,
+                    payload: Vec::new(),
+                    bind_out: Some(out_v),
+                });
+                Ok(RawTerm::Var(out_v))
+            }
+            Term::App(_, _) => {
+                let (head, args) = peel_app(term);
+                if let Term::Global(op_sym) = head {
+                    if let Some(sem_kind) = sem_op_of_name(self.sig.interner.resolve(*op_sym)) {
+                        return self.flatten_sem_rhs(sem_kind, &args, env, next_var, actions);
+                    }
+                    if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
+                        let n_skip = args.len().saturating_sub(entry.n_keys);
+                        let op_args = &args[n_skip..];
+                        let mut keys = Vec::with_capacity(entry.n_keys);
+                        for (a, &ty) in op_args.iter().zip(entry.key_types.iter()) {
+                            keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
+                        }
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        actions.push(RawAction::Insert {
+                            ctor: entry.ctor,
+                            keys,
+                            out: None,
+                            payload: Vec::new(),
+                            bind_out: Some(out_v),
+                        });
+                        return Ok(RawTerm::Var(out_v));
+                    }
+                }
+                Err(Error("unsupported RHS application".into()))
+            }
+            _ => Err(Error("unsupported RHS term".into())),
+        }
+    }
+
+    fn resolve_rel_arg(&self, term: &Term, label: &str) -> Result<CtorId, Error> {
+        let (head, _) = peel_app(term);
+        let Term::Global(sym) = head else {
+            return Err(Error(format!("{label} must name a relation")));
+        };
+        self.rel_by_sym.get(sym).copied().ok_or_else(|| {
+            Error(format!(
+                "{label}: unknown relation `{}`",
+                self.sig.interner.resolve(*sym)
+            ))
+        })
+    }
+
+    fn resolve_opt_rel_arg(&self, term: &Term, label: &str) -> Result<Option<CtorId>, Error> {
+        if let Term::Ctor(esym, csym, args) = term
+            && self.sig.interner.resolve(*esym) == "std::Option"
+        {
+            return match self.sig.interner.resolve(*csym) {
+                "None" => Ok(None),
+                "Some" if !args.is_empty() => {
+                    Ok(Some(self.resolve_rel_arg(&args[args.len() - 1], label)?))
+                }
+                other => Err(Error(format!("{label}: invalid Option variant `{other}`"))),
+            };
+        }
+        Ok(Some(self.resolve_rel_arg(term, label)?))
+    }
+
+    fn resolve_point_match(&self, term: &Term) -> Result<PointMatch, Error> {
+        if let Term::Ctor(esym, csym, _) = term
+            && self.sig.interner.resolve(*esym) == "std::graph::PointMatch"
+        {
+            return match self.sig.interner.resolve(*csym) {
+                "StrictInside" => Ok(PointMatch::StrictInside),
+                "HalfOpen" => Ok(PointMatch::HalfOpen),
+                other => Err(Error(format!("unknown PointMatch variant `{other}`"))),
+            };
+        }
+        Err(Error(
+            "interval_overlap point_match must be `PointMatch::StrictInside` or `PointMatch::HalfOpen`"
+                .into(),
+        ))
+    }
+
+    fn resolve_opt_class_domain(&self, term: &Term) -> Result<Option<ClassDomainSpec>, Error> {
+        let inner = match term {
+            Term::Ctor(esym, csym, args) if self.sig.interner.resolve(*esym) == "std::Option" => {
+                match self.sig.interner.resolve(*csym) {
+                    "None" => return Ok(None),
+                    "Some" if !args.is_empty() => &args[args.len() - 1],
+                    other => {
+                        return Err(Error(format!(
+                            "wcsp::solve class_domain: invalid Option variant `{other}`"
+                        )));
+                    }
+                }
+            }
+            other => other,
+        };
+        if let Term::Ctor(esym, csym, args) = inner
+            && self.sig.interner.resolve(*esym) == "std::wcsp::ClassDomain"
+            && self.sig.interner.resolve(*csym) == "Spec"
+            && args.len() >= 3
+        {
+            let n = args.len();
+            let var_class_ctor =
+                self.resolve_rel_arg(&args[n - 3], "ClassDomain::Spec var_class")?;
+            let class_domain_ctor =
+                self.resolve_rel_arg(&args[n - 2], "ClassDomain::Spec class_domain")?;
+            let forbid_ctor = self.resolve_opt_rel_arg(&args[n - 1], "ClassDomain::Spec forbid")?;
+            return Ok(Some(ClassDomainSpec {
+                var_class_ctor,
+                class_domain_ctor,
+                forbid_ctor,
+            }));
+        }
+        Err(Error(
+            "wcsp::solve class_domain must be `Option::None` or `Option::Some(ClassDomain::Spec(...))`"
+                .into(),
+        ))
+    }
+
+    fn lower_smt_guard(
+        &mut self,
+        q_term: &Term,
+        expect: SmtExpect,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        guards: &mut Vec<RawGuard>,
+        pre_actions: &mut Vec<RawAction>,
+    ) -> Result<(), Error> {
+        // Decompose `is_valid(implies(a, b))` and `is_sat/is_unsat(and(a, b))` into
+        // assumption lists so the VM never needs to allocate transient `and`/`implies` nodes.
+        // Compound formulas over bound LHS variables are hash-consed via `pre_actions` right
+        // before the `SmtCheck` guard, whereas already-bound variable queries stay in `QueryTrie`.
+        let mut local_actions = Vec::new();
+        let mut assumptions = Vec::new();
+        let mut cur = q_term;
+        loop {
+            let (head, args) = peel_app(cur);
+            let Term::Global(hsym) = head else {
+                break;
+            };
+            let name = self.sig.interner.resolve(*hsym);
+            match (expect, name) {
+                (SmtExpect::Valid, "std::sem::implies") if args.len() >= 2 => {
+                    self.collect_smt_conjuncts(
+                        args[args.len() - 2],
+                        env,
+                        next_var,
+                        &mut local_actions,
+                        &mut assumptions,
+                    )?;
+                    cur = args[args.len() - 1];
+                }
+                (SmtExpect::Sat | SmtExpect::Unsat, "std::sem::and") if args.len() >= 2 => {
+                    self.collect_smt_conjuncts(
+                        args[args.len() - 2],
+                        env,
+                        next_var,
+                        &mut local_actions,
+                        &mut assumptions,
+                    )?;
+                    cur = args[args.len() - 1];
+                }
+                _ => break,
+            }
+        }
+        let query = self.flatten_rhs(cur, env, next_var, &mut local_actions)?;
+        let guard = RawGuard::SmtCheck {
+            query,
+            assumptions,
+            expect,
+        };
+        if local_actions.is_empty() {
+            guards.push(guard);
+        } else {
+            pre_actions.extend(local_actions);
+            pre_actions.push(RawAction::Guard(guard));
+        }
+        Ok(())
+    }
+
+    fn collect_smt_conjuncts(
+        &mut self,
+        term: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+        out: &mut Vec<RawTerm>,
+    ) -> Result<(), Error> {
+        let (head, args) = peel_app(term);
+        if let Term::Global(hsym) = head
+            && self.sig.interner.resolve(*hsym) == "std::sem::and"
+            && args.len() >= 2
+        {
+            self.collect_smt_conjuncts(args[args.len() - 2], env, next_var, actions, out)?;
+            return self.collect_smt_conjuncts(args[args.len() - 1], env, next_var, actions, out);
+        }
+        out.push(self.flatten_rhs(term, env, next_var, actions)?);
+        Ok(())
+    }
+
+    fn flatten_lhs_typed(
+        &mut self,
+        term: &Term,
+        expected: Type,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        atoms: &mut Vec<RawAtom>,
+    ) -> Result<RawTerm, Error> {
+        if expected == Type::Nat
+            && let Term::Lit(Lit::Int(n)) = term
+        {
+            return Ok(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)));
+        }
+        self.flatten_lhs(term, env, next_var, atoms)
+    }
+
+    fn flatten_rhs_typed(
+        &mut self,
+        term: &Term,
+        expected: Type,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+    ) -> Result<RawTerm, Error> {
+        if expected == Type::Nat
+            && let Term::Lit(Lit::Int(n)) = term
+        {
+            return Ok(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)));
+        }
+        self.flatten_rhs(term, env, next_var, actions)
+    }
+
+    fn ensure_sem_ctor(&mut self, kind: SmtOpKind, sym_tag_ty: Option<Type>) -> CtorId {
+        if let Some(&id) = self.sem_ctor_map.get(&(kind, sym_tag_ty)) {
+            return id;
+        }
+        let key_types = match kind {
+            SmtOpKind::BoolConst => vec![Type::Bool],
+            SmtOpKind::BvConst => vec![Type::Nat, Type::Int],
+            SmtOpKind::Sym => {
+                let tag_ty = sym_tag_ty.unwrap_or(Type::Nat);
+                if tag_ty == Type::Node {
+                    self.has_node_keyed_sym = true;
+                }
+                vec![Type::Nat, tag_ty]
+            }
+            SmtOpKind::Not | SmtOpKind::BvNeg | SmtOpKind::Freeze | SmtOpKind::IsDefined => {
+                vec![Type::Node]
+            }
+            SmtOpKind::Ite | SmtOpKind::Store => vec![Type::Node, Type::Node, Type::Node],
+            SmtOpKind::BvExtract => vec![Type::Node, Type::Nat, Type::Nat],
+            SmtOpKind::BvZExt | SmtOpKind::BvSExt => vec![Type::Node, Type::Nat],
+            SmtOpKind::Select => vec![Type::Node, Type::Node, Type::Nat],
+            _ => vec![Type::Node, Type::Node],
+        };
+        let n = key_types.len();
+        let key_variance = if kind == SmtOpKind::Sym {
+            vec![Variance::Invariant; n]
+        } else {
+            vec![Variance::Covariant; n]
+        };
+        let commutative = match kind {
+            SmtOpKind::And
+            | SmtOpKind::Or
+            | SmtOpKind::Xor
+            | SmtOpKind::Eq
+            | SmtOpKind::Ne
+            | SmtOpKind::BvAdd
+            | SmtOpKind::BvMul => Some((0, 1)),
+            _ => None,
+        };
+        let suffix = match (kind, sym_tag_ty) {
+            (SmtOpKind::Sym, Some(t)) => format!("sem.sym_{t:?}"),
+            _ => format!("sem.{kind:?}"),
+        };
+        let id = self.add_ctor(CtorDecl {
+            name: suffix,
+            key_types,
+            key_variance,
+            commutative,
+            out_type: Some(Type::Node),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 1,
+        });
+        self.smt_schema.bind(kind, id);
+        self.sem_ctor_map.insert((kind, sym_tag_ty), id);
+        id
+    }
+
+    fn infer_sym_tag_type(&self, tag_term: &Term) -> Type {
+        match tag_term {
+            Term::Lit(Lit::Int(_)) => Type::Int,
+            Term::Lit(Lit::Bool(_)) => Type::Bool,
+            Term::Lit(Lit::Str(_)) => Type::String,
+            _ => Type::Node,
+        }
+    }
+
+    fn flatten_sem_lhs(
+        &mut self,
+        kind: SmtOpKind,
+        args: &[&Term],
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        atoms: &mut Vec<RawAtom>,
+    ) -> Result<RawTerm, Error> {
+        let arity = kind.expected_key_arity();
+        let val_args = &args[args.len().saturating_sub(arity)..];
+        let tag_ty = (kind == SmtOpKind::Sym).then(|| {
+            val_args
+                .get(1)
+                .map_or(Type::Int, |t| self.infer_sym_tag_type(t))
+        });
+        let ctor = self.ensure_sem_ctor(kind, tag_ty);
+        let key_types = self.ctors[ctor.0 as usize].key_types.clone();
+        let mut cols = Vec::with_capacity(arity + 1);
+        for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+            cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
+        }
+        let out_v = *next_var;
+        *next_var += 1;
+        cols.push(RawTerm::Var(out_v));
+        atoms.push(RawAtom { ctor, cols });
+        Ok(RawTerm::Var(out_v))
+    }
+
+    fn flatten_sem_rhs(
+        &mut self,
+        kind: SmtOpKind,
+        args: &[&Term],
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+    ) -> Result<RawTerm, Error> {
+        let arity = kind.expected_key_arity();
+        let val_args = &args[args.len().saturating_sub(arity)..];
+        let tag_ty = (kind == SmtOpKind::Sym).then(|| {
+            val_args
+                .get(1)
+                .map_or(Type::Int, |t| self.infer_sym_tag_type(t))
+        });
+        let ctor = self.ensure_sem_ctor(kind, tag_ty);
+        let key_types = self.ctors[ctor.0 as usize].key_types.clone();
+        let mut keys = Vec::with_capacity(arity);
+        for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+            keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
+        }
+        let out_v = *next_var;
+        *next_var += 1;
+        actions.push(RawAction::Insert {
+            ctor,
+            keys,
+            out: None,
+            payload: Vec::new(),
+            bind_out: Some(out_v),
+        });
+        Ok(RawTerm::Var(out_v))
+    }
+}
+
+fn sem_op_of_name(name: &str) -> Option<SmtOpKind> {
+    match name {
+        "std::sem::bool_const" => Some(SmtOpKind::BoolConst),
+        "std::sem::bv_const" => Some(SmtOpKind::BvConst),
+        "std::sem::sym" => Some(SmtOpKind::Sym),
+        "std::sem::not" => Some(SmtOpKind::Not),
+        "std::sem::and" => Some(SmtOpKind::And),
+        "std::sem::or" => Some(SmtOpKind::Or),
+        "std::sem::xor" => Some(SmtOpKind::Xor),
+        "std::sem::implies" => Some(SmtOpKind::Implies),
+        "std::sem::eq" => Some(SmtOpKind::Eq),
+        "std::sem::ne" => Some(SmtOpKind::Ne),
+        "std::sem::ite" => Some(SmtOpKind::Ite),
+        "std::sem::bv_add" => Some(SmtOpKind::BvAdd),
+        "std::sem::bv_sub" => Some(SmtOpKind::BvSub),
+        "std::sem::bv_neg" => Some(SmtOpKind::BvNeg),
+        "std::sem::bv_mul" => Some(SmtOpKind::BvMul),
+        "std::sem::bv_udiv" => Some(SmtOpKind::BvUDiv),
+        "std::sem::bv_urem" => Some(SmtOpKind::BvURem),
+        "std::sem::bv_sdiv" => Some(SmtOpKind::BvSDiv),
+        "std::sem::bv_srem" => Some(SmtOpKind::BvSRem),
+        "std::sem::bv_shl" => Some(SmtOpKind::BvShl),
+        "std::sem::bv_lshr" => Some(SmtOpKind::BvLShr),
+        "std::sem::bv_ashr" => Some(SmtOpKind::BvAShr),
+        "std::sem::bv_ult" => Some(SmtOpKind::BvULt),
+        "std::sem::bv_ule" => Some(SmtOpKind::BvULe),
+        "std::sem::bv_ugt" => Some(SmtOpKind::BvUGt),
+        "std::sem::bv_uge" => Some(SmtOpKind::BvUGe),
+        "std::sem::bv_slt" => Some(SmtOpKind::BvSLt),
+        "std::sem::bv_sle" => Some(SmtOpKind::BvSLe),
+        "std::sem::bv_sgt" => Some(SmtOpKind::BvSGt),
+        "std::sem::bv_sge" => Some(SmtOpKind::BvSGe),
+        "std::sem::bv_extract" => Some(SmtOpKind::BvExtract),
+        "std::sem::bv_concat" => Some(SmtOpKind::BvConcat),
+        "std::sem::bv_zext" => Some(SmtOpKind::BvZExt),
+        "std::sem::bv_sext" => Some(SmtOpKind::BvSExt),
+        "std::sem::bv_uadd_no_ovf" => Some(SmtOpKind::BvUAddNoOvf),
+        "std::sem::bv_sadd_no_ovf" => Some(SmtOpKind::BvSAddNoOvf),
+        "std::sem::bv_usub_no_ovf" => Some(SmtOpKind::BvUSubNoOvf),
+        "std::sem::bv_ssub_no_ovf" => Some(SmtOpKind::BvSSubNoOvf),
+        "std::sem::poison" => Some(SmtOpKind::Poison),
+        "std::sem::freeze" => Some(SmtOpKind::Freeze),
+        "std::sem::is_defined" => Some(SmtOpKind::IsDefined),
+        "std::sem::select" => Some(SmtOpKind::Select),
+        "std::sem::store" => Some(SmtOpKind::Store),
+        _ => None,
+    }
+}
+
+fn term_mentions_var(t: &Term, sym: Sym) -> bool {
+    match t {
+        Term::Var(s) => *s == sym,
+        Term::Pi(x, dom, cod) => {
+            term_mentions_var(dom, sym) || (*x != sym && term_mentions_var(cod, sym))
+        }
+        Term::Lam(x, ty, body) => {
+            ty.as_deref().is_some_and(|t| term_mentions_var(t, sym))
+                || (*x != sym && term_mentions_var(body, sym))
+        }
+        Term::App(f, a) => term_mentions_var(f, sym) || term_mentions_var(a, sym),
+        Term::Ind(_, args) | Term::Ctor(_, _, args) | Term::Tuple(args) | Term::TupleTy(args) => {
+            args.iter().any(|a| term_mentions_var(a, sym))
+        }
+        _ => false,
+    }
+}
+
+enum RuleBinding {
+    Var(u32),
+    InlineTerm(Term),
+}
+
+fn peel_app(mut t: &Term) -> (&Term, Vec<&Term>) {
+    let mut args = Vec::new();
+    while let Term::App(f, a) = t {
+        args.push(a.as_ref());
+        t = f.as_ref();
+    }
+    args.reverse();
+    (t, args)
+}
+
+fn collect_term_list<'a>(
+    mut t: &'a Term,
+    interner: &crate::core::Interner,
+    out: &mut Vec<&'a Term>,
+) {
+    while let Term::Ctor(_, cname, args) = t {
+        match interner.resolve(*cname) {
+            "Cons" if args.len() >= 2 => {
+                out.push(&args[args.len() - 2]);
+                t = &args[args.len() - 1];
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Lowers `entry_fn` (returning `Pass<T>`) from a checked [`Signature`] into relational IR.
+pub fn lower_pass(sig: &Signature, entry_fn: &str) -> Result<LoweredProgram, Error> {
+    let mut ctx = LowerCtx::new(sig);
+    ctx.collect_schema();
+    ctx.lower_entry(entry_fn)
+}

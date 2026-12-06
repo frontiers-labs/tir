@@ -43,6 +43,10 @@ pub enum Type {
     ScalarOption,
     /// Interned `Option<Node>` container whose inner e-class is canonicalized on rebuild.
     NodeOption,
+    /// Arbitrary-width bitvector (`tir_adt::APInt`) interned into this table's bitvector pool.
+    Bits,
+    /// Concrete SMT satisfying assignment (`SmtModel`) stored in this table's model pool.
+    Model,
 }
 
 impl Type {
@@ -392,6 +396,14 @@ pub enum Error {
     },
     /// A pattern referenced a variable that was never bound by any query atom.
     UnboundVariable(u32),
+    /// VM bitcode failed magic, version, structural, or bounds validation.
+    InvalidBytecode(String),
+    /// VM instruction referenced an out-of-range or uninitialized register.
+    InvalidRegister(u32),
+    /// VM schedule referenced an unknown ruleset ID.
+    UnknownRuleset(u32),
+    /// Host did not supply a required external function declared by the program.
+    MissingExtern(String),
 }
 
 impl fmt::Display for Error {
@@ -421,6 +433,10 @@ impl fmt::Display for Error {
             }
             Self::Unextractable { id } => write!(f, "no finite derivation for e-class {id}"),
             Self::UnboundVariable(v) => write!(f, "unbound pattern variable {v}"),
+            Self::InvalidBytecode(msg) => write!(f, "invalid VM bitcode: {msg}"),
+            Self::InvalidRegister(r) => write!(f, "invalid VM register {r}"),
+            Self::UnknownRuleset(r) => write!(f, "unknown VM ruleset {r}"),
+            Self::MissingExtern(name) => write!(f, "missing host extern `{name}`"),
         }
     }
 }

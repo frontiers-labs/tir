@@ -813,6 +813,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "graphlog-core"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "tir-adt",
+ "tir-bench",
+ "tir-cdsl",
+ "tir-egglog",
+]
+
+[[package]]
+name = "graphlog-lang"
+version = "0.1.0"
+dependencies = [
+ "chumsky",
+ "criterion",
+ "graphlog-core",
+ "graphlog-macros",
+ "logos",
+ "proptest",
+ "tir-bench",
+ "tir-cdsl",
+ "tir-cst",
+ "tir-egglog",
+]
+
+[[package]]
+name = "graphlog-macros"
+version = "0.1.0"
+dependencies = [
+ "graphlog-lang",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

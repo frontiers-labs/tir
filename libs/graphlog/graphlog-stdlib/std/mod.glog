@@ -1,0 +1,497 @@
+// Graphlog standard library (`std`).
+
+pub type String;
+pub type Nat;
+pub type Int;
+pub type Bool;
+pub type State;
+pub type Any;
+pub type Bits<w: Nat>;
+pub type Pass<T: Set>;
+
+pub enum List<A: Type_1> {
+    Nil,
+    Cons(A, List<A>),
+}
+
+pub enum Option<A: Type_1> {
+    None,
+    Some(A),
+}
+
+pub fn map<A: Set, B: Set>(f: A -> B, xs: List<A>) -> List<B> {
+    match xs {
+        List::Nil => List::Nil,
+        List::Cons(h, t) => List::Cons(f(h), map(f, t)),
+    }
+}
+
+pub fn append<A: Set>(xs: List<A>, ys: List<A>) -> List<A> {
+    match xs {
+        List::Nil => ys,
+        List::Cons(h, t) => List::Cons(h, append(t, ys)),
+    }
+}
+
+pub let saturate<R: Type_1>(rules: List<R>): Pass<()>;
+pub let run_once<R: Type_1>(rules: List<R>): Pass<()>;
+pub let repeat<T: Set>(count: Nat, body: Pass<T>): Pass<T>;
+pub let extract<T: Set>(root: T): Pass<T>;
+pub let refine<T: Set>(spec: T, refined: T): Prop;
+
+// Rust-style operator traits resolved automatically by `graphlog-lang` on `+`, `-`, `*`, `/`,
+// `%`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`.
+pub mod ops {
+    pub trait Add<Rhs: Set> {
+        type Output: Set;
+        fn add(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Sub<Rhs: Set> {
+        type Output: Set;
+        fn sub(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Mul<Rhs: Set> {
+        type Output: Set;
+        fn mul(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Div<Rhs: Set> {
+        type Output: Set;
+        fn div(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Rem<Rhs: Set> {
+        type Output: Set;
+        fn rem(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait BitAnd<Rhs: Set> {
+        type Output: Set;
+        fn bitand(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait BitOr<Rhs: Set> {
+        type Output: Set;
+        fn bitor(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait BitXor<Rhs: Set> {
+        type Output: Set;
+        fn bitxor(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Shl<Rhs: Set> {
+        type Output: Set;
+        fn shl(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Shr<Rhs: Set> {
+        type Output: Set;
+        fn shr(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait Neg {
+        type Output: Set;
+        fn neg(self) -> Self::Output;
+    }
+
+    pub trait Not {
+        type Output: Set;
+        fn not(self) -> Self::Output;
+    }
+
+    pub trait LogicAnd<Rhs: Set> {
+        type Output: Set;
+        fn logic_and(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait LogicOr<Rhs: Set> {
+        type Output: Set;
+        fn logic_or(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait PartialEq<Rhs: Set> {
+        type Output: Set;
+        fn eq(self, rhs: Rhs) -> Self::Output;
+        fn ne(self, rhs: Rhs) -> Self::Output;
+    }
+
+    pub trait PartialOrd<Rhs: Set> {
+        type Output: Set;
+        fn lt(self, rhs: Rhs) -> Self::Output;
+        fn le(self, rhs: Rhs) -> Self::Output;
+        fn gt(self, rhs: Rhs) -> Self::Output;
+        fn ge(self, rhs: Rhs) -> Self::Output;
+    }
+}
+
+pub mod bits {
+    use std::{Nat, Int, Bits};
+    pub let from_int<w: Nat>(v: Int): Bits<w>;
+    pub let add_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let sub_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let mul_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let and<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let or<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let xor<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+    pub let shl<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
+}
+
+pub mod mem {
+    use std::State;
+    pub let load<P: Set, V: Set>(ptr: P, state: State): V;
+    pub let store<V: Set, P: Set>(value: V, ptr: P, state: State): State;
+}
+
+// Unified semantic expression algebra shared by TIR dialects, TMDL behaviors,
+// IR refinement types, CEGIS synthesis, and the standalone SIMD SMT solver.
+pub mod sem {
+    use std::{Nat, Int, Bool, Bits};
+    use std::ops::{
+        Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, Neg, Not,
+        LogicAnd, LogicOr, PartialEq, PartialOrd,
+    };
+
+    pub type Array<K: Set, V: Set>;
+
+    pub enum SortDesc {
+        Bool,
+        BitVec(Nat),
+        Int,
+        Array(SortDesc, SortDesc),
+    }
+
+    // Closed universe of SMT-representable sorts; prevents nested `Expr<Expr<T>>`.
+    pub trait SmtSort {
+        fn sort_desc() -> SortDesc;
+    }
+
+    impl SmtSort for Bool {
+        fn sort_desc() -> SortDesc { SortDesc::Bool }
+    }
+
+    impl<w: Nat> SmtSort for Bits<w> {
+        fn sort_desc() -> SortDesc { SortDesc::BitVec(w) }
+    }
+
+    impl SmtSort for Int {
+        fn sort_desc() -> SortDesc { SortDesc::Int }
+    }
+
+    impl<K: Set, V: Set> SmtSort for Array<K, V> {
+        fn sort_desc() -> SortDesc { SortDesc::Array(SortDesc::BitVec(64), SortDesc::BitVec(8)) }
+    }
+
+    // Deterministic tagged symbolic constant of sort `T`.
+    pub type Sym<T: Set>;
+
+    // Hash-consed semantic / SMT expression of sort `T` stored in `Table`.
+    pub type Expr<T: Set>;
+
+    // Alive2-style pair separating value semantics from definedness (non-poison).
+    pub type Defined<T: Set> {
+        val: Expr<T>,
+        ok: Expr<Bool>,
+    }
+
+    pub let sym<T: Set, K: Set>(width: Nat, tag: K): Sym<T>;
+    pub let bool_const(v: Bool): Expr<Bool>;
+    pub let bv_const<w: Nat>(width: Nat, v: Int): Expr<Bits<w>>;
+
+    pub let not<T: Set>(a: Expr<T>): Expr<T>;
+    pub let and<T: Set>(a: Expr<T>, b: Expr<T>): Expr<T>;
+    pub let or<T: Set>(a: Expr<T>, b: Expr<T>): Expr<T>;
+    pub let xor<T: Set>(a: Expr<T>, b: Expr<T>): Expr<T>;
+    pub let implies(a: Expr<Bool>, b: Expr<Bool>): Expr<Bool>;
+    pub let eq<T: Set>(a: Expr<T>, b: Expr<T>): Expr<Bool>;
+    pub let ne<T: Set>(a: Expr<T>, b: Expr<T>): Expr<Bool>;
+    pub let ite<T: Set>(c: Expr<Bool>, t: Expr<T>, e: Expr<T>): Expr<T>;
+
+    pub let bv_add<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_sub<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_neg<w: Nat>(a: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_mul<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_udiv<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_urem<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_sdiv<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_srem<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_shl<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_lshr<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+    pub let bv_ashr<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bits<w>>;
+
+    pub let bv_ult<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_ule<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_ugt<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_uge<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_slt<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_sle<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_sgt<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_sge<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+
+    pub let bv_extract<w: Nat, out_w: Nat>(src: Expr<Bits<w>>, hi: Nat, lo: Nat): Expr<Bits<out_w>>;
+    pub let bv_concat<hi_w: Nat, lo_w: Nat, out_w: Nat>(hi: Expr<Bits<hi_w>>, lo: Expr<Bits<lo_w>>): Expr<Bits<out_w>>;
+    pub let bv_zext<w: Nat, target_w: Nat>(src: Expr<Bits<w>>, target: Nat): Expr<Bits<target_w>>;
+    pub let bv_sext<w: Nat, target_w: Nat>(src: Expr<Bits<w>>, target: Nat): Expr<Bits<target_w>>;
+
+    pub let bv_uadd_no_ovf<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_sadd_no_ovf<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_usub_no_ovf<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+    pub let bv_ssub_no_ovf<w: Nat>(a: Expr<Bits<w>>, b: Expr<Bits<w>>): Expr<Bool>;
+
+    pub let poison<T: Set>(cond: Expr<Bool>, val: Expr<T>): Expr<T>;
+    pub let freeze<T: Set>(val: Expr<T>): Expr<T>;
+    pub let is_defined<T: Set>(val: Expr<T>): Expr<Bool>;
+
+    pub let select<K: Set, V: Set>(mem: Expr<Array<K, V>>, addr: Expr<K>, val_width: Nat): Expr<V>;
+    pub let store<K: Set, V: Set>(mem: Expr<Array<K, V>>, addr: Expr<K>, val: Expr<V>): Expr<Array<K, V>>;
+
+    // Trait-based operator overrides for `Expr<Bits<w>>`.
+    impl<w: Nat> Add<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn add(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_add(self, rhs) }
+    }
+
+    impl<w: Nat> Sub<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn sub(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_sub(self, rhs) }
+    }
+
+    impl<w: Nat> Mul<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn mul(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_mul(self, rhs) }
+    }
+
+    impl<w: Nat> Div<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn div(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_udiv(self, rhs) }
+    }
+
+    impl<w: Nat> Rem<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn rem(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_urem(self, rhs) }
+    }
+
+    impl<w: Nat> BitAnd<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn bitand(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { and(self, rhs) }
+    }
+
+    impl<w: Nat> BitOr<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn bitor(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { or(self, rhs) }
+    }
+
+    impl<w: Nat> BitXor<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn bitxor(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { xor(self, rhs) }
+    }
+
+    impl<w: Nat> Shl<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn shl(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_shl(self, rhs) }
+    }
+
+    impl<w: Nat> Shr<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn shr(self, rhs: Expr<Bits<w>>) -> Expr<Bits<w>> { bv_lshr(self, rhs) }
+    }
+
+    impl<w: Nat> Neg for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn neg(self) -> Expr<Bits<w>> { bv_neg(self) }
+    }
+
+    impl<w: Nat> Not for Expr<Bits<w>> {
+        type Output = Expr<Bits<w>>;
+        fn not(self) -> Expr<Bits<w>> { not(self) }
+    }
+
+    impl<w: Nat> PartialEq<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bool>;
+        fn eq(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { eq(self, rhs) }
+        fn ne(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { ne(self, rhs) }
+    }
+
+    impl<w: Nat> PartialOrd<Expr<Bits<w>>> for Expr<Bits<w>> {
+        type Output = Expr<Bool>;
+        fn lt(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { bv_ult(self, rhs) }
+        fn le(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { bv_ule(self, rhs) }
+        fn gt(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { bv_ugt(self, rhs) }
+        fn ge(self, rhs: Expr<Bits<w>>) -> Expr<Bool> { bv_uge(self, rhs) }
+    }
+
+    // Trait-based operator overrides for `Expr<Bool>`.
+    impl Not for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn not(self) -> Expr<Bool> { not(self) }
+    }
+
+    impl LogicAnd<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn logic_and(self, rhs: Expr<Bool>) -> Expr<Bool> { and(self, rhs) }
+    }
+
+    impl LogicOr<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn logic_or(self, rhs: Expr<Bool>) -> Expr<Bool> { or(self, rhs) }
+    }
+
+    impl BitAnd<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn bitand(self, rhs: Expr<Bool>) -> Expr<Bool> { and(self, rhs) }
+    }
+
+    impl BitOr<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn bitor(self, rhs: Expr<Bool>) -> Expr<Bool> { or(self, rhs) }
+    }
+
+    impl BitXor<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn bitxor(self, rhs: Expr<Bool>) -> Expr<Bool> { xor(self, rhs) }
+    }
+
+    impl PartialEq<Expr<Bool>> for Expr<Bool> {
+        type Output = Expr<Bool>;
+        fn eq(self, rhs: Expr<Bool>) -> Expr<Bool> { eq(self, rhs) }
+        fn ne(self, rhs: Expr<Bool>) -> Expr<Bool> { ne(self, rhs) }
+    }
+}
+
+// Standalone SIMD SMT predicates, scoped assumptions, and CEGIS schedule operations.
+pub mod smt {
+    use std::{Bool, Pass};
+    use std::sem::Expr;
+
+    pub enum SatResult {
+        Sat,
+        Unsat,
+        Unknown,
+    }
+
+    pub type Model;
+
+    pub let is_sat(query: Expr<Bool>): Prop;
+    pub let is_unsat(query: Expr<Bool>): Prop;
+    pub let is_valid(query: Expr<Bool>): Prop;
+
+    pub let assume<T: Set>(cond: Expr<Bool>, body: Pass<T>): Pass<T>;
+    pub let eval_fingerprint<R: Type_1, S: Type_1, O: Type_1>(roots: R, samples: S, out: O): Pass<()>;
+    pub let check_obligations<O: Type_1, V: Type_1, M: Type_1>(obligations: O, verdicts: V, models: M): Pass<()>;
+    pub let add_samples_from_models<M: Type_1, S: Type_1>(models: M, samples: S): Pass<()>;
+}
+
+// Vectorized graph and sweep-line schedule operators.
+pub mod graph {
+    use std::{Option, Pass};
+
+    pub enum PointMatch {
+        StrictInside,
+        HalfOpen,
+    }
+
+    pub let interval_overlap<I: Type_1, P: Type_1, C: Type_1, H: Type_1>(
+        intervals: I,
+        points: Option<P>,
+        point_match: PointMatch,
+        conflicts: Option<C>,
+        point_hits: Option<H>,
+    ): Pass<()>;
+}
+
+// Bitmask PBQP / Weighted CSP solver schedule operator.
+pub mod wcsp {
+    use std::{Option, Pass};
+
+    pub enum ClassDomain<VC: Type_1, CD: Type_1, F: Type_1> {
+        Spec(VC, CD, Option<F>),
+    }
+
+    pub let solve<
+        D: Type_1,
+        VC: Type_1,
+        CD: Type_1,
+        F: Type_1,
+        C: Type_1,
+        V: Type_1,
+        E: Type_1,
+        A: Type_1,
+        O: Type_1,
+    >(
+        domain: Option<D>,
+        class_domain: Option<ClassDomain<VC, CD, F>>,
+        conflict: C,
+        val_conflict: V,
+        equal: Option<E>,
+        affinity: Option<A>,
+        output: O,
+    ): Pass<()>;
+}
+
+pub mod target {
+    use std::{String, Int, Bool, List};
+
+    pub trait Target {
+        type TypeDecl: Set;
+        type Expr: Set;
+    }
+
+    pub type Rust;
+    pub type Lean;
+
+    pub enum RustTypeDecl {
+        Path(String),
+    }
+
+    pub enum RustExpr {
+        LitStr(String),
+        LitInt(Int),
+        LitBool(Bool),
+        Call(String, List<RustExpr>),
+    }
+
+    pub enum LeanTypeDecl {
+        Inductive(String, List<String>),
+    }
+
+    pub enum LeanExpr {
+        LitStr(String),
+        LitInt(Int),
+        LitBool(Bool),
+        App(String, List<LeanExpr>),
+    }
+
+    impl Target for Rust {
+        type TypeDecl = RustTypeDecl;
+        type Expr = RustExpr;
+    }
+
+    impl Target for Lean {
+        type TypeDecl = LeanTypeDecl;
+        type Expr = LeanExpr;
+    }
+
+    pub mod rust {
+        use std::{String, List};
+        use std::target::{RustTypeDecl, RustExpr};
+        pub fn path(p: String) -> RustTypeDecl {
+            RustTypeDecl::Path(p)
+        }
+        pub fn call(callee: String, args: List<RustExpr>) -> RustExpr {
+            RustExpr::Call(callee, args)
+        }
+    }
+
+    pub mod lean {
+        use std::{String, List};
+        use std::target::{LeanTypeDecl, LeanExpr};
+        pub fn inductive(name: String, fields: List<String>) -> LeanTypeDecl {
+            LeanTypeDecl::Inductive(name, fields)
+        }
+        pub fn app(callee: String, args: List<LeanExpr>) -> LeanExpr {
+            LeanExpr::App(callee, args)
+        }
+    }
+}

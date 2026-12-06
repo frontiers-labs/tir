@@ -31,9 +31,15 @@ members = [
     "utils/macros",
     "utils/fuzz",
     "utils/capi",
+    "libs/graphlog/graphlog-core",
+    "libs/graphlog/graphlog-lang",
+    "libs/graphlog/graphlog-macros",
 ]
 
 [workspace.dependencies]
+graphlog-core = { path = "libs/graphlog/graphlog-core" }
+graphlog-lang = { path = "libs/graphlog/graphlog-lang" }
+graphlog-macros = { path = "libs/graphlog/graphlog-macros" }
 tir = { path = "core" }
 tir-sim = { path = "libs/simcore" }
 tmdl = { path = "tmdl", default-features = false }

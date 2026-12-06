@@ -47,7 +47,6 @@ impl UnionFind {
         let id = self.parent.len() as u32;
         debug_assert_ne!(id, TOMBSTONE, "u32 e-class ID space exhausted");
         self.parent.push(id);
-        self.prev_flat.push(id);
         id
     }
 
@@ -153,6 +152,10 @@ impl UnionFind {
         }
         self.dirty = false;
         let len = self.parent.len();
+        if self.prev_flat.len() < len {
+            let old = self.prev_flat.len();
+            self.prev_flat.extend(old as u32..len as u32);
+        }
         for i in 0..len {
             let p = self.parent[i];
             let root = self.parent[p as usize];
@@ -163,6 +166,26 @@ impl UnionFind {
             }
         }
         &self.displaced
+    }
+
+    // Fast ascending flatten used by `table::rebuild` when displaced IDs are not needed.
+    #[inline]
+    pub(crate) fn flatten_fast(&mut self) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        self.dirty = false;
+        let len = self.parent.len();
+        let ptr = self.parent.as_mut_ptr();
+        for i in 0..len {
+            // SAFETY: min-root invariant guarantees `0 <= parent[i] <= i < len`.
+            unsafe {
+                let p = *ptr.add(i) as usize;
+                let root = *ptr.add(p);
+                *ptr.add(i) = root;
+            }
+        }
+        true
     }
 
     /// Flat parent array (`parent[x] == root(x)` after [`Self::flatten`]).

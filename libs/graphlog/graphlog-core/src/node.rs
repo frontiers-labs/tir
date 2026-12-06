@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use tir_adt::DenseTrie;
+use tir_adt::{APInt, DenseTrie};
 
+use crate::ops::smt::SmtModel;
 use crate::types::{CtorId, CtorSchema, Error, ExternId, RowId, TOMBSTONE};
 use crate::uf::UnionFind;
 
@@ -60,7 +61,7 @@ impl HashIndex {
         self.count = 0;
     }
 
-    fn ensure_capacity(&mut self, needed: usize) {
+    pub(crate) fn ensure_capacity(&mut self, needed: usize) {
         if self.slots.len() * 7 >= needed * 10 && !self.slots.is_empty() {
             return;
         }
@@ -77,6 +78,45 @@ impl HashIndex {
             }
             self.slots[idx] = slot;
         }
+    }
+
+    #[inline]
+    pub(crate) fn prefetch_bucket(&self, hash: u32) {
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let idx = (hash as usize) & mask;
+            prefetch_read(self.slots.as_ptr().wrapping_add(idx));
+        }
+    }
+
+    // Single-probe lookup or empty-slot reservation for zero-double-probe insertion.
+    #[inline]
+    pub(crate) fn find_or_empty_slot(
+        &mut self,
+        hash: u32,
+        keys: &[u32],
+        key_cols: &[Vec<u32>],
+    ) -> Result<RowId, usize> {
+        self.ensure_capacity(self.count + 1);
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.is_empty() {
+                return Err(idx);
+            }
+            if slot.hash == hash && row_keys_match(slot.row, keys, key_cols) {
+                return Ok(slot.row);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_at_empty_slot(&mut self, slot_idx: usize, hash: u32, row: RowId) {
+        debug_assert!(self.slots[slot_idx].is_empty());
+        self.slots[slot_idx] = HashSlot { hash, row };
+        self.count += 1;
     }
 
     pub(crate) fn find(&self, hash: u32, keys: &[u32], key_cols: &[Vec<u32>]) -> Option<RowId> {
@@ -237,47 +277,31 @@ impl HashIndex {
         }
     }
 
-    // Lookahead-prefetched batch rehash + duplicate detection with upfront sizing.
-    pub(crate) fn rehash_batch_pipelined(
-        &mut self,
-        hashes: &[u32],
-        live: &[u8],
-        live_count: usize,
-        key_cols: &[Vec<u32>],
-        collisions: &mut Vec<(RowId, RowId)>,
-    ) {
-        collisions.clear();
-        self.clear_and_reserve(live_count);
-        if live_count == 0 {
+    // Rebuilds the hash index from a dense prefix of known-unique rows `0..hashes.len()`,
+    // sizing for at least `min_capacity` live entries with lookahead bucket prefetch.
+    pub(crate) fn insert_unique_batch(&mut self, hashes: &[u32], min_capacity: usize) {
+        self.clear_and_reserve(min_capacity.max(hashes.len()));
+        if hashes.is_empty() {
             return;
         }
         let mask = self.slots.len() - 1;
-        let len = live.len();
+        let len = hashes.len();
         for i in 0..len {
-            if i + PREFETCH_DIST < len && live[i + PREFETCH_DIST] != 0 {
+            if i + PREFETCH_DIST < len {
                 let nb = (hashes[i + PREFETCH_DIST] as usize) & mask;
                 prefetch_read(self.slots.as_ptr().wrapping_add(nb));
             }
-            if live[i] == 0 {
-                continue;
-            }
             let h = hashes[i];
-            let row = RowId(i as u32);
             let mut b = (h as usize) & mask;
-            loop {
-                let slot = self.slots[b];
-                if slot.is_empty() {
-                    self.slots[b] = HashSlot { hash: h, row };
-                    self.count += 1;
-                    break;
-                }
-                if slot.hash == h && rows_keys_equal(slot.row, row, key_cols) {
-                    collisions.push((slot.row, row));
-                    break;
-                }
+            while !self.slots[b].is_empty() {
                 b = (b + 1) & mask;
             }
+            self.slots[b] = HashSlot {
+                hash: h,
+                row: RowId(i as u32),
+            };
         }
+        self.count = len;
     }
 }
 
@@ -353,6 +377,11 @@ impl<T: Eq + Hash + Clone> Interner<T> {
     pub(crate) fn lookup(&self, value: &T) -> Option<u32> {
         self.index.get(value).copied()
     }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -374,6 +403,15 @@ impl ContainerInterner {
 
     pub(crate) fn get(&self, id: u32) -> Option<&[u32]> {
         self.values.get(id as usize).map(Vec::as_slice)
+    }
+
+    pub(crate) fn lookup(&self, elems: &[u32]) -> Option<u32> {
+        self.index.get(elems).copied()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
     }
 
     pub(crate) fn rebuild(&mut self, elem_map: &[u32]) -> (Vec<u32>, bool) {
@@ -551,6 +589,26 @@ impl Partition {
         self.timestamp[row.0 as usize]
     }
 
+    // Returns joinable column `col` (`0..n_keys` for keys, `n_keys` for output).
+    #[inline]
+    pub(crate) fn join_col(&self, col: usize) -> &[u32] {
+        if col < self.key_cols.len() {
+            &self.key_cols[col]
+        } else {
+            &self.out_col
+        }
+    }
+
+    // Returns the starting row index of the contiguous `timestamp >= since_ts` delta slice.
+    #[inline]
+    pub(crate) fn delta_start(&self, since_ts: u32) -> usize {
+        if since_ts == 0 {
+            0
+        } else {
+            self.timestamp.partition_point(|&t| t < since_ts)
+        }
+    }
+
     /// Iterates over all live [`RowId`]s.
     pub fn live_rows(&self) -> impl Iterator<Item = RowId> + '_ {
         self.live
@@ -693,7 +751,8 @@ impl Partition {
         self.delta_tries.clear();
     }
 
-    // Marks `row` dead and removes it from `hash_index`.
+    // Marks `row` dead, removes it from `hash_index`, and zeroes joinable cells so
+    // `select_moved` never emits tombstoned rows (`uf[0] == 0` under min-root invariant).
     #[inline]
     pub(crate) fn kill_row(&mut self, row: RowId) {
         let r = row.0 as usize;
@@ -701,8 +760,66 @@ impl Partition {
             self.live[r] = 0;
             self.live_count -= 1;
             self.hash_index.remove(self.row_hashes[r], row);
+            for col in &mut self.key_cols {
+                col[r] = 0;
+            }
+            if self.schema.out_type.is_some() {
+                self.out_col[r] = 0;
+            }
             self.version = self.version.wrapping_add(1);
         }
+    }
+
+    // Pre-reserves column and hash-index storage for `additional` appended rows.
+    pub(crate) fn reserve_additional(&mut self, additional: usize) {
+        for col in &mut self.key_cols {
+            col.reserve(additional);
+        }
+        if self.schema.out_type.is_some() {
+            self.out_col.reserve(additional);
+        }
+        for col in &mut self.payload_cols {
+            col.reserve(additional);
+        }
+        self.timestamp.reserve(additional);
+        self.row_hashes.reserve(additional);
+        self.row_ids.reserve(additional);
+        self.live.reserve(additional);
+        self.hash_index
+            .ensure_capacity(self.live_count + additional);
+    }
+
+    // Appends a live row at the tail and writes directly into a pre-probed empty hash slot.
+    #[inline]
+    pub(crate) fn push_row_at_slot(
+        &mut self,
+        keys: &[u32],
+        out_val: Option<u32>,
+        payload: &[u32],
+        hash: u32,
+        slot_idx: usize,
+        ts: u32,
+    ) -> RowId {
+        let row_num = self.live.len() as u32;
+        let row_id = RowId(row_num);
+        for (col, &k) in self.key_cols.iter_mut().zip(keys.iter()) {
+            col.push(k);
+        }
+        if let Some(v) = out_val {
+            self.out_col.push(v);
+        }
+        for (col, &p) in self.payload_cols.iter_mut().zip(payload.iter()) {
+            col.push(p);
+        }
+        self.timestamp.push(ts);
+        self.row_hashes.push(hash);
+        self.row_ids.push(row_num);
+        self.live.push(1);
+        self.live_count += 1;
+        self.hash_index.put_at_empty_slot(slot_idx, hash, row_id);
+        self.max_timestamp = self.max_timestamp.max(ts);
+        self.version = self.version.wrapping_add(1);
+        row_id
     }
 
     // Appends a live row at the tail with monotonic timestamp `ts`.
@@ -737,12 +854,8 @@ impl Partition {
         row_id
     }
 
-    // Compacts dead rows once dead exceeds live, preserving monotonic timestamp order.
-    pub(crate) fn maybe_compact(&mut self) {
+    fn compact_live_rows(&mut self) -> usize {
         let raw_len = self.live.len();
-        if raw_len <= 2 * self.live_count + 128 {
-            return;
-        }
         let mut dst = 0usize;
         for src in 0..raw_len {
             if self.live[src] == 0 {
@@ -781,15 +894,41 @@ impl Partition {
         self.live_count = dst;
         self.generation = self.generation.wrapping_add(1);
         self.version = self.version.wrapping_add(1);
+        dst
+    }
 
-        let mut unused_collisions = Vec::new();
-        self.hash_index.rehash_batch_pipelined(
-            &self.row_hashes,
-            &self.live,
-            self.live_count,
-            &self.key_cols,
-            &mut unused_collisions,
-        );
+    // Marks `moved_rows` dead, compacts surviving live rows in-place to `0..kept`,
+    // and rebuilds `hash_index` directly for `kept + extra_cap` without `kill_row` removals.
+    pub(crate) fn compact_for_rebuild(&mut self, moved_rows: &[u32], extra_cap: usize) {
+        for &r in moved_rows {
+            self.live[r as usize] = 0;
+        }
+        let dst = self.compact_live_rows();
+        self.hash_index
+            .insert_unique_batch(&self.row_hashes, dst + extra_cap);
+        for col in &mut self.key_cols {
+            col.reserve(extra_cap);
+        }
+        if self.schema.out_type.is_some() {
+            self.out_col.reserve(extra_cap);
+        }
+        for col in &mut self.payload_cols {
+            col.reserve(extra_cap);
+        }
+        self.timestamp.reserve(extra_cap);
+        self.row_hashes.reserve(extra_cap);
+        self.row_ids.reserve(extra_cap);
+        self.live.reserve(extra_cap);
+    }
+
+    // Compacts dead rows once dead exceeds live, preserving monotonic timestamp order.
+    pub(crate) fn maybe_compact(&mut self) {
+        let raw_len = self.live.len();
+        if raw_len <= 2 * self.live_count + 128 {
+            return;
+        }
+        let dst = self.compact_live_rows();
+        self.hash_index.insert_unique_batch(&self.row_hashes, dst);
     }
 }
 
@@ -868,6 +1007,8 @@ pub struct Table {
     pub(crate) partitions: Vec<Partition>,
     pub(crate) ints: Interner<i64>,
     pub(crate) strings: Interner<String>,
+    pub(crate) bits: Interner<APInt>,
+    pub(crate) models: Vec<SmtModel>,
     pub(crate) node_lists: ContainerInterner,
     pub(crate) node_options: ContainerInterner,
     pub(crate) scalar_options: ContainerInterner,
@@ -937,9 +1078,46 @@ impl Table {
         self.strings.get(id).map(String::as_str)
     }
 
+    /// Looks up an already-interned string without mutating the table.
+    pub fn lookup_string(&self, value: &str) -> Option<u32> {
+        self.strings.index.get(value).copied()
+    }
+
+    /// Interns an arbitrary-width [`APInt`] bitvector into this table's bitvector pool.
+    pub fn intern_bits(&mut self, value: APInt) -> u32 {
+        self.bits.intern(value)
+    }
+
+    /// Resolves an interned bitvector ID back to [`APInt`].
+    pub fn resolve_bits(&self, id: u32) -> Option<&APInt> {
+        self.bits.get(id)
+    }
+
+    /// Looks up an already-interned [`APInt`] without mutating the table.
+    pub fn lookup_bits(&self, value: &APInt) -> Option<u32> {
+        self.bits.lookup(value)
+    }
+
+    /// Stores a concrete [`SmtModel`] in this table's model pool and returns its `u32` handle.
+    pub fn intern_model(&mut self, model: SmtModel) -> u32 {
+        let id = self.models.len() as u32;
+        self.models.push(model);
+        id
+    }
+
+    /// Resolves a model handle back to its [`SmtModel`].
+    pub fn resolve_model(&self, id: u32) -> Option<&SmtModel> {
+        self.models.get(id as usize)
+    }
+
     /// Interns a `List<Node>` value (canonicalized automatically on rebuild).
     pub fn intern_node_list(&mut self, elems: Vec<u32>) -> u32 {
         self.node_lists.intern(elems)
+    }
+
+    /// Looks up an already-interned `List<Node>` without mutating the table.
+    pub fn lookup_node_list(&self, elems: &[u32]) -> Option<u32> {
+        self.node_lists.lookup(elems)
     }
 
     /// Resolves a `List<Node>` ID back to its e-class slice.
@@ -953,6 +1131,14 @@ impl Table {
             .intern(value.map_or_else(Vec::new, |v| vec![v]))
     }
 
+    /// Looks up an already-interned `Option<Node>` without mutating the table.
+    pub fn lookup_node_option(&self, value: Option<u32>) -> Option<u32> {
+        match value {
+            None => self.node_options.lookup(&[]),
+            Some(v) => self.node_options.lookup(&[v]),
+        }
+    }
+
     /// Resolves an `Option<Node>` ID back to `Option<u32>`.
     pub fn resolve_node_option(&self, id: u32) -> Option<Option<u32>> {
         self.node_options.get(id).map(|s| s.first().copied())
@@ -962,6 +1148,14 @@ impl Table {
     pub fn intern_scalar_option(&mut self, value: Option<u32>) -> u32 {
         self.scalar_options
             .intern(value.map_or_else(Vec::new, |v| vec![v]))
+    }
+
+    /// Looks up an already-interned scalar `Option<u32>` without mutating the table.
+    pub fn lookup_scalar_option(&self, value: Option<u32>) -> Option<u32> {
+        match value {
+            None => self.scalar_options.lookup(&[]),
+            Some(v) => self.scalar_options.lookup(&[v]),
+        }
     }
 
     /// Resolves a scalar `Option<u32>` ID back to `Option<u32>`.
@@ -1019,6 +1213,8 @@ impl TableBuilder {
             partitions: self.schemas.into_iter().map(Partition::new).collect(),
             ints: Interner::default(),
             strings: Interner::default(),
+            bits: Interner::default(),
+            models: Vec::new(),
             node_lists: ContainerInterner::default(),
             node_options: ContainerInterner::default(),
             scalar_options: ContainerInterner::default(),

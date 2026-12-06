@@ -136,17 +136,164 @@ pub(crate) fn insert_tracked(
     Ok(res)
 }
 
+// Vectorized batch insertion: SIMD-hashes all `len` key rows, prefetches hash buckets,
+// and single-probe inserts or merges into `ctor`. Writes resulting output IDs into `out_bound`.
+pub(crate) fn insert_batch(
+    table: &mut Table,
+    ctor: CtorId,
+    key_cols: &[&[u32]],
+    out_col: Option<&[u32]>,
+    payload_cols: &[&[u32]],
+    len: usize,
+    mut out_bound: Option<&mut Vec<u32>>,
+) -> Result<bool, Error> {
+    if len == 0 {
+        if let Some(ob) = out_bound {
+            ob.clear();
+        }
+        return Ok(false);
+    }
+    let idx = ctor.0 as usize;
+    if idx >= table.partitions.len() {
+        return Err(Error::UnknownCtor(ctor));
+    }
+    let ts = table.timestamp;
+    let part = &mut table.partitions[idx];
+    let uf = &mut table.uf;
+    let n_keys = part.key_cols.len();
+    let n_pay = part.payload_cols.len();
+    if key_cols.len() != n_keys {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: n_keys,
+            got: key_cols.len(),
+        });
+    }
+    if payload_cols.len() != n_pay {
+        return Err(Error::PayloadArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: n_pay,
+            got: payload_cols.len(),
+        });
+    }
+
+    let mut owned_comm: Vec<Vec<u32>> = Vec::new();
+    let canon_slices: Vec<&[u32]> = if let Some((a, b)) = part.schema.commutative {
+        let mut ca = key_cols[a].to_vec();
+        let mut cb = key_cols[b].to_vec();
+        for i in 0..len {
+            if ca[i] > cb[i] {
+                std::mem::swap(&mut ca[i], &mut cb[i]);
+            }
+        }
+        owned_comm.push(ca);
+        owned_comm.push(cb);
+        let mut slices = key_cols.to_vec();
+        slices[a] = &owned_comm[0];
+        slices[b] = &owned_comm[1];
+        slices
+    } else {
+        key_cols.to_vec()
+    };
+
+    let mut hashes = vec![0u32; len];
+    if n_keys > 0 {
+        tir_adt::simd::hash_rows(&canon_slices, &mut hashes);
+    } else {
+        hashes.fill(tir_adt::simd::hash_row(&[]));
+    }
+
+    part.reserve_additional(len);
+    if let Some(ref mut ob) = out_bound {
+        ob.clear();
+        ob.reserve(len);
+    }
+
+    let mut key_buf = [0u32; 8];
+    let mut key_heap = Vec::new();
+    let kbuf: &mut [u32] = if n_keys <= 8 {
+        &mut key_buf[..n_keys]
+    } else {
+        key_heap.resize(n_keys, 0);
+        &mut key_heap
+    };
+    let mut pay_buf = [0u32; 8];
+    let mut pay_heap = Vec::new();
+    let pbuf: &mut [u32] = if n_pay <= 8 {
+        &mut pay_buf[..n_pay]
+    } else {
+        pay_heap.resize(n_pay, 0);
+        &mut pay_heap
+    };
+
+    let mut any_changed = false;
+    const PREFETCH_DIST: usize = 16;
+    for i in 0..len {
+        if i + PREFETCH_DIST < len {
+            part.hash_index.prefetch_bucket(hashes[i + PREFETCH_DIST]);
+        }
+        for c in 0..n_keys {
+            kbuf[c] = canon_slices[c][i];
+        }
+        for c in 0..n_pay {
+            pbuf[c] = payload_cols[c][i];
+        }
+        let in_out = out_col.map(|oc| oc[i]);
+        let h = hashes[i];
+        let val = match part.hash_index.find_or_empty_slot(h, kbuf, &part.key_cols) {
+            Ok(existing) => {
+                let (_, out_val, changed) =
+                    merge_into_existing(part, uf, existing, in_out, pbuf, h, ts)?;
+                any_changed |= changed;
+                out_val
+            }
+            Err(slot_idx) => {
+                let out_opt = match (part.schema.out_type, in_out) {
+                    (Some(_), Some(v)) => Some(v),
+                    (Some(Type::Node), None) => Some(uf.make_set()),
+                    (Some(_), None) => Some(0),
+                    (None, _) => None,
+                };
+                part.push_row_at_slot(kbuf, out_opt, pbuf, h, slot_idx, ts);
+                any_changed = true;
+                out_opt.unwrap_or(0)
+            }
+        };
+        if let Some(ref mut ob) = out_bound {
+            ob.push(val);
+        }
+    }
+
+    if any_changed && !table.refinements.is_empty() {
+        table.refinements.dirty = true;
+    }
+    Ok(any_changed)
+}
+
+#[derive(Default)]
+struct RebuildScratch {
+    moved_col: Vec<u32>,
+    moved_rows: Vec<u32>,
+    delta_keys: Vec<Vec<u32>>,
+    delta_out: Vec<u32>,
+    delta_payload: Vec<Vec<u32>>,
+    delta_hashes: Vec<u32>,
+}
+
 /// Restores congruence closure and refinement closure across `table`'s union-find,
 /// refinement graph, node containers, and partitions.
 ///
 /// Repeats until no new IDs are displaced and no refinement SCC or monotonicity edge
 /// is discovered. Returns `true` if any canonicalization, union, or refinement occurred.
 pub fn rebuild(table: &mut Table) -> Result<bool, Error> {
+    if !table.uf.is_dirty() && !table.refinements.dirty {
+        return Ok(false);
+    }
     let mut any_work = false;
-    let mut scratch = Vec::new();
+    let mut scratch = RebuildScratch::default();
 
     loop {
-        let uf_changed = !table.uf.flatten().is_empty();
+        let uf_changed = table.uf.flatten_fast();
         if uf_changed {
             any_work = true;
             table.timestamp = table.timestamp.saturating_add(1);
@@ -205,32 +352,41 @@ fn insert_into_partition(
     }
 
     // Canonicalize commutative key pair on insert (`key[a] <= key[b]`).
-    let mut swapped_buf = Vec::new();
+    let mut swapped_stack = [0u32; 8];
+    let mut swapped_heap = Vec::new();
     let canon_keys: &[u32] = if let Some((a, b)) = part.schema.commutative
         && keys[a] > keys[b]
     {
-        swapped_buf.extend_from_slice(keys);
-        swapped_buf.swap(a, b);
-        &swapped_buf
+        if keys.len() <= 8 {
+            swapped_stack[..keys.len()].copy_from_slice(keys);
+            swapped_stack.swap(a, b);
+            &swapped_stack[..keys.len()]
+        } else {
+            swapped_heap.extend_from_slice(keys);
+            swapped_heap.swap(a, b);
+            &swapped_heap
+        }
     } else {
         keys
     };
 
     let hash = tir_adt::simd::hash_row(canon_keys);
-    if let Some(existing) = part.hash_index.find(hash, canon_keys, &part.key_cols) {
-        let (row, out_val, changed) =
-            merge_into_existing(part, uf, existing, out, payload, hash, ts)?;
-        return Ok((row, out_val, changed));
+    match part
+        .hash_index
+        .find_or_empty_slot(hash, canon_keys, &part.key_cols)
+    {
+        Ok(existing) => merge_into_existing(part, uf, existing, out, payload, hash, ts),
+        Err(slot_idx) => {
+            let out_opt = match (part.schema.out_type, out) {
+                (Some(_), Some(v)) => Some(v),
+                (Some(Type::Node), None) => Some(uf.make_set()),
+                (Some(_), None) => Some(0),
+                (None, _) => None,
+            };
+            let row_id = part.push_row_at_slot(canon_keys, out_opt, payload, hash, slot_idx, ts);
+            Ok((row_id, out_opt.unwrap_or(0), true))
+        }
     }
-
-    let out_opt = match (part.schema.out_type, out) {
-        (Some(_), Some(v)) => Some(v),
-        (Some(Type::Node), None) => Some(uf.make_set()),
-        (Some(_), None) => Some(0),
-        (None, _) => None,
-    };
-    let row_id = part.push_row(canon_keys, out_opt, payload, hash, ts);
-    Ok((row_id, out_opt.unwrap_or(0), true))
 }
 
 fn merge_into_existing(
@@ -310,7 +466,7 @@ fn rebuild_partition(
     list_map: Option<&[u32]>,
     opt_map: Option<&[u32]>,
     ts: u32,
-    scratch: &mut Vec<u32>,
+    scratch: &mut RebuildScratch,
 ) -> Result<bool, Error> {
     if part.live_count == 0 {
         return Ok(false);
@@ -324,181 +480,360 @@ fn rebuild_partition(
             }
             Type::NodeList => {
                 if let Some(m) = list_map {
-                    canonicalize_slice(&mut part.payload_cols[col_idx], &part.live, m, scratch);
+                    canonicalize_slice(
+                        &mut part.payload_cols[col_idx],
+                        &part.live,
+                        m,
+                        &mut scratch.moved_col,
+                    );
                 }
             }
             Type::NodeOption => {
                 if let Some(m) = opt_map {
-                    canonicalize_slice(&mut part.payload_cols[col_idx], &part.live, m, scratch);
+                    canonicalize_slice(
+                        &mut part.payload_cols[col_idx],
+                        &part.live,
+                        m,
+                        &mut scratch.moved_col,
+                    );
                 }
             }
             _ => {}
         }
     }
 
-    // SIMD scan joinable columns (`key_cols` + `out_col`) with `select_moved` to find only
-    // live rows whose canonical ID changed.
+    // Single-pass scan over joinable columns (`key_cols` + `out_col`) that detects moved rows
+    // and directly populates canonicalized delta buffers without `vpgatherdd` or a second pass.
     let raw_len = part.live.len();
-    let mut marked = vec![0u64; raw_len.div_ceil(64)];
-    let mut any_moved = false;
-    let uf_flat = uf.flat();
-
-    let mut mark_col = |col: &[u32], map: &[u32]| {
-        if col.is_empty() || map.is_empty() {
-            return;
-        }
-        scratch.clear();
-        tir_adt::simd::select_moved(col, map, scratch);
-        for &idx in scratch.iter() {
-            let r = idx as usize;
-            if part.live[r] != 0 {
-                marked[r / 64] |= 1u64 << (r & 63);
-                any_moved = true;
-            }
-        }
-    };
-
-    for (col_idx, &ty) in part.schema.key_types.iter().enumerate() {
-        match ty {
-            Type::Node => mark_col(&part.key_cols[col_idx], uf_flat),
-            Type::NodeList => {
-                if let Some(m) = list_map {
-                    mark_col(&part.key_cols[col_idx], m);
-                }
-            }
-            Type::NodeOption => {
-                if let Some(m) = opt_map {
-                    mark_col(&part.key_cols[col_idx], m);
-                }
-            }
-            _ => {}
-        }
-    }
-    match part.schema.out_type {
-        Some(Type::Node) => mark_col(&part.out_col, uf_flat),
-        Some(Type::NodeList) => {
-            if let Some(m) = list_map {
-                mark_col(&part.out_col, m);
-            }
-        }
-        Some(Type::NodeOption) => {
-            if let Some(m) = opt_map {
-                mark_col(&part.out_col, m);
-            }
-        }
-        _ => {}
-    }
-
-    if !any_moved {
+    let n_keys = part.key_cols.len();
+    let n_payload = part.payload_cols.len();
+    let has_out = part.schema.out_type.is_some();
+    if !scan_moved_rows(part, uf.flat(), list_map, opt_map, scratch) {
         part.maybe_compact();
         return Ok(false);
     }
 
-    let mut moved_rows = Vec::new();
-    for (word_idx, &bits_val) in marked.iter().enumerate() {
-        let mut bits = bits_val;
-        while bits != 0 {
-            let r = (word_idx * 64) + bits.trailing_zeros() as usize;
-            moved_rows.push(r as u32);
-            bits &= bits - 1;
+    let n_moved = scratch.moved_rows.len();
+
+    while scratch.delta_payload.len() < n_payload {
+        scratch.delta_payload.push(Vec::new());
+    }
+    for c in 0..n_payload {
+        let col = &part.payload_cols[c];
+        let dst = &mut scratch.delta_payload[c];
+        dst.clear();
+        dst.reserve(n_moved);
+        for &r in &scratch.moved_rows {
+            dst.push(col[r as usize]);
         }
     }
 
-    let n_moved = moved_rows.len();
+    scratch.delta_hashes.clear();
+    scratch.delta_hashes.resize(n_moved, 0);
+    if n_keys > 0 {
+        let mut slice_stack = [[].as_slice(); 8];
+        let mut slice_heap = Vec::new();
+        let slices: &[&[u32]] = if n_keys <= 8 {
+            for c in 0..n_keys {
+                slice_stack[c] = scratch.delta_keys[c].as_slice();
+            }
+            &slice_stack[..n_keys]
+        } else {
+            slice_heap.extend((0..n_keys).map(|c| scratch.delta_keys[c].as_slice()));
+            &slice_heap
+        };
+        tir_adt::simd::hash_rows(slices, &mut scratch.delta_hashes);
+    } else {
+        scratch.delta_hashes.fill(tir_adt::simd::hash_row(&[]));
+    }
+
+    const PREFETCH_DIST: usize = 16;
+    // Bulk rebuild: compact surviving unmoved rows and rebuild the hash index once instead of
+    // paying `n_moved` random `kill_row` removals followed by a separate `maybe_compact` rehash.
+    let bulk = n_moved >= 32
+        && (raw_len + n_moved >= part.live_count * 2 || n_moved * 4 >= part.live_count);
+    if bulk {
+        part.compact_for_rebuild(&scratch.moved_rows, n_moved);
+    } else {
+        for i in 0..n_moved {
+            if i + PREFETCH_DIST < n_moved {
+                let r_ahead = scratch.moved_rows[i + PREFETCH_DIST] as usize;
+                part.hash_index.prefetch_bucket(part.row_hashes[r_ahead]);
+            }
+            part.kill_row(RowId(scratch.moved_rows[i]));
+        }
+        part.reserve_additional(n_moved);
+    }
+
+    let mut key_buf = [0u32; 8];
+    let mut key_heap = Vec::new();
+    let kbuf: &mut [u32] = if n_keys <= 8 {
+        &mut key_buf[..n_keys]
+    } else {
+        key_heap.resize(n_keys, 0);
+        &mut key_heap
+    };
+    let mut pay_buf = [0u32; 8];
+    let mut pay_heap = Vec::new();
+    let pbuf: &mut [u32] = if n_payload <= 8 {
+        &mut pay_buf[..n_payload]
+    } else {
+        pay_heap.resize(n_payload, 0);
+        &mut pay_heap
+    };
+
+    for m in 0..n_moved {
+        if m + PREFETCH_DIST < n_moved {
+            part.hash_index
+                .prefetch_bucket(scratch.delta_hashes[m + PREFETCH_DIST]);
+        }
+        for c in 0..n_keys {
+            kbuf[c] = scratch.delta_keys[c][m];
+        }
+        for c in 0..n_payload {
+            pbuf[c] = scratch.delta_payload[c][m];
+        }
+        let out_opt = has_out.then(|| scratch.delta_out[m]);
+        let hash = scratch.delta_hashes[m];
+        match part
+            .hash_index
+            .find_or_empty_slot(hash, kbuf, &part.key_cols)
+        {
+            Ok(existing) => {
+                let _ = merge_into_existing(part, uf, existing, out_opt, pbuf, hash, ts)?;
+            }
+            Err(slot_idx) => {
+                part.push_row_at_slot(kbuf, out_opt, pbuf, hash, slot_idx, ts);
+            }
+        }
+    }
+
+    if !bulk {
+        part.maybe_compact();
+    }
+    Ok(true)
+}
+
+fn scan_moved_rows(
+    part: &Partition,
+    uf_flat: &[u32],
+    list_map: Option<&[u32]>,
+    opt_map: Option<&[u32]>,
+    scratch: &mut RebuildScratch,
+) -> bool {
+    let raw_len = part.live.len();
     let n_keys = part.key_cols.len();
-    let n_payload = part.payload_cols.len();
-    let mut delta_keys: Vec<Vec<u32>> = (0..n_keys)
-        .map(|col_idx| {
-            let col = &part.key_cols[col_idx];
-            let map_opt = match part.schema.key_types[col_idx] {
-                Type::Node => Some(uf_flat),
-                Type::NodeList => list_map,
-                Type::NodeOption => opt_map,
-                _ => None,
-            };
-            moved_rows
+    let has_out = part.schema.out_type.is_some();
+
+    scratch.moved_rows.clear();
+    while scratch.delta_keys.len() < n_keys {
+        scratch.delta_keys.push(Vec::new());
+    }
+    for dk in scratch.delta_keys.iter_mut().take(n_keys) {
+        dk.clear();
+    }
+    scratch.delta_out.clear();
+
+    let only_uf = list_map.is_none() && opt_map.is_none();
+    if only_uf
+        && n_keys == 2
+        && part.schema.key_types[0] == Type::Node
+        && part.schema.key_types[1] == Type::Node
+        && part.schema.out_type == Some(Type::Node)
+    {
+        let kc0 = part.key_cols[0].as_slice();
+        let kc1 = part.key_cols[1].as_slice();
+        let oc = part.out_col.as_slice();
+        let comm = part.schema.commutative == Some((0, 1));
+        let (left, right) = scratch.delta_keys.split_at_mut(1);
+        let dk0 = &mut left[0];
+        let dk1 = &mut right[0];
+        let dout = &mut scratch.delta_out;
+        let mrows = &mut scratch.moved_rows;
+        for r in 0..raw_len {
+            let k0 = kc0[r];
+            let k1 = kc1[r];
+            let o = oc[r];
+            let fk0 = map_cell(uf_flat, k0);
+            let fk1 = map_cell(uf_flat, k1);
+            let fo = map_cell(uf_flat, o);
+            if ((fk0 ^ k0) | (fk1 ^ k1) | (fo ^ o)) != 0 {
+                mrows.push(r as u32);
+                if comm && fk0 > fk1 {
+                    dk0.push(fk1);
+                    dk1.push(fk0);
+                } else {
+                    dk0.push(fk0);
+                    dk1.push(fk1);
+                }
+                dout.push(fo);
+            }
+        }
+        return !scratch.moved_rows.is_empty();
+    }
+
+    if only_uf
+        && n_keys == 1
+        && part.schema.key_types[0] == Type::Node
+        && part.schema.out_type == Some(Type::Node)
+    {
+        let kc0 = part.key_cols[0].as_slice();
+        let oc = part.out_col.as_slice();
+        let dk0 = &mut scratch.delta_keys[0];
+        let dout = &mut scratch.delta_out;
+        let mrows = &mut scratch.moved_rows;
+        for r in 0..raw_len {
+            let k0 = kc0[r];
+            let o = oc[r];
+            let fk0 = map_cell(uf_flat, k0);
+            let fo = map_cell(uf_flat, o);
+            if ((fk0 ^ k0) | (fo ^ o)) != 0 {
+                mrows.push(r as u32);
+                dk0.push(fk0);
+                dout.push(fo);
+            }
+        }
+        return !scratch.moved_rows.is_empty();
+    }
+
+    if only_uf
+        && n_keys == 1
+        && part.schema.key_types[0] != Type::Node
+        && part.schema.out_type == Some(Type::Node)
+    {
+        let kc0 = part.key_cols[0].as_slice();
+        let oc = part.out_col.as_slice();
+        let dk0 = &mut scratch.delta_keys[0];
+        let dout = &mut scratch.delta_out;
+        let mrows = &mut scratch.moved_rows;
+        for r in 0..raw_len {
+            let o = oc[r];
+            let fo = map_cell(uf_flat, o);
+            if fo != o {
+                mrows.push(r as u32);
+                dk0.push(kc0[r]);
+                dout.push(fo);
+            }
+        }
+        return !scratch.moved_rows.is_empty();
+    }
+
+    scan_moved_rows_generic(part, uf_flat, list_map, opt_map, has_out, scratch)
+}
+
+fn scan_moved_rows_generic(
+    part: &Partition,
+    uf_flat: &[u32],
+    list_map: Option<&[u32]>,
+    opt_map: Option<&[u32]>,
+    has_out: bool,
+    scratch: &mut RebuildScratch,
+) -> bool {
+    let raw_len = part.live.len();
+    let n_keys = part.key_cols.len();
+    let mut key_maps: [Option<&[u32]>; 8] = [None; 8];
+    let mut key_maps_heap = Vec::new();
+    let kmaps: &[Option<&[u32]>] = if n_keys <= 8 {
+        for c in 0..n_keys {
+            key_maps[c] = col_remap(part.schema.key_types[c], uf_flat, list_map, opt_map);
+        }
+        &key_maps[..n_keys]
+    } else {
+        key_maps_heap.extend(
+            part.schema
+                .key_types
                 .iter()
-                .map(|&r| {
-                    let cell = col[r as usize];
-                    match map_opt {
-                        Some(m) if (cell as usize) < m.len() => m[cell as usize],
-                        _ => cell,
-                    }
-                })
-                .collect()
-        })
-        .collect();
+                .map(|&ty| col_remap(ty, uf_flat, list_map, opt_map)),
+        );
+        &key_maps_heap
+    };
+    let out_map = part
+        .schema
+        .out_type
+        .and_then(|ty| col_remap(ty, uf_flat, list_map, opt_map));
+
+    if kmaps.iter().all(Option::is_none) && out_map.is_none() {
+        return false;
+    }
+
+    let live = part.live.as_slice();
+    for r in 0..raw_len {
+        if live[r] == 0 {
+            continue;
+        }
+        let mut moved = false;
+        for c in 0..n_keys {
+            if let Some(m) = kmaps[c] {
+                let cell = part.key_cols[c][r];
+                if map_cell(m, cell) != cell {
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if !moved && let Some(m) = out_map {
+            let cell = part.out_col[r];
+            if map_cell(m, cell) != cell {
+                moved = true;
+            }
+        }
+        if moved {
+            scratch.moved_rows.push(r as u32);
+            for c in 0..n_keys {
+                let cell = part.key_cols[c][r];
+                let mapped = match kmaps[c] {
+                    Some(m) => map_cell(m, cell),
+                    None => cell,
+                };
+                scratch.delta_keys[c].push(mapped);
+            }
+            if has_out {
+                let cell = part.out_col[r];
+                let mapped = match out_map {
+                    Some(m) => map_cell(m, cell),
+                    None => cell,
+                };
+                scratch.delta_out.push(mapped);
+            }
+        }
+    }
 
     if let Some((a, b)) = part.schema.commutative {
-        let (left, right) = delta_keys.split_at_mut(b);
+        let n_m = scratch.moved_rows.len();
+        let (left, right) = scratch.delta_keys.split_at_mut(b);
         let ca = &mut left[a];
         let cb = &mut right[0];
-        for i in 0..n_moved {
+        for i in 0..n_m {
             if ca[i] > cb[i] {
                 std::mem::swap(&mut ca[i], &mut cb[i]);
             }
         }
     }
+    !scratch.moved_rows.is_empty()
+}
 
-    let delta_out: Option<Vec<u32>> = part.schema.out_type.map(|out_ty| {
-        let map_opt = match out_ty {
-            Type::Node => Some(uf_flat),
-            Type::NodeList => list_map,
-            Type::NodeOption => opt_map,
-            _ => None,
-        };
-        moved_rows
-            .iter()
-            .map(|&r| {
-                let cell = part.out_col[r as usize];
-                match map_opt {
-                    Some(m) if (cell as usize) < m.len() => m[cell as usize],
-                    _ => cell,
-                }
-            })
-            .collect()
-    });
-
-    let delta_payload: Vec<Vec<u32>> = (0..n_payload)
-        .map(|c| {
-            let col = &part.payload_cols[c];
-            moved_rows.iter().map(|&r| col[r as usize]).collect()
-        })
-        .collect();
-
-    // Kill old rows and remove their old hash slots before re-inserting canonicalized rows.
-    for &r in &moved_rows {
-        part.kill_row(RowId(r));
-    }
-
-    let mut delta_hashes = vec![0u32; n_moved];
-    if n_keys > 0 {
-        let slices: Vec<&[u32]> = delta_keys.iter().map(Vec::as_slice).collect();
-        tir_adt::simd::hash_rows(&slices, &mut delta_hashes);
+#[inline(always)]
+fn map_cell(map: &[u32], id: u32) -> u32 {
+    if (id as usize) < map.len() {
+        map[id as usize]
     } else {
-        delta_hashes.fill(tir_adt::simd::hash_row(&[]));
+        id
     }
+}
 
-    let mut key_buf = vec![0u32; n_keys];
-    let mut pay_buf = vec![0u32; n_payload];
-    for m in 0..n_moved {
-        for c in 0..n_keys {
-            key_buf[c] = delta_keys[c][m];
-        }
-        for c in 0..n_payload {
-            pay_buf[c] = delta_payload[c][m];
-        }
-        let out_opt = delta_out.as_ref().map(|v| v[m]);
-        let hash = delta_hashes[m];
-        if let Some(existing) = part.hash_index.find(hash, &key_buf, &part.key_cols) {
-            let _ = merge_into_existing(part, uf, existing, out_opt, &pay_buf, hash, ts)?;
-        } else {
-            part.push_row(&key_buf, out_opt, &pay_buf, hash, ts);
-        }
+#[inline]
+fn col_remap<'a>(
+    ty: Type,
+    uf_flat: &'a [u32],
+    list_map: Option<&'a [u32]>,
+    opt_map: Option<&'a [u32]>,
+) -> Option<&'a [u32]> {
+    match ty {
+        Type::Node if !uf_flat.is_empty() => Some(uf_flat),
+        Type::NodeList => list_map,
+        Type::NodeOption => opt_map,
+        _ => None,
     }
-
-    part.maybe_compact();
-    Ok(true)
 }
 
 fn canonicalize_slice(

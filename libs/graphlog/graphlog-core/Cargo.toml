@@ -26,3 +26,15 @@ harness = false
 [[bench]]
 name = "compare_egglog"
 harness = false
+
+[[bench]]
+name = "graph_ops"
+harness = false
+
+[[bench]]
+name = "regalloc_solver"
+harness = false
+
+[[bench]]
+name = "smt_ops"
+harness = false
