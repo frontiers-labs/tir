@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::trie::ColumnarTrie;
+use tir_adt::DenseTrie;
+
 use crate::types::{CtorId, CtorSchema, Error, ExternId, RowId, TOMBSTONE};
 use crate::uf::UnionFind;
 
@@ -36,8 +37,25 @@ pub(crate) struct HashIndex {
     count: usize,
 }
 
+const PREFETCH_DIST: usize = 16;
+
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint instruction valid on all x86_64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr.cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
 impl HashIndex {
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear_and_reserve(&mut self, expected: usize) {
+        let min_cap = ((expected * 10) / 7 + 1).next_power_of_two().max(16);
+        if self.slots.len() < min_cap {
+            self.slots.resize(min_cap, HashSlot::EMPTY);
+        }
         self.slots.fill(HashSlot::EMPTY);
         self.count = 0;
     }
@@ -99,6 +117,182 @@ impl HashIndex {
                 return Err(slot.row);
             }
             idx = (idx + 1) & mask;
+        }
+    }
+
+    // Backward-shift deletion (Knuth Algorithm R): removes `row` with zero tombstones.
+    pub(crate) fn remove(&mut self, hash: u32, row: RowId) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.is_empty() {
+                return false;
+            }
+            if slot.row == row {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        self.count -= 1;
+        let mut hole = idx;
+        let mut cur = (idx + 1) & mask;
+        loop {
+            let slot = self.slots[cur];
+            if slot.is_empty() {
+                self.slots[hole] = HashSlot::EMPTY;
+                return true;
+            }
+            let home = (slot.hash as usize) & mask;
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    // Two-stage pipelined batch lookup: fixed-distance bucket prefetch followed by
+    // chunked candidate key verification (hides L2/L3 misses without state-machine branches).
+    pub(crate) fn find_batch_pipelined(
+        &self,
+        hashes: &[u32],
+        query_cols: &[&[u32]],
+        table_cols: &[Vec<u32>],
+        out: &mut [Option<RowId>],
+    ) {
+        const CHUNK: usize = 32;
+        let len = hashes.len();
+        if len == 0 || self.slots.is_empty() {
+            return;
+        }
+        let slots = self.slots.as_slice();
+        let mask = slots.len() - 1;
+        let mut candidates = [(0u32, 0u32, 0u32); CHUNK];
+        let mut chunk_start = 0usize;
+
+        while chunk_start < len {
+            let chunk_end = (chunk_start + CHUNK).min(len);
+            let mut n_cand = 0usize;
+
+            // Stage 1: probe buckets with lookahead prefetch; defer key-column checks.
+            for q in chunk_start..chunk_end {
+                if q + PREFETCH_DIST < len {
+                    let nb = (hashes[q + PREFETCH_DIST] as usize) & mask;
+                    prefetch_read(slots.as_ptr().wrapping_add(nb));
+                }
+                let h = hashes[q];
+                let mut b = (h as usize) & mask;
+                loop {
+                    let slot = slots[b];
+                    if slot.is_empty() {
+                        out[q] = None;
+                        break;
+                    }
+                    if slot.hash == h {
+                        let r = slot.row.0 as usize;
+                        for col in table_cols {
+                            prefetch_read(col.as_ptr().wrapping_add(r));
+                        }
+                        candidates[n_cand] = (q as u32, slot.row.0, b as u32);
+                        n_cand += 1;
+                        break;
+                    }
+                    b = (b + 1) & mask;
+                }
+            }
+
+            // Stage 2: verify prefetched key columns; continue probing only on rare hash collisions.
+            for &(q32, r32, b32) in &candidates[..n_cand] {
+                let q = q32 as usize;
+                let r = r32 as usize;
+                if query_row_matches(q, r, query_cols, table_cols) {
+                    out[q] = Some(RowId(r32));
+                } else {
+                    let h = hashes[q];
+                    let mut b = (b32 as usize + 1) & mask;
+                    loop {
+                        let slot = slots[b];
+                        if slot.is_empty() {
+                            out[q] = None;
+                            break;
+                        }
+                        if slot.hash == h
+                            && query_row_matches(q, slot.row.0 as usize, query_cols, table_cols)
+                        {
+                            out[q] = Some(slot.row);
+                            break;
+                        }
+                        b = (b + 1) & mask;
+                    }
+                }
+            }
+
+            chunk_start = chunk_end;
+        }
+    }
+
+    // Lookahead-prefetched batch rehash + duplicate detection with upfront sizing.
+    pub(crate) fn rehash_batch_pipelined(
+        &mut self,
+        hashes: &[u32],
+        live: &[u8],
+        live_count: usize,
+        key_cols: &[Vec<u32>],
+        collisions: &mut Vec<(RowId, RowId)>,
+    ) {
+        collisions.clear();
+        self.clear_and_reserve(live_count);
+        if live_count == 0 {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let len = live.len();
+        for i in 0..len {
+            if i + PREFETCH_DIST < len && live[i + PREFETCH_DIST] != 0 {
+                let nb = (hashes[i + PREFETCH_DIST] as usize) & mask;
+                prefetch_read(self.slots.as_ptr().wrapping_add(nb));
+            }
+            if live[i] == 0 {
+                continue;
+            }
+            let h = hashes[i];
+            let row = RowId(i as u32);
+            let mut b = (h as usize) & mask;
+            loop {
+                let slot = self.slots[b];
+                if slot.is_empty() {
+                    self.slots[b] = HashSlot { hash: h, row };
+                    self.count += 1;
+                    break;
+                }
+                if slot.hash == h && rows_keys_equal(slot.row, row, key_cols) {
+                    collisions.push((slot.row, row));
+                    break;
+                }
+                b = (b + 1) & mask;
+            }
+        }
+    }
+}
+
+#[inline]
+fn query_row_matches(q: usize, r: usize, query_cols: &[&[u32]], table_cols: &[Vec<u32>]) -> bool {
+    match table_cols.len() {
+        1 => table_cols[0][r] == query_cols[0][q],
+        2 => table_cols[0][r] == query_cols[0][q] && table_cols[1][r] == query_cols[1][q],
+        _ => {
+            for (tcol, qcol) in table_cols.iter().zip(query_cols.iter()) {
+                if tcol[r] != qcol[q] {
+                    return false;
+                }
+            }
+            true
         }
     }
 }
@@ -224,21 +418,59 @@ impl ContainerInterner {
     }
 }
 
-/// Fixed-arity SoA storage for one constructor, function, or relation partition
+#[derive(Clone)]
+pub(crate) struct CachedDenseTrie {
+    pub(crate) order: Vec<usize>,
+    pub(crate) trie: DenseTrie,
+    pub(crate) built_gen: u64,
+    pub(crate) built_len: usize,
+    pub(crate) built_ver: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedDeltaTrie {
+    pub(crate) order: Vec<usize>,
+    pub(crate) trie: DenseTrie,
+    pub(crate) built_since: u32,
+    pub(crate) built_ver: u64,
+    pub(crate) empty: bool,
+}
+
+/// Fixed-arity append-only SoA storage for one constructor, function, or relation partition
 /// inside a [`Table`].
-#[derive(Clone, Debug)]
+///
+/// Joinable columns (`key_cols`, `out_col`) are immutable per live row: updates kill the old
+/// row and append a canonicalized row at the tail, keeping `timestamp` monotonic and enabling
+/// incremental [`DenseTrie::merge`] updates.
+#[derive(Clone)]
 pub struct Partition {
     pub(crate) schema: CtorSchema,
     pub(crate) key_cols: Vec<Vec<u32>>,
     pub(crate) out_col: Vec<u32>,
     pub(crate) payload_cols: Vec<Vec<u32>>,
     pub(crate) timestamp: Vec<u32>,
+    pub(crate) row_hashes: Vec<u32>,
+    pub(crate) row_ids: Vec<u32>,
     // 1 = live, 0 = tombstoned; `u8` enables 16-lane AVX-512 byte-mask loads in 1 instruction.
     pub(crate) live: Vec<u8>,
     pub(crate) live_count: usize,
     pub(crate) hash_index: HashIndex,
-    pub(crate) tries: Vec<ColumnarTrie>,
-    pub(crate) trie_dirty: bool,
+    pub(crate) tries: Vec<CachedDenseTrie>,
+    pub(crate) delta_tries: Vec<CachedDeltaTrie>,
+    pub(crate) version: u64,
+    pub(crate) generation: u64,
+    pub(crate) max_timestamp: u32,
+}
+
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partition")
+            .field("name", &self.schema.name)
+            .field("live_count", &self.live_count)
+            .field("raw_len", &self.live.len())
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl Partition {
@@ -252,11 +484,16 @@ impl Partition {
             out_col: Vec::new(),
             payload_cols: vec![Vec::new(); n_payload],
             timestamp: Vec::new(),
+            row_hashes: Vec::new(),
+            row_ids: Vec::new(),
             live: Vec::new(),
             live_count: 0,
             hash_index: HashIndex::default(),
             tries: Vec::new(),
-            trie_dirty: false,
+            delta_tries: Vec::new(),
+            version: 0,
+            generation: 0,
+            max_timestamp: 0,
         }
     }
 
@@ -322,32 +559,259 @@ impl Partition {
             .filter_map(|(i, &alive)| (alive != 0).then_some(RowId(i as u32)))
     }
 
-    /// Returns a previously cached [`ColumnarTrie`] matching `order`, if fresh.
-    pub fn get_trie(&self, order: &[usize]) -> Option<&ColumnarTrie> {
-        if self.trie_dirty {
-            return None;
-        }
-        self.tries.iter().find(|t| t.order() == order)
+    /// Returns a previously cached [`DenseTrie`] matching `order`, if current.
+    pub fn get_trie(&self, order: &[usize]) -> Option<&DenseTrie> {
+        self.tries
+            .iter()
+            .find(|c| c.order == order && c.built_ver == self.version)
+            .map(|c| &c.trie)
     }
 
-    /// Builds and caches a [`ColumnarTrie`] ordered by `order` if needed.
-    pub fn ensure_trie(&mut self, order: &[usize]) -> &ColumnarTrie {
-        if self.trie_dirty {
-            self.tries.clear();
-            self.trie_dirty = false;
+    /// Builds or incrementally merges a [`DenseTrie`] ordered by `order`.
+    pub fn ensure_trie(&mut self, order: &[usize]) -> &DenseTrie {
+        if let Some(pos) = self.tries.iter().position(|c| c.order == order) {
+            if self.tries[pos].built_ver == self.version {
+                return &self.tries[pos].trie;
+            }
+            let cols = ordered_cols(&self.key_cols, &self.out_col, Some(&self.row_ids), order);
+            let live = &self.live;
+            let entry = &mut self.tries[pos];
+            if entry.built_gen == self.generation
+                && entry.built_len > 0
+                && entry.built_len <= live.len()
+            {
+                entry.trie.merge(&cols, entry.built_len, |r| live[r] != 0);
+            } else {
+                entry.trie.rebuild(&cols, |r| live[r] != 0);
+            }
+            entry.built_gen = self.generation;
+            entry.built_len = live.len();
+            entry.built_ver = self.version;
+            return &self.tries[pos].trie;
         }
-        if let Some(pos) = self.tries.iter().position(|t| t.order() == order) {
-            return &self.tries[pos];
-        }
-        let live_rows: Vec<RowId> = self.live_rows().collect();
-        let mut cols: Vec<&[u32]> = self.key_cols.iter().map(Vec::as_slice).collect();
-        if self.schema.out_type.is_some() {
-            cols.push(&self.out_col);
-        }
-        let trie = ColumnarTrie::build(&cols, order.to_vec(), &live_rows);
-        self.tries.push(trie);
-        &self.tries[self.tries.len() - 1]
+        let cols = ordered_cols(&self.key_cols, &self.out_col, Some(&self.row_ids), order);
+        let live = &self.live;
+        let trie = DenseTrie::build(&cols, |r| live[r] != 0);
+        self.tries.push(CachedDenseTrie {
+            order: order.to_vec(),
+            trie,
+            built_gen: self.generation,
+            built_len: live.len(),
+            built_ver: self.version,
+        });
+        &self.tries[self.tries.len() - 1].trie
     }
+
+    // O(1) fast check for whether any live row could satisfy `timestamp >= since_ts`.
+    #[inline]
+    pub(crate) fn has_delta(&self, since_ts: u32) -> bool {
+        self.live_count > 0 && self.max_timestamp >= since_ts
+    }
+
+    // Builds or refreshes a delta `DenseTrie` over the contiguous suffix `timestamp >= since_ts`.
+    // Returns `true` if the delta set has at least one live row.
+    pub(crate) fn ensure_delta_trie(&mut self, since_ts: u32, order: &[usize]) -> bool {
+        if !self.has_delta(since_ts) {
+            return false;
+        }
+        if let Some(pos) = self.delta_tries.iter().position(|c| c.order == order) {
+            if self.delta_tries[pos].built_since == since_ts
+                && self.delta_tries[pos].built_ver == self.version
+            {
+                return !self.delta_tries[pos].empty;
+            }
+            let start = self.timestamp.partition_point(|&t| t < since_ts);
+            let has_live = start < self.live.len() && self.live[start..].contains(&1);
+            if !has_live {
+                let entry = &mut self.delta_tries[pos];
+                entry.built_since = since_ts;
+                entry.built_ver = self.version;
+                entry.empty = true;
+                return false;
+            }
+            let n_keys = self.key_cols.len();
+            let mut cols = Vec::with_capacity(order.len());
+            for &c in order {
+                let slice = if c < n_keys {
+                    &self.key_cols[c][start..]
+                } else {
+                    &self.out_col[start..]
+                };
+                cols.push(slice);
+            }
+            let live_tail = &self.live[start..];
+            let entry = &mut self.delta_tries[pos];
+            entry.trie.rebuild(&cols, |i| live_tail[i] != 0);
+            entry.built_since = since_ts;
+            entry.built_ver = self.version;
+            entry.empty = false;
+            return true;
+        }
+
+        let start = self.timestamp.partition_point(|&t| t < since_ts);
+        let has_live = start < self.live.len() && self.live[start..].contains(&1);
+        if !has_live {
+            return false;
+        }
+        let n_keys = self.key_cols.len();
+        let mut cols = Vec::with_capacity(order.len());
+        for &c in order {
+            let slice = if c < n_keys {
+                &self.key_cols[c][start..]
+            } else {
+                &self.out_col[start..]
+            };
+            cols.push(slice);
+        }
+        let live_tail = &self.live[start..];
+        let trie = DenseTrie::build(&cols, |i| live_tail[i] != 0);
+        self.delta_tries.push(CachedDeltaTrie {
+            order: order.to_vec(),
+            trie,
+            built_since: since_ts,
+            built_ver: self.version,
+            empty: false,
+        });
+        true
+    }
+
+    // Returns a cached delta `DenseTrie` for `since_ts` and `order`, if non-empty and current.
+    pub(crate) fn get_delta_trie(&self, since_ts: u32, order: &[usize]) -> Option<&DenseTrie> {
+        self.delta_tries
+            .iter()
+            .find(|c| {
+                c.order == order
+                    && c.built_since == since_ts
+                    && c.built_ver == self.version
+                    && !c.empty
+            })
+            .map(|c| &c.trie)
+    }
+
+    // Releases transient delta tries so cloning a `Table` for scopes stays cheap.
+    pub(crate) fn clear_deltas(&mut self) {
+        self.delta_tries.clear();
+    }
+
+    // Marks `row` dead and removes it from `hash_index`.
+    #[inline]
+    pub(crate) fn kill_row(&mut self, row: RowId) {
+        let r = row.0 as usize;
+        if self.live[r] != 0 {
+            self.live[r] = 0;
+            self.live_count -= 1;
+            self.hash_index.remove(self.row_hashes[r], row);
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    // Appends a live row at the tail with monotonic timestamp `ts`.
+    #[inline]
+    pub(crate) fn push_row(
+        &mut self,
+        keys: &[u32],
+        out_val: Option<u32>,
+        payload: &[u32],
+        hash: u32,
+        ts: u32,
+    ) -> RowId {
+        let row_num = self.live.len() as u32;
+        let row_id = RowId(row_num);
+        for (col, &k) in self.key_cols.iter_mut().zip(keys.iter()) {
+            col.push(k);
+        }
+        if let Some(v) = out_val {
+            self.out_col.push(v);
+        }
+        for (col, &p) in self.payload_cols.iter_mut().zip(payload.iter()) {
+            col.push(p);
+        }
+        self.timestamp.push(ts);
+        self.row_hashes.push(hash);
+        self.row_ids.push(row_num);
+        self.live.push(1);
+        self.live_count += 1;
+        let _ = self.hash_index.insert_or_find(hash, row_id, &self.key_cols);
+        self.max_timestamp = self.max_timestamp.max(ts);
+        self.version = self.version.wrapping_add(1);
+        row_id
+    }
+
+    // Compacts dead rows once dead exceeds live, preserving monotonic timestamp order.
+    pub(crate) fn maybe_compact(&mut self) {
+        let raw_len = self.live.len();
+        if raw_len <= 2 * self.live_count + 128 {
+            return;
+        }
+        let mut dst = 0usize;
+        for src in 0..raw_len {
+            if self.live[src] == 0 {
+                continue;
+            }
+            if dst != src {
+                for col in &mut self.key_cols {
+                    col[dst] = col[src];
+                }
+                if self.schema.out_type.is_some() {
+                    self.out_col[dst] = self.out_col[src];
+                }
+                for col in &mut self.payload_cols {
+                    col[dst] = col[src];
+                }
+                self.timestamp[dst] = self.timestamp[src];
+                self.row_hashes[dst] = self.row_hashes[src];
+                self.live[dst] = 1;
+            }
+            self.row_ids[dst] = dst as u32;
+            dst += 1;
+        }
+        for col in &mut self.key_cols {
+            col.truncate(dst);
+        }
+        if self.schema.out_type.is_some() {
+            self.out_col.truncate(dst);
+        }
+        for col in &mut self.payload_cols {
+            col.truncate(dst);
+        }
+        self.timestamp.truncate(dst);
+        self.row_hashes.truncate(dst);
+        self.row_ids.truncate(dst);
+        self.live.truncate(dst);
+        self.live_count = dst;
+        self.generation = self.generation.wrapping_add(1);
+        self.version = self.version.wrapping_add(1);
+
+        let mut unused_collisions = Vec::new();
+        self.hash_index.rehash_batch_pipelined(
+            &self.row_hashes,
+            &self.live,
+            self.live_count,
+            &self.key_cols,
+            &mut unused_collisions,
+        );
+    }
+}
+
+fn ordered_cols<'a>(
+    key_cols: &'a [Vec<u32>],
+    out_col: &'a [u32],
+    row_ids: Option<&'a [u32]>,
+    order: &[usize],
+) -> Vec<&'a [u32]> {
+    let n_keys = key_cols.len();
+    let mut cols = Vec::with_capacity(order.len() + usize::from(row_ids.is_some()));
+    for &c in order {
+        if c < n_keys {
+            cols.push(key_cols[c].as_slice());
+        } else {
+            cols.push(out_col);
+        }
+    }
+    if let Some(ids) = row_ids {
+        cols.push(ids);
+    }
+    cols
 }
 
 /// Directed refinement graph storing `spec ⊒ refined` edges (`adj[spec]` holds `refined`).
@@ -356,6 +820,7 @@ pub(crate) struct RefinementGraph {
     pub(crate) adj: Vec<Vec<u32>>,
     pub(crate) edge_count: usize,
     pub(crate) dirty: bool,
+    pub(crate) version: u64,
 }
 
 impl RefinementGraph {
@@ -378,6 +843,7 @@ impl RefinementGraph {
                 list.insert(pos, refined);
                 self.edge_count += 1;
                 self.dirty = true;
+                self.version = self.version.wrapping_add(1);
                 true
             }
         }

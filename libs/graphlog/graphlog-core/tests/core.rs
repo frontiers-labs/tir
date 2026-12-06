@@ -226,6 +226,193 @@ proptest! {
             prop_assert_eq!(extracted[i].cost, oracle[i]);
         }
     }
+
+    #[test]
+    fn amac_lookup_batch_and_rehash_match_point_lookup_and_old_policy(
+        n_nodes in 4usize..40,
+        pairs in prop::collection::vec((0u32..40, 0u32..40), 24..96),
+        queries in prop::collection::vec((0u32..40, 0u32..40), 24..96),
+        merges in prop::collection::vec((0u32..40, 0u32..40), 0..24),
+    ) {
+        let mut b = Table::builder("Amac");
+        let add = b.add_ctor(
+            CtorSchema::constructor("add", vec![Type::Node, Type::Node])
+                .with_commutative(0, 1)
+                .with_payload(vec![Type::Int])
+                .with_merge(MergePolicy::Old)
+                .with_cost(1),
+        );
+        let mut tbl = b.build();
+
+        let mut nodes = Vec::with_capacity(n_nodes);
+        for _ in 0..n_nodes {
+            nodes.push(table_ops::make_node(&mut tbl));
+        }
+
+        for (idx, &(a, b_val)) in pairs.iter().enumerate() {
+            let ka = nodes[a as usize % n_nodes];
+            let kb = nodes[b_val as usize % n_nodes];
+            let p = tbl.intern_int(idx as i64);
+            table_ops::insert(&mut tbl, add, &[ka, kb], None, &[p]).expect("ins");
+        }
+
+        // Verify AMAC `lookup_batch` matches point `lookup` before rebuild.
+        let q0: Vec<u32> = queries.iter().map(|&(a, _)| nodes[a as usize % n_nodes]).collect();
+        let q1: Vec<u32> = queries.iter().map(|&(_, b)| nodes[b as usize % n_nodes]).collect();
+        let mut batch_out = Vec::new();
+        table_ops::lookup_batch(&tbl, add, &[&q0, &q1], &mut batch_out).expect("batch");
+        for i in 0..q0.len() {
+            let single = table_ops::lookup(&tbl, add, &[q0[i], q1[i]]).expect("single");
+            prop_assert_eq!(batch_out[i], single);
+        }
+
+        // Trigger heavy collisions in `rehash_batch_amac` and verify lookups + `Old` policy.
+        for &(a, b_val) in &merges {
+            table_ops::union(
+                &mut tbl,
+                nodes[a as usize % n_nodes],
+                nodes[b_val as usize % n_nodes],
+            );
+        }
+        table_ops::rebuild(&mut tbl).expect("rebuild");
+
+        let q0_post: Vec<u32> = q0.iter().map(|&x| table_ops::find(&tbl, x)).collect();
+        let q1_post: Vec<u32> = q1.iter().map(|&x| table_ops::find(&tbl, x)).collect();
+        table_ops::lookup_batch(&tbl, add, &[&q0_post, &q1_post], &mut batch_out)
+            .expect("batch_post");
+        for i in 0..q0_post.len() {
+            let single = table_ops::lookup(&tbl, add, &[q0_post[i], q1_post[i]]).expect("single");
+            prop_assert_eq!(batch_out[i], single);
+        }
+
+        // Every surviving live row must be discoverable via `lookup` with no duplicate keys.
+        let part = tbl.partition(add).expect("add");
+        for row in part.live_rows() {
+            let k0 = part.key(row, 0);
+            let k1 = part.key(row, 1);
+            prop_assert!(k0 <= k1);
+            prop_assert_eq!(table_ops::lookup(&tbl, add, &[k0, k1]).expect("k"), Some(row));
+        }
+    }
+
+    #[test]
+    fn seminaive_saturation_matches_full_naive_saturation_oracle(
+        ops in prop::collection::vec((0u8..4, 0usize..12, 0usize..12), 8..32),
+    ) {
+        let mut b = Table::builder("SemiOracle");
+        let sym = b.add_ctor(CtorSchema::constructor("sym", vec![Type::Int]).with_cost(1));
+        let constant = b.add_ctor(CtorSchema::constructor("c", vec![Type::Int]).with_cost(1));
+        let add = b.add_ctor(
+            CtorSchema::constructor("add", vec![Type::Node, Type::Node])
+                .with_commutative(0, 1)
+                .with_cost(2),
+        );
+        let sub = b.add_ctor(CtorSchema::constructor("sub", vec![Type::Node, Type::Node]).with_cost(2));
+        let mul = b.add_ctor(
+            CtorSchema::constructor("mul", vec![Type::Node, Type::Node])
+                .with_commutative(0, 1)
+                .with_cost(4),
+        );
+        let mut tbl = b.build();
+
+        let i0 = tbl.intern_int(0);
+        let i1 = tbl.intern_int(1);
+        let (_, c0) = table_ops::insert(&mut tbl, constant, &[i0], None, &[]).expect("c0");
+        let (_, c1) = table_ops::insert(&mut tbl, constant, &[i1], None, &[]).expect("c1");
+        let mut pool = vec![c0, c1];
+        for v in 0..4i64 {
+            let sv = tbl.intern_int(100 + v);
+            let (_, s) = table_ops::insert(&mut tbl, sym, &[sv], None, &[]).expect("sym");
+            pool.push(s);
+        }
+
+        for &(kind, a_idx, b_idx) in &ops {
+            let a = pool[a_idx % pool.len()];
+            let b_val = pool[b_idx % pool.len()];
+            let (_, id) = match kind {
+                0 => table_ops::insert(&mut tbl, add, &[a, b_val], None, &[]).expect("add"),
+                1 => table_ops::insert(&mut tbl, sub, &[a, b_val], None, &[]).expect("sub"),
+                2 => table_ops::insert(&mut tbl, mul, &[a, b_val], None, &[]).expect("mul"),
+                _ => {
+                    let (_, sum) = table_ops::insert(&mut tbl, add, &[a, b_val], None, &[]).expect("s");
+                    table_ops::insert(&mut tbl, sub, &[sum, b_val], None, &[]).expect("u")
+                }
+            };
+            pool.push(id);
+        }
+
+        let patterns = vec![
+            Pattern {
+                name: "add_zero".into(),
+                atoms: vec![
+                    Atom { ctor: constant, cols: vec![Term::Const(i0), Term::Var(1)] },
+                    Atom { ctor: add, cols: vec![Term::Var(0), Term::Var(1), Term::Var(2)] },
+                ],
+                guards: vec![],
+                actions: vec![Action::Union { lhs: Term::Var(2), rhs: Term::Var(0) }],
+            },
+            Pattern {
+                name: "sub_self".into(),
+                atoms: vec![
+                    Atom { ctor: sub, cols: vec![Term::Var(0), Term::Var(0), Term::Var(1)] },
+                    Atom { ctor: constant, cols: vec![Term::Const(i0), Term::Var(2)] },
+                ],
+                guards: vec![],
+                actions: vec![Action::Union { lhs: Term::Var(1), rhs: Term::Var(2) }],
+            },
+            Pattern {
+                name: "mul_one".into(),
+                atoms: vec![
+                    Atom { ctor: constant, cols: vec![Term::Const(i1), Term::Var(1)] },
+                    Atom { ctor: mul, cols: vec![Term::Var(0), Term::Var(1), Term::Var(2)] },
+                ],
+                guards: vec![],
+                actions: vec![Action::Union { lhs: Term::Var(2), rhs: Term::Var(0) }],
+            },
+            Pattern {
+                name: "mul_zero".into(),
+                atoms: vec![
+                    Atom { ctor: constant, cols: vec![Term::Const(i0), Term::Var(1)] },
+                    Atom { ctor: mul, cols: vec![Term::Var(0), Term::Var(1), Term::Var(2)] },
+                ],
+                guards: vec![],
+                actions: vec![Action::Union { lhs: Term::Var(2), rhs: Term::Var(1) }],
+            },
+            Pattern {
+                name: "undo_add".into(),
+                atoms: vec![
+                    Atom { ctor: add, cols: vec![Term::Var(0), Term::Var(1), Term::Var(2)] },
+                    Atom { ctor: sub, cols: vec![Term::Var(2), Term::Var(1), Term::Var(3)] },
+                ],
+                guards: vec![],
+                actions: vec![Action::Union { lhs: Term::Var(3), rhs: Term::Var(0) }],
+            },
+        ];
+
+        // Seminaive saturation (`egraph::saturate`).
+        let mut semi = tbl.clone();
+        let rep = egraph::saturate(&mut semi, &patterns, 16).expect("semi");
+        prop_assert!(rep.saturated);
+
+        // Naive oracle: call `egraph::saturate` 1 iteration at a time (each call starts at since_ts=0).
+        let mut naive = tbl;
+        for _ in 0..16 {
+            let step = egraph::saturate(&mut naive, &patterns, 1).expect("naive step");
+            if step.saturated {
+                break;
+            }
+        }
+
+        // Every e-class root and extracted cost must match identically.
+        for &id in &pool {
+            prop_assert_eq!(table_ops::find(&semi, id), table_ops::find(&naive, id));
+        }
+        let ext_semi = egraph::extract_many(&mut semi, &pool).expect("ext_semi");
+        let ext_naive = egraph::extract_many(&mut naive, &pool).expect("ext_naive");
+        for (a, b_term) in ext_semi.iter().zip(ext_naive.iter()) {
+            prop_assert_eq!(a.cost, b_term.cost);
+        }
+    }
 }
 
 #[test]

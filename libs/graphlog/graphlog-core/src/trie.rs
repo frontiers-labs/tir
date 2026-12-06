@@ -2,10 +2,18 @@ use crate::types::RowId;
 
 /// EmptyHeaded hybrid representation of an ascending, duplicate-free set of `u32` values.
 ///
-/// Switches between a sorted `Vec<u32>` for sparse ranges and a 64-bit word bitset
-/// with O(1) rank metadata for dense ranges, using `tir_adt::simd` for intersections.
+/// Stores up to 12 elements inline without heap allocation, switches to a sorted `Vec<u32>`
+/// for larger sparse sets, and uses a 64-bit word bitset with O(1) rank metadata for dense
+/// ranges, using `tir_adt::simd` for intersections.
 #[derive(Clone, Debug)]
 pub enum SetRepr {
+    /// Inline sorted ascending distinct `u32` values (zero heap allocation, fits inside `Dense`).
+    Inline {
+        /// Active element count (`<= INLINE_CAP`).
+        len: u8,
+        /// Inline sorted values in `vals[..len]`.
+        vals: [u32; INLINE_CAP],
+    },
     /// Sorted ascending distinct `u32` values.
     Sparse(Vec<u32>),
     /// Packed bitset starting at `base_word * 64`, with cumulative popcounts per word
@@ -22,6 +30,7 @@ pub enum SetRepr {
     },
 }
 
+const INLINE_CAP: usize = 12;
 // Switch to Dense when a range averages at least 16 elements per 64-bit word (>= 25% full).
 const DENSE_MIN_LEN: usize = 16;
 const DENSE_WORD_FACTOR: usize = 4;
@@ -29,6 +38,14 @@ const DENSE_WORD_FACTOR: usize = 4;
 impl SetRepr {
     /// Builds a hybrid `SetRepr` from an ascending slice of distinct `u32` values.
     pub fn from_sorted_unique(vals: &[u32]) -> Self {
+        if vals.len() <= INLINE_CAP {
+            let mut buf = [0u32; INLINE_CAP];
+            buf[..vals.len()].copy_from_slice(vals);
+            return Self::Inline {
+                len: vals.len() as u8,
+                vals: buf,
+            };
+        }
         if vals.len() < DENSE_MIN_LEN {
             return Self::Sparse(vals.to_vec());
         }
@@ -58,10 +75,20 @@ impl SetRepr {
         }
     }
 
+    #[inline]
+    fn as_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::Inline { len, vals } => Some(&vals[..usize::from(*len)]),
+            Self::Sparse(v) => Some(v.as_slice()),
+            Self::Dense { .. } => None,
+        }
+    }
+
     /// Number of elements in the set.
     #[inline]
     pub fn len(&self) -> usize {
         match self {
+            Self::Inline { len, .. } => usize::from(*len),
             Self::Sparse(v) => v.len(),
             Self::Dense { len, .. } => *len as usize,
         }
@@ -77,6 +104,7 @@ impl SetRepr {
     #[inline]
     pub fn contains(&self, v: u32) -> bool {
         match self {
+            Self::Inline { len, vals } => vals[..usize::from(*len)].binary_search(&v).is_ok(),
             Self::Sparse(vals) => vals.binary_search(&v).is_ok(),
             Self::Dense {
                 base_word, words, ..
@@ -95,6 +123,14 @@ impl SetRepr {
     #[inline]
     pub fn position(&self, v: u32) -> Option<usize> {
         match self {
+            Self::Inline { len, vals } => {
+                let slice = &vals[..usize::from(*len)];
+                if slice.len() == 1 {
+                    (slice[0] == v).then_some(0)
+                } else {
+                    slice.binary_search(&v).ok()
+                }
+            }
             Self::Sparse(vals) => vals.binary_search(&v).ok(),
             Self::Dense {
                 base_word,
@@ -123,63 +159,74 @@ impl SetRepr {
 
     /// Appends all elements of this set in ascending order to `out`.
     pub fn push_all(&self, out: &mut Vec<u32>) {
-        match self {
-            Self::Sparse(vals) => out.extend_from_slice(vals),
-            Self::Dense {
-                base_word, words, ..
-            } => {
-                out.reserve(self.len());
-                for (i, &word) in words.iter().enumerate() {
-                    let base = (base_word + i as u32) * 64;
-                    extract_bits(word, base, out);
-                }
+        if let Some(vals) = self.as_slice() {
+            out.extend_from_slice(vals);
+            return;
+        }
+        if let Self::Dense {
+            base_word, words, ..
+        } = self
+        {
+            out.reserve(self.len());
+            for (i, &word) in words.iter().enumerate() {
+                let base = (base_word + i as u32) * 64;
+                extract_bits(word, base, out);
             }
         }
     }
 
     /// Appends the sorted intersection of `self` and `other` to `out`.
     pub fn intersect(&self, other: &Self, out: &mut Vec<u32>, word_scratch: &mut Vec<u64>) {
-        match (self, other) {
-            (Self::Sparse(a), Self::Sparse(b)) => {
+        match (self.as_slice(), other.as_slice()) {
+            (Some(a), Some(b)) => {
                 tir_adt::simd::intersect_sorted(a, b, out);
             }
-            (Self::Sparse(s), d @ Self::Dense { .. })
-            | (d @ Self::Dense { .. }, Self::Sparse(s)) => {
+            (Some(s), None) => {
                 for &v in s {
-                    if d.contains(v) {
+                    if other.contains(v) {
                         out.push(v);
                     }
                 }
             }
-            (
-                Self::Dense {
-                    base_word: ba,
-                    words: wa,
-                    ..
-                },
-                Self::Dense {
-                    base_word: bb,
-                    words: wb,
-                    ..
-                },
-            ) => {
-                let start = (*ba).max(*bb);
-                let end_a = *ba + wa.len() as u32;
-                let end_b = *bb + wb.len() as u32;
-                let end = end_a.min(end_b);
-                if start >= end {
-                    return;
+            (None, Some(s)) => {
+                for &v in s {
+                    if self.contains(v) {
+                        out.push(v);
+                    }
                 }
-                let len = (end - start) as usize;
-                let off_a = (start - *ba) as usize;
-                let off_b = (start - *bb) as usize;
-                word_scratch.clear();
-                word_scratch.extend_from_slice(&wa[off_a..off_a + len]);
-                tir_adt::simd::and_words(word_scratch, &wb[off_b..off_b + len]);
-                for (i, &word) in word_scratch.iter().enumerate() {
-                    if word != 0 {
-                        let base = (start + i as u32) * 64;
-                        extract_bits(word, base, out);
+            }
+            (None, None) => {
+                if let (
+                    Self::Dense {
+                        base_word: ba,
+                        words: wa,
+                        ..
+                    },
+                    Self::Dense {
+                        base_word: bb,
+                        words: wb,
+                        ..
+                    },
+                ) = (self, other)
+                {
+                    let start = (*ba).max(*bb);
+                    let end_a = *ba + wa.len() as u32;
+                    let end_b = *bb + wb.len() as u32;
+                    let end = end_a.min(end_b);
+                    if start >= end {
+                        return;
+                    }
+                    let len = (end - start) as usize;
+                    let off_a = (start - *ba) as usize;
+                    let off_b = (start - *bb) as usize;
+                    word_scratch.clear();
+                    word_scratch.extend_from_slice(&wa[off_a..off_a + len]);
+                    tir_adt::simd::and_words(word_scratch, &wb[off_b..off_b + len]);
+                    for (i, &word) in word_scratch.iter().enumerate() {
+                        if word != 0 {
+                            let base = (start + i as u32) * 64;
+                            extract_bits(word, base, out);
+                        }
                     }
                 }
             }
@@ -213,13 +260,12 @@ impl SetRepr {
                 return;
             }
             scratch_a.clear();
-            match sets[idx] {
-                Self::Sparse(b) => tir_adt::simd::intersect_sorted(out, b, scratch_a),
-                d @ Self::Dense { .. } => {
-                    for &v in out.iter() {
-                        if d.contains(v) {
-                            scratch_a.push(v);
-                        }
+            if let Some(b) = sets[idx].as_slice() {
+                tir_adt::simd::intersect_sorted(out, b, scratch_a);
+            } else {
+                for &v in out.iter() {
+                    if sets[idx].contains(v) {
+                        scratch_a.push(v);
                     }
                 }
             }
@@ -288,19 +334,68 @@ impl ColumnarTrie {
             };
         }
 
-        // Sort row IDs lexicographically by `order`.
-        let mut sorted = live_rows.to_vec();
-        sorted.sort_unstable_by(|&a, &b| {
-            let ai = a.0 as usize;
-            let bi = b.0 as usize;
-            for &col in &order {
-                let ord = columns[col][ai].cmp(&columns[col][bi]);
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
+        // Pack keys inline for common arities (1..=4) to avoid indirect column lookups during sort.
+        let sorted: Vec<RowId> = match order.as_slice() {
+            [c0] => {
+                let col0 = columns[*c0];
+                let mut buf: Vec<(u32, RowId)> =
+                    live_rows.iter().map(|&r| (col0[r.0 as usize], r)).collect();
+                buf.sort_unstable_by_key(|&(k0, r)| (k0, r.0));
+                buf.into_iter().map(|(_, r)| r).collect()
             }
-            a.0.cmp(&b.0)
-        });
+            [c0, c1] => {
+                let (col0, col1) = (columns[*c0], columns[*c1]);
+                let mut buf: Vec<(u32, u32, RowId)> = live_rows
+                    .iter()
+                    .map(|&r| {
+                        let i = r.0 as usize;
+                        (col0[i], col1[i], r)
+                    })
+                    .collect();
+                buf.sort_unstable_by_key(|&(k0, k1, r)| (k0, k1, r.0));
+                buf.into_iter().map(|(_, _, r)| r).collect()
+            }
+            [c0, c1, c2] => {
+                let (col0, col1, col2) = (columns[*c0], columns[*c1], columns[*c2]);
+                let mut buf: Vec<([u32; 3], RowId)> = live_rows
+                    .iter()
+                    .map(|&r| {
+                        let i = r.0 as usize;
+                        ([col0[i], col1[i], col2[i]], r)
+                    })
+                    .collect();
+                buf.sort_unstable_by_key(|&(k, r)| (k, r.0));
+                buf.into_iter().map(|(_, r)| r).collect()
+            }
+            [c0, c1, c2, c3] => {
+                let (col0, col1, col2, col3) =
+                    (columns[*c0], columns[*c1], columns[*c2], columns[*c3]);
+                let mut buf: Vec<([u32; 4], RowId)> = live_rows
+                    .iter()
+                    .map(|&r| {
+                        let i = r.0 as usize;
+                        ([col0[i], col1[i], col2[i], col3[i]], r)
+                    })
+                    .collect();
+                buf.sort_unstable_by_key(|&(k, r)| (k, r.0));
+                buf.into_iter().map(|(_, r)| r).collect()
+            }
+            _ => {
+                let mut buf = live_rows.to_vec();
+                buf.sort_unstable_by(|&a, &b| {
+                    let ai = a.0 as usize;
+                    let bi = b.0 as usize;
+                    for &col in &order {
+                        let ord = columns[col][ai].cmp(&columns[col][bi]);
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    a.0.cmp(&b.0)
+                });
+                buf
+            }
+        };
 
         let mut levels = Vec::with_capacity(depth);
         // Active ranges in `sorted` representing parent nodes of the current level.

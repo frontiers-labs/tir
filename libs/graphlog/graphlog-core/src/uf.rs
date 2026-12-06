@@ -194,6 +194,41 @@ impl UnionFind {
                 self.parent.len(),
                 column.as_mut_ptr(),
                 live.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                column.len(),
+            )
+        }
+    }
+
+    /// In-place SIMD canonicalization that also stamps `timestamps[i] = ts` for every
+    /// moved live cell, enabling sound seminaive delta tracking across rebuilds.
+    pub fn canonicalize_column_ts(
+        &self,
+        column: &mut [u32],
+        live: &[u8],
+        timestamps: &mut [u32],
+        ts: u32,
+    ) -> bool {
+        assert_eq!(column.len(), live.len(), "column and live mask must align");
+        assert_eq!(
+            column.len(),
+            timestamps.len(),
+            "column and timestamps must align"
+        );
+        if column.is_empty() || self.parent.is_empty() {
+            return false;
+        }
+        // SAFETY: `kernels()` selects an ISA verified by runtime feature detection;
+        // `column`, `live`, and `timestamps` have equal length.
+        unsafe {
+            (kernels().canonicalize_column)(
+                self.parent.as_ptr(),
+                self.parent.len(),
+                column.as_mut_ptr(),
+                live.as_ptr(),
+                timestamps.as_mut_ptr(),
+                ts,
                 column.len(),
             )
         }
@@ -215,6 +250,8 @@ struct UfKernels {
         plen: usize,
         col: *mut u32,
         live: *const u8,
+        timestamps: *mut u32,
+        ts: u32,
         len: usize,
     ) -> bool,
 }
@@ -299,6 +336,8 @@ mod scalar {
         plen: usize,
         col: *mut u32,
         live: *const u8,
+        timestamps: *mut u32,
+        ts: u32,
         len: usize,
     ) -> bool {
         let mut changed = false;
@@ -310,7 +349,12 @@ mod scalar {
             if (cell as usize) < plen {
                 let root = unsafe { *parent.add(cell as usize) };
                 if root != cell {
-                    unsafe { *col.add(i) = root };
+                    unsafe {
+                        *col.add(i) = root;
+                        if !timestamps.is_null() {
+                            *timestamps.add(i) = ts;
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -353,6 +397,32 @@ mod x86 {
         ) {
             let vlen = _mm512_set1_epi32(plen.min(i32::MAX as usize) as i32);
             let mut i = 0;
+            // 2-wave IMV: interleave two 16-lane ZMM gathers (32 loads in flight) to hide L2/L3 latency.
+            while i + 2 * LANES <= len {
+                let mut x0 = unsafe { _mm512_loadu_si512(ids.add(i).cast()) };
+                let mut x1 = unsafe { _mm512_loadu_si512(ids.add(i + LANES).cast()) };
+                let mut a0 = _mm512_cmplt_epu32_mask(x0, vlen);
+                let mut a1 = _mm512_cmplt_epu32_mask(x1, vlen);
+                while (a0 | a1) != 0 {
+                    if a0 != 0 {
+                        let p0 =
+                            unsafe { _mm512_mask_i32gather_epi32::<4>(x0, a0, x0, parent.cast()) };
+                        a0 = _mm512_mask_cmpneq_epu32_mask(a0, p0, x0);
+                        x0 = p0;
+                    }
+                    if a1 != 0 {
+                        let p1 =
+                            unsafe { _mm512_mask_i32gather_epi32::<4>(x1, a1, x1, parent.cast()) };
+                        a1 = _mm512_mask_cmpneq_epu32_mask(a1, p1, x1);
+                        x1 = p1;
+                    }
+                }
+                unsafe {
+                    _mm512_storeu_si512(ids.add(i).cast(), x0);
+                    _mm512_storeu_si512(ids.add(i + LANES).cast(), x1);
+                }
+                i += 2 * LANES;
+            }
             while i + LANES <= len {
                 let mut x = unsafe { _mm512_loadu_si512(ids.add(i).cast()) };
                 let mut active = _mm512_cmplt_epu32_mask(x, vlen);
@@ -387,20 +457,47 @@ mod x86 {
                 let mut active =
                     _mm512_cmplt_epu32_mask(a, vlen) & _mm512_cmplt_epu32_mask(b, vlen);
                 while active != 0 {
-                    let mut fa = active;
-                    while fa != 0 {
-                        let pa =
-                            unsafe { _mm512_mask_i32gather_epi32::<4>(a, fa, a, parent.cast()) };
-                        fa = _mm512_mask_cmpneq_epu32_mask(fa, pa, a);
-                        a = pa;
+                    // Interleave `a` and `b` root chases (32 gathers in flight) + compress >=2-hop paths.
+                    let a_orig = a;
+                    let b_orig = b;
+                    let a_hop1 =
+                        unsafe { _mm512_mask_i32gather_epi32::<4>(a, active, a, parent.cast()) };
+                    let b_hop1 =
+                        unsafe { _mm512_mask_i32gather_epi32::<4>(b, active, b, parent.cast()) };
+                    let mut fa = _mm512_mask_cmpneq_epu32_mask(active, a_hop1, a);
+                    let mut fb = _mm512_mask_cmpneq_epu32_mask(active, b_hop1, b);
+                    a = a_hop1;
+                    b = b_hop1;
+                    while (fa | fb) != 0 {
+                        if fa != 0 {
+                            let pa = unsafe {
+                                _mm512_mask_i32gather_epi32::<4>(a, fa, a, parent.cast())
+                            };
+                            fa = _mm512_mask_cmpneq_epu32_mask(fa, pa, a);
+                            a = pa;
+                        }
+                        if fb != 0 {
+                            let pb = unsafe {
+                                _mm512_mask_i32gather_epi32::<4>(b, fb, b, parent.cast())
+                            };
+                            fb = _mm512_mask_cmpneq_epu32_mask(fb, pb, b);
+                            b = pb;
+                        }
                     }
-                    let mut fb = active;
-                    while fb != 0 {
-                        let pb =
-                            unsafe { _mm512_mask_i32gather_epi32::<4>(b, fb, b, parent.cast()) };
-                        fb = _mm512_mask_cmpneq_epu32_mask(fb, pb, b);
-                        b = pb;
+                    // Idempotent path compression for lanes that traversed >= 2 hops.
+                    let comp_a = _mm512_mask_cmpneq_epu32_mask(active, a, a_hop1);
+                    if comp_a != 0 {
+                        unsafe {
+                            _mm512_mask_i32scatter_epi32::<4>(parent.cast(), comp_a, a_orig, a);
+                        }
                     }
+                    let comp_b = _mm512_mask_cmpneq_epu32_mask(active, b, b_hop1);
+                    if comp_b != 0 {
+                        unsafe {
+                            _mm512_mask_i32scatter_epi32::<4>(parent.cast(), comp_b, b_orig, b);
+                        }
+                    }
+
                     active = _mm512_mask_cmpneq_epu32_mask(active, a, b);
                     if active == 0 {
                         break;
@@ -434,10 +531,14 @@ mod x86 {
             plen: usize,
             col: *mut u32,
             live: *const u8,
+            timestamps: *mut u32,
+            ts: u32,
             len: usize,
         ) -> bool {
             let vlen = _mm512_set1_epi32(plen.min(i32::MAX as usize) as i32);
+            let vts = _mm512_set1_epi32(ts as i32);
             let zero128 = _mm_setzero_si128();
+            let write_ts = !timestamps.is_null();
             let mut changed = false;
             let mut i = 0;
             while i + LANES <= len {
@@ -451,15 +552,33 @@ mod x86 {
                     };
                     let moved = _mm512_mask_cmpneq_epu32_mask(active, roots, cells);
                     if moved != 0 {
-                        unsafe { _mm512_mask_storeu_epi32(col.add(i).cast(), moved, roots) };
+                        unsafe {
+                            _mm512_mask_storeu_epi32(col.add(i).cast(), moved, roots);
+                            if write_ts {
+                                _mm512_mask_storeu_epi32(timestamps.add(i).cast(), moved, vts);
+                            }
+                        }
                         changed = true;
                     }
                 }
                 i += LANES;
             }
             if i < len {
+                let ts_tail = if write_ts {
+                    unsafe { timestamps.add(i) }
+                } else {
+                    std::ptr::null_mut()
+                };
                 changed |= unsafe {
-                    scalar::canonicalize_column(parent, plen, col.add(i), live.add(i), len - i)
+                    scalar::canonicalize_column(
+                        parent,
+                        plen,
+                        col.add(i),
+                        live.add(i),
+                        ts_tail,
+                        ts,
+                        len - i,
+                    )
                 };
             }
             changed
@@ -541,9 +660,12 @@ mod x86 {
             plen: usize,
             col: *mut u32,
             live: *const u8,
+            timestamps: *mut u32,
+            ts: u32,
             len: usize,
         ) -> bool {
             let limit = plen.min(i32::MAX as usize) as u32;
+            let write_ts = !timestamps.is_null();
             let mut changed = false;
             let mut i = 0;
             while i + LANES <= len {
@@ -559,18 +681,52 @@ mod x86 {
                     let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(roots, x)));
                     if eq != 0xFF {
                         unsafe { _mm256_storeu_si256(col.add(i).cast(), roots) };
+                        if write_ts {
+                            let mut moved = (!eq) as u32 & 0xFF;
+                            while moved != 0 {
+                                let lane = moved.trailing_zeros() as usize;
+                                unsafe { *timestamps.add(i + lane) = ts };
+                                moved &= moved - 1;
+                            }
+                        }
                         changed = true;
                     }
                 } else {
+                    let ts_off = if write_ts {
+                        unsafe { timestamps.add(i) }
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     changed |= unsafe {
-                        scalar::canonicalize_column(parent, plen, col.add(i), live.add(i), LANES)
+                        scalar::canonicalize_column(
+                            parent,
+                            plen,
+                            col.add(i),
+                            live.add(i),
+                            ts_off,
+                            ts,
+                            LANES,
+                        )
                     };
                 }
                 i += LANES;
             }
             if i < len {
+                let ts_tail = if write_ts {
+                    unsafe { timestamps.add(i) }
+                } else {
+                    std::ptr::null_mut()
+                };
                 changed |= unsafe {
-                    scalar::canonicalize_column(parent, plen, col.add(i), live.add(i), len - i)
+                    scalar::canonicalize_column(
+                        parent,
+                        plen,
+                        col.add(i),
+                        live.add(i),
+                        ts_tail,
+                        ts,
+                        len - i,
+                    )
                 };
             }
             changed

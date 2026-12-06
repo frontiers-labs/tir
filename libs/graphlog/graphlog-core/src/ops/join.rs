@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use tir_adt::DenseTrie;
+
 use crate::node::Table;
 use crate::ops::table as table_ops;
-use crate::trie::{ColumnarTrie, SetRepr};
 use crate::types::{Action, CtorId, Error, Guard, Pattern, Term};
 
 /// Compiled EmptyHeaded WCOJ plan for one [`Pattern`].
@@ -11,9 +12,11 @@ pub struct CompiledPattern {
     n_query_vars: usize,
     n_total_vars: usize,
     atoms: Vec<CompiledAtom>,
+    var_atoms: Vec<Vec<usize>>,
     guards_at: Vec<Vec<Guard>>,
     const_guards: Vec<Guard>,
     actions: Vec<Action>,
+    has_refines_guard: bool,
 }
 
 struct CompiledAtom {
@@ -231,42 +234,120 @@ pub fn compile_pattern(table: &Table, pattern: &Pattern) -> Result<CompiledPatte
         }
     }
 
+    let mut var_atoms: Vec<Vec<usize>> = vec![Vec::new(); n_query_vars];
+    for (idx, atom) in compiled_atoms.iter().enumerate() {
+        for (slot, &reps) in atom.var_repeats.iter().enumerate() {
+            if reps > 0 {
+                var_atoms[slot].push(idx);
+            }
+        }
+    }
+
+    let has_refines_guard = pattern
+        .guards
+        .iter()
+        .any(|g| matches!(g, Guard::Refines { .. }));
+
     Ok(CompiledPattern {
         var_to_slot,
         n_query_vars,
         n_total_vars: next_slot,
         atoms: compiled_atoms,
+        var_atoms,
         guards_at,
         const_guards,
         actions: pattern.actions.clone(),
+        has_refines_guard,
     })
 }
 
-/// Ensures every [`ColumnarTrie`] permutation needed by `compiled` is cached and fresh.
+/// Ensures every [`DenseTrie`] permutation needed by `compiled` is cached and current.
 pub fn prepare_tries(table: &mut Table, compiled: &[CompiledPattern]) -> Result<(), Error> {
+    prepare_tries_seminaive(table, compiled, 0, true)
+}
+
+/// Lazily builds or incrementally merges only the full and delta [`DenseTrie`] permutations
+/// needed to evaluate `compiled` seminaively for rows with `timestamp >= since_ts`.
+///
+/// When `since_ts == 0` (or a pattern has a `Guard::Refines` and `refines_changed` is `true`),
+/// updates full tries for active (non-empty) patterns. Otherwise builds delta tries over the
+/// monotonic timestamp suffix and merges full tries only for partner atoms.
+pub fn prepare_tries_seminaive(
+    table: &mut Table,
+    compiled: &[CompiledPattern],
+    since_ts: u32,
+    refines_changed: bool,
+) -> Result<(), Error> {
     for cp in compiled {
+        let mut any_empty = false;
         for atom in &cp.atoms {
-            let idx = atom.ctor.0 as usize;
             let part = table
                 .partitions
-                .get_mut(idx)
+                .get(atom.ctor.0 as usize)
                 .ok_or(Error::UnknownCtor(atom.ctor))?;
-            part.ensure_trie(&atom.perm);
+            if part.is_empty() {
+                any_empty = true;
+            }
+        }
+        if any_empty {
+            continue;
+        }
+
+        let force_full = since_ts == 0 || (cp.has_refines_guard && refines_changed);
+        if force_full {
+            for atom in &cp.atoms {
+                if !atom.perm.is_empty() {
+                    table.partitions[atom.ctor.0 as usize].ensure_trie(&atom.perm);
+                }
+            }
+            continue;
+        }
+
+        for delta_idx in 0..cp.atoms.len() {
+            let d_atom = &cp.atoms[delta_idx];
+            if !table.partitions[d_atom.ctor.0 as usize].has_delta(since_ts) {
+                continue;
+            }
+            if !d_atom.perm.is_empty()
+                && !table.partitions[d_atom.ctor.0 as usize]
+                    .ensure_delta_trie(since_ts, &d_atom.perm)
+            {
+                continue;
+            }
+            for (j, other) in cp.atoms.iter().enumerate() {
+                if j != delta_idx && !other.perm.is_empty() {
+                    table.partitions[other.ctor.0 as usize].ensure_trie(&other.perm);
+                }
+            }
         }
     }
     Ok(())
 }
 
-/// Evaluates `compiled` against `table` via EmptyHeaded WCOJ SIMD trie intersections.
+/// Evaluates `compiled` against `table` via WCOJ SIMD trie intersections over [`DenseTrie`].
 ///
 /// Pure `Union` actions are collected into `union_lhs`/`union_rhs` for SIMD batch
 /// merging via [`crate::ops::table::union_batch`].
 pub fn match_pattern(table: &Table, compiled: &CompiledPattern) -> Result<MatchOutput, Error> {
+    match_pattern_seminaive(table, compiled, 0, true)
+}
+
+/// Evaluates `compiled` seminaively against `table`, requiring at least one atom to bind
+/// from its delta trie (`timestamp >= since_ts`) when `since_ts > 0`.
+pub fn match_pattern_seminaive(
+    table: &Table,
+    compiled: &CompiledPattern,
+    since_ts: u32,
+    refines_changed: bool,
+) -> Result<MatchOutput, Error> {
+    let n_vars = compiled.n_query_vars;
     let mut state = WcojState {
         cursors: Vec::with_capacity(compiled.atoms.len()),
         env: vec![0u32; compiled.n_total_vars],
-        scratch_a: Vec::new(),
-        words: Vec::new(),
+        bound: vec![false; compiled.n_total_vars],
+        depth_cands: vec![Vec::new(); n_vars],
+        depth_tmp: vec![Vec::new(); n_vars],
+        depth_inter: vec![Vec::new(); n_vars],
         out: MatchOutput {
             staged: Vec::new(),
             union_lhs: Vec::new(),
@@ -280,45 +361,206 @@ pub fn match_pattern(table: &Table, compiled: &CompiledPattern) -> Result<MatchO
         }
     }
 
-    for atom in &compiled.atoms {
-        let part = table.partition(atom.ctor)?;
-        if part.is_empty() {
-            return Ok(state.out);
+    let force_full = since_ts == 0 || (compiled.has_refines_guard && refines_changed);
+    if force_full {
+        if init_cursors(table, compiled, None, 0, &mut state.cursors)? {
+            wcoj_dfs(table, compiled, 0, &mut state)?;
         }
-        let Some(trie) = part.get_trie(&atom.perm) else {
-            return Ok(state.out);
-        };
-        if trie.is_empty() {
-            return Ok(state.out);
-        }
-        let mut node = 0usize;
-        let mut level = 0usize;
-        for &c in &atom.const_prefix {
-            let Some(next) = trie.level(level).step(node, c) else {
-                return Ok(state.out);
-            };
-            node = next;
-            level += 1;
-        }
-        state.cursors.push(WcojCursor { trie, level, node });
+        return Ok(state.out);
     }
 
-    wcoj_dfs(table, compiled, 0, &mut state)?;
+    for delta_idx in 0..compiled.atoms.len() {
+        let d_ctor = compiled.atoms[delta_idx].ctor;
+        if !table.partition(d_ctor)?.has_delta(since_ts) {
+            continue;
+        }
+        if init_cursors(
+            table,
+            compiled,
+            Some(delta_idx),
+            since_ts,
+            &mut state.cursors,
+        )? {
+            wcoj_dfs(table, compiled, 0, &mut state)?;
+        }
+    }
     Ok(state.out)
 }
 
+fn init_cursors<'a>(
+    table: &'a Table,
+    compiled: &CompiledPattern,
+    delta_idx: Option<usize>,
+    since_ts: u32,
+    cursors: &mut Vec<WcojCursor<'a>>,
+) -> Result<bool, Error> {
+    cursors.clear();
+    for (idx, atom) in compiled.atoms.iter().enumerate() {
+        let part = table.partition(atom.ctor)?;
+        if part.is_empty() {
+            return Ok(false);
+        }
+        if atom.perm.is_empty() {
+            // 0-arity relation: non-empty partition matches vacuously.
+            cursors.push(WcojCursor {
+                trie: None,
+                level: 0,
+                start: 0,
+                end: 1,
+            });
+            continue;
+        }
+        let trie = if delta_idx == Some(idx) {
+            match part.get_delta_trie(since_ts, &atom.perm) {
+                Some(t) => t,
+                None => return Ok(false),
+            }
+        } else {
+            match part.get_trie(&atom.perm) {
+                Some(t) => t,
+                None => return Ok(false),
+            }
+        };
+        let total = trie.column(0).len();
+        if total == 0 {
+            return Ok(false);
+        }
+        let (start, end, level) = if atom.const_prefix.is_empty() {
+            (0usize, total, 0usize)
+        } else {
+            let mut range = 0u32..0u32;
+            match atom.const_prefix.as_slice() {
+                [c0] => {
+                    let s0 = [*c0];
+                    trie.ranges(&[&s0], std::slice::from_mut(&mut range));
+                }
+                [c0, c1] => {
+                    let s0 = [*c0];
+                    let s1 = [*c1];
+                    trie.ranges(&[&s0, &s1], std::slice::from_mut(&mut range));
+                }
+                prefix => {
+                    let slices: Vec<&[u32]> = prefix.iter().map(std::slice::from_ref).collect();
+                    trie.ranges(&slices, std::slice::from_mut(&mut range));
+                }
+            }
+            if range.is_empty() {
+                return Ok(false);
+            }
+            (
+                range.start as usize,
+                range.end as usize,
+                atom.const_prefix.len(),
+            )
+        };
+        cursors.push(WcojCursor {
+            trie: Some(trie),
+            level,
+            start,
+            end,
+        });
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
 struct WcojCursor<'a> {
-    trie: &'a ColumnarTrie,
+    trie: Option<&'a DenseTrie>,
     level: usize,
-    node: usize,
+    start: usize,
+    end: usize,
 }
 
 struct WcojState<'a> {
     cursors: Vec<WcojCursor<'a>>,
     env: Vec<u32>,
-    scratch_a: Vec<u32>,
-    words: Vec<u64>,
+    bound: Vec<bool>,
+    depth_cands: Vec<Vec<u32>>,
+    depth_tmp: Vec<Vec<u32>>,
+    depth_inter: Vec<Vec<u32>>,
     out: MatchOutput,
+}
+
+#[inline]
+fn narrow_range(col: &[u32], start: usize, end: usize, val: u32) -> Option<(usize, usize)> {
+    let slice = &col[start..end];
+    let lo = if slice.len() <= 16 {
+        let mut i = 0;
+        while i < slice.len() && slice[i] < val {
+            i += 1;
+        }
+        i
+    } else {
+        slice.partition_point(|&x| x < val)
+    };
+    if lo >= slice.len() || slice[lo] != val {
+        return None;
+    }
+    let mut hi = lo + 1;
+    while hi < slice.len() && slice[hi] == val {
+        hi += 1;
+    }
+    Some((start + lo, start + hi))
+}
+
+#[inline]
+fn narrow_forward(col: &[u32], pos: &mut usize, end: usize, val: u32) -> Option<(usize, usize)> {
+    let mut p = *pos;
+    let rem = end - p;
+    if rem <= 16 {
+        while p < end && col[p] < val {
+            p += 1;
+        }
+    } else {
+        // Galloping advance from `p` for monotonic sorted candidate scans.
+        let mut step = 1usize;
+        while p + step < end && col[p + step] < val {
+            p += step;
+            step <<= 1;
+        }
+        let hi_bound = (p + step).min(end);
+        p += col[p..hi_bound].partition_point(|&x| x < val);
+    }
+    *pos = p;
+    if p >= end || col[p] != val {
+        return None;
+    }
+    let run_start = p;
+    p += 1;
+    while p < end && col[p] == val {
+        p += 1;
+    }
+    *pos = p;
+    Some((run_start, p))
+}
+
+#[inline]
+fn collect_distinct(col: &[u32], start: usize, end: usize, out: &mut Vec<u32>) {
+    out.clear();
+    let mut i = start;
+    while i < end {
+        let v = col[i];
+        out.push(v);
+        i += 1;
+        while i < end && col[i] == v {
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn check_guards(
+    table: &Table,
+    pattern: &CompiledPattern,
+    var_slot: usize,
+    env: &[u32],
+) -> Result<bool, Error> {
+    for g in &pattern.guards_at[var_slot] {
+        if !eval_guard(table, g, env, &pattern.var_to_slot)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn wcoj_dfs(
@@ -328,67 +570,220 @@ fn wcoj_dfs(
     state: &mut WcojState<'_>,
 ) -> Result<(), Error> {
     if var_slot == pattern.n_query_vars {
-        stage_actions(table, pattern, &mut state.env, &mut state.out)?;
+        stage_actions(
+            table,
+            pattern,
+            &mut state.env,
+            &mut state.bound,
+            &mut state.out,
+        )?;
         return Ok(());
     }
 
-    let mut active_sets: Vec<&SetRepr> = Vec::new();
-    for (idx, atom) in pattern.atoms.iter().enumerate() {
-        if atom.var_repeats[var_slot] > 0 {
-            let cur = &state.cursors[idx];
-            active_sets.push(cur.trie.level(cur.level).set(cur.node));
+    let atoms = &pattern.var_atoms[var_slot];
+    if atoms.len() == 1 {
+        // Fast path: single atom binds `var_slot` — scan sorted runs directly with zero allocation.
+        let idx = atoms[0];
+        let reps = pattern.atoms[idx].var_repeats[var_slot] as usize;
+        let saved = state.cursors[idx];
+        let Some(trie) = saved.trie else {
+            return Ok(());
+        };
+        let col0 = trie.column(saved.level);
+        let mut cur = saved.start;
+        while cur < saved.end {
+            let val = col0[cur];
+            let run_start = cur;
+            cur += 1;
+            while cur < saved.end && col0[cur] == val {
+                cur += 1;
+            }
+            let (mut s, mut e) = (run_start, cur);
+            let mut matched = true;
+            for r_off in 1..reps {
+                let Some((ns, ne)) = narrow_range(trie.column(saved.level + r_off), s, e, val)
+                else {
+                    matched = false;
+                    break;
+                };
+                s = ns;
+                e = ne;
+            }
+            if matched {
+                state.env[var_slot] = val;
+                state.cursors[idx].level = saved.level + reps;
+                state.cursors[idx].start = s;
+                state.cursors[idx].end = e;
+                if check_guards(table, pattern, var_slot, &state.env)? {
+                    wcoj_dfs(table, pattern, var_slot + 1, state)?;
+                }
+            }
         }
+        state.cursors[idx] = saved;
+        return Ok(());
     }
 
-    let mut candidates = Vec::new();
-    SetRepr::intersect_many(
-        &active_sets,
-        &mut candidates,
-        &mut state.scratch_a,
-        &mut state.words,
-    );
+    // Multi-atom join variable: find smallest range first.
+    let mut min_pos = 0usize;
+    let mut min_len = usize::MAX;
+    for (p, &idx) in atoms.iter().enumerate() {
+        let len = state.cursors[idx].end - state.cursors[idx].start;
+        if len < min_len {
+            min_len = len;
+            min_pos = p;
+        }
+    }
+    if min_len == 0 {
+        return Ok(());
+    }
 
-    let saved: Vec<(usize, usize)> = state.cursors.iter().map(|c| (c.level, c.node)).collect();
+    // Fast path: smallest atom has a single row (e.g. `Const(0, z)`): zero intersection buffer.
+    if min_len == 1 {
+        return wcoj_dfs_single_val(table, pattern, var_slot, atoms, atoms[min_pos], state);
+    }
 
-    'cand: for val in candidates {
-        state.env[var_slot] = val;
-        for (idx, atom) in pattern.atoms.iter().enumerate() {
-            let reps = atom.var_repeats[var_slot] as usize;
-            if reps == 0 {
-                continue;
-            }
-            let (mut lvl, mut node) = saved[idx];
-            for _ in 0..reps {
-                let Some(next) = state.cursors[idx].trie.level(lvl).step(node, val) else {
-                    for (c, &(sl, sn)) in state.cursors.iter_mut().zip(saved.iter()) {
-                        c.level = sl;
-                        c.node = sn;
-                    }
+    // General multi-atom SIMD intersection using pre-allocated per-depth buffers.
+    let mut cands = std::mem::take(&mut state.depth_cands[var_slot]);
+    let mut tmp = std::mem::take(&mut state.depth_tmp[var_slot]);
+    let mut inter = std::mem::take(&mut state.depth_inter[var_slot]);
+
+    let min_idx = atoms[min_pos];
+    let min_c = state.cursors[min_idx];
+    if let Some(trie) = min_c.trie {
+        collect_distinct(trie.column(min_c.level), min_c.start, min_c.end, &mut cands);
+    } else {
+        cands.clear();
+    }
+
+    for (p, &idx) in atoms.iter().enumerate() {
+        if p == min_pos || cands.is_empty() {
+            continue;
+        }
+        let c = state.cursors[idx];
+        let Some(trie) = c.trie else {
+            cands.clear();
+            break;
+        };
+        collect_distinct(trie.column(c.level), c.start, c.end, &mut tmp);
+        inter.clear();
+        tir_adt::simd::intersect_sorted(&cands, &tmp, &mut inter);
+        std::mem::swap(&mut cands, &mut inter);
+    }
+
+    if !cands.is_empty() {
+        let saved: Vec<(usize, usize, usize)> = atoms
+            .iter()
+            .map(|&idx| {
+                let c = state.cursors[idx];
+                (c.level, c.start, c.end)
+            })
+            .collect();
+        let mut fwd_pos: Vec<usize> = saved.iter().map(|&(_, s, _)| s).collect();
+
+        'cand: for &val in &cands {
+            state.env[var_slot] = val;
+            for (p, &idx) in atoms.iter().enumerate() {
+                let reps = pattern.atoms[idx].var_repeats[var_slot] as usize;
+                let (lvl, _, end) = saved[p];
+                let Some(trie) = state.cursors[idx].trie else {
                     continue 'cand;
                 };
-                node = next;
-                lvl += 1;
+                let Some((mut s, mut e)) =
+                    narrow_forward(trie.column(lvl), &mut fwd_pos[p], end, val)
+                else {
+                    restore_cursors(&mut state.cursors, atoms, &saved);
+                    continue 'cand;
+                };
+                for r_off in 1..reps {
+                    let Some((ns, ne)) = narrow_range(trie.column(lvl + r_off), s, e, val) else {
+                        restore_cursors(&mut state.cursors, atoms, &saved);
+                        continue 'cand;
+                    };
+                    s = ns;
+                    e = ne;
+                }
+                state.cursors[idx].level = lvl + reps;
+                state.cursors[idx].start = s;
+                state.cursors[idx].end = e;
             }
-            state.cursors[idx].level = lvl;
-            state.cursors[idx].node = node;
-        }
 
-        let mut ok = true;
-        for g in &pattern.guards_at[var_slot] {
-            if !eval_guard(table, g, &state.env, &pattern.var_to_slot)? {
-                ok = false;
-                break;
+            if check_guards(table, pattern, var_slot, &state.env)? {
+                wcoj_dfs(table, pattern, var_slot + 1, state)?;
             }
-        }
-        if ok {
-            wcoj_dfs(table, pattern, var_slot + 1, state)?;
-        }
-
-        for (c, &(sl, sn)) in state.cursors.iter_mut().zip(saved.iter()) {
-            c.level = sl;
-            c.node = sn;
+            restore_cursors(&mut state.cursors, atoms, &saved);
         }
     }
+
+    state.depth_cands[var_slot] = cands;
+    state.depth_tmp[var_slot] = tmp;
+    state.depth_inter[var_slot] = inter;
+    Ok(())
+}
+
+#[inline]
+fn restore_cursors(
+    cursors: &mut [WcojCursor<'_>],
+    atoms: &[usize],
+    saved: &[(usize, usize, usize)],
+) {
+    for (&idx, &(lvl, s, e)) in atoms.iter().zip(saved.iter()) {
+        cursors[idx].level = lvl;
+        cursors[idx].start = s;
+        cursors[idx].end = e;
+    }
+}
+
+fn wcoj_dfs_single_val(
+    table: &Table,
+    pattern: &CompiledPattern,
+    var_slot: usize,
+    atoms: &[usize],
+    min_idx: usize,
+    state: &mut WcojState<'_>,
+) -> Result<(), Error> {
+    let Some(min_trie) = state.cursors[min_idx].trie else {
+        return Ok(());
+    };
+    let val = min_trie.column(state.cursors[min_idx].level)[state.cursors[min_idx].start];
+    let saved: Vec<(usize, usize, usize)> = atoms
+        .iter()
+        .map(|&idx| {
+            let c = state.cursors[idx];
+            (c.level, c.start, c.end)
+        })
+        .collect();
+
+    let mut all_ok = true;
+    for &idx in atoms {
+        let reps = pattern.atoms[idx].var_repeats[var_slot] as usize;
+        let c = state.cursors[idx];
+        let Some(trie) = c.trie else {
+            all_ok = false;
+            break;
+        };
+        let (mut s, mut e) = (c.start, c.end);
+        for r_off in 0..reps {
+            let Some((ns, ne)) = narrow_range(trie.column(c.level + r_off), s, e, val) else {
+                all_ok = false;
+                break;
+            };
+            s = ns;
+            e = ne;
+        }
+        if !all_ok {
+            break;
+        }
+        state.cursors[idx].level = c.level + reps;
+        state.cursors[idx].start = s;
+        state.cursors[idx].end = e;
+    }
+    if all_ok {
+        state.env[var_slot] = val;
+        if check_guards(table, pattern, var_slot, &state.env)? {
+            wcoj_dfs(table, pattern, var_slot + 1, state)?;
+        }
+    }
+    restore_cursors(&mut state.cursors, atoms, &saved);
     Ok(())
 }
 
@@ -396,12 +791,11 @@ fn stage_actions(
     table: &Table,
     pattern: &CompiledPattern,
     env: &mut [u32],
+    bound: &mut [bool],
     out: &mut MatchOutput,
 ) -> Result<(), Error> {
-    let mut bound = vec![false; pattern.n_total_vars];
-    for b in bound.iter_mut().take(pattern.n_query_vars) {
-        *b = true;
-    }
+    bound[..pattern.n_query_vars].fill(true);
+    bound[pattern.n_query_vars..].fill(false);
     let mut ops = Vec::new();
 
     for action in &pattern.actions {
@@ -419,8 +813,8 @@ fn stage_actions(
                 bound[slot] = true;
             }
             Action::Union { lhs, rhs } => {
-                let rl = to_resolved(*lhs, env, &bound, &pattern.var_to_slot);
-                let rr = to_resolved(*rhs, env, &bound, &pattern.var_to_slot);
+                let rl = to_resolved(*lhs, env, bound, &pattern.var_to_slot);
+                let rr = to_resolved(*rhs, env, bound, &pattern.var_to_slot);
                 match (rl, rr) {
                     (ResolvedTerm::Val(a), ResolvedTerm::Val(b)) if ops.is_empty() => {
                         let ra = table_ops::find(table, a);
@@ -434,8 +828,8 @@ fn stage_actions(
                 }
             }
             Action::Refine { spec, refined } => {
-                let rs = to_resolved(*spec, env, &bound, &pattern.var_to_slot);
-                let rr = to_resolved(*refined, env, &bound, &pattern.var_to_slot);
+                let rs = to_resolved(*spec, env, bound, &pattern.var_to_slot);
+                let rr = to_resolved(*refined, env, bound, &pattern.var_to_slot);
                 ops.push(StagedOp::Refine {
                     spec: rs,
                     refined: rr,
@@ -450,12 +844,12 @@ fn stage_actions(
             } => {
                 let rkeys: Vec<ResolvedTerm> = keys
                     .iter()
-                    .map(|&t| to_resolved(t, env, &bound, &pattern.var_to_slot))
+                    .map(|&t| to_resolved(t, env, bound, &pattern.var_to_slot))
                     .collect();
-                let rout = out_term.map(|t| to_resolved(t, env, &bound, &pattern.var_to_slot));
+                let rout = out_term.map(|t| to_resolved(t, env, bound, &pattern.var_to_slot));
                 let rpay: Vec<ResolvedTerm> = payload
                     .iter()
-                    .map(|&t| to_resolved(t, env, &bound, &pattern.var_to_slot))
+                    .map(|&t| to_resolved(t, env, bound, &pattern.var_to_slot))
                     .collect();
                 let bind_slot = bind_out.map(|v| pattern.var_to_slot[&v]);
                 if let Some(slot) = bind_slot {

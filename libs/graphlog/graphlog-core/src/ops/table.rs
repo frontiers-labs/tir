@@ -50,6 +50,56 @@ pub fn lookup(table: &Table, ctor: CtorId, keys: &[u32]) -> Result<Option<RowId>
     Ok(part.hash_index.find(hash, keys, &part.key_cols))
 }
 
+/// Batch point lookup in `table`'s `ctor` partition over columnar query slices `key_cols`.
+///
+/// Writes `Some(row)` or `None` into `out` for each query index `0..len`.
+pub fn lookup_batch(
+    table: &Table,
+    ctor: CtorId,
+    key_cols: &[&[u32]],
+    out: &mut Vec<Option<RowId>>,
+) -> Result<(), Error> {
+    let part = table.partition(ctor)?;
+    if key_cols.len() != part.key_cols.len() {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: part.key_cols.len(),
+            got: key_cols.len(),
+        });
+    }
+    let len = key_cols.first().map_or(0, |c| c.len());
+    out.clear();
+    out.resize(len, None);
+    if len == 0 || part.is_empty() {
+        return Ok(());
+    }
+
+    let mut owned_cols: Vec<Vec<u32>> = Vec::new();
+    let canon_slices: Vec<&[u32]> = if let Some((a, b)) = part.schema.commutative {
+        let mut ca = key_cols[a].to_vec();
+        let mut cb = key_cols[b].to_vec();
+        for i in 0..len {
+            if ca[i] > cb[i] {
+                std::mem::swap(&mut ca[i], &mut cb[i]);
+            }
+        }
+        owned_cols.push(ca);
+        owned_cols.push(cb);
+        let mut slices = key_cols.to_vec();
+        slices[a] = &owned_cols[0];
+        slices[b] = &owned_cols[1];
+        slices
+    } else {
+        key_cols.to_vec()
+    };
+
+    let mut hashes = vec![0u32; len];
+    tir_adt::simd::hash_rows(&canon_slices, &mut hashes);
+    part.hash_index
+        .find_batch_pipelined(&hashes, &canon_slices, &part.key_cols, out);
+    Ok(())
+}
+
 /// Inserts or hash-cons merges a row into `table`'s `ctor` partition.
 ///
 /// Returns `(row_id, output_value)`. For constructor partitions (`out_type == Some(Type::Node)`),
@@ -168,41 +218,19 @@ fn insert_into_partition(
 
     let hash = tir_adt::simd::hash_row(canon_keys);
     if let Some(existing) = part.hash_index.find(hash, canon_keys, &part.key_cols) {
-        let changed = merge_into_existing(part, uf, existing, out, payload, ts)?;
-        let out_val = part.output(existing).unwrap_or(0);
-        return Ok((existing, out_val, changed));
+        let (row, out_val, changed) =
+            merge_into_existing(part, uf, existing, out, payload, hash, ts)?;
+        return Ok((row, out_val, changed));
     }
 
-    let row_id = RowId(part.live.len() as u32);
-    for (col, &k) in part.key_cols.iter_mut().zip(canon_keys.iter()) {
-        col.push(k);
-    }
-    let out_val = match (part.schema.out_type, out) {
-        (Some(_), Some(v)) => {
-            part.out_col.push(v);
-            v
-        }
-        (Some(Type::Node), None) => {
-            let fresh = uf.make_set();
-            part.out_col.push(fresh);
-            fresh
-        }
-        (Some(_), None) => {
-            part.out_col.push(0);
-            0
-        }
-        (None, _) => 0,
+    let out_opt = match (part.schema.out_type, out) {
+        (Some(_), Some(v)) => Some(v),
+        (Some(Type::Node), None) => Some(uf.make_set()),
+        (Some(_), None) => Some(0),
+        (None, _) => None,
     };
-    for (col, &p) in part.payload_cols.iter_mut().zip(payload.iter()) {
-        col.push(p);
-    }
-    part.timestamp.push(ts);
-    part.live.push(1);
-    part.live_count += 1;
-
-    let _ = part.hash_index.insert_or_find(hash, row_id, &part.key_cols);
-    part.trie_dirty = true;
-    Ok((row_id, out_val, true))
+    let row_id = part.push_row(canon_keys, out_opt, payload, hash, ts);
+    Ok((row_id, out_opt.unwrap_or(0), true))
 }
 
 fn merge_into_existing(
@@ -211,10 +239,12 @@ fn merge_into_existing(
     row: RowId,
     incoming_out: Option<u32>,
     incoming_payload: &[u32],
+    hash: u32,
     ts: u32,
-) -> Result<bool, Error> {
+) -> Result<(RowId, u32, bool), Error> {
     let r = row.0 as usize;
-    let mut changed = false;
+    let mut out_changed = false;
+    let mut final_out = part.output(row);
 
     if let (Some(out_ty), Some(new_out)) = (part.schema.out_type, incoming_out) {
         let old_out = part.out_col[r];
@@ -222,9 +252,8 @@ fn merge_into_existing(
             if old_out != new_out {
                 let root = uf.union(old_out, new_out);
                 if root != old_out {
-                    part.out_col[r] = root;
-                    part.trie_dirty = true;
-                    changed = true;
+                    final_out = Some(root);
+                    out_changed = true;
                 }
             }
         } else {
@@ -236,34 +265,43 @@ fn merge_into_existing(
                 &[new_out],
                 &mut merged,
             )? {
-                part.out_col[r] = merged[0];
-                part.trie_dirty = true;
-                changed = true;
+                final_out = Some(merged[0]);
+                out_changed = true;
             }
         }
     }
 
+    let mut payload_changed = false;
+    let mut merged_payload = Vec::new();
     if !part.payload_cols.is_empty() {
         let old_buf: Vec<u32> = part.payload_cols.iter().map(|c| c[r]).collect();
-        let mut merged = old_buf.clone();
+        merged_payload = old_buf.clone();
         if apply_merge(
             &part.schema.merge,
             &part.schema.name,
             &old_buf,
             incoming_payload,
-            &mut merged,
+            &mut merged_payload,
         )? {
-            for (col, &v) in part.payload_cols.iter_mut().zip(merged.iter()) {
-                col[r] = v;
-            }
-            changed = true;
+            payload_changed = true;
         }
     }
 
-    if changed {
-        part.timestamp[r] = ts;
+    if out_changed {
+        // Joinable `out_col` changed: kill old row and re-append at tail so `DenseTrie::merge`
+        // and monotonic `timestamp` stay valid.
+        let keys: Vec<u32> = part.key_cols.iter().map(|c| c[r]).collect();
+        part.kill_row(row);
+        let new_row = part.push_row(&keys, final_out, &merged_payload, hash, ts);
+        return Ok((new_row, final_out.unwrap_or(0), true));
     }
-    Ok(changed)
+
+    if payload_changed {
+        for (col, &v) in part.payload_cols.iter_mut().zip(merged_payload.iter()) {
+            col[r] = v;
+        }
+    }
+    Ok((row, final_out.unwrap_or(0), payload_changed))
 }
 
 fn rebuild_partition(
@@ -278,31 +316,7 @@ fn rebuild_partition(
         return Ok(false);
     }
 
-    let mut key_changed = false;
-    for (col_idx, &ty) in part.schema.key_types.iter().enumerate() {
-        let moved = match ty {
-            Type::Node => uf.canonicalize_column(&mut part.key_cols[col_idx], &part.live),
-            Type::NodeList => list_map.is_some_and(|m| {
-                canonicalize_slice(&mut part.key_cols[col_idx], &part.live, m, scratch)
-            }),
-            Type::NodeOption => opt_map.is_some_and(|m| {
-                canonicalize_slice(&mut part.key_cols[col_idx], &part.live, m, scratch)
-            }),
-            _ => false,
-        };
-        key_changed |= moved;
-    }
-
-    let out_changed =
-        match part.schema.out_type {
-            Some(Type::Node) => uf.canonicalize_column(&mut part.out_col, &part.live),
-            Some(Type::NodeList) => list_map
-                .is_some_and(|m| canonicalize_slice(&mut part.out_col, &part.live, m, scratch)),
-            Some(Type::NodeOption) => opt_map
-                .is_some_and(|m| canonicalize_slice(&mut part.out_col, &part.live, m, scratch)),
-            _ => false,
-        };
-
+    // Non-indexed payload columns can be canonicalized in place.
     for (col_idx, &ty) in part.schema.payload_types.iter().enumerate() {
         match ty {
             Type::Node => {
@@ -322,58 +336,169 @@ fn rebuild_partition(
         }
     }
 
+    // SIMD scan joinable columns (`key_cols` + `out_col`) with `select_moved` to find only
+    // live rows whose canonical ID changed.
+    let raw_len = part.live.len();
+    let mut marked = vec![0u64; raw_len.div_ceil(64)];
+    let mut any_moved = false;
+    let uf_flat = uf.flat();
+
+    let mut mark_col = |col: &[u32], map: &[u32]| {
+        if col.is_empty() || map.is_empty() {
+            return;
+        }
+        scratch.clear();
+        tir_adt::simd::select_moved(col, map, scratch);
+        for &idx in scratch.iter() {
+            let r = idx as usize;
+            if part.live[r] != 0 {
+                marked[r / 64] |= 1u64 << (r & 63);
+                any_moved = true;
+            }
+        }
+    };
+
+    for (col_idx, &ty) in part.schema.key_types.iter().enumerate() {
+        match ty {
+            Type::Node => mark_col(&part.key_cols[col_idx], uf_flat),
+            Type::NodeList => {
+                if let Some(m) = list_map {
+                    mark_col(&part.key_cols[col_idx], m);
+                }
+            }
+            Type::NodeOption => {
+                if let Some(m) = opt_map {
+                    mark_col(&part.key_cols[col_idx], m);
+                }
+            }
+            _ => {}
+        }
+    }
+    match part.schema.out_type {
+        Some(Type::Node) => mark_col(&part.out_col, uf_flat),
+        Some(Type::NodeList) => {
+            if let Some(m) = list_map {
+                mark_col(&part.out_col, m);
+            }
+        }
+        Some(Type::NodeOption) => {
+            if let Some(m) = opt_map {
+                mark_col(&part.out_col, m);
+            }
+        }
+        _ => {}
+    }
+
+    if !any_moved {
+        part.maybe_compact();
+        return Ok(false);
+    }
+
+    let mut moved_rows = Vec::new();
+    for (word_idx, &bits_val) in marked.iter().enumerate() {
+        let mut bits = bits_val;
+        while bits != 0 {
+            let r = (word_idx * 64) + bits.trailing_zeros() as usize;
+            moved_rows.push(r as u32);
+            bits &= bits - 1;
+        }
+    }
+
+    let n_moved = moved_rows.len();
+    let n_keys = part.key_cols.len();
+    let n_payload = part.payload_cols.len();
+    let mut delta_keys: Vec<Vec<u32>> = (0..n_keys)
+        .map(|col_idx| {
+            let col = &part.key_cols[col_idx];
+            let map_opt = match part.schema.key_types[col_idx] {
+                Type::Node => Some(uf_flat),
+                Type::NodeList => list_map,
+                Type::NodeOption => opt_map,
+                _ => None,
+            };
+            moved_rows
+                .iter()
+                .map(|&r| {
+                    let cell = col[r as usize];
+                    match map_opt {
+                        Some(m) if (cell as usize) < m.len() => m[cell as usize],
+                        _ => cell,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
     if let Some((a, b)) = part.schema.commutative {
-        let (left, right) = part.key_cols.split_at_mut(b);
-        let col_a = &mut left[a];
-        let col_b = &mut right[0];
-        for i in 0..part.live.len() {
-            if part.live[i] != 0 && col_a[i] > col_b[i] {
-                std::mem::swap(&mut col_a[i], &mut col_b[i]);
-                key_changed = true;
+        let (left, right) = delta_keys.split_at_mut(b);
+        let ca = &mut left[a];
+        let cb = &mut right[0];
+        for i in 0..n_moved {
+            if ca[i] > cb[i] {
+                std::mem::swap(&mut ca[i], &mut cb[i]);
             }
         }
     }
 
-    if key_changed {
-        rehash_and_dedup(part, uf, ts)?;
+    let delta_out: Option<Vec<u32>> = part.schema.out_type.map(|out_ty| {
+        let map_opt = match out_ty {
+            Type::Node => Some(uf_flat),
+            Type::NodeList => list_map,
+            Type::NodeOption => opt_map,
+            _ => None,
+        };
+        moved_rows
+            .iter()
+            .map(|&r| {
+                let cell = part.out_col[r as usize];
+                match map_opt {
+                    Some(m) if (cell as usize) < m.len() => m[cell as usize],
+                    _ => cell,
+                }
+            })
+            .collect()
+    });
+
+    let delta_payload: Vec<Vec<u32>> = (0..n_payload)
+        .map(|c| {
+            let col = &part.payload_cols[c];
+            moved_rows.iter().map(|&r| col[r as usize]).collect()
+        })
+        .collect();
+
+    // Kill old rows and remove their old hash slots before re-inserting canonicalized rows.
+    for &r in &moved_rows {
+        part.kill_row(RowId(r));
     }
 
-    if key_changed || out_changed {
-        part.trie_dirty = true;
-        Ok(true)
+    let mut delta_hashes = vec![0u32; n_moved];
+    if n_keys > 0 {
+        let slices: Vec<&[u32]> = delta_keys.iter().map(Vec::as_slice).collect();
+        tir_adt::simd::hash_rows(&slices, &mut delta_hashes);
     } else {
-        Ok(false)
-    }
-}
-
-fn rehash_and_dedup(part: &mut Partition, uf: &mut UnionFind, ts: u32) -> Result<(), Error> {
-    let raw_len = part.live.len();
-    let mut hashes = vec![0u32; raw_len];
-    if !part.key_cols.is_empty() {
-        let key_slices: Vec<&[u32]> = part.key_cols.iter().map(Vec::as_slice).collect();
-        tir_adt::simd::hash_rows(&key_slices, &mut hashes);
-    } else {
-        hashes.fill(tir_adt::simd::hash_row(&[]));
+        delta_hashes.fill(tir_adt::simd::hash_row(&[]));
     }
 
-    part.hash_index.clear();
-    for i in 0..raw_len {
-        if part.live[i] == 0 {
-            continue;
+    let mut key_buf = vec![0u32; n_keys];
+    let mut pay_buf = vec![0u32; n_payload];
+    for m in 0..n_moved {
+        for c in 0..n_keys {
+            key_buf[c] = delta_keys[c][m];
         }
-        let row = RowId(i as u32);
-        if let Err(winner) = part
-            .hash_index
-            .insert_or_find(hashes[i], row, &part.key_cols)
-        {
-            let loser_out = part.output(row);
-            let loser_payload: Vec<u32> = part.payload_cols.iter().map(|c| c[i]).collect();
-            part.live[i] = 0;
-            part.live_count -= 1;
-            merge_into_existing(part, uf, winner, loser_out, &loser_payload, ts)?;
+        for c in 0..n_payload {
+            pay_buf[c] = delta_payload[c][m];
+        }
+        let out_opt = delta_out.as_ref().map(|v| v[m]);
+        let hash = delta_hashes[m];
+        if let Some(existing) = part.hash_index.find(hash, &key_buf, &part.key_cols) {
+            let _ = merge_into_existing(part, uf, existing, out_opt, &pay_buf, hash, ts)?;
+        } else {
+            part.push_row(&key_buf, out_opt, &pay_buf, hash, ts);
         }
     }
-    Ok(())
+
+    part.maybe_compact();
+    Ok(true)
 }
 
 fn canonicalize_slice(

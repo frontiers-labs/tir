@@ -10,6 +10,8 @@ tir-adt.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 tir-bench.workspace = true
+tir-cdsl.workspace = true
+tir-egglog.workspace = true
 
 [lints]
 workspace = true
@@ -19,4 +21,8 @@ bench = false
 
 [[bench]]
 name = "eqsat"
+harness = false
+
+[[bench]]
+name = "compare_egglog"
 harness = false

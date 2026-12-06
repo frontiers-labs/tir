@@ -830,6 +830,126 @@ fn bench_simd_uf(c: &mut Criterion, _tma: &TMAMetrics) {
         );
     });
 
+    // Large-scale UF (2M nodes = 8 MiB `parent`, spilling 1 MiB L2 into L3).
+    const LARGE_N: usize = 2_097_152;
+    const LARGE_Q: usize = 65_536;
+    let mut lrng = SEED ^ 0xBEEF;
+    let mut l_lhs = Vec::with_capacity(LARGE_Q);
+    let mut l_rhs = Vec::with_capacity(LARGE_Q);
+    let mut l_queries = Vec::with_capacity(LARGE_Q);
+    let mut large_uf = UnionFind::new();
+    for _ in 0..LARGE_N {
+        large_uf.make_set();
+    }
+    // Build depth-3..6 chains across the 8 MiB array so `find_batch` chases L3 lines.
+    for _ in 0..(LARGE_N / 2) {
+        let a = (next_rng(&mut lrng) as usize % LARGE_N) as u32;
+        let b = (next_rng(&mut lrng) as usize % LARGE_N) as u32;
+        large_uf.union(a, b);
+    }
+    for _ in 0..LARGE_Q {
+        l_lhs.push((next_rng(&mut lrng) as usize % LARGE_N) as u32);
+        l_rhs.push((next_rng(&mut lrng) as usize % LARGE_N) as u32);
+        l_queries.push((next_rng(&mut lrng) as usize % LARGE_N) as u32);
+    }
+
+    group.throughput(Throughput::Elements(LARGE_Q as u64));
+    group.bench_function("find_batch_64k_over_2m", |b| {
+        b.iter_batched(
+            || l_queries.clone(),
+            |mut ids| {
+                large_uf.find_batch(&mut ids);
+                black_box(ids[LARGE_Q - 1])
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.bench_function("union_batch_64k_over_2m", |b| {
+        b.iter_batched(
+            || large_uf.clone(),
+            |mut uf| black_box(uf.union_batch(&l_lhs, &l_rhs)),
+            BatchSize::LargeInput,
+        );
+    });
+
+    group.finish();
+}
+
+fn bench_hash_amac(c: &mut Criterion, _tma: &TMAMetrics) {
+    let mut group = c.benchmark_group("hash_amac");
+
+    // 512K rows -> 1M HashSlots (8 MiB) + 2 key cols (4 MiB) = 12 MiB (spills 1 MiB L2 into L3).
+    for &n_rows in &[131_072usize, 524_288usize] {
+        let mut b = Table::builder("Large");
+        let addi =
+            b.add_ctor(CtorSchema::constructor("addi", vec![Type::Node, Type::Node]).with_cost(1));
+        let mut tbl = b.build();
+
+        let mut nodes = Vec::with_capacity(n_rows + 16);
+        for _ in 0..(n_rows + 16) {
+            nodes.push(table_ops::make_node(&mut tbl));
+        }
+
+        let mut rng = SEED ^ (n_rows as u64);
+        let mut k0 = Vec::with_capacity(n_rows);
+        let mut k1 = Vec::with_capacity(n_rows);
+        for _ in 0..n_rows {
+            let a = nodes[(next_rng(&mut rng) as usize) % nodes.len()];
+            let b_val = nodes[(next_rng(&mut rng) as usize) % nodes.len()];
+            table_ops::insert(&mut tbl, addi, &[a, b_val], None, &[]).expect("ins");
+            k0.push(a);
+            k1.push(b_val);
+        }
+
+        // 64K random lookup queries (50% hits, 50% misses) over the L3-resident table.
+        const Q: usize = 65_536;
+        let mut q0 = Vec::with_capacity(Q);
+        let mut q1 = Vec::with_capacity(Q);
+        for i in 0..Q {
+            if i.is_multiple_of(2) {
+                let idx = (next_rng(&mut rng) as usize) % n_rows;
+                q0.push(k0[idx]);
+                q1.push(k1[idx]);
+            } else {
+                q0.push(nodes[(next_rng(&mut rng) as usize) % nodes.len()]);
+                q1.push(nodes[(next_rng(&mut rng) as usize) % nodes.len()]);
+            }
+        }
+
+        group.throughput(Throughput::Elements(Q as u64));
+        group.bench_with_input(BenchmarkId::new("lookup_64k", n_rows), &n_rows, |b, _| {
+            let mut out = Vec::with_capacity(Q);
+            b.iter(|| {
+                table_ops::lookup_batch(&tbl, addi, &[&q0, &q1], &mut out).expect("lookup");
+                black_box(out.iter().filter(|x| x.is_some()).count())
+            });
+        });
+
+        // Rebuild/rehash benchmark: union 4096 pairs so keys move and `rehash_and_dedup` runs.
+        let mut merge_pairs = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let a = nodes[(next_rng(&mut rng) as usize) % nodes.len()];
+            let b_val = nodes[(next_rng(&mut rng) as usize) % nodes.len()];
+            merge_pairs.push((a, b_val));
+        }
+
+        group.throughput(Throughput::Elements(n_rows as u64));
+        group.bench_with_input(BenchmarkId::new("rebuild", n_rows), &n_rows, |b, _| {
+            b.iter_batched(
+                || {
+                    let mut t = tbl.clone();
+                    for &(a, b_val) in &merge_pairs {
+                        table_ops::union(&mut t, a, b_val);
+                    }
+                    t
+                },
+                |mut t| black_box(table_ops::rebuild(&mut t).expect("rebuild")),
+                BatchSize::LargeInput,
+            );
+        });
+    }
+
     group.finish();
 }
 
@@ -838,6 +958,7 @@ criterion_group!(
     bench_instcombine,
     bench_refinement_isel,
     bench_scopes,
-    bench_simd_uf
+    bench_simd_uf,
+    bench_hash_amac
 );
 criterion_main!(benches);

@@ -67,6 +67,7 @@ pub(crate) fn close_refinements(table: &mut Table) -> bool {
     if collapsed {
         // Re-canonicalization of partitions will follow in `ops::table::rebuild`.
         table.refinements.dirty = true;
+        table.refinements.version = table.refinements.version.wrapping_add(1);
         return true;
     }
 
@@ -82,17 +83,24 @@ fn canonicalize_edges(table: &mut Table) {
     let mut new_adj: Vec<Vec<u32>> = vec![Vec::new(); uf_len];
     let mut count = 0usize;
 
+    let mut moved = false;
     for (u, neighbors) in table.refinements.adj.iter().enumerate() {
         if neighbors.is_empty() {
             continue;
         }
         let cu = if u < flat.len() { flat[u] } else { u as u32 };
+        if cu != u as u32 {
+            moved = true;
+        }
         for &v in neighbors {
             let cv = if (v as usize) < flat.len() {
                 flat[v as usize]
             } else {
                 v
             };
+            if cv != v {
+                moved = true;
+            }
             if cu != cv {
                 new_adj[cu as usize].push(cv);
             }
@@ -107,6 +115,9 @@ fn canonicalize_edges(table: &mut Table) {
         }
     }
 
+    if moved || count != table.refinements.edge_count {
+        table.refinements.version = table.refinements.version.wrapping_add(1);
+    }
     table.refinements.adj = new_adj;
     table.refinements.edge_count = count;
 }

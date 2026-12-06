@@ -3,7 +3,8 @@ use std::sync::OnceLock;
 
 use crate::node::{Partition, Table};
 use crate::ops::join::{
-    ResolvedTerm, StagedOp, compile_pattern_variants, match_pattern, prepare_tries,
+    ResolvedTerm, StagedOp, compile_pattern_variants, match_pattern_seminaive,
+    prepare_tries_seminaive,
 };
 use crate::ops::refine as refine_ops;
 use crate::ops::table as table_ops;
@@ -11,8 +12,8 @@ use crate::types::{
     CtorId, Error, ExtractedArg, ExtractedTerm, Pattern, RowId, SaturateReport, Type,
 };
 
-/// Saturates `table` under `patterns` (up to `max_iters` rounds) using EmptyHeaded
-/// WCOJ joins and SIMD batch union-find merges.
+/// Saturates `table` under `patterns` (up to `max_iters` rounds) using seminaive
+/// EmptyHeaded WCOJ joins and SIMD batch union-find merges.
 pub fn saturate(
     table: &mut Table,
     patterns: &[Pattern],
@@ -28,23 +29,28 @@ pub fn saturate(
     let mut union_lhs = Vec::new();
     let mut union_rhs = Vec::new();
     let mut iterations = 0usize;
+    let mut since_ts = 0u32;
+    let mut refines_changed = true;
 
     while iterations < max_iters {
         iterations += 1;
-        prepare_tries(table, &compiled)?;
+        prepare_tries_seminaive(table, &compiled, since_ts, refines_changed)?;
 
         let mut outputs = Vec::with_capacity(compiled.len());
         union_lhs.clear();
         union_rhs.clear();
         for cp in &compiled {
-            let out = match_pattern(table, cp)?;
+            let out = match_pattern_seminaive(table, cp, since_ts, refines_changed)?;
             union_lhs.extend_from_slice(&out.union_lhs);
             union_rhs.extend_from_slice(&out.union_rhs);
             outputs.push(out);
         }
 
-        let mut changed = table_ops::union_batch(table, &union_lhs, &union_rhs);
+        let prev_refines_ver = table.refinements.version;
         table.timestamp = table.timestamp.saturating_add(1);
+        let next_since_ts = table.timestamp;
+
+        let mut changed = table_ops::union_batch(table, &union_lhs, &union_rhs);
 
         for out in outputs {
             for m in out.staged {
@@ -105,7 +111,13 @@ pub fn saturate(
         }
 
         let rebuilt = table_ops::rebuild(table)?;
+        since_ts = next_since_ts;
+        refines_changed = table.refinements.version != prev_refines_ver;
+
         if !changed && !rebuilt {
+            for part in &mut table.partitions {
+                part.clear_deltas();
+            }
             return Ok(SaturateReport {
                 iterations,
                 saturated: true,
@@ -113,6 +125,9 @@ pub fn saturate(
         }
     }
 
+    for part in &mut table.partitions {
+        part.clear_deltas();
+    }
     Ok(SaturateReport {
         iterations,
         saturated: false,
