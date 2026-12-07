@@ -1,0 +1,82 @@
+// Declarative Graphlog native backend lowering pass.
+
+use std::{Int, Pass, saturate};
+use dialects::{builtin, cfg};
+use ir::{
+    OperationId, RegionId, BlockId, RegionMode,
+    op, is_callable, is_promotable_alloc, region, block, op_block,
+};
+
+pub enum NativeStage {
+    LowerSwitches,
+    PrepareAbi,
+    LowerStack,
+    PreserveStack,
+    Finalize,
+}
+
+pub let stage_tag(s: NativeStage): Prop;
+pub let native_lower_switch(o: OperationId): Prop;
+pub let native_prepare_abi(f: OperationId): Prop;
+pub let native_lower_stack(f: OperationId): Prop;
+pub let native_preserve_stack(f: OperationId): Prop;
+pub let native_emit_global(g: OperationId): Prop;
+pub let native_finalize_func(f: OperationId): Prop;
+
+pub let select_switches = |o: OperationId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::LowerSwitches) && op(o, kind_of(cfg::r#switch<32>)),
+        native_lower_switch(o),
+    )
+};
+
+pub let select_prepare_abi = |f: OperationId, r: RegionId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::PrepareAbi) && is_callable(f) && region(r, RegionMode::Blocks, f),
+        native_prepare_abi(f),
+    )
+};
+
+pub let select_lower_stack = |f: OperationId, r: RegionId, b: BlockId, bpos: Int, a: OperationId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::LowerStack)
+            && is_callable(f)
+            && region(r, RegionMode::Blocks, f)
+            && block(b, r, bpos)
+            && op_block(a, b)
+            && is_promotable_alloc(a),
+        native_lower_stack(f),
+    )
+};
+
+pub let select_preserve_stack = |f: OperationId, r: RegionId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::PreserveStack) && is_callable(f) && region(r, RegionMode::Blocks, f),
+        native_preserve_stack(f),
+    )
+};
+
+pub let select_emit_global = |g: OperationId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::Finalize) && op(g, kind_of(builtin::global)),
+        native_emit_global(g),
+    )
+};
+
+pub let select_finalize_func = |f: OperationId, r: RegionId| {
+    Rewrite::InferCond(
+        stage_tag(NativeStage::Finalize) && is_callable(f) && region(r, RegionMode::Blocks, f),
+        native_finalize_func(f),
+    )
+};
+
+pub fn run() -> Pass<()> {
+    saturate([
+        select_switches,
+        select_prepare_abi,
+        select_lower_stack,
+        select_preserve_stack,
+        select_emit_global,
+        select_finalize_func,
+    ])
+}

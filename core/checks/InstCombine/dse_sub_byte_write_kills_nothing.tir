@@ -3,26 +3,26 @@
 // A one-bit write covers part of a byte, and the pass counts bytes: it cannot
 // say what of the byte before it survives, so it neither dies nor kills.
 
-#layout_spec = #layout.spec<!i1 = {size = 1, abi = 8}, !i8 = {size = 8, abi = 8}, !ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!i1, [], 1, 8, none), #layout.entry(!i8, [], 8, 8, none), #layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_f = func.func @f() -> !i8 {
-    %0 = ptr.alloca {size = 1, align = 1} : !ptr.p<!i8>
-    %1 = constant {value = 77} : !i8
-    ptr.store %1, %0
-    %2 = constant {value = 1} : !i1
-    ptr.store %2, %0
-    %3 = ptr.load %0 : !i8
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i8, {
+    %0 = ptr.alloca(1, 1) : !ptr.p<!i8>
+    %1 = builtin.constant(77) : !i8
+    ptr.store(%1, %0, false)
+    %2 = builtin.constant(1) : !i1
+    ptr.store(%2, %0, false)
+    %3 = ptr.load(%0, false) : !i8
+    func.return(some(%3), [])
+  }) : !fn<() -> !i8>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
 // CHECK: %[[P:[0-9]+]] = ptr.alloca
-// CHECK: %[[BYTE:[0-9]+]] = constant {value = 77} : !i8
-// CHECK-NEXT: ptr.store %[[BYTE]], %[[P]]
-// CHECK: %[[BIT:[0-9]+]] = constant {value = 1} : !i1
-// CHECK-NEXT: ptr.store %[[BIT]], %[[P]]
-// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load %[[P]] : !i8
-// CHECK-NEXT: func.return %[[READ]]
+// CHECK: %[[BYTE:[0-9]+]] = builtin.constant(77) : !i8
+// CHECK-NEXT: ptr.store(%[[BYTE]], %[[P]], false)
+// CHECK: %[[BIT:[0-9]+]] = builtin.constant(1) : !i1
+// CHECK-NEXT: ptr.store(%[[BIT]], %[[P]], false)
+// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load(%[[P]], false) : !i8
+// CHECK-NEXT: func.return(some(%[[READ]]), [])

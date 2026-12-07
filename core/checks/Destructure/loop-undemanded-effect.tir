@@ -5,23 +5,24 @@
 // result demands, it drops it, so destructure refuses rather than emitting a
 // loop whose body is silently empty.
 
-module {
-  %fn = func.func @count() -> !i32 {
-    %0 = constant {value = 0} : !i32
-    %1 = constant {value = 1} : !i32
-    %2 = constant {value = 3} : !i32
-    %3, %4 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %5 = ptr.store %0, %3 state(%4)
-    %6, %7 = scf.loop (%8 = %0, %9 = %5) {
-      %10 = cmpi %8, %2 {predicate = "slt"} : !i1
-      %11 = addi %8, %1 : !i32
-      %12 = ptr.store %1, %3 state(%9)
+builtin.module({
+  %fn = func.func("count", !i32, {
+    %0 = builtin.constant(0) : !i32
+    %1 = builtin.constant(1) : !i32
+    %2 = builtin.constant(3) : !i32
+    %3, %4 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %5 = ptr.store(%0, %3, false, %4) : !state<memory>
+    %6, %7 = scf.loop(%0, %5, {
+      (%8: !i32, %9: !state<memory>):
+      %10 = builtin.cmpi(%8, %2, #builtin.int_pred("slt")) : !i1
+      %11 = builtin.addi(%8, %1, none, none) : !i32
+      %12 = ptr.store(%1, %3, false, %9) : !state<memory>
       -> %10, %11, %8, %9, %9
-    }
-    %13 = ptr.load %3 state(%7) : !i32
-    func.return %13
-  }
-  module_end
-}
+    }) : (!i32, !state<memory>)
+    %13 = ptr.load(%3, false, %7) : !i32
+    func.return(some(%13), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
 // CHECK: ptr.store leaves a dependency no result demands

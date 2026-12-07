@@ -4,22 +4,24 @@
 // through a carried port, since the structure closes the loop before the exit
 // reads it.
 
-module {
-  %fn_dowhile = func.func @dowhile(%0: !i32) -> !i32 {
-    cfg.br ^bb1(%0 : !i32)
+builtin.module({
+  %fn_dowhile = func.func("dowhile", !i32, {
+    ^bb0(%0: !i32):
+    cfg.br(#cfg.target(^bb1, [%0]))
   ^bb1(%1: !i32):
-    %2 = addi %1, %1 : !i32
-    %3 = cmpi %2, %0 {predicate = "slt"} : !i1
-    cfg.cond_br %3, ^bb1(%2 : !i32), ^bb2
+    %2 = builtin.addi(%1, %1, none, none) : !i32
+    %3 = builtin.cmpi(%2, %0, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%3, #cfg.target(^bb1, [%2]), #cfg.target(^bb2, []))
   ^bb2:
-    func.return %2
-  }
-  module_end
-}
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @dowhile
+// CHECK-LABEL: %{{[0-9]+}} = func.func("dowhile",
 // CHECK-NOT: br
-// CHECK: scf.loop (%[[IV:[0-9]+]] = %{{[0-9]+}}, %{{[0-9]+}} = %[[INIT:[0-9]+]]) {
-// CHECK-NEXT: %[[SUM:[0-9]+]] = addi %[[IV]], %[[IV]] : !i32
-// CHECK-NEXT: %[[PRED:[0-9]+]] = cmpi %[[SUM]]
-// CHECK-NEXT: -> %[[PRED]], %[[SUM]], %[[INIT]], %[[IV]], %[[SUM]]
+// CHECK: scf.loop(%[[INIT:[0-9]+]], {
+// CHECK-NEXT: (%[[IV:[0-9]+]]: !i32):
+// CHECK-NEXT: %[[SUM:[0-9]+]] = builtin.addi(%[[IV]], %[[IV]], none, none) : !i32
+// CHECK-NEXT: %[[PRED:[0-9]+]] = builtin.cmpi(%[[SUM]]
+// CHECK-NEXT: -> %[[PRED]], %[[SUM]], %[[SUM]], %[[SUM]]

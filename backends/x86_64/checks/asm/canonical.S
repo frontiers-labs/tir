@@ -13,8 +13,8 @@ p:
 	add rcx, 42
 	add rcx, 300
 
-# CHECK: asm.symbol {name = "p"}
-# CHECK-NEXT: x86_64.add32 {dst = eax, src = ebx}
-# CHECK-NEXT: x86_64.add32 {dst = eax, src = r8d}
-# CHECK-NEXT: x86_64.add_imm {dst = rcx, imm = 42}
-# CHECK-NEXT: x86_64.add_imm {dst = rcx, imm = 300}
+# CHECK: asm.symbol("p", {
+# CHECK-NEXT: x86_64.add32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
+# CHECK-NEXT: x86_64.add32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 8))
+# CHECK-NEXT: x86_64.add_imm(#asm.phys_reg("x86_64", "GPR", 1), 42)
+# CHECK-NEXT: x86_64.add_imm(#asm.phys_reg("x86_64", "GPR", 1), 300)

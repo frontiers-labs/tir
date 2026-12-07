@@ -10,17 +10,17 @@ uptr address(void *pointer)
   return (uptr)pointer - 1;
 }
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @address
+// CHECK-LABEL: %{{[0-9]+}} = func.func("address",
 // CHECK: %[[NULL:[0-9]+]] = ptr.null : !ptr.p
-// CHECK: ptr.ptrdiff %{{[0-9]+}}, %[[NULL]] : !i64
+// CHECK: ptr.ptrdiff(%{{[0-9]+}}, %[[NULL]]) : !i64
 
 void *aligned(void *pointer)
 {
   return (void *)(((uptr)pointer + 3) & ~3);
 }
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @aligned
+// CHECK-LABEL: %{{[0-9]+}} = func.func("aligned",
 // CHECK: ptr.null : !ptr.p
-// CHECK: %[[NULL2:[0-9]+]] = ptr.null : !ptr.p
 // CHECK: ptr.ptrdiff
-// CHECK: ptr.ptradd %[[NULL2]], %{{[0-9]+}} : !ptr.p
+// CHECK: %[[NULL2:[0-9]+]] = ptr.null : !ptr.p
+// CHECK: ptr.ptradd(%[[NULL2]], %{{[0-9]+}}) : !ptr.p

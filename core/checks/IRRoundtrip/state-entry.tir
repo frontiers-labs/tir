@@ -1,13 +1,17 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_f = func.func @f() {
+builtin.module({
+  %fn_f = func.func("f", !unit, {
     %0 = state.entry_state : !state<memory>
-    func.return
-  }
-  module_end
-}
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @f() {
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !unit, {
 // CHECK-NEXT: %{{[0-9]+}} = state.entry_state : !state<memory>
-// CHECK-NEXT: func.return
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<() -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

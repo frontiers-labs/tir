@@ -1,0 +1,49 @@
+//! Typed instruction-selection relational schema shared by synthesized target ISel passes.
+
+use std::Nat;
+use ir::OperationId;
+
+pub enum ValueDomain {
+    Int,
+    Float,
+    Ptr,
+    FixedVecInt,
+    FixedVecFloat,
+    ScalableVecInt,
+    ScalableVecFloat,
+}
+
+pub enum CmpPred {
+    Eq,
+    Ne,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Oeq,
+    Une,
+    Olt,
+    Ole,
+    Ogt,
+    Oge,
+}
+
+pub enum RoundMode {
+    NearestEven,
+    TowardZero,
+    TowardNegative,
+    TowardPositive,
+    NearestAway,
+}
+
+pub let src_op(id: OperationId, kind: OperationKind): Prop;
+pub let src_width(id: OperationId, bits: Nat): Prop;
+pub let src_in_width(id: OperationId, bits: Nat): Prop;
+pub let src_domain(id: OperationId, dom: ValueDomain, lanes: Nat, elem_bits: Nat): Prop;
+pub let src_arg(id: OperationId, idx: Nat, arg_op: OperationId): Prop;
+pub let src_pred(id: OperationId, pred: CmpPred): Prop;
+pub let src_rm(id: OperationId, rm: RoundMode): Prop;

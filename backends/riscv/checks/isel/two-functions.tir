@@ -1,21 +1,23 @@
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
-module {
-  %fn_a = func.func @a(%0: !i32, %1: !i32) -> !i32 {
-    %2 = addi %0, %1 : !i32
-    func.return %2
-  }
-  %fn_b = func.func @b(%0: !i32, %1: !i32) -> !i32 {
-    %2 = subi %0, %1 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_a = func.func("a", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.addi(%0, %1, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  %fn_b = func.func("b", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.subi(%0, %1, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.func @a(
+// CHECK: func.func("a",
 // RV64: riscv.addw
 // RV32: riscv.add
-// CHECK: func.func @b(
+// CHECK: func.func("b",
 // RV64: riscv.subw
 // RV32: riscv.sub

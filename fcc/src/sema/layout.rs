@@ -5,12 +5,15 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use tir::attributes::AttributeValue;
 use tir::builtin::{
-    AggregateKind, AggregateType, FloatType, ModuleOp, NamedType, TypeDefOp, ops as b, type_def,
+    AggregateKind, AggregateType, FloatType, ModuleOp, ModuleOpBuilder, NamedType, TypeDefOp,
+    type_def,
 };
 use tir::ptr::PtrType;
-use tir::{Context, DataLayout, Operation, TypeArg, TypeId};
+use tir::{
+    BlockHandle, Context, DataLayout, ExprId, InsertionPoint, Operation, RegionHandle, TypeArg,
+    TypeId,
+};
 
 use super::{IntegerKind, TargetProfile, TypeInterner, TypeKind};
 use crate::ast::RecordKind;
@@ -27,16 +30,17 @@ pub struct Layouts {
 }
 
 impl Layouts {
-    pub(super) fn new(
-        context: &Context,
-        spec: AttributeValue,
-        target_env: Option<AttributeValue>,
-    ) -> Self {
-        let mut module = b::module(context, None).attr(tir::LAYOUT_SPEC, spec);
+    pub(super) fn new(context: &Context, spec: ExprId, target_env: Option<ExprId>) -> Self {
+        let region = RegionHandle::create(context);
+        let entry = BlockHandle::create(context, vec![]);
+        region.add_block(entry.id());
+        let mut module = ModuleOpBuilder::new(context)
+            .region(region.id())
+            .meta(tir::LAYOUT_SPEC, spec);
         if let Some(env) = target_env {
-            module = module.attr(tir::TARGET_ENV, env);
+            module = module.meta(tir::TARGET_ENV, env);
         }
-        let module = module.build();
+        let module = module.build(InsertionPoint::Root);
         Self {
             context: context.clone(),
             module,
@@ -51,9 +55,7 @@ impl Layouts {
             RecordKind::Union => AggregateKind::Union,
         };
         let body = AggregateType::get(&self.context, kind, fields).expect("a record body");
-        type_def(&self.context, name, Some(body))
-            .at(self.module.body().end())
-            .build();
+        type_def(&self.context, name, Some(body)).build(self.module.body().end());
         self.defined.insert(name.to_string());
         *self.layout.get_mut() = None;
     }
@@ -72,9 +74,7 @@ impl Layouts {
     // Records still without a definition get an incomplete one.
     pub(super) fn declare_incomplete<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         for name in names.filter(|name| !self.defined.contains(*name)) {
-            type_def(&self.context, name, None)
-                .at(self.module.body().end())
-                .build();
+            type_def(&self.context, name, None).build(self.module.body().end());
         }
     }
 

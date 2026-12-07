@@ -2,22 +2,28 @@
 
 // A gamma forwarding nothing and producing nothing still selects an arm.
 
-module {
-  %fn_main = func.func @main(%0: !i32) {
-    scf.switch %0 {
+builtin.module({
+  %fn_main = func.func("main", !unit, {
+    ^bb0(%0: !i32):
+    scf.switch(%0, [], [{
       ->
-    }
-    {
+    }, {
       ->
-    }
-    func.return
-  }
-  module_end
-}
+    }])
+    func.return(none, [])
+  }) : !fn<(!i32) -> !unit>
+  builtin.module_end
+})
 
-// CHECK: scf.switch %{{[0-9]+}} {
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !unit, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32):
+// CHECK-NEXT: scf.switch(%{{[0-9]+}}, [], [{
 // CHECK-NEXT: ->
-// CHECK-NEXT: }
-// CHECK-NEXT: {
+// CHECK-NEXT: }, {
 // CHECK-NEXT: ->
-// CHECK-NEXT: }
+// CHECK-NEXT: }])
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<(!i32) -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

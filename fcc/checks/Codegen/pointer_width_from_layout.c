@@ -5,5 +5,5 @@
 
 unsigned long pointer_size(void) { return sizeof(void *); }
 
-// CHECK: !ptr.p = {size = 64, abi = 64}
-// CHECK: constant {value = 8}
+// CHECK: #layout.entry(!ptr.p, [], 64, 64, none)
+// CHECK: builtin.constant(8)

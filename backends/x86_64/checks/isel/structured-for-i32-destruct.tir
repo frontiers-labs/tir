@@ -4,31 +4,32 @@
 // is compared, advanced and re-entered 32 bits wide, so the wrapping the source
 // language defines survives destruction instead of being widened.
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_count = func.func @count(%lb: !i32, %ub: !i32, %st: !i32, %init: !i64) -> !i64 {
-    %c = constant {value = 5} : !i64
-    cfg.br ^bb1(%lb, %init : !i32, !i64)
+builtin.module({
+  %fn_count = func.func("count", !i64, {
+    ^bb0(%lb: !i32, %ub: !i32, %st: !i32, %init: !i64):
+    %c = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^bb1, [%lb, %init]))
   ^bb1(%i: !i32, %acc: !i64):
-    %cond = cmpi %i, %ub {predicate = "slt"} : !i1
-    cfg.cond_br %cond, ^bb2, ^bb3
+    %cond = builtin.cmpi(%i, %ub, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%cond, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %n = addi %acc, %c : !i64
-    %ni = addi %i, %st : !i32
-    cfg.br ^bb1(%ni, %n : !i32, !i64)
+    %n = builtin.addi(%acc, %c, none, none) : !i64
+    %ni = builtin.addi(%i, %st, none, none) : !i32
+    cfg.br(#cfg.target(^bb1, [%ni, %n]))
   ^bb3:
-    func.return %acc
-  }
-  module_end
-}
+    func.return(some(%acc), [])
+  }) : !fn<(!i32, !i32, !i32, !i64) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
 // CHECK-NOT: scf.
 // The header holds the counter in a 32-bit value and tests it at that width.
 // CHECK: ^{{bb[0-9]+}}(%[[IV:[0-9]+]]: !i32, %{{[0-9]+}}: !i64):
-// CHECK-NEXT: x86_64.cmp32 %[[IV]], %[[UB:[0-9]+]]
+// CHECK-NEXT: x86_64.cmp32(%[[IV]], %[[UB:[0-9]+]])
 // The body advances it 32 bits wide; the accumulator's tile sits beside it, as
 // no dependence orders the two.
 // CHECK: x86_64.lea_base_disp
-// CHECK-NEXT: %{{[0-9]+}} = x86_64.add32 %[[IV]], %{{[0-9]+}} : !x86_64.GPR32
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.add32(%[[IV]], %{{[0-9]+}}) : !x86_64.GPR32
 // CHECK-NOT: scf.

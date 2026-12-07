@@ -3,19 +3,21 @@
 // A join of one state is that state, so a single read between two writes is a
 // plain edge and no join is emitted.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    %1 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %0, %1
-    %2 = ptr.load %1 : !i32
-    ptr.store %2, %1
-    func.return %2
-  }
-  module_end
-}
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%[[ARG:[0-9]+]]: !i32)
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    %1 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%0, %1, false)
+    %2 = ptr.load(%1, false) : !i32
+    ptr.store(%2, %1, false)
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: (%[[ARG:[0-9]+]]: !i32):
 // CHECK-NOT: state.join
-// CHECK: %[[A1:[0-9]+]] = ptr.store %[[ARG]], %{{[0-9]+}} state(%{{[0-9]+}})
-// CHECK-NEXT: %{{[0-9]+}}, %[[R:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[A1]]) : !i32
-// CHECK-NEXT: %{{[0-9]+}} = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[R]])
+// CHECK: %[[S1:[0-9]+]] = ptr.store(%[[ARG]], %[[P:[0-9]+]], false, %{{[0-9]+}}) : !state<memory>
+// CHECK-NEXT: %[[V:[0-9]+]], %[[S2:[0-9]+]] = ptr.load(%[[P]], false, %[[S1]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}} = ptr.store(%[[V]], %[[P]], false, %[[S2]]) : !state<memory>
 // CHECK-NOT: state.join

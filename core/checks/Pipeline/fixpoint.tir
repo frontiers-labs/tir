@@ -8,30 +8,31 @@
 // and spells it wherever the loop yields it, so the fixpoint wrapper, which
 // reruns the same pass until nothing moves, reaches the same graph.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    %zero = constant {value = 0} : !i32
-    %false = constant {value = 0} : !i1
-    %one = constant {value = 1} : !i32
-    %six = constant {value = 6} : !i32
-    cfg.br ^head(%zero, %false, %zero, %zero : !i32, !i1, !i32, !i32)
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    %zero = builtin.constant(0) : !i32
+    %false = builtin.constant(0) : !i1
+    %one = builtin.constant(1) : !i32
+    %six = builtin.constant(6) : !i32
+    cfg.br(#cfg.target(^head, [%zero, %false, %zero, %zero]))
   ^head(%a: !i32, %flag: !i1, %c: !i32, %i: !i32):
-    %more = cmpi %i, %0 {predicate = "slt"} : !i1
-    cfg.cond_br %more, ^body, ^exit(%a, %flag, %zero, %i : !i32, !i1, !i32, !i32)
+    %more = builtin.cmpi(%i, %0, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%more, #cfg.target(^body, []), #cfg.target(^exit, [%a, %flag, %zero, %i]))
   ^body:
-    %hit = cmpi %i, %six {predicate = "eq"} : !i1
-    %next = addi %i, %one : !i32
-    cfg.cond_br %hit, ^exit(%one, %false, %one, %i : !i32, !i1, !i32, !i32), ^head(%a, %flag, %c, %next : !i32, !i1, !i32, !i32)
+    %hit = builtin.cmpi(%i, %six, #builtin.int_pred("eq")) : !i1
+    %next = builtin.addi(%i, %one, none, none) : !i32
+    cfg.cond_br(%hit, #cfg.target(^exit, [%one, %false, %one, %i]), #cfg.target(^head, [%a, %flag, %c, %next]))
   ^exit(%ra: !i32, %rf: !i1, %rc: !i32, %ri: !i32):
-    %flag_int = extui %rf : !i32
-    %result = addi %ra, %flag_int : !i32
-    func.return %result
-  }
-  module_end
-}
+    %flag_int = builtin.extui(%rf) : !i32
+    %result = builtin.addi(%ra, %flag_int, none, none) : !i32
+    func.return(some(%result), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %[[FALSE:[0-9]+]] = constant {value = 0} : !i1
+// CHECK: %[[FALSE:[0-9]+]] = builtin.constant(0) : !i1
 // CHECK: scf.loop (%{{[0-9]+}} = %{{[0-9]+}}, %[[PORT:[0-9]+]] = %[[FALSE]],
 // CHECK-NOT: %[[PORT]]
 // CHECK: -> %{{[0-9]+}}, %{{[0-9]+}}, %[[FALSE]], %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %[[FALSE]],
-// CHECK-NEXT: }
+// CHECK-NEXT: })

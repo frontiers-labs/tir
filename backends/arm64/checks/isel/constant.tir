@@ -1,20 +1,22 @@
 // RUN: tir mc --march=arm64 --stage=isel %s | filecheck %s
 
-module {
-  %fn_constant = func.func @constant() -> !i64 {
-    %value = constant {value = 4} : !i64
-    func.return %value
-  }
+builtin.module({
+  %fn_constant = func.func("constant", !i64, {
+    ^bb0:
+    %value = builtin.constant(4) : !i64
+    func.return(some(%value), [])
+  }) : !fn<() -> !i64>
 
-  %fn_negative_i16 = func.func @negative_i16() -> !i16 {
-    %value = constant {value = -32640} : !i16
-    func.return %value
-  }
-  module_end
-}
+  %fn_negative_i16 = func.func("negative_i16", !i16, {
+    ^bb0:
+    %value = builtin.constant(-32640) : !i16
+    func.return(some(%value), [])
+  }) : !fn<() -> !i16>
+  builtin.module_end
+})
 
-// CHECK: func.func @constant(
+// CHECK: func.func("constant",
 // CHECK: arm64.movz
-// CHECK: func.func @negative_i16(
+// CHECK: func.func("negative_i16",
 // CHECK: arm64.movz
 // CHECK-NOT: constant

@@ -33,64 +33,21 @@ pub enum DataflowMeet {
     Intersect,
 }
 
-// ── SIMD bitvector kernels (AVX-512 / AVX2 / scalar) ────────────────────────
+// ── SIMD bitvector kernels via `fearless_simd` ──────────────────────────────
 
 mod simd_bits {
-    use std::sync::OnceLock;
-
-    struct BitKernels {
-        or_words: unsafe fn(*mut u64, *const u64, usize),
-        and_words: unsafe fn(*mut u64, *const u64, usize),
-        transfer_andnot_or_changed:
-            unsafe fn(*mut u64, *const u64, *const u64, *const u64, usize) -> bool,
-        transfer_or_changed: unsafe fn(*mut u64, *const u64, *const u64, usize) -> bool,
-    }
-
-    fn kernels() -> &'static BitKernels {
-        static K: OnceLock<BitKernels> = OnceLock::new();
-        K.get_or_init(|| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx512f") {
-                    return BitKernels {
-                        or_words: x86::avx512_or_words,
-                        and_words: x86::avx512_and_words,
-                        transfer_andnot_or_changed: x86::avx512_transfer_andnot_or_changed,
-                        transfer_or_changed: x86::avx512_transfer_or_changed,
-                    };
-                }
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    return BitKernels {
-                        or_words: x86::avx2_or_words,
-                        and_words: x86::avx2_and_words,
-                        transfer_andnot_or_changed: x86::avx2_transfer_andnot_or_changed,
-                        transfer_or_changed: x86::avx2_transfer_or_changed,
-                    };
-                }
-            }
-            BitKernels {
-                or_words: scalar_or_words,
-                and_words: scalar_and_words,
-                transfer_andnot_or_changed: scalar_transfer_andnot_or_changed,
-                transfer_or_changed: scalar_transfer_or_changed,
-            }
-        })
-    }
+    use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
     #[inline]
     pub(super) fn or_words(dst: &mut [u64], src: &[u64]) {
         debug_assert_eq!(dst.len(), src.len());
-        let len = dst.len();
-        // SAFETY: slices have equal length `len` and valid aligned pointers.
-        unsafe { (kernels().or_words)(dst.as_mut_ptr(), src.as_ptr(), len) };
+        dispatch!(Level::new(), simd => or_words_simd(simd, dst, src));
     }
 
     #[inline]
     pub(super) fn and_words(dst: &mut [u64], src: &[u64]) {
         debug_assert_eq!(dst.len(), src.len());
-        let len = dst.len();
-        // SAFETY: slices have equal length `len` and valid aligned pointers.
-        unsafe { (kernels().and_words)(dst.as_mut_ptr(), src.as_ptr(), len) };
+        dispatch!(Level::new(), simd => and_words_simd(simd, dst, src));
     }
 
     #[inline]
@@ -103,287 +60,101 @@ mod simd_bits {
         debug_assert_eq!(dst.len(), meet.len());
         debug_assert_eq!(dst.len(), gen_w.len());
         debug_assert_eq!(dst.len(), kill.len());
-        let len = dst.len();
-        // SAFETY: all four slices have equal length `len` and valid aligned pointers.
-        unsafe {
-            (kernels().transfer_andnot_or_changed)(
-                dst.as_mut_ptr(),
-                meet.as_ptr(),
-                gen_w.as_ptr(),
-                kill.as_ptr(),
-                len,
-            )
-        }
+        dispatch!(Level::new(), simd => transfer_andnot_or_simd(simd, dst, meet, gen_w, kill))
     }
 
     #[inline]
     pub(super) fn transfer_or_changed(dst: &mut [u64], meet: &[u64], gen_w: &[u64]) -> bool {
         debug_assert_eq!(dst.len(), meet.len());
         debug_assert_eq!(dst.len(), gen_w.len());
-        let len = dst.len();
-        // SAFETY: all three slices have equal length `len` and valid aligned pointers.
-        unsafe {
-            (kernels().transfer_or_changed)(dst.as_mut_ptr(), meet.as_ptr(), gen_w.as_ptr(), len)
+        dispatch!(Level::new(), simd => transfer_or_simd(simd, dst, meet, gen_w))
+    }
+
+    #[inline(always)]
+    fn or_words_simd<S: Simd>(simd: S, dst: &mut [u64], src: &[u64]) {
+        let lanes = S::u64s::LEN;
+        let mut i = 0;
+        while i + lanes <= dst.len() {
+            let a = S::u64s::from_slice(simd, &dst[i..i + lanes]);
+            let b = S::u64s::from_slice(simd, &src[i..i + lanes]);
+            (a | b).store_slice(&mut dst[i..i + lanes]);
+            i += lanes;
+        }
+        for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+            *d |= s;
         }
     }
 
-    unsafe fn scalar_or_words(dst: *mut u64, src: *const u64, len: usize) {
-        for i in 0..len {
-            // SAFETY: caller guarantees `i < len` is in bounds for both pointers.
-            unsafe { *dst.add(i) |= *src.add(i) };
+    #[inline(always)]
+    fn and_words_simd<S: Simd>(simd: S, dst: &mut [u64], src: &[u64]) {
+        let lanes = S::u64s::LEN;
+        let mut i = 0;
+        while i + lanes <= dst.len() {
+            let a = S::u64s::from_slice(simd, &dst[i..i + lanes]);
+            let b = S::u64s::from_slice(simd, &src[i..i + lanes]);
+            (a & b).store_slice(&mut dst[i..i + lanes]);
+            i += lanes;
+        }
+        for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+            *d &= s;
         }
     }
 
-    unsafe fn scalar_and_words(dst: *mut u64, src: *const u64, len: usize) {
-        for i in 0..len {
-            // SAFETY: caller guarantees `i < len` is in bounds for both pointers.
-            unsafe { *dst.add(i) &= *src.add(i) };
-        }
-    }
-
-    unsafe fn scalar_transfer_andnot_or_changed(
-        dst: *mut u64,
-        meet: *const u64,
-        gen_w: *const u64,
-        kill: *const u64,
-        len: usize,
+    #[inline(always)]
+    fn transfer_andnot_or_simd<S: Simd>(
+        simd: S,
+        dst: &mut [u64],
+        meet: &[u64],
+        gen_w: &[u64],
+        kill: &[u64],
     ) -> bool {
-        let mut diff = 0u64;
-        for i in 0..len {
-            // SAFETY: caller guarantees `i < len` is in bounds for all pointers.
-            unsafe {
-                let old = *dst.add(i);
-                let val = *gen_w.add(i) | (*meet.add(i) & !*kill.add(i));
-                *dst.add(i) = val;
-                diff |= old ^ val;
-            }
+        let lanes = S::u64s::LEN;
+        let zero = S::u64s::splat(simd, 0);
+        let mut diff = zero;
+        let mut i = 0;
+        while i + lanes <= dst.len() {
+            let old = S::u64s::from_slice(simd, &dst[i..i + lanes]);
+            let m = S::u64s::from_slice(simd, &meet[i..i + lanes]);
+            let g = S::u64s::from_slice(simd, &gen_w[i..i + lanes]);
+            let k = S::u64s::from_slice(simd, &kill[i..i + lanes]);
+            let val = g | (m & !k);
+            val.store_slice(&mut dst[i..i + lanes]);
+            diff |= old ^ val;
+            i += lanes;
         }
-        diff != 0
+        let mut tail_diff = 0u64;
+        for idx in i..dst.len() {
+            let old = dst[idx];
+            let val = gen_w[idx] | (meet[idx] & !kill[idx]);
+            dst[idx] = val;
+            tail_diff |= old ^ val;
+        }
+        diff.simd_eq(zero).to_bitmask() != (1u64 << lanes).wrapping_sub(1) || tail_diff != 0
     }
 
-    unsafe fn scalar_transfer_or_changed(
-        dst: *mut u64,
-        meet: *const u64,
-        gen_w: *const u64,
-        len: usize,
-    ) -> bool {
-        let mut diff = 0u64;
-        for i in 0..len {
-            // SAFETY: caller guarantees `i < len` is in bounds for all pointers.
-            unsafe {
-                let old = *dst.add(i);
-                let val = *gen_w.add(i) | *meet.add(i);
-                *dst.add(i) = val;
-                diff |= old ^ val;
-            }
+    #[inline(always)]
+    fn transfer_or_simd<S: Simd>(simd: S, dst: &mut [u64], meet: &[u64], gen_w: &[u64]) -> bool {
+        let lanes = S::u64s::LEN;
+        let zero = S::u64s::splat(simd, 0);
+        let mut diff = zero;
+        let mut i = 0;
+        while i + lanes <= dst.len() {
+            let old = S::u64s::from_slice(simd, &dst[i..i + lanes]);
+            let m = S::u64s::from_slice(simd, &meet[i..i + lanes]);
+            let g = S::u64s::from_slice(simd, &gen_w[i..i + lanes]);
+            let val = g | m;
+            val.store_slice(&mut dst[i..i + lanes]);
+            diff |= old ^ val;
+            i += lanes;
         }
-        diff != 0
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    mod x86 {
-        use std::arch::x86_64::*;
-
-        use super::{
-            scalar_and_words, scalar_or_words, scalar_transfer_andnot_or_changed,
-            scalar_transfer_or_changed,
-        };
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_or_words(dst: *mut u64, src: *const u64, len: usize) {
-            let mut i = 0;
-            while i + 4 <= len {
-                // SAFETY: `i + 4 <= len` ensures 32-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let a = _mm256_loadu_si256(dst.add(i).cast());
-                    let b = _mm256_loadu_si256(src.add(i).cast());
-                    _mm256_storeu_si256(dst.add(i).cast(), _mm256_or_si256(a, b));
-                }
-                i += 4;
-            }
-            // SAFETY: tail `i..len` is in bounds.
-            unsafe { scalar_or_words(dst.add(i), src.add(i), len - i) };
+        let mut tail_diff = 0u64;
+        for idx in i..dst.len() {
+            let old = dst[idx];
+            let val = gen_w[idx] | meet[idx];
+            dst[idx] = val;
+            tail_diff |= old ^ val;
         }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_and_words(dst: *mut u64, src: *const u64, len: usize) {
-            let mut i = 0;
-            while i + 4 <= len {
-                // SAFETY: `i + 4 <= len` ensures 32-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let a = _mm256_loadu_si256(dst.add(i).cast());
-                    let b = _mm256_loadu_si256(src.add(i).cast());
-                    _mm256_storeu_si256(dst.add(i).cast(), _mm256_and_si256(a, b));
-                }
-                i += 4;
-            }
-            // SAFETY: tail `i..len` is in bounds.
-            unsafe { scalar_and_words(dst.add(i), src.add(i), len - i) };
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_transfer_andnot_or_changed(
-            dst: *mut u64,
-            meet: *const u64,
-            gen_w: *const u64,
-            kill: *const u64,
-            len: usize,
-        ) -> bool {
-            let mut diff = _mm256_setzero_si256();
-            let mut i = 0;
-            while i + 4 <= len {
-                // SAFETY: `i + 4 <= len` ensures 32-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let old = _mm256_loadu_si256(dst.add(i).cast());
-                    let m = _mm256_loadu_si256(meet.add(i).cast());
-                    let g = _mm256_loadu_si256(gen_w.add(i).cast());
-                    let k = _mm256_loadu_si256(kill.add(i).cast());
-                    let val = _mm256_or_si256(g, _mm256_andnot_si256(k, m));
-                    _mm256_storeu_si256(dst.add(i).cast(), val);
-                    diff = _mm256_or_si256(diff, _mm256_xor_si256(old, val));
-                }
-                i += 4;
-            }
-            let vec_changed = _mm256_testz_si256(diff, diff) == 0;
-            // SAFETY: tail `i..len` is in bounds.
-            let tail_changed = unsafe {
-                scalar_transfer_andnot_or_changed(
-                    dst.add(i),
-                    meet.add(i),
-                    gen_w.add(i),
-                    kill.add(i),
-                    len - i,
-                )
-            };
-            vec_changed || tail_changed
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_transfer_or_changed(
-            dst: *mut u64,
-            meet: *const u64,
-            gen_w: *const u64,
-            len: usize,
-        ) -> bool {
-            let mut diff = _mm256_setzero_si256();
-            let mut i = 0;
-            while i + 4 <= len {
-                // SAFETY: `i + 4 <= len` ensures 32-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let old = _mm256_loadu_si256(dst.add(i).cast());
-                    let m = _mm256_loadu_si256(meet.add(i).cast());
-                    let g = _mm256_loadu_si256(gen_w.add(i).cast());
-                    let val = _mm256_or_si256(g, m);
-                    _mm256_storeu_si256(dst.add(i).cast(), val);
-                    diff = _mm256_or_si256(diff, _mm256_xor_si256(old, val));
-                }
-                i += 4;
-            }
-            let vec_changed = _mm256_testz_si256(diff, diff) == 0;
-            // SAFETY: tail `i..len` is in bounds.
-            let tail_changed = unsafe {
-                scalar_transfer_or_changed(dst.add(i), meet.add(i), gen_w.add(i), len - i)
-            };
-            vec_changed || tail_changed
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_or_words(dst: *mut u64, src: *const u64, len: usize) {
-            let mut i = 0;
-            while i + 8 <= len {
-                // SAFETY: `i + 8 <= len` ensures 64-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let a = _mm512_loadu_si512(dst.add(i).cast());
-                    let b = _mm512_loadu_si512(src.add(i).cast());
-                    _mm512_storeu_si512(dst.add(i).cast(), _mm512_or_si512(a, b));
-                }
-                i += 8;
-            }
-            // SAFETY: tail `i..len` is in bounds.
-            unsafe { scalar_or_words(dst.add(i), src.add(i), len - i) };
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_and_words(dst: *mut u64, src: *const u64, len: usize) {
-            let mut i = 0;
-            while i + 8 <= len {
-                // SAFETY: `i + 8 <= len` ensures 64-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let a = _mm512_loadu_si512(dst.add(i).cast());
-                    let b = _mm512_loadu_si512(src.add(i).cast());
-                    _mm512_storeu_si512(dst.add(i).cast(), _mm512_and_si512(a, b));
-                }
-                i += 8;
-            }
-            // SAFETY: tail `i..len` is in bounds.
-            unsafe { scalar_and_words(dst.add(i), src.add(i), len - i) };
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_transfer_andnot_or_changed(
-            dst: *mut u64,
-            meet: *const u64,
-            gen_w: *const u64,
-            kill: *const u64,
-            len: usize,
-        ) -> bool {
-            let mut diff = _mm512_setzero_si512();
-            let mut i = 0;
-            while i + 8 <= len {
-                // SAFETY: `i + 8 <= len` ensures 64-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let old = _mm512_loadu_si512(dst.add(i).cast());
-                    let m = _mm512_loadu_si512(meet.add(i).cast());
-                    let g = _mm512_loadu_si512(gen_w.add(i).cast());
-                    let k = _mm512_loadu_si512(kill.add(i).cast());
-                    let val = _mm512_or_si512(g, _mm512_andnot_si512(k, m));
-                    _mm512_storeu_si512(dst.add(i).cast(), val);
-                    diff = _mm512_or_si512(diff, _mm512_xor_si512(old, val));
-                }
-                i += 8;
-            }
-            let vec_changed = _mm512_cmpneq_epi64_mask(diff, _mm512_setzero_si512()) != 0;
-            // SAFETY: tail `i..len` is in bounds.
-            let tail_changed = unsafe {
-                scalar_transfer_andnot_or_changed(
-                    dst.add(i),
-                    meet.add(i),
-                    gen_w.add(i),
-                    kill.add(i),
-                    len - i,
-                )
-            };
-            vec_changed || tail_changed
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_transfer_or_changed(
-            dst: *mut u64,
-            meet: *const u64,
-            gen_w: *const u64,
-            len: usize,
-        ) -> bool {
-            let mut diff = _mm512_setzero_si512();
-            let mut i = 0;
-            while i + 8 <= len {
-                // SAFETY: `i + 8 <= len` ensures 64-byte unaligned loads/stores are in bounds.
-                unsafe {
-                    let old = _mm512_loadu_si512(dst.add(i).cast());
-                    let m = _mm512_loadu_si512(meet.add(i).cast());
-                    let g = _mm512_loadu_si512(gen_w.add(i).cast());
-                    let val = _mm512_or_si512(g, m);
-                    _mm512_storeu_si512(dst.add(i).cast(), val);
-                    diff = _mm512_or_si512(diff, _mm512_xor_si512(old, val));
-                }
-                i += 8;
-            }
-            let vec_changed = _mm512_cmpneq_epi64_mask(diff, _mm512_setzero_si512()) != 0;
-            // SAFETY: tail `i..len` is in bounds.
-            let tail_changed = unsafe {
-                scalar_transfer_or_changed(dst.add(i), meet.add(i), gen_w.add(i), len - i)
-            };
-            vec_changed || tail_changed
-        }
+        diff.simd_eq(zero).to_bitmask() != (1u64 << lanes).wrapping_sub(1) || tail_diff != 0
     }
 }
 
@@ -1632,31 +1403,25 @@ impl IntervalOverlapResult {
 
     /// Materializes overlapping interval pairs `(a, b)` into binary relation `ctor`.
     pub fn materialize_conflicts(&self, table: &mut Table, ctor: CtorId) -> Result<bool, Error> {
-        if self.interval_pairs.is_empty() {
-            return Ok(false);
-        }
-        let mut col0 = Vec::with_capacity(self.interval_pairs.len());
-        let mut col1 = Vec::with_capacity(self.interval_pairs.len());
-        for &(a, b) in &self.interval_pairs {
-            col0.push(a);
-            col1.push(b);
-        }
-        materialize_binary_pairs(table, ctor, &col0, &col1)
+        materialize_pair_slice(&self.interval_pairs, table, ctor)
     }
 
     /// Materializes `(interval_id, point_tag)` hits into binary relation `ctor`.
     pub fn materialize_point_hits(&self, table: &mut Table, ctor: CtorId) -> Result<bool, Error> {
-        if self.point_hits.is_empty() {
-            return Ok(false);
-        }
-        let mut col0 = Vec::with_capacity(self.point_hits.len());
-        let mut col1 = Vec::with_capacity(self.point_hits.len());
-        for &(id, tag) in &self.point_hits {
-            col0.push(id);
-            col1.push(tag);
-        }
-        materialize_binary_pairs(table, ctor, &col0, &col1)
+        materialize_pair_slice(&self.point_hits, table, ctor)
     }
+}
+
+fn materialize_pair_slice(
+    pairs: &[(u32, u32)],
+    table: &mut Table,
+    ctor: CtorId,
+) -> Result<bool, Error> {
+    if pairs.is_empty() {
+        return Ok(false);
+    }
+    let (col0, col1): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
+    materialize_binary_pairs(table, ctor, &col0, &col1)
 }
 
 /// Sweeps half-open intervals `(scope, id, start, end)` in `interval_ctor` (and optional point

@@ -1,25 +1,23 @@
 id: eqsat-native-entry
 language: rust
 severity: error
-message: EqSat schedules the checked CDSL executable.
+message: EqSat schedules the checked Graphlog bitcode.
 files:
   - core/src/passes/eqsat.rs
 rule:
   any:
     - pattern: >-
-        fn schedule(&self, $ROOT: OpId) -> Result<Executable, PassError> { $$$BODY }
+        fn schedule(&self, $ROOT: OpId) -> Result<CompiledPass, PassError> { $$$BODY }
       not:
         pattern: >-
-          fn schedule(&self, $ROOT: OpId) -> Result<Executable, PassError> {
-            Ok(generated::run(generated::OperationId::from_raw($ROOT.number())))
+          fn schedule(&self, $ROOT: OpId) -> Result<CompiledPass, PassError> {
+            CompiledPass::from_bitcode(generated::BITCODE, vec![$ROOT.number()])
           }
     - kind: call_expression
       not:
         any:
-          - pattern: generated::run(generated::OperationId::from_raw($ROOT.number()))
-          - pattern: generated::OperationId::from_raw($ROOT.number())
+          - pattern: CompiledPass::from_bitcode(generated::BITCODE, vec![$ROOT.number()])
           - pattern: $ROOT.number()
-          - pattern: Ok($EXPR)
     - any:
         - kind: type_identifier
         - kind: identifier

@@ -1,0 +1,123 @@
+// Monotone demand-driven dead code elimination in Graphlog.
+//
+// Phase 1 identifies operations that produce a threaded state result.
+// Phase 2 saturates liveness from roots (pass root, terminators, symbols,
+// calls, volatile memory ops, and unthreaded side-effecting ops) along
+// def-use edges (`ir::op_dep`).
+// Phase 3 uses stratified negation (`!live(o)`) to populate `ir::erase_op(o)`.
+
+use std::{Nat, Pass, saturate};
+use dialects::{asm, builtin, ptr};
+use ir::{
+    OperationId, ValueId,
+    root, op, is_terminator, is_symbol, is_apply, has_resource_change, has_resource_effects,
+    is_promotable_alloc, op_dep, operand_bool, result, val_is_state, erase_op,
+};
+
+pub let has_state_result(o: OperationId): Prop;
+pub let has_any_result(o: OperationId): Prop;
+pub let live(o: OperationId): Prop;
+
+pub let mark_state_res = |o: OperationId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(result(o, sl, v) && val_is_state(v), has_state_result(o))
+};
+
+pub let mark_any_res = |o: OperationId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(result(o, sl, v), has_any_result(o))
+};
+
+pub let seed_root = |o: OperationId| {
+    Rewrite::InferCond(root(o), live(o))
+};
+
+pub let seed_terminator = |o: OperationId| {
+    Rewrite::InferCond(is_terminator(o), live(o))
+};
+
+pub let seed_symbol = |o: OperationId| {
+    Rewrite::InferCond(is_symbol(o), live(o))
+};
+
+pub let seed_apply = |o: OperationId| {
+    Rewrite::InferCond(is_apply(o), live(o))
+};
+
+pub let seed_assume = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(builtin::assume)), live(o))
+};
+
+pub let seed_vcall = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::vcall<[], []>)), live(o))
+};
+
+pub let seed_vcall_ind = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::vcall_indirect<Unit, [], []>)), live(o))
+};
+
+pub let seed_asm_section = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::section)), live(o))
+};
+
+pub let seed_asm_symbol = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::symbol)), live(o))
+};
+
+pub let seed_asm_literal = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::literal)), live(o))
+};
+
+pub let seed_asm_data_reloc = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(asm::data_reloc)), live(o))
+};
+
+pub let seed_volatile_load = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(ptr::load<Unit>)) && operand_bool(o, 1, true), live(o))
+};
+
+pub let seed_volatile_store = |o: OperationId| {
+    Rewrite::InferCond(op(o, kind_of(ptr::store<Unit>)) && operand_bool(o, 2, true), live(o))
+};
+
+pub let seed_unthreaded_effect = |o: OperationId| {
+    Rewrite::InferCond(
+        has_resource_change(o)
+            && !has_state_result(o)
+            && !is_promotable_alloc(o),
+        live(o),
+    )
+};
+
+pub let seed_void_resource_effect = |o: OperationId| {
+    Rewrite::InferCond(has_resource_effects(o) && !has_any_result(o), live(o))
+};
+
+pub let propagate_live = |user: OperationId, producer: OperationId| {
+    Rewrite::InferCond(live(user) && op_dep(user, producer), live(producer))
+};
+
+pub let mark_dead = |o: OperationId, k: OperationKind| {
+    Rewrite::InferCond(op(o, k) && !live(o), erase_op(o))
+};
+
+pub fn run() -> Pass<()> {
+    saturate([mark_state_res, mark_any_res]);
+    saturate([
+        seed_root,
+        seed_terminator,
+        seed_symbol,
+        seed_apply,
+        seed_assume,
+        seed_vcall,
+        seed_vcall_ind,
+        seed_asm_section,
+        seed_asm_symbol,
+        seed_asm_literal,
+        seed_asm_data_reloc,
+        seed_volatile_load,
+        seed_volatile_store,
+        seed_unthreaded_effect,
+        seed_void_resource_effect,
+        propagate_live,
+    ]);
+    saturate([mark_dead])
+}

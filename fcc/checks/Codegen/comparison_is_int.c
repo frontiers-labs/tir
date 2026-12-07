@@ -11,9 +11,9 @@ int compare(int a)
     return a < 2;
 }
 
-// CHECK-LABEL: func.func @compare
-// CHECK: %[[P:[0-9]+]] = cmpi {{.*}} : !i1
-// CHECK: extui %[[P]]{{.*}} : !i32
+// CHECK-LABEL: func.func("compare",
+// CHECK: %[[P:[0-9]+]] = builtin.cmpi({{.*}}) : !i1
+// CHECK: builtin.extui(%[[P]]{{.*}}) : !i32
 
 int compound(int c)
 {
@@ -22,7 +22,7 @@ int compound(int c)
     return d;
 }
 
-// CHECK-LABEL: func.func @compound
-// CHECK: cmpi {{.*}} : !i1
-// CHECK: extui {{.*}} : !i32
-// CHECK: xori
+// CHECK-LABEL: func.func("compound",
+// CHECK: builtin.cmpi({{.*}}) : !i1
+// CHECK: builtin.extui({{.*}}) : !i32
+// CHECK: builtin.xori

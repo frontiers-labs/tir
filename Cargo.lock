@@ -636,14 +636,13 @@ dependencies = [
  "chumsky",
  "clap",
  "criterion",
+ "graphlog-lang",
  "logos",
  "regex",
  "tir",
  "tir-adt",
  "tir-arm64",
  "tir-bench",
- "tir-cdsl",
- "tir-egglog",
  "tir-riscv",
  "tir-symbolic",
  "tir-x86_64",
@@ -817,11 +816,10 @@ name = "graphlog-core"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "fearless_simd",
  "proptest",
  "tir-adt",
  "tir-bench",
- "tir-cdsl",
- "tir-egglog",
 ]
 
 [[package]]
@@ -834,10 +832,10 @@ dependencies = [
  "graphlog-macros",
  "logos",
  "proptest",
+ "serde",
+ "serde_json",
  "tir-bench",
- "tir-cdsl",
  "tir-cst",
- "tir-egglog",
 ]
 
 [[package]]
@@ -2019,13 +2017,13 @@ name = "tir"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "graphlog-core",
+ "graphlog-lang",
  "linkme",
  "logos",
  "smallvec",
  "tir-adt",
  "tir-bench",
- "tir-cdsl",
- "tir-egglog",
  "tir-macros",
  "tir-symbolic",
 ]
@@ -2045,7 +2043,6 @@ name = "tir-arm64"
 version = "0.1.0"
 dependencies = [
  "tir",
- "tir-egglog",
  "tmdl",
 ]
 
@@ -2074,34 +2071,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "tir-cdsl"
-version = "0.1.0"
-dependencies = [
- "chumsky",
- "criterion",
- "logos",
- "serde",
- "serde_json",
- "tir-bench",
- "tir-cdsl-core",
- "tir-cst",
- "tir-egglog",
-]
-
-[[package]]
-name = "tir-cdsl-core"
-version = "0.1.0"
-
-[[package]]
 name = "tir-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "graphlog-core",
+ "graphlog-lang",
  "tir",
  "tir-arm64",
- "tir-cdsl",
- "tir-egglog",
  "tir-gpu",
  "tir-llvm",
  "tir-riscv",
@@ -2120,14 +2098,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tir-egglog"
-version = "0.1.0"
-dependencies = [
- "fearless_simd",
- "tir-adt",
-]
-
-[[package]]
 name = "tir-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -2143,8 +2113,8 @@ dependencies = [
 name = "tir-gpu"
 version = "0.1.0"
 dependencies = [
+ "graphlog-lang",
  "tir",
- "tir-cdsl",
  "tir-symbolic",
  "tmdl",
 ]
@@ -2190,7 +2160,6 @@ dependencies = [
 name = "tir-llvm"
 version = "0.1.0"
 dependencies = [
- "chumsky",
  "logos",
  "tir",
 ]
@@ -2209,7 +2178,6 @@ name = "tir-riscv"
 version = "0.1.0"
 dependencies = [
  "tir",
- "tir-egglog",
  "tmdl",
 ]
 
@@ -2225,10 +2193,9 @@ name = "tir-symbolic"
 version = "0.1.0"
 dependencies = [
  "chumsky",
+ "graphlog-core",
  "smallvec",
  "tir-adt",
- "tir-cdsl",
- "tir-egglog",
 ]
 
 [[package]]
@@ -2236,6 +2203,8 @@ name = "tir-unit-tests"
 version = "0.1.0"
 dependencies = [
  "fcc",
+ "graphlog-core",
+ "graphlog-lang",
  "logos",
  "proptest",
  "serde_json",
@@ -2244,9 +2213,7 @@ dependencies = [
  "tir-adt",
  "tir-arm64",
  "tir-capi",
- "tir-cdsl",
  "tir-cli",
- "tir-egglog",
  "tir-jit",
  "tir-lit",
  "tir-llvm",
@@ -2276,7 +2243,6 @@ name = "tir-x86_64"
 version = "0.1.0"
 dependencies = [
  "tir",
- "tir-egglog",
  "tmdl",
 ]
 
@@ -2288,6 +2254,8 @@ dependencies = [
  "chumsky",
  "clap",
  "criterion",
+ "graphlog-core",
+ "graphlog-lang",
  "prettyplease",
  "proc-macro2",
  "quote",
@@ -2297,8 +2265,6 @@ dependencies = [
  "syn 2.0.118",
  "tir-adt",
  "tir-bench",
- "tir-cdsl",
- "tir-egglog",
  "tir-symbolic",
  "toml 0.9.12+spec-1.1.0",
 ]

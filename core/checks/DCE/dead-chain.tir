@@ -3,20 +3,22 @@
 // A pure SSA chain feeding nothing is erased; an effectful call with an unread
 // result survives.
 
-module {
-  %fn_g = func.func @g(%0: !i32) -> !i32 {
-    func.return %0
-  }
-  %fn_f = func.func @f(%1: !i32) -> !i32 {
-    %2 = constant {value = 3} : !i32
-    %3 = addi %1, %2 : !i32
-    %4 = func.call %fn_g(%1 : !i32) -> !i32
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %fn_g = func.func("g", !i32, {
+    ^bb0(%0: !i32):
+    func.return(some(%0), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%1: !i32):
+    %2 = builtin.constant(3) : !i32
+    %3 = builtin.addi(%1, %2, none, none) : !i32
+    %4 = func.call(%fn_g, %1, []) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
 // CHECK-NOT: constant
-// CHECK: %{{[0-9]+}} = func.call %{{[0-9]+}}(%{{[0-9]+}} : !i32) -> !i32
-// CHECK: func.return
+// CHECK: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, []) : !i32
+// CHECK: func.return(

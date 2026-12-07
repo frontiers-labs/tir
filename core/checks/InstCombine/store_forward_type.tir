@@ -3,17 +3,18 @@
 // The extents agree but the types do not: forwarding would read the bits of a
 // float as an integer.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p, %1: !f32) -> !i32 {
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !ptr.p, %1: !f32):
     %2 = state.entry_state : !state<memory>
-    %3 = ptr.store %1, %0 state(%2)
-    %4 = ptr.load %0 state(%3) : !i32
-    func.return %4
-  }
-  module_end
-}
+    %3 = ptr.store(%1, %0, false, %2) : !state<memory>
+    %4 = ptr.load(%0, false, %3) : !i32
+    func.return(some(%4), [])
+  }) : !fn<(!ptr.p, !f32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f
+// CHECK-LABEL: func.func("f",
 // CHECK: %[[STATE:[0-9]+]] = ptr.store
-// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load {{.*}} state(%[[STATE]])
-// CHECK-NEXT: func.return %[[READ]]
+// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load({{.*}}, false, %[[STATE]])
+// CHECK-NEXT: func.return(some(%[[READ]]), [])

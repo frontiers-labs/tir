@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use tir_symbolic::term::{ctor, no_carrier, valid};
 
-use crate::attributes::AttributeValue;
+use crate::expr::{ExprId, ExprView};
 use crate::parse::common::Cursor;
 use crate::ty::{Ctor, Kind, Param, Terms, TypeArg, TypeCtor, TypeSpelling};
-use crate::{Context, Error, IRFormatter, Operation, Symbol, TypeId, Visibility, dialect};
+use crate::{Context, Error, Symbol, TypeId, Visibility, dialect};
 
 use crate as tir;
 
@@ -398,22 +398,30 @@ pub fn substitute(
 
 const PARAM_KINDS: [&str; 4] = ["fields", "data", "nat", "bool"];
 
-// `type.def !Name<params> layout {packed} = !body`.
-//
-// A definition with no body is incomplete: a pointer can point at it, nothing
-// can hold it.
-__cdsl_type_TypeDefOp!();
+#[allow(dead_code, unused_imports)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/type_def_ops.rs"));
+}
+
+pub type TypeDefOp = generated::DefOp;
+pub type TypeDefOpBuilder = generated::DefOpBuilder;
 
 /// A `type.def` of `name` with `body`, or an incomplete one.
 pub fn type_def(context: &Context, name: &str, body: Option<TypeId>) -> TypeDefOpBuilder {
-    let builder = TypeDefOpBuilder::new(context).sym_name(name);
-    match body {
+    let none = context.expr(ExprView::Option(None));
+    let body_expr = match body {
         Some(body) => {
             define(context, name, body);
-            builder.body(body)
+            let ty = context.expr(ExprView::Type(body));
+            context.expr(ExprView::Option(Some(ty)))
         }
-        None => builder,
-    }
+        None => none,
+    };
+    TypeDefOpBuilder::new(context)
+        .str(name)
+        .operand(none)
+        .operand(none)
+        .operand(body_expr)
 }
 
 pub(crate) fn define(context: &Context, name: &str, body: TypeId) {
@@ -421,16 +429,7 @@ pub(crate) fn define(context: &Context, name: &str, body: TypeId) {
     terms.define(terms.name(name), terms.kind(body));
 }
 
-impl TypeDefOpBuilder {
-    /// The `layout {..}` options: `packed` and `align` (in bits).
-    pub fn layout_options(self, options: BTreeMap<String, AttributeValue>) -> Self {
-        self.attr("layout", AttributeValue::Dict(Box::new(options)))
-    }
-}
-
 impl Symbol for TypeDefOp {
-    // A type's symbol is spelled with its `!`, so types and values never
-    // share a name.
     fn symbol_name(&self) -> String {
         format!("!{}", self.sym_name())
     }
@@ -452,56 +451,130 @@ impl Symbol for TypeDefOp {
     }
 }
 
+crate::register_op_interface!(TypeDefOp, Symbol);
+
 impl TypeDefOp {
+    pub fn sym_name(&self) -> String {
+        match self.0.operand_view(0) {
+            Some(ExprView::String(sym)) => self.0.context.resolve(sym),
+            _ => String::new(),
+        }
+    }
+
+    pub fn body(&self) -> Option<TypeId> {
+        match self.0.operand_view(3)? {
+            ExprView::Option(Some(inner)) => match self.0.context.view().expr(inner) {
+                ExprView::Type(ty) => Some(ty),
+                _ => None,
+            },
+            ExprView::Type(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
     /// The generic parameters as `(name, kind)`.
     pub fn params(&self) -> Vec<(String, String)> {
-        let Some(AttributeValue::Array(params)) = self.attr("params") else {
+        let ctx = &self.0.context;
+        let ir = ctx.view();
+        let list_expr = match self.0.operand_view(1) {
+            Some(ExprView::Option(Some(inner))) => ir.expr(inner),
+            Some(v @ ExprView::List(_)) => v,
+            _ => return vec![],
+        };
+        let ExprView::List(params) = list_expr else {
             return vec![];
         };
         params
             .iter()
-            .filter_map(|param| match param {
-                AttributeValue::Array(param) => match &**param {
-                    [AttributeValue::Str(name), AttributeValue::Str(kind), ..] => {
-                        Some((name.to_string(), kind.to_string()))
-                    }
-                    _ => None,
-                },
+            .filter_map(|&param| match ir.expr(param) {
+                ExprView::String(sym) => {
+                    let text = ctx.resolve(sym);
+                    let (name, kind) = text
+                        .split_once(':')
+                        .map_or((text.as_str(), "data"), |(n, k)| (n.trim(), k.trim()));
+                    Some((name.to_string(), kind.to_string()))
+                }
+                ExprView::List(items) if items.len() >= 2 => {
+                    let ExprView::String(name) = ir.expr(items[0]) else {
+                        return None;
+                    };
+                    let ExprView::String(kind) = ir.expr(items[1]) else {
+                        return None;
+                    };
+                    Some((ctx.resolve(name), ctx.resolve(kind)))
+                }
+                ExprView::Term { args, .. } if args.len() >= 2 => {
+                    let ExprView::String(name) = ir.expr(args[0]) else {
+                        return None;
+                    };
+                    let ExprView::String(kind) = ir.expr(args[1]) else {
+                        return None;
+                    };
+                    Some((ctx.resolve(name), ctx.resolve(kind)))
+                }
                 _ => None,
             })
             .collect()
     }
 
     /// The default of parameter `index`, for a constructor's optional one.
-    pub fn param_default(&self, index: usize) -> Option<AttributeValue> {
-        let Some(AttributeValue::Array(params)) = self.attr("params") else {
+    pub fn param_default(&self, index: usize) -> Option<ExprId> {
+        let ir = self.0.context.view();
+        let list_expr = match self.0.operand_view(1)? {
+            ExprView::Option(Some(inner)) => ir.expr(inner),
+            v @ ExprView::List(_) => v,
+            _ => return None,
+        };
+        let ExprView::List(params) = list_expr else {
             return None;
         };
-        match params.get(index)? {
-            AttributeValue::Array(param) => param.get(2).cloned(),
+        match ir.expr(*params.get(index)?) {
+            ExprView::List(items) => items.get(2).copied(),
+            ExprView::Term { args, .. } => args.get(2).copied(),
             _ => None,
         }
     }
 
-    /// The `layout {..}` options.
-    pub fn layout_options(&self) -> BTreeMap<String, AttributeValue> {
-        match self.attr("layout") {
-            Some(AttributeValue::Dict(options)) => *options,
-            _ => BTreeMap::new(),
+    /// The `layout` options encoded in operand 2 (`type.layout` term or option thereof).
+    pub fn layout_options(&self) -> BTreeMap<String, ExprId> {
+        let mut out = BTreeMap::new();
+        let ctx = &self.0.context;
+        let ir = ctx.view();
+        let layout_expr = match self.0.operand_view(2) {
+            Some(ExprView::Option(Some(inner))) => ir.expr(inner),
+            Some(v) => v,
+            None => return out,
+        };
+        if let ExprView::Term { args, .. } = layout_expr {
+            for &arg in args.iter() {
+                if let ExprView::Term { name, args: kv } = ir.expr(arg)
+                    && kv.len() == 1
+                {
+                    out.insert(ctx.resolve(name), kv[0]);
+                } else if let ExprView::List(kv) = ir.expr(arg)
+                    && kv.len() == 2
+                    && let ExprView::String(k) = ir.expr(kv[0])
+                {
+                    out.insert(ctx.resolve(k), kv[1]);
+                }
+            }
         }
+        out
     }
 
     pub fn packed(&self) -> bool {
-        self.layout_options().get("packed") == Some(&AttributeValue::Bool(true))
+        self.layout_options()
+            .get("packed")
+            .is_some_and(|&e| matches!(self.0.context.view().expr(e), ExprView::Bool(true)))
     }
 
     /// The alignment the options raise the definition to, in bits.
     pub fn align(&self) -> Option<u64> {
-        self.layout_options()
-            .get("align")?
-            .as_int()?
-            .try_into()
-            .ok()
+        let &expr = self.layout_options().get("align")?;
+        match self.0.context.view().expr(expr) {
+            ExprView::Int(n) => u64::try_from(n).ok(),
+            _ => None,
+        }
     }
 
     /// The body with `args` for the parameters: what `!Name<args>` stands for.
@@ -514,145 +587,6 @@ impl TypeDefOp {
             .ok()?
             .as_type()
     }
-
-    fn custom_print(&self, fmt: &mut IRFormatter) -> Result<(), std::fmt::Error> {
-        let context = self.0.context.clone();
-        fmt.write(format!("type.def !{}", self.sym_name()))?;
-        let params = self.params();
-        if !params.is_empty() {
-            fmt.write("<")?;
-            for (index, (name, kind)) in params.iter().enumerate() {
-                if index > 0 {
-                    fmt.write(", ")?;
-                }
-                fmt.write(format!("{name}: {kind}"))?;
-                if let Some(default) = self.param_default(index) {
-                    fmt.write(" = ")?;
-                    default.print(fmt, &context)?;
-                }
-            }
-            fmt.write(">")?;
-        }
-        let options = self.layout_options();
-        if !options.is_empty() {
-            fmt.write(" layout {")?;
-            for (index, (key, value)) in options.iter().enumerate() {
-                if index > 0 {
-                    fmt.write(", ")?;
-                }
-                fmt.write(key)?;
-                if *value != AttributeValue::Bool(true) {
-                    fmt.write(" = ")?;
-                    value.print(fmt, &context)?;
-                }
-            }
-            fmt.write("}")?;
-        }
-        fmt.set_type_params(params.into_iter().map(|(name, _)| name).collect());
-        if let Some(body) = self.body() {
-            fmt.write(" = ")?;
-            context.registry().print_type(body, fmt)?;
-        }
-        fmt.set_type_params(vec![]);
-        fmt.write("\n")
-    }
-
-    fn custom_parse(
-        parser: &mut tir::parse::text::Parser,
-        context: &Context,
-    ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
-        if !parser.parse_token("!") {
-            return Err((parser.span(), Error::ExpectedToken("!")));
-        }
-        let name = parser
-            .parse_ident()
-            .ok_or_else(|| (parser.span(), Error::ExpectedToken("type name")))?
-            .to_string();
-        let name = parser.parse_renamed(&name).unwrap_or(name);
-        let params = parser
-            .parse_delimited("<", ">", |parser| {
-                let name = parser
-                    .parse_ident()
-                    .ok_or_else(|| (parser.span(), Error::ExpectedToken("parameter name")))?
-                    .to_string();
-                if !parser.parse_token(":") {
-                    return Err((parser.span(), Error::ExpectedToken(":")));
-                }
-                let kind = parser
-                    .parse_ident()
-                    .ok_or_else(|| (parser.span(), Error::ExpectedToken("parameter kind")))?
-                    .to_string();
-                let default = match parser.parse_token("=") {
-                    true => Some(
-                        parser
-                            .parse_attribute_value(context)?
-                            .ok_or_else(|| (parser.span(), Error::ExpectedToken("a default")))?,
-                    ),
-                    false => None,
-                };
-                Ok((name, kind, default))
-            })?
-            .unwrap_or_default();
-        parser.type_defs.insert(name.clone());
-        let mut builder =
-            TypeDefOpBuilder::new(context).attr("sym_name", AttributeValue::from(name.as_str()));
-        if !params.is_empty() {
-            let params: Vec<AttributeValue> = params
-                .iter()
-                .map(|(name, kind, default)| {
-                    let mut param = vec![
-                        AttributeValue::from(name.as_str()),
-                        AttributeValue::from(kind.as_str()),
-                    ];
-                    param.extend(default.clone());
-                    AttributeValue::Array(param.into())
-                })
-                .collect();
-            builder = builder.attr("params", AttributeValue::Array(params.into()));
-        }
-
-        let mark = parser.pos();
-        if parser.parse_token("layout")
-            && let Some(options) = parser.parse_delimited("{", "}", |parser| {
-                let key = parser
-                    .parse_ident()
-                    .ok_or_else(|| (parser.span(), Error::ExpectedToken("layout option")))?
-                    .to_string();
-                let value = match parser.parse_token("=") {
-                    true => parser
-                        .parse_attribute_value(context)?
-                        .ok_or_else(|| (parser.span(), Error::ExpectedToken("attribute")))?,
-                    false => AttributeValue::Bool(true),
-                };
-                Ok((key, value))
-            })?
-        {
-            builder = builder.layout_options(options.into_iter().collect());
-        } else {
-            parser.set_pos(mark);
-        }
-
-        let enclosing = std::mem::replace(
-            &mut parser.type_params,
-            params.into_iter().map(|(name, ..)| name).collect(),
-        );
-        let body = match parser.parse_token("=") {
-            true => Some(
-                parser
-                    .parse_type(context)
-                    .and_then(|body| body.ok_or_else(|| (parser.span(), Error::ExpectedType))),
-            ),
-            false => None,
-        };
-        parser.type_params = enclosing;
-        if let Some(body) = body {
-            let body = body?;
-            define(context, &name, body);
-            builder = builder.attr("body", AttributeValue::Type(body));
-        }
-
-        Ok(Box::new(builder.build()))
-    }
 }
 
 impl TypeDefOp {
@@ -661,7 +595,7 @@ impl TypeDefOp {
     pub fn is_core_type_name(context: &Context, name: &str) -> bool {
         let terms = context.terms();
         let registry = context.registry();
-        registry.get_type_parser("builtin", name).is_ok()
+        registry.type_parser("builtin", name).is_some()
             || terms.ctor_named("builtin", name).is_some()
             || terms.ctor_named("type", name).is_some()
             || registry

@@ -7,10 +7,10 @@ compare_exchange:
 	cmpxchg rax, r9
 	cmpxchg r8, rbx
 
-# CHECK:      asm.symbol {name = "compare_exchange"}
-# CHECK-NEXT: x86_64.cmpxchg {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.cmpxchg {dst = rax, src = r9}
-# CHECK-NEXT: x86_64.cmpxchg {dst = r8, src = rbx}
+# CHECK:      asm.symbol("compare_exchange", {
+# CHECK-NEXT: x86_64.cmpxchg(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.cmpxchg(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 9))
+# CHECK-NEXT: x86_64.cmpxchg(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 3))
 
 # ENC:      [0x48, 0x0F, 0xB1, 0xD8]
 # ENC:      [0x4C, 0x0F, 0xB1, 0xC8]

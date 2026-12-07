@@ -1,0 +1,51 @@
+
+use std::{Nat, List, append};
+
+pub let r#yield<ts: List<Type>> = Operation {
+    name: "scf.yield",
+    operands: ports("values", ts),
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};
+
+pub let r#loop<ts: List<Type>, us: List<Type>> = Operation {
+    name: "scf.loop",
+    operands: append(ports("inits", ts), [port("body", ExprTy::Region)]),
+    results: us,
+    interfaces: [Interface::ExitScope, Interface::Theta],
+    ..op
+};
+
+pub let r#switch<w: Nat, ts: List<Type>, us: List<Type>> = Operation {
+    name: "scf.switch",
+    operands: append(
+        [port("predicate", Integer<w>), port("cases", ExprTy::List(ExprTy::Int))],
+        append(ports("inputs", ts), [port("arms", ExprTy::List(ExprTy::Region))]),
+    ),
+    results: us,
+    interfaces: [Interface::ExitScope, Interface::Gamma],
+    ..op
+};
+
+pub let r#for<c: Type, ts: List<Type>, us: List<Type>> = Operation {
+    name: "scf.for",
+    operands: append(
+        [port("lb", c), port("ub", c), port("step", c)],
+        append(ports("inits", ts), [port("body", ExprTy::Region)]),
+    ),
+    results: us,
+    interfaces: [Interface::ExitScope, Interface::Theta, Interface::CountedLoop],
+    ..op
+};
+
+pub let ordered_for<c: Type, ts: List<Type>, us: List<Type>> = Operation {
+    name: "scf.ordered_for",
+    operands: append(
+        [port("lb", c), port("ub", c), port("step", c)],
+        append(ports("inits", ts), [port("body", ExprTy::Region)]),
+    ),
+    results: us,
+    interfaces: [Interface::ExitScope, Interface::CountedLoop],
+    ..op
+};

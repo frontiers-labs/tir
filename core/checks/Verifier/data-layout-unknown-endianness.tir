@@ -4,6 +4,6 @@
 
 // Byte order is little or big; nothing else is a byte order.
 
-module {layout.spec = #layout.spec<endianness = "middle">} {
-  module_end
-}
+builtin.module({
+  builtin.module_end
+}) @{layout.spec = #layout.spec(#layout.opt("endianness", "middle"))}

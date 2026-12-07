@@ -7,28 +7,30 @@
 // along it, so the reader walks a different order of the same graph, verifies
 // it, and computes the same result.
 
-module {
-  %f = func.func @f(%p: !i32) -> !i32 {
-    %a = addi %p, %p : !i32
-    %b = subi %p, %p : !i32
-    %c = muli %p, %p : !i32
-    %d = addi %a, %b : !i32
-    %e = addi %d, %c : !i32
+builtin.module({
+  %f = func.func("f", !i32, {
+    (%p: !i32):
+    %a = builtin.addi(%p, %p, none, none) : !i32
+    %b = builtin.subi(%p, %p, none, none) : !i32
+    %c = builtin.muli(%p, %p) : !i32
+    %d = builtin.addi(%a, %b, none, none) : !i32
+    %e = builtin.addi(%d, %c, none, none) : !i32
     -> %e
-  }
-  module_end
-}
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK:      %[[A:[0-9]+]] = addi
-// CHECK-NEXT: %[[B:[0-9]+]] = subi
-// CHECK-NEXT: %[[C:[0-9]+]] = muli
-// CHECK-NEXT: %[[D:[0-9]+]] = addi %[[A]], %[[B]]
-// CHECK-NEXT: %[[E:[0-9]+]] = addi %[[D]], %[[C]]
+// CHECK:      %[[A:[0-9]+]] = builtin.addi
+// CHECK-NEXT: %[[B:[0-9]+]] = builtin.subi
+// CHECK-NEXT: %[[C:[0-9]+]] = builtin.muli
+// CHECK-NEXT: %[[D:[0-9]+]] = builtin.addi(%[[A]], %[[B]], none, none)
+// CHECK-NEXT: %[[E:[0-9]+]] = builtin.addi(%[[D]], %[[C]], none, none)
 // CHECK-NEXT: -> %[[E]]
 
-// SEED:      func.func @f
-// SEED-NEXT: muli
-// SEED-NEXT: subi
-// SEED-NEXT: addi
-// SEED-NEXT: addi
-// SEED-NEXT: addi
+// SEED:      func.func("f",
+// SEED-NEXT: (%{{[0-9]+}}: !i32):
+// SEED-NEXT: builtin.muli
+// SEED-NEXT: builtin.subi
+// SEED-NEXT: builtin.addi
+// SEED-NEXT: builtin.addi
+// SEED-NEXT: builtin.addi

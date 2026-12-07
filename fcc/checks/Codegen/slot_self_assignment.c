@@ -16,4 +16,4 @@ int carry(int a)
     return loc;
 }
 
-// CHECK: func.func @carry
+// CHECK: func.func("carry",

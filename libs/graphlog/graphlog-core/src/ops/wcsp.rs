@@ -28,7 +28,7 @@ use crate::types::{CtorId, Error, Type};
 const INF: i64 = i64::MAX / 4;
 const UNMAPPED: u32 = u32::MAX;
 const R2_MAX_MATRIX: usize = 64;
-const BACKTRACK_BUDGET: usize = 65_536;
+const BACKTRACK_BUDGET: usize = 2_048;
 
 /// Optional compressed class-based domain specification avoiding O(N_vars * N_regs) Cartesian
 /// domain materialization.

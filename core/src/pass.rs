@@ -1,15 +1,11 @@
+use graphlog_core::{ExternRegistry, Program, vm};
 use linkme::distributed_slice;
 
-use crate::{Context, OpId, Operation, RegionKind};
+use crate::{Context, NativeIdentity, OpId, Operation, RegionKind};
 
 /// A pass made available to the pipeline parser by name.
-///
-/// Backends and libraries contribute entries with [`crate::register_pass!`]; the opt
-/// tool builds pipelines purely from this registry, so adding a pass never
-/// requires touching the tool.
 pub struct PassInfo {
     pub name: &'static str,
-    /// Builds the pass from the text a pipeline spelled between `<` and `>`.
     pub ctor: fn(&str) -> Result<Box<dyn Pass>, String>,
 }
 
@@ -24,11 +20,6 @@ pub fn registered_passes() -> Vec<&'static str> {
     names
 }
 
-/// Register a pass under `name` so the pipeline parser can build it.
-///
-/// `ty` must implement [`Pass`] and expose a `new() -> Self` constructor. The
-/// three-argument form registers a pass a pipeline may parameterise as
-/// `name<args>`; `parse` turns that text into the pass.
 #[macro_export]
 macro_rules! register_pass {
     ($ty:ty, $name:expr) => {
@@ -65,20 +56,7 @@ macro_rules! register_pass {
     };
 }
 
-/// Validate an MLIR-style pipeline while pass execution is unavailable.
-///
-/// The grammar is a comma-separated list of elements:
-///
-/// ```text
-/// element := ident ('<' args '>')? ('(' list ')')?
-/// ```
-///
-/// A bare ident is a registered pass. An ident with `<args>` is a pass that
-/// parses those arguments itself, as `inline<40,5>` does. An ident with a
-/// parenthesised list nests that list inside every matching op, and the name
-/// may be dialect-qualified (`func.func`) or bare (`func`). `fixpoint` is the
-/// one reserved name: `fixpoint<3>(func.func(instcombine))` names a bounded
-/// repeated pipeline.
+/// Parse an MLIR-style pass pipeline specification.
 pub fn parse_pipeline(spec: &str) -> Result<PassManager, String> {
     let mut parser = PipelineParser {
         bytes: spec.as_bytes(),
@@ -182,7 +160,12 @@ impl PipelineParser<'_> {
             if args.is_some() {
                 return Err(format!("op nesting '{name}' takes no arguments"));
             }
-            return self.parse_nested(pm.nest_parsed(name));
+            let kind = crate::OP_SCHEMAS
+                .iter()
+                .find(|s| s.desc.name == name || s.name() == name)
+                .map(|s| (s.declaration)())
+                .ok_or_else(|| format!("unknown operation '{name}' in pass pipeline"))?;
+            return self.parse_nested(pm.nest_kind(kind));
         }
         let info = PASSES
             .iter()
@@ -208,7 +191,6 @@ impl PipelineParser<'_> {
 
 #[derive(Debug)]
 pub enum PassError {
-    /// The pass walks one body kind and the operation holds the other.
     RegionKind {
         pass: &'static str,
         op: String,
@@ -246,13 +228,6 @@ impl std::fmt::Display for PassError {
 impl std::error::Error for PassError {}
 
 #[derive(Debug, Clone, Copy)]
-/// Declares a pass's operation target.
-///
-/// Operation targets must be constructed from an operation type:
-///
-/// ```compile_fail
-/// let _ = tir::PassTarget::Operation("func.func");
-/// ```
 pub enum PassTarget {
     Any,
     Operation(OperationTarget),
@@ -260,37 +235,151 @@ pub enum PassTarget {
 
 #[derive(Debug, Clone, Copy)]
 pub struct OperationTarget {
-    dialect: &'static str,
-    name: &'static str,
-    kind: RegionKind,
+    kind: NativeIdentity,
+    region_kind: RegionKind,
 }
 
 impl PassTarget {
     pub fn operation<T: Operation>() -> Self {
         Self::operation_on::<T>(RegionKind::Any)
     }
-    pub fn operation_on<T: Operation>(kind: RegionKind) -> Self {
+
+    pub fn operation_on<T: Operation>(region_kind: RegionKind) -> Self {
         Self::Operation(OperationTarget {
-            dialect: T::dialect(),
-            name: T::name(),
-            kind,
+            kind: T::native_identity(),
+            region_kind,
         })
+    }
+}
+
+/// A compiled Graphlog pass ready for [`PassManager`] execution.
+pub struct CompiledPass {
+    program: Option<Program>,
+    args: Vec<u32>,
+    externs: ExternRegistry,
+    extern_kinds: Vec<NativeIdentity>,
+    backend: Option<std::sync::Arc<crate::backend_commit::BackendPassConfig>>,
+}
+
+impl CompiledPass {
+    /// No-op pass.
+    pub fn empty() -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            externs: ExternRegistry::new(),
+            extern_kinds: Vec::new(),
+            backend: None,
+        }
+    }
+
+    /// Build from decoded `GLOG` v1 bitcode with default builtin exec externs.
+    pub fn from_bitcode(bytes: &[u8], args: Vec<u32>) -> Result<Self, PassError> {
+        let program =
+            Program::from_bytes(bytes).map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+        Ok(Self {
+            program: Some(program),
+            args,
+            externs: default_builtin_externs(),
+            extern_kinds: Vec::new(),
+            backend: None,
+        })
+    }
+
+    pub fn with_externs(mut self, externs: ExternRegistry) -> Self {
+        self.externs = externs;
+        self
+    }
+
+    /// Attach typed [`NativeIdentity`] bindings for [`graphlog_core::ConstVal::ExternSlot`]s
+    /// emitted by `Emit<Rust>` for `OperationKind`.
+    pub fn with_extern_kinds(mut self, kinds: Vec<NativeIdentity>) -> Self {
+        self.extern_kinds = kinds;
+        self
+    }
+
+    pub(crate) fn bind_kinds(&mut self, context: &Context) -> Result<(), PassError> {
+        if !self.extern_kinds.is_empty()
+            && let Some(prog) = self.program.as_mut()
+        {
+            let slots: Vec<u32> = self
+                .extern_kinds
+                .iter()
+                .map(|&k| context.intern_kind(k))
+                .collect();
+            prog.bind_extern_slots(&slots)
+                .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_backend(
+        mut self,
+        backend: std::sync::Arc<crate::backend_commit::BackendPassConfig>,
+    ) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    pub fn program(&self) -> Option<&Program> {
+        self.program.as_ref()
+    }
+
+    pub fn externs(&self) -> &ExternRegistry {
+        &self.externs
+    }
+
+    /// Execute this compiled Graphlog program on an instantiated database.
+    pub fn execute_isolated(
+        &self,
+    ) -> Result<Option<(graphlog_core::Database, vm::VmResult)>, PassError> {
+        let Some(prog) = &self.program else {
+            return Ok(None);
+        };
+        let mut db = vm::instantiate(prog, &self.externs)
+            .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+        let res = vm::execute(&mut db, prog, &self.args)
+            .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+        Ok(Some((db, res)))
     }
 }
 
 pub trait Pass: Send {
     fn name(&self) -> &'static str;
+
     fn target(&self) -> PassTarget {
         PassTarget::Any
     }
 
-    /// Build a self-contained egglog executable bound to `root`.
-    fn schedule(&self, root: OpId) -> Result<tir_egglog::Executable, PassError>;
+    /// Build the compiled Graphlog program for `root`, or return `CompiledPass::empty()`.
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::empty())
+    }
+
+    /// Execute this pass against `context` rooted at `root`.
+    ///
+    /// Default implementation schedules the pass into a compiled Graphlog
+    /// program and executes it through the pass-agnostic VM runtime.
+    fn run_on(&self, context: &Context, root: OpId) -> Result<(), PassError> {
+        let mut compiled = self.schedule(root)?;
+        compiled.bind_kinds(context)?;
+        let Some(prog) = compiled.program() else {
+            return Ok(());
+        };
+        crate::vm_exec::execute_program(
+            context,
+            root,
+            prog,
+            &compiled.args,
+            &compiled.externs,
+            compiled.backend.as_deref(),
+        )
+    }
 }
 
 enum PipelineStep {
     Pass(Box<dyn Pass>),
-    Nest(String, PassManager),
+    Nest(NativeIdentity, PassManager),
     Repeat(u8, PassManager),
 }
 
@@ -316,7 +405,7 @@ impl PassManager {
     }
 
     pub fn nest<T: Operation>(&mut self) -> &mut PassManager {
-        self.nest_parsed(format!("{}.{}", T::dialect(), T::name()))
+        self.nest_kind(T::native_identity())
     }
 
     pub fn fixpoint(&mut self, cap: u8) -> &mut PassManager {
@@ -327,9 +416,8 @@ impl PassManager {
         }
     }
 
-    fn nest_parsed(&mut self, name: impl Into<String>) -> &mut PassManager {
-        self.steps
-            .push(PipelineStep::Nest(name.into(), Self::new()));
+    fn nest_kind(&mut self, kind: NativeIdentity) -> &mut PassManager {
+        self.steps.push(PipelineStep::Nest(kind, Self::new()));
         match self.steps.last_mut() {
             Some(PipelineStep::Nest(_, pipeline)) => pipeline,
             _ => unreachable!(),
@@ -350,47 +438,30 @@ impl PassManager {
                 PipelineStep::Pass(pass) => {
                     let op = context.get_op(root);
                     if let PassTarget::Operation(target) = pass.target() {
-                        if op.name().as_str() != target.name
-                            || op.dialect().as_str() != target.dialect
-                        {
+                        if op.kind() != target.kind {
                             continue;
                         }
-                        if target.kind != RegionKind::Any
+                        if target.region_kind != RegionKind::Any
                             && op.regions().iter().any(|&region| {
                                 context.get_region(region).is_nodes()
-                                    != (target.kind == RegionKind::Nodes)
+                                    != (target.region_kind == RegionKind::Nodes)
                             })
                         {
                             return Err(PassError::RegionKind {
                                 pass: pass.name(),
                                 op: op.name().to_string(),
-                                expected: target.kind,
+                                expected: target.region_kind,
                             });
                         }
                     }
-                    let executable = pass.schedule(root)?;
-                    executable
-                        .run(&mut context.database_mut())
-                        .map_err(|error| match error {
-                            tir_egglog::Error::Diagnostic(message) => PassError::InvalidIR {
-                                pass: pass.name(),
-                                error: crate::Error::VerificationError(message),
-                            },
-                            other => PassError::InvalidRuleSet(other.to_string()),
-                        })?;
+                    pass.run_on(context, root)?;
                 }
-                PipelineStep::Nest(name, pipeline) => {
+                PipelineStep::Nest(target_kind, pipeline) => {
                     for id in crate::analysis::subtree_ops(context, &[root]) {
                         if id == root || !context.view().has_operation(id) {
                             continue;
                         }
-                        let op = context.get_op(id);
-                        let (dialect, operation) = name
-                            .split_once('.')
-                            .map_or((None, name.as_str()), |(d, n)| (Some(d), n));
-                        if op.name().as_str() == operation
-                            && dialect.is_none_or(|d| op.dialect().as_str() == d)
-                        {
+                        if context.view().operation_kind(id) == Some(*target_kind) {
                             pipeline.run_on_op_id(context, id)?;
                         }
                     }
@@ -412,3 +483,71 @@ impl PassManager {
 }
 
 pub fn report_pass_timing(_wall: std::time::Duration) {}
+
+fn default_builtin_externs() -> ExternRegistry {
+    use std::sync::Arc;
+    let mut externs = ExternRegistry::new();
+    externs.register(
+        "builtin.constant::exec",
+        Arc::new(|_tbl, args| args.first().copied()),
+    );
+    externs.register(
+        "builtin.addi::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a.wrapping_add(b))
+        }),
+    );
+    externs.register(
+        "builtin.subi::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a.wrapping_sub(b))
+        }),
+    );
+    externs.register(
+        "builtin.muli::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a.wrapping_mul(b))
+        }),
+    );
+    externs.register(
+        "builtin.andi::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a & b)
+        }),
+    );
+    externs.register(
+        "builtin.ori::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a | b)
+        }),
+    );
+    externs.register(
+        "builtin.xori::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a ^ b)
+        }),
+    );
+    externs.register(
+        "builtin.shli::exec",
+        Arc::new(|tbl, args| {
+            let a = tbl.resolve_int(*args.first()?)?;
+            let b = tbl.resolve_int(*args.get(1)?)?;
+            tbl.lookup_int(a.wrapping_shl(b as u32))
+        }),
+    );
+    externs.register("ptr.load::exec", Arc::new(|_tbl, _args| None));
+    externs.register("ptr.store::exec", Arc::new(|_tbl, _args| None));
+    externs
+}

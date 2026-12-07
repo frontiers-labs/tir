@@ -1,15 +1,23 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p, %1: !ptr.p, %2: !i8, %3: !i64) {
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p, %2: !i8, %3: !i64):
     %4 = state.entry_state : !state<memory>
-    %5 = ptr.memset %0, %2, %3 state(%4)
-    %6 = ptr.memcpy %1, %0, %3 state(%5)
-    func.return
-  }
-  module_end
-}
+    %5 = ptr.memset(%0, %2, %3, %4) : !state<memory>
+    %6 = ptr.memcpy(%1, %0, %3, %5) : !state<memory>
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !ptr.p, !i8, !i64) -> !unit>
+  builtin.module_end
+})
 
-// CHECK: %[[S0:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.memset %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} state(%[[S0]])
-// CHECK-NEXT: %{{[0-9]+}} = ptr.memcpy %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} state(%[[S1]])
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !unit, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i8, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: %{{[0-9]+}} = state.entry_state : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}} = ptr.memset(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}} = ptr.memcpy(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}) : !state<memory>
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !ptr.p, !i8, !i64) -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

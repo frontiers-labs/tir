@@ -1,0 +1,310 @@
+// Declarative RVSDG Control Tree Translation (Reissmann §5.1.2) in Graphlog.
+//
+// Runs Graphlog's native `dom_tree` (dominators + post-dominators), `scc`
+// (Tarjan SCCs), and `dataflow` (SIMD bitset backward liveness), then derives
+// bottom-up structural CFG -> Nodes reductions via stratified Datalog rules:
+// 1. Sweep unreachable blocks (`!reachable(b) -> ir::erase_block(b)`).
+// 2. Unify multiple return blocks into one exit (`ir::unify_returns(r)`).
+// 3. Lower `CountedLoop` block bodies (`ir::lower_ordered_for(op)`).
+// 4. Fold innermost SESE hammocks (`ir::fold_hammock(b, m)`).
+// 5. Fold innermost tail-controlled & head-controlled loops (`ir::fold_tail_loop`,
+//    `ir::fold_head_loop`).
+// 6. Fuse single-pred/single-succ chains (`ir::fuse_block(a, b)`).
+// 7. Convert single-block regions into `Nodes` + threaded memory state
+//    (`ir::convert_to_nodes(r, entry)`).
+
+use std::{Nat, Int, Option, Pass, saturate};
+use std::graph::{Direction, Meet, dataflow, dom_tree, scc};
+use ir::{
+    OperationId, RegionId, BlockId, ValueId, RegionMode,
+    block, cfg_edge, rev_edge, var_gen, var_kill,
+    entry_block, return_block, pred_count_one, succ_count_one, succ_count_multi,
+    branch_cond_blk, region, is_callable, is_counted_loop,
+    erase_block, unify_returns, fuse_block, fold_hammock,
+    fold_tail_loop, fold_head_loop, lower_ordered_for, convert_to_nodes,
+};
+
+// Native graph/dataflow outputs:
+pub let idom(node: BlockId, parent: BlockId): Prop;
+pub let dom_euler(node: BlockId, tin: Nat, tout: Nat): Prop;
+pub let ipdom(node: BlockId, parent: BlockId): Prop;
+pub let pdom_euler(node: BlockId, tin: Nat, tout: Nat): Prop;
+pub let scc_of(node: BlockId, comp: Nat): Prop;
+pub let in_cycle(node: BlockId): Prop;
+pub let live_in(blk: BlockId, var: ValueId): Prop;
+pub let live_out(blk: BlockId, var: ValueId): Prop;
+
+// Derived dominance, reachability, and loop structure:
+pub let reachable(b: BlockId): Prop;
+pub let dom(a: BlockId, b: BlockId): Prop;
+pub let back_edge(tail: BlockId, head: BlockId): Prop;
+pub let loop_header(head: BlockId): Prop;
+pub let loop_member(head: BlockId, blk: BlockId): Prop;
+pub let has_inner_loop(head: BlockId): Prop;
+pub let non_leaf_arm(branch_blk: BlockId, merge_blk: BlockId): Prop;
+pub let has_multi_return(r: RegionId): Prop;
+pub let has_multiple_blocks(r: RegionId): Prop;
+
+// ── Phase 1: Reachability, dominance, and natural loops ──────────────────────
+
+pub let mark_reachable = |b: BlockId, tin: Nat, tout: Nat| {
+    Rewrite::InferCond(dom_euler(b, tin, tout), reachable(b))
+};
+
+pub let dom_refl = |b: BlockId, tin: Nat, tout: Nat| {
+    Rewrite::InferCond(dom_euler(b, tin, tout), dom(b, b))
+};
+
+pub let dom_step = |b: BlockId, p: BlockId| {
+    Rewrite::InferCond(idom(b, p), dom(p, b))
+};
+
+pub let dom_trans = |a: BlockId, b: BlockId, c: BlockId| {
+    Rewrite::InferCond(dom(a, b) && dom(b, c), dom(a, c))
+};
+
+pub let find_back_edge = |tail: BlockId, head: BlockId| {
+    Rewrite::InferCond(cfg_edge(tail, head) && dom(head, tail), back_edge(tail, head))
+};
+
+pub let find_loop_header = |tail: BlockId, head: BlockId| {
+    Rewrite::InferCond(back_edge(tail, head), loop_header(head))
+};
+
+pub let loop_seed_head = |head: BlockId| {
+    Rewrite::InferCond(loop_header(head), loop_member(head, head))
+};
+
+pub let loop_seed_tail = |tail: BlockId, head: BlockId| {
+    Rewrite::InferCond(back_edge(tail, head), loop_member(head, tail))
+};
+
+pub let loop_grow = |head: BlockId, b: BlockId, s: BlockId| {
+    Rewrite::InferCond(
+        loop_member(head, s) && cfg_edge(b, s) && dom(head, b),
+        loop_member(head, b),
+    )
+};
+
+pub let mark_inner_loop = |outer: BlockId, inner: BlockId| {
+    Rewrite::InferCond(
+        loop_member(outer, inner) && loop_header(inner) && outer != inner,
+        has_inner_loop(outer),
+    )
+};
+
+pub let mark_multi_ret = |r: RegionId, b1: BlockId, b2: BlockId| {
+    Rewrite::InferCond(
+        return_block(r, b1) && return_block(r, b2) && reachable(b1) && reachable(b2) && b1 != b2,
+        has_multi_return(r),
+    )
+};
+
+pub let mark_multi_blk = |r: RegionId, b: BlockId, e: BlockId, pos: Int| {
+    Rewrite::InferCond(
+        entry_block(r, e) && block(b, r, pos) && reachable(b) && b != e,
+        has_multiple_blocks(r),
+    )
+};
+
+// A hammock `(b, m)` has a non-leaf arm if any successor `s` of `b` (with `s != m`)
+// does not directly end at `m` or has multiple predecessors or is a loop header.
+pub let bad_arm_succ = |b: BlockId, m: BlockId, s: BlockId, s2: BlockId| {
+    Rewrite::InferCond(
+        succ_count_multi(b)
+            && ipdom(b, m)
+            && cfg_edge(b, s)
+            && s != m
+            && cfg_edge(s, s2)
+            && s2 != m,
+        non_leaf_arm(b, m),
+    )
+};
+
+pub let bad_arm_multi_succ = |b: BlockId, m: BlockId, s: BlockId| {
+    Rewrite::InferCond(
+        succ_count_multi(b) && ipdom(b, m) && cfg_edge(b, s) && s != m && succ_count_multi(s),
+        non_leaf_arm(b, m),
+    )
+};
+
+pub let bad_arm_multi_pred = |b: BlockId, m: BlockId, s: BlockId| {
+    Rewrite::InferCond(
+        succ_count_multi(b) && ipdom(b, m) && cfg_edge(b, s) && s != m && !pred_count_one(s),
+        non_leaf_arm(b, m),
+    )
+};
+
+pub let bad_arm_loop = |b: BlockId, m: BlockId, s: BlockId| {
+    Rewrite::InferCond(
+        succ_count_multi(b) && ipdom(b, m) && cfg_edge(b, s) && s != m && loop_header(s),
+        non_leaf_arm(b, m),
+    )
+};
+
+pub let bad_arm_return = |r: RegionId, b: BlockId, m: BlockId, s: BlockId| {
+    Rewrite::InferCond(
+        succ_count_multi(b) && ipdom(b, m) && cfg_edge(b, s) && s != m && return_block(r, s),
+        non_leaf_arm(b, m),
+    )
+};
+
+// ── Phase 2: Stratified reduction selection ──────────────────────────────────
+
+pub let emit_erase_unreach = |r: RegionId, b: BlockId, pos: Int| {
+    Rewrite::InferCond(block(b, r, pos) && !reachable(b), erase_block(b))
+};
+
+pub let emit_unify_ret = |r: RegionId| {
+    Rewrite::InferCond(has_multi_return(r), unify_returns(r))
+};
+
+pub let emit_ordered_for = |r: RegionId, op: OperationId| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Blocks, op) && is_counted_loop(op),
+        lower_ordered_for(op),
+    )
+};
+
+// Innermost SESE hammock: `b` has >=2 successors, immediate post-dominator `m` (a real block),
+// and every arm successor `s != m` is a single-pred leaf block branching straight to `m`.
+pub let emit_hammock = |r: RegionId, b: BlockId, m: BlockId, pos: Int| {
+    Rewrite::InferCond(
+        reachable(b)
+            && succ_count_multi(b)
+            && ipdom(b, m)
+            && block(m, r, pos)
+            && !non_leaf_arm(b, m)
+            && !back_edge(b, m)
+            && !has_multi_return(r),
+        fold_hammock(b, m),
+    )
+};
+
+// Innermost single-block tail-controlled loop (`do-while`):
+pub let emit_tail_loop_t = |r: RegionId, h: BlockId, exit: BlockId| {
+    Rewrite::InferCond(
+        loop_header(h)
+            && !has_inner_loop(h)
+            && branch_cond_blk(h, h, exit)
+            && h != exit
+            && !has_multi_return(r),
+        fold_tail_loop(h, exit),
+    )
+};
+
+pub let emit_tail_loop_f = |r: RegionId, h: BlockId, exit: BlockId| {
+    Rewrite::InferCond(
+        loop_header(h)
+            && !has_inner_loop(h)
+            && branch_cond_blk(h, exit, h)
+            && h != exit
+            && !has_multi_return(r),
+        fold_tail_loop(h, exit),
+    )
+};
+
+// Innermost 2-block head-controlled loop (`while`):
+pub let emit_head_loop_t = |r: RegionId, h: BlockId, body: BlockId, exit: BlockId| {
+    Rewrite::InferCond(
+        loop_header(h)
+            && !has_inner_loop(h)
+            && branch_cond_blk(h, body, exit)
+            && body != h
+            && body != exit
+            && pred_count_one(body)
+            && succ_count_one(body)
+            && cfg_edge(body, h)
+            && !has_multi_return(r),
+        fold_head_loop(h, body, exit),
+    )
+};
+
+pub let emit_head_loop_f = |r: RegionId, h: BlockId, body: BlockId, exit: BlockId| {
+    Rewrite::InferCond(
+        loop_header(h)
+            && !has_inner_loop(h)
+            && branch_cond_blk(h, exit, body)
+            && body != h
+            && body != exit
+            && pred_count_one(body)
+            && succ_count_one(body)
+            && cfg_edge(body, h)
+            && !has_multi_return(r),
+        fold_head_loop(h, body, exit),
+    )
+};
+
+// Linear block fusion: `a -> b` with unique succ `b`, unique pred `a`, `a != b`, `!loop_header(b)`.
+pub let emit_fuse = |r: RegionId, a: BlockId, b: BlockId, pos: Int| {
+    Rewrite::InferCond(
+        reachable(a)
+            && reachable(b)
+            && block(a, r, pos)
+            && cfg_edge(a, b)
+            && a != b
+            && succ_count_one(a)
+            && pred_count_one(b)
+            && !loop_header(b)
+            && !has_multi_return(r),
+        fuse_block(a, b),
+    )
+};
+
+// Single-block function body -> convert to `Nodes` + thread memory state:
+pub let emit_to_nodes = |r: RegionId, owner: OperationId, e: BlockId| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Blocks, owner)
+            && is_callable(owner)
+            && entry_block(r, e)
+            && !has_multiple_blocks(r)
+            && !has_multi_return(r),
+        convert_to_nodes(r, e),
+    )
+};
+
+pub fn run(entry: BlockId, exit_sink: BlockId) -> Pass<()> {
+    dom_tree(cfg_edge, entry, Option::Some(idom), Option::None, Option::Some(dom_euler));
+    dom_tree(rev_edge, exit_sink, Option::Some(ipdom), Option::None, Option::Some(pdom_euler));
+    scc(cfg_edge, Option::Some(scc_of), Option::Some(in_cycle));
+    dataflow(
+        cfg_edge,
+        var_gen,
+        Option::Some(var_kill),
+        Direction::Backward,
+        Meet::Union,
+        Option::Some(live_in),
+        Option::Some(live_out),
+    );
+    saturate([
+        mark_reachable,
+        dom_refl,
+        dom_step,
+        dom_trans,
+        find_back_edge,
+        find_loop_header,
+        loop_seed_head,
+        loop_seed_tail,
+        loop_grow,
+        mark_inner_loop,
+        mark_multi_ret,
+        mark_multi_blk,
+        bad_arm_succ,
+        bad_arm_multi_succ,
+        bad_arm_multi_pred,
+        bad_arm_loop,
+        bad_arm_return,
+    ]);
+    saturate([
+        emit_erase_unreach,
+        emit_unify_ret,
+        emit_ordered_for,
+        emit_hammock,
+        emit_tail_loop_t,
+        emit_tail_loop_f,
+        emit_head_loop_t,
+        emit_head_loop_f,
+        emit_fuse,
+        emit_to_nodes,
+    ])
+}

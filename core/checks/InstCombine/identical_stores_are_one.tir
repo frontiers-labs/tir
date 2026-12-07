@@ -5,17 +5,19 @@
 // that rebuilt term is the first write itself — so the two are one write, and
 // the one that remains takes the state the pair was entered on.
 
-#layout_spec = #layout.spec<!i32 = {size = 32, abi = 32}, !i64 = {size = 64, abi = 64}, !ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!i32, [], 32, 32, none), #layout.entry(!i64, [], 64, 64, none), #layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %0 = func.func @twice(%1: !ptr.p, %2: !i32) {
-    ptr.store %2, %1
-    ptr.store %2, %1
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %0 = func.func("twice", !unit, {
+    ^bb0(%1: !ptr.p, %2: !i32):
+    ptr.store(%2, %1, false)
+    ptr.store(%2, %1, false)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !i32) -> !unit>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK-LABEL: func.func @twice(%[[ADDRESS:[0-9]+]]: !ptr.p, %[[DATA:[0-9]+]]: !i32)
-// CHECK-NEXT: ptr.store %[[DATA]], %[[ADDRESS]]
-// CHECK-NEXT: func.return
+// CHECK-LABEL: func.func("twice",
+// CHECK-NEXT: ^bb0(%[[ADDRESS:[0-9]+]]: !ptr.p, %[[DATA:[0-9]+]]: !i32):
+// CHECK-NEXT: ptr.store(%[[DATA]], %[[ADDRESS]], false)
+// CHECK-NEXT: func.return(

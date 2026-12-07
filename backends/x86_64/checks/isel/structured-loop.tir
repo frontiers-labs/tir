@@ -5,21 +5,22 @@
 // materialized into a register. The loop is the one the converter builds from
 // the back edge below.
 
-module {
-  %fn_accumulate = func.func @accumulate(%0: !i1, %1: !i64) -> !i64 {
-    %c = constant {value = 5} : !i64
-    cfg.br ^bb1(%1 : !i64)
+builtin.module({
+  %fn_accumulate = func.func("accumulate", !i64, {
+    ^bb0(%0: !i1, %1: !i64):
+    %c = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^bb1, [%1]))
   ^bb1(%acc: !i64):
-    cfg.cond_br %0, ^bb2, ^bb3
+    cfg.cond_br(%0, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %n = addi %acc, %c : !i64
-    cfg.br ^bb1(%n : !i64)
+    %n = builtin.addi(%acc, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%n]))
   ^bb3:
-    func.return %acc
-  }
-  module_end
-}
+    func.return(some(%acc), [])
+  }) : !fn<(!i1, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK: func.func @accumulate(
-// CHECK-NOT: x86_64.mov_imm {
-// CHECK: %{{[0-9]+}} = x86_64.lea_base_disp %{{[0-9]+}} {imm = 5} : !x86_64.GPR
+// CHECK: func.func("accumulate",
+// CHECK-NOT: x86_64.mov_imm({)
+// CHECK: %{{[0-9]+}} = x86_64.lea_base_disp(%{{[0-9]+}}, 5) : !x86_64.GPR

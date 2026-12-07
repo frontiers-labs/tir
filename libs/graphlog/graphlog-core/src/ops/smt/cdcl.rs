@@ -1,8 +1,6 @@
 //! Cache-friendly incremental CDCL SAT solver with flat clause arena, inline binary clauses,
 //! watched-literal blockers, 1-UIP conflict analysis, LBD clause management, and `solve_assuming`.
 
-use std::sync::OnceLock;
-
 /// A boolean variable indexing the solver's per-variable tables.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 #[repr(transparent)]
@@ -109,31 +107,10 @@ enum Conflict {
     Binary(Lit, Lit),
 }
 
-// ── SIMD literal scan helper (AVX-512 / AVX2 / scalar) ──────────────────────
+// ── SIMD literal scan helper via `fearless_simd` ────────────────────────────
 
 mod simd_lit {
-    use super::OnceLock;
-
-    struct LitKernels {
-        find_non_false: unsafe fn(*const u32, usize, *const i8) -> usize,
-    }
-
-    fn kernels() -> &'static LitKernels {
-        static K: OnceLock<LitKernels> = OnceLock::new();
-        K.get_or_init(|| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    return LitKernels {
-                        find_non_false: x86::avx2_find_non_false,
-                    };
-                }
-            }
-            LitKernels {
-                find_non_false: scalar_find_non_false,
-            }
-        })
-    }
+    use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
     // Finds the first index `k >= 2` in `lits` whose literal is not assigned false,
     // or `lits.len()` if all `lits[2..]` are false.
@@ -143,92 +120,50 @@ mod simd_lit {
         if len <= 2 {
             return len;
         }
-        // Short clauses (len <= 10) are faster with scalar scan; long learned clauses use SIMD.
         if len < 10 {
-            return scalar_find_non_false(lits.as_ptr(), len, assign.as_ptr());
+            return scalar_find_non_false(lits, assign, 2);
         }
-        // SAFETY: `lits` has length `len` and every variable index in `lits` is in bounds of `assign`.
-        unsafe { (kernels().find_non_false)(lits.as_ptr(), len, assign.as_ptr()) }
+        dispatch!(Level::new(), simd => find_non_false_simd(simd, lits, assign))
     }
 
     #[inline]
-    fn lit_is_false(lit: u32, assign_ptr: *const i8) -> bool {
-        // assign[v]: 0 = unassigned, 1 = true, -1 = false.
-        // lit is false iff (assign[v] == -1 && !neg) || (assign[v] == 1 && neg),
-        // i.e. assign[v] == if neg { 1 } else { -1 }.
-        let v = (lit >> 1) as usize;
-        // SAFETY: caller guarantees all literal variable indices are in bounds of `assign`.
-        let a = unsafe { *assign_ptr.add(v) };
+    fn lit_is_false(lit: u32, assign: &[i8]) -> bool {
+        let a = assign[(lit >> 1) as usize];
         let wanted_false = if (lit & 1) != 0 { 1i8 } else { -1i8 };
         a == wanted_false
     }
 
-    fn scalar_find_non_false(lits: *const u32, len: usize, assign: *const i8) -> usize {
-        let mut k = 2usize;
-        while k < len {
-            // SAFETY: `k < len`.
-            let l = unsafe { *lits.add(k) };
-            if !lit_is_false(l, assign) {
+    fn scalar_find_non_false(lits: &[u32], assign: &[i8], mut k: usize) -> usize {
+        while k < lits.len() {
+            if !lit_is_false(lits[k], assign) {
                 return k;
             }
             k += 1;
         }
-        len
+        lits.len()
     }
 
-    #[cfg(target_arch = "x86_64")]
-    mod x86 {
-        use std::arch::x86_64::*;
-
-        use super::lit_is_false;
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_find_non_false(
-            lits: *const u32,
-            len: usize,
-            assign: *const i8,
-        ) -> usize {
-            let mut k = 2usize;
-            let one = _mm256_set1_epi32(1);
-            let neg_one = _mm256_set1_epi32(-1);
-            let sign_shift = _mm256_set1_epi32(2);
-            while k + 8 <= len {
-                // SAFETY: `k + 8 <= len`, unaligned load of 8 packed `u32` literals.
-                let lv = unsafe { _mm256_loadu_si256(lits.add(k).cast::<__m256i>()) };
-                let vars = _mm256_srli_epi32::<1>(lv);
-                let negs = _mm256_and_si256(lv, one);
-                // wanted_false = 2 * neg - 1 in {-1, +1}.
-                let wanted = _mm256_sub_epi32(_mm256_mullo_epi32(negs, sign_shift), one);
-                // Gather 8 bytes from `assign` into 8 lanes (sign-extended i8 -> i32).
-                let mut a_arr = [0i32; 8];
-                let mut v_arr = [0u32; 8];
-                // SAFETY: stack arrays have 8 aligned elements.
-                unsafe { _mm256_storeu_si256(v_arr.as_mut_ptr().cast::<__m256i>(), vars) };
-                for i in 0..8 {
-                    // SAFETY: all literal variable indices are in bounds of `assign`.
-                    a_arr[i] = i32::from(unsafe { *assign.add(v_arr[i] as usize) });
-                }
-                // SAFETY: `a_arr` has 8 i32 elements.
-                let av = unsafe { _mm256_loadu_si256(a_arr.as_ptr().cast::<__m256i>()) };
-                let is_false = _mm256_cmpeq_epi32(av, wanted);
-                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(is_false)) as u32;
-                let non_false = (!mask) & 0xFF;
-                if non_false != 0 {
-                    return k + non_false.trailing_zeros() as usize;
-                }
-                let _ = neg_one;
-                k += 8;
+    #[inline(always)]
+    fn find_non_false_simd<S: Simd>(simd: S, lits: &[u32], assign: &[i8]) -> usize {
+        let lanes = S::i32s::LEN;
+        let len = lits.len();
+        let all_lanes = (1u64 << lanes).wrapping_sub(1);
+        let one = S::i32s::splat(simd, 1);
+        let two = S::i32s::splat(simd, 2);
+        let mut k = 2usize;
+        while k + lanes <= len {
+            let chunk = &lits[k..k + lanes];
+            let negs = S::i32s::from_fn(simd, |i| (chunk[i] & 1) as i32);
+            let wanted = (negs * two) - one;
+            let av = S::i32s::from_fn(simd, |i| i32::from(assign[(chunk[i] >> 1) as usize]));
+            let false_mask = av.simd_eq(wanted).to_bitmask();
+            let non_false = (!false_mask) & all_lanes;
+            if non_false != 0 {
+                return k + non_false.trailing_zeros() as usize;
             }
-            while k < len {
-                // SAFETY: `k < len`.
-                let l = unsafe { *lits.add(k) };
-                if !lit_is_false(l, assign) {
-                    return k;
-                }
-                k += 1;
-            }
-            len
+            k += lanes;
         }
+        scalar_find_non_false(lits, assign, k)
     }
 }
 
@@ -1086,17 +1021,12 @@ impl CdclSolver {
 }
 
 fn luby(x: u64) -> u64 {
-    let mut size = 1u64;
-    let mut seq = 0u32;
-    while size < x + 1 {
-        seq += 1;
-        size = 2 * size + 1;
+    let mut n = x + 1;
+    loop {
+        if (n & (n + 1)) == 0 {
+            return (n + 1) >> 1;
+        }
+        let k = 63 - n.leading_zeros();
+        n -= (1u64 << k) - 1;
     }
-    let mut rem = x;
-    while size - 1 != rem {
-        size = (size - 1) >> 1;
-        seq -= 1;
-        rem %= size;
-    }
-    1u64 << seq
 }

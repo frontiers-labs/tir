@@ -1,35 +1,38 @@
 // RUN: tir mc --march=armv8 --stage=regalloc %s | filecheck %s
 
-module {
-  %fn_choose = func.func @choose(%0: !i1, %1: !i64) -> !i64 {
-    %c = constant {value = 7} : !i64
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_choose = func.func("choose", !i64, {
+    ^bb0(%0: !i1, %1: !i64):
+    %c = builtin.constant(7) : !i64
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %a = addi %1, %c : !i64
-    cfg.br ^bb3(%a : !i64)
+    %a = builtin.addi(%1, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%a]))
   ^bb2:
-    %b = subi %1, %c : !i64
-    cfg.br ^bb3(%b : !i64)
+    %b = builtin.subi(%1, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%b]))
   ^bb3(%r: !i64):
-    func.return %r
-  }
+    func.return(some(%r), [])
+  }) : !fn<(!i1, !i64) -> !i64>
 
-  %fn_clobber = func.func @callee_saved_across_clobber(%x: !arm64.GPR) -> !arm64.GPR {
-    %k = arm64.movz {imm = 3, clobbers = [GPR[0], GPR[1], GPR[2], GPR[3], GPR[4], GPR[5], GPR[6], GPR[7], GPR[8], GPR[9], GPR[10], GPR[11], GPR[12], GPR[13], GPR[14], GPR[15], GPR[16], GPR[17], GPR[30]]} : !arm64.GPR
-    %r = arm64.add %x, %k : !arm64.GPR
-    func.return %r
-  }
+  %fn_clobber = func.func("callee_saved_across_clobber", !arm64.GPR, {
+    ^bb0(%x: !arm64.GPR):
+    %k = arm64.movz(3) : !arm64.GPR @{clobbers = [#asm.phys_reg("arm64", "GPR", 0), #asm.phys_reg("arm64", "GPR", 1), #asm.phys_reg("arm64", "GPR", 2), #asm.phys_reg("arm64", "GPR", 3), #asm.phys_reg("arm64", "GPR", 4), #asm.phys_reg("arm64", "GPR", 5), #asm.phys_reg("arm64", "GPR", 6), #asm.phys_reg("arm64", "GPR", 7), #asm.phys_reg("arm64", "GPR", 8), #asm.phys_reg("arm64", "GPR", 9), #asm.phys_reg("arm64", "GPR", 10), #asm.phys_reg("arm64", "GPR", 11), #asm.phys_reg("arm64", "GPR", 12), #asm.phys_reg("arm64", "GPR", 13), #asm.phys_reg("arm64", "GPR", 14), #asm.phys_reg("arm64", "GPR", 15), #asm.phys_reg("arm64", "GPR", 16), #asm.phys_reg("arm64", "GPR", 17), #asm.phys_reg("arm64", "GPR", 30)]}
+    %r = arm64.add(%x, %k) : !arm64.GPR
+    func.return(some(%r), [])
+  }) : !fn<(!arm64.GPR) -> !arm64.GPR>
 
-  module_end
-}
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @choose(
-// CHECK-SAME: assignment [
+// CHECK-LABEL: func.func("choose",
 // CHECK: arm64.movz_w
 // CHECK: arm64.and_w
 // CHECK: arm64.add_imm
 // CHECK: arm64.sub_imm
-// CHECK-LABEL: func.func @callee_saved_across_clobber(%[[X:[0-9]+]]: !arm64.GPR) -> !arm64.GPR
-// CHECK-SAME: assignment [%[[X]]:GPR[19]
+// CHECK: assignment = [
+// CHECK-LABEL: func.func("callee_saved_across_clobber",
+// CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !arm64.GPR):
 // CHECK: arm64.movz
 // CHECK: arm64.add
+// CHECK: assignment = [#asm.reg_assign(%[[X]], #asm.phys_reg("arm64", "GPR", 19))

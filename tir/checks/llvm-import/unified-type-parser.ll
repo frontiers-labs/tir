@@ -12,7 +12,11 @@ define void @allocate() {
   ret void
 }
 
-; CHECK: global @pair size 8 align 4
-; CHECK: global @pointer size 8 align 8
-; CHECK: func @allocate
-; CHECK: ptr.alloca {size = 8, align = 4}
+; CHECK: builtin.global("pair") : !ptr.p
+; CHECK-SAME: size = 8
+; CHECK-SAME: align = 4
+; CHECK: builtin.global("pointer") : !ptr.p
+; CHECK-SAME: size = 8
+; CHECK-SAME: align = 8
+; CHECK: func.func("allocate",
+; CHECK: ptr.alloca(8, 4)

@@ -7,21 +7,24 @@
 // effect would have said. The read after the call observes what the call left,
 // not what the write before it did.
 
-module {
-  %fn_h = func.declare @h(!ptr.p<!i32>) -> !unit
-  %fn_f = func.func @f(%v: !i32) -> !i32 {
-    %a = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %v, %a
-    func.call %fn_h(%a : !ptr.p<!i32>)
-    %x = ptr.load %a : !i32
-    func.return %x
-  }
-  module_end
-}
+builtin.module({
+  %fn_h = func.declare("h") : !fn<(!ptr.p<!i32>) -> !unit>
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%v: !i32):
+    %a = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%v, %a, false)
+    func.call(%fn_h, %a, [])
+    %x = ptr.load(%a, false) : !i32
+    func.return(some(%x), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @f(%[[V:[0-9]+]]: !i32) -> !i32 {
-// CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[S:[0-9]+]] = ptr.store %[[V]], %[[A:[0-9]+]] state(%[[ENTRY]])
-// CHECK-NEXT: %[[C:[0-9]+]] = func.call %{{[0-9]+}}(%[[A]] : !ptr.p<!i32>) state(%[[S]])
-// CHECK-NEXT: %[[X:[0-9]+]], %[[R:[0-9]+]] = ptr.load %[[A]] state(%[[C]]) : !i32
+// CHECK: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: (%[[V:[0-9]+]]: !i32):
+// CHECK-NEXT: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
+// CHECK-NEXT: %[[A:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK-NEXT: %[[S:[0-9]+]] = ptr.store(%[[V]], %[[A]], false, %[[ENTRY]]) : !state<memory>
+// CHECK-NEXT: %[[C:[0-9]+]] = func.call(%{{[0-9]+}}, %[[A]], [], %[[S]]) : !state<memory>
+// CHECK-NEXT: %[[X:[0-9]+]], %[[R:[0-9]+]] = ptr.load(%[[A]], false, %[[C]]) : (!i32, !state<memory>)
 // CHECK-NEXT: -> %[[X]], %[[R]]

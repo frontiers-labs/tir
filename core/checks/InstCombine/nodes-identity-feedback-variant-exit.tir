@@ -1,35 +1,36 @@
 // RUN: tir opt --pass instcombine-nodes --verify %s | filecheck %s
 
-module {
-  %24 = func.func @f(%25: !i64, %26: !i64) -> !i64 {
-    %2 = addi %25, %26 : !i64
-    %3 = constant {value = 16} : !i64
-    %4 = constant {value = 1} : !i64
-    %5 = constant {value = 0} : !i64
-    %32 = constant {value = 0} : !i64
-    %33, %34, %35 = scf.loop (%27 = %2, %28 = %3, %29 = %32) {
-      %8 = addi %27, %2 : !i64
-      %9 = subi %28, %4 : !i64
-      %10 = cmpi %8, %2 {predicate = "sgt"} : !i1
-      %30, %31 = scf.switch %10 {
+builtin.module({
+  %24 = func.func("f", !i64, {
+    (%25: !i64, %26: !i64):
+    %2 = builtin.addi(%25, %26, none, none) : !i64
+    %3 = builtin.constant(16) : !i64
+    %4 = builtin.constant(1) : !i64
+    %5 = builtin.constant(0) : !i64
+    %32 = builtin.constant(0) : !i64
+    %33, %34, %35 = scf.loop(%2, %3, %32, {
+      (%27: !i64, %28: !i64, %29: !i64):
+      %8 = builtin.addi(%27, %2, none, none) : !i64
+      %9 = builtin.subi(%28, %4, none, none) : !i64
+      %10 = builtin.cmpi(%8, %2, #builtin.int_pred("sgt")) : !i1
+      %30, %31 = scf.switch(%10, [], [{
         -> %27, %9
-      }
-      {
+      }, {
         -> %8, %9
-      }
-      %13 = addi %30, %2 : !i64
-      %14 = subi %31, %4 : !i64
-      %15 = cmpi %14, %5 {predicate = "sgt"} : !i1
+      }]) : (!i64, !i64)
+      %13 = builtin.addi(%30, %2, none, none) : !i64
+      %14 = builtin.subi(%31, %4, none, none) : !i64
+      %15 = builtin.cmpi(%14, %5, #builtin.int_pred("sgt")) : !i1
       -> %15, %13, %14, %29, %27, %28, %30
-    }
-    %23 = addi %35, %2 : !i64
+    }) : (!i64, !i64, !i64)
+    %23 = builtin.addi(%35, %2, none, none) : !i64
     -> %23
-  }
-  module_end
-}
+  }) : !fn<(!i64, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f
-// CHECK: %[[BASE:[0-9]+]] = addi
+// CHECK-LABEL: func.func("f",
+// CHECK: %[[BASE:[0-9]+]] = builtin.addi
 // CHECK: %{{[0-9]+}}, %{{[0-9]+}}, %[[EXIT:[0-9]+]] = scf.loop
-// CHECK: %[[SUM:[0-9]+]] = addi %[[EXIT]], %[[BASE]]
+// CHECK: %[[SUM:[0-9]+]] = builtin.addi(%[[EXIT]], %[[BASE]], {{none|some\(true\)}}, {{none|some\(true\)}})
 // CHECK-NEXT: -> %[[SUM]]

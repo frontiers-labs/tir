@@ -1,13 +1,14 @@
 // RUN: tir mc --march=x86_64 --stage=regalloc %s | filecheck %s
 
-module {
-  %fn_shift_one = func.func @shift_one(%count: !i64) -> !i64 {
-    %one = constant {value = 1} : !i64
-    %result = shli %one, %count : !i64
-    func.return %result
-  }
-  module_end
-}
+builtin.module({
+  %fn_shift_one = func.func("shift_one", !i64, {
+    ^bb0(%count: !i64):
+    %one = builtin.constant(1) : !i64
+    %result = builtin.shli(%one, %count) : !i64
+    func.return(some(%result), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
 // CHECK: x86_64.mov_imm
 // CHECK: x86_64.shl_cl

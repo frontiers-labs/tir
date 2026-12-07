@@ -4,33 +4,34 @@
 // yield rides the edge into a merge block, whose repeated condition chooses
 // the back edge or exit.
 
-module {
-  %fn_sum = func.func @sum(%n: !i64, %acc: !i64) -> !i64 {
-    cfg.br ^bb1(%acc, %n : !i64, !i64)
+builtin.module({
+  %fn_sum = func.func("sum", !i64, {
+    ^bb0(%n: !i64, %acc: !i64):
+    cfg.br(#cfg.target(^bb1, [%acc, %n]))
   ^bb1(%a: !i64, %i: !i64):
-    %z = constant {value = 0} : !i64
-    %c = cmpi %i, %z {predicate = "sgt"} : !i1
-    cfg.cond_br %c, ^bb2, ^bb3
+    %z = builtin.constant(0) : !i64
+    %c = builtin.cmpi(%i, %z, #builtin.int_pred("sgt")) : !i1
+    cfg.cond_br(%c, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %one = constant {value = 1} : !i64
-    %na = addi %a, %i : !i64
-    %ni = subi %i, %one : !i64
-    cfg.br ^bb1(%na, %ni : !i64, !i64)
+    %one = builtin.constant(1) : !i64
+    %na = builtin.addi(%a, %i, none, none) : !i64
+    %ni = builtin.subi(%i, %one, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%na, %ni]))
   ^bb3:
-    func.return %a
-  }
-  module_end
-}
+    func.return(some(%a), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  builtin.module_end
+})
 
 // CHECK-NOT: scf.
-// CHECK: arm64.b %{{[0-9]+}}, %{{[0-9]+}} {{.*}}imm = ^[[HDR:bb[0-9]+]]}
+// CHECK: arm64.b(#cfg.target(^[[HDR:bb[0-9]+]], [%{{[0-9]+}}, %{{[0-9]+}}]))
 // CHECK: ^[[HDR]](%[[A:[0-9]+]]: !i64, %[[I:[0-9]+]]: !i64):
 // CHECK: arm64.cmp
-// CHECK-NEXT: arm64.b.lt {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
+// CHECK-NEXT: arm64.b.lt(#cfg.target(^[[BODY:bb[0-9]+]], []), #cfg.target(^[[EXIT:bb[0-9]+]], []))
 // CHECK: ^[[BODY]]:
-// CHECK-NEXT: %[[NA:[0-9]+]] = arm64.add %[[A]], %[[I]] : !arm64.GPR
-// CHECK-NEXT: %[[NI:[0-9]+]] = arm64.sub_imm %[[I]] {imm = 1} : !arm64.GPRsp
-// CHECK-NEXT: arm64.b %[[NA]], %[[NI]] {{.*}}imm = ^[[HDR]]}
+// CHECK-NEXT: %[[NA:[0-9]+]] = arm64.add(%[[A]], %[[I]]) : !arm64.GPR
+// CHECK-NEXT: %[[NI:[0-9]+]] = arm64.sub_imm(%[[I]], 1) : !arm64.GPRsp
+// CHECK-NEXT: arm64.b(#cfg.target(^[[HDR]], [%[[NA]], %[[NI]]]))
 // CHECK: ^[[EXIT]]:
-// CHECK-NEXT: func.return %[[A]]
+// CHECK-NEXT: func.return(some(%[[A]]), [])
 // CHECK-NOT: scf.

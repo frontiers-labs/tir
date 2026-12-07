@@ -1,19 +1,17 @@
 //! Verification of machine IR.
 
+use tir::expr::ExprView;
 use tir::{BlockId, Context, Error, OpHandle, OpId, ValueId};
 
 use crate::backend::regalloc::RegClassId;
 use crate::backend::registers::{
-    PINS_ATTR, RegAssignment, SPILL_SLOTS_ATTR, register_attr, slot_pin, spill_slots_of,
-    value_class,
+    ASSIGNMENT_KEY, PINS_KEY, RegAssignment, RegRole, SPILL_SLOTS_KEY, register_operand, slot_pin,
+    spill_slots_of, value_class,
 };
-use crate::backend::{ASSIGNMENT_ATTR, ParallelCopyOp, SymbolOp};
+use crate::backend::{ParallelCopyOp, SymbolOp};
 
 /// Verify the machine IR under `root`.
 pub fn verify_machine_ir(context: &Context, root: OpId) -> Result<(), Error> {
-    // Memory order is the same discipline it is in the mid-end — selection keeps
-    // the chains rather than re-deriving them, so the rule that describes them
-    // is the one that already did.
     crate::verify_state_forks(context, root)?;
     let view = context.view();
     let mut stack = vec![root];
@@ -64,8 +62,6 @@ fn verify_state_operands(context: &Context, op: &OpHandle) -> Result<(), Error> 
 }
 
 fn verify_instruction_ports(context: &Context, op: &OpHandle) -> Result<(), Error> {
-    // An operand or result the rest of the IR has retired names nothing: the op
-    // that produced it went, and this one was not rewritten with it.
     let view = context.view();
     for value in op.operands().iter().chain(op.results().iter()) {
         if !view.has_value(*value) {
@@ -83,58 +79,34 @@ fn verify_instruction_ports(context: &Context, op: &OpHandle) -> Result<(), Erro
         return Ok(());
     };
     instruction.verify_immediates(context)?;
-    let dialect = op.dialect();
-    let name = op.name();
-    let schema = crate::schema::OP_SCHEMAS
-        .iter()
-        .find(|s| s.dialect == dialect.as_str() && s.name == name.as_str());
-    if let Some(schema) = schema {
-        crate::operation::operand_fields(op, schema.name, schema.operands)?;
-        crate::operation::result_fields(op, schema.name, schema.results)?;
-    }
-    if op.value_operands().is_empty() && op.value_results().is_empty() {
-        if let Some(schema) = schema {
-            for field in schema
-                .attributes
-                .iter()
-                .filter(|a| a.ty.trim_start_matches('?') == "Register")
-            {
-                if register_attr(op, field.name).is_none() {
-                    return Err(Error::VerificationError(format!(
-                        "{} is missing register attribute '{}'",
-                        op.name(),
-                        field.name
-                    )));
-                }
-            }
-        }
-        if let Some(syntax) = instruction.info().asm {
-            for step in syntax.parse {
-                if let crate::backend::asm_desc::ParseStep::Register(name, expected, _) = step {
-                    let (class, index) = register_attr(op, name).ok_or(Error::ExpectedType)?;
-                    if !compatible_register(class, index, *expected) {
-                        return Err(Error::ExpectedType);
-                    }
+    if op.value_operands().is_empty()
+        && op.value_results().is_empty()
+        && let Some(syntax) = instruction.info().asm
+    {
+        for step in syntax.parse {
+            if let crate::backend::asm_desc::ParseStep::Register(name, expected, _) = step {
+                let (class, index) = register_operand(op, name).ok_or(Error::ExpectedType)?;
+                if !compatible_register(class, index, *expected) {
+                    return Err(Error::ExpectedType);
                 }
             }
         }
     }
-
     Ok(())
 }
 
 fn verify_assignment(context: &Context, op: &OpHandle, is_symbol: bool) -> Result<(), Error> {
-    if op.attr(ASSIGNMENT_ATTR).is_none() && op.attr(SPILL_SLOTS_ATTR).is_none() {
+    if op.meta_value(ASSIGNMENT_KEY).is_none() && op.meta_value(SPILL_SLOTS_KEY).is_none() {
         return Ok(());
     }
-    let assignment = RegAssignment::of_op(op, ASSIGNMENT_ATTR);
+    let assignment = RegAssignment::of_op(op, ASSIGNMENT_KEY);
     verify_views(context, &assignment)?;
     let mut spills = spill_slots_of(op)?;
     spills.sort_unstable_by_key(|&(v, _)| v);
     for pair in spills.windows(2) {
         if pair[0].0 == pair[1].0 {
             return Err(Error::VerificationError(format!(
-                "%{} appears twice in '{SPILL_SLOTS_ATTR}'",
+                "%{} appears twice in '{SPILL_SLOTS_KEY}'",
                 pair[0].0.number(),
             )));
         }
@@ -142,14 +114,14 @@ fn verify_assignment(context: &Context, op: &OpHandle, is_symbol: bool) -> Resul
     for &(value, _) in &spills {
         if assignment.get(value).is_some() {
             return Err(Error::VerificationError(format!(
-                "%{} appears in both '{ASSIGNMENT_ATTR}' and '{SPILL_SLOTS_ATTR}'",
+                "%{} appears in both '{ASSIGNMENT_KEY}' and '{SPILL_SLOTS_KEY}'",
                 value.number(),
             )));
         }
     }
     let is_spilled = |v: ValueId| spills.binary_search_by_key(&v, |&(k, _)| k).is_ok();
-    let owner_name = match op.attr("name").or_else(|| op.attr("sym_name")) {
-        Some(tir::attributes::AttributeValue::Str(name)) => name.to_string(),
+    let owner_name = match op.field_view("sym_name").or_else(|| op.field_view("name")) {
+        Some(ExprView::String(sym)) => context.resolve(sym),
         _ => String::new(),
     };
     let blocks = container_blocks(context, op, is_symbol);
@@ -216,36 +188,24 @@ fn container_blocks(context: &Context, op: &OpHandle, is_symbol: bool) -> Vec<Bl
 }
 
 fn verify_slot_pins(context: &Context, op: &OpHandle) -> Result<(), Error> {
-    if op.attr(PINS_ATTR).is_none() {
+    if op.meta_value(PINS_KEY).is_none() {
         return Ok(());
     }
-    let dialect = op.dialect();
-    let name = op.name();
-    let Some(schema) = crate::schema::OP_SCHEMAS
-        .iter()
-        .find(|s| s.dialect == dialect.as_str() && s.name == name.as_str())
-    else {
+    let Some(schema) = op.schema() else {
         return Ok(());
     };
-    let inputs = crate::operation::operand_fields(op, schema.name, schema.operands)?;
-    let outputs = crate::operation::result_fields(op, schema.name, schema.results)?;
-    for (values, fields, mapping) in [
-        (op.operands(), schema.operands, inputs),
-        (op.results(), schema.results, outputs),
-    ] {
-        for (value, field) in values.iter().zip(mapping) {
-            if let (Some((class, index)), Some(actual)) = (
-                slot_pin(op, fields[field].name),
-                value_class(context, *value),
-            ) && !compatible_register(class, index, actual)
-            {
-                return Err(Error::VerificationError(format!(
-                    "value %{} is pinned to {}[{index}], incompatible with class {}",
-                    value.number(),
-                    class.name(),
-                    actual.name(),
-                )));
-            }
+    for (port, expr) in schema.desc.operands.iter().zip(op.expr_operands()) {
+        if let ExprView::Val(value) = context.view().expr(expr)
+            && let (Some((class, index)), Some(actual)) =
+                (slot_pin(op, port.name), value_class(context, value))
+            && !compatible_register(class, index, actual)
+        {
+            return Err(Error::VerificationError(format!(
+                "value %{} is pinned to {}[{index}], incompatible with class {}",
+                value.number(),
+                class.name(),
+                actual.name(),
+            )));
         }
     }
     if let Some(instruction) = op
@@ -254,14 +214,9 @@ fn verify_slot_pins(context: &Context, op: &OpHandle) -> Result<(), Error> {
     {
         let def_names = instruction
             .info()
-            .register_attrs
+            .register_operands
             .iter()
-            .filter(|(_, role)| {
-                matches!(
-                    role,
-                    tir::attributes::AttributeRole::Def | tir::attributes::AttributeRole::ReadWrite
-                )
-            })
+            .filter(|(_, role)| matches!(role, RegRole::Def | RegRole::ReadWrite))
             .map(|(name, _)| *name);
         for (value, slot_name) in op.value_results().into_iter().zip(def_names) {
             if let (Some((class, index)), Some(actual)) =

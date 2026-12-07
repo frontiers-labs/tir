@@ -8,13 +8,14 @@
 // and this body is blocks. `restructure-nodes` takes either kind, so the same
 // body passes it.
 
-module {
-  %f = func.func @f(%p: !i32) -> !i32 {
-    %y = addi %p, %p : !i32
-    func.return %y
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("f", !i32, {
+    ^bb0(%p: !i32):
+    %y = builtin.addi(%p, %p, none, none) : !i32
+    func.return(some(%y), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: pass 'promote-nodes' runs on an unordered body, but func.func @f holds an ordered one
 // ANY: func.func @f

@@ -7,6 +7,8 @@ edition = "2024"
 chumsky.workspace = true
 graphlog-core.workspace = true
 logos.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tir-cst.workspace = true
 
 [dev-dependencies]
@@ -14,15 +16,9 @@ criterion.workspace = true
 graphlog-macros.workspace = true
 proptest.workspace = true
 tir-bench.workspace = true
-tir-cdsl.workspace = true
-tir-egglog.workspace = true
 
 [lints]
 workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "compare_optimizer"
-harness = false

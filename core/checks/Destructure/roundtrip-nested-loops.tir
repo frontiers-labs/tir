@@ -4,35 +4,36 @@
 // form and back: the inner loop sits in the outer one's continue cone, and
 // the slot's chain crosses both. The sum of i*j over 0..n twice is 36 for n=4.
 
-module {
-  %fn_main = func.func @main(%0: !i32) -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    ptr.store %zero, %p
-    cfg.br ^outer(%zero : !i32)
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32):
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    ptr.store(%zero, %p, false)
+    cfg.br(#cfg.target(^outer, [%zero]))
   ^outer(%i: !i32):
-    %more = cmpi %i, %0 {predicate = "slt"} : !i1
-    cfg.cond_br %more, ^inner(%zero : !i32), ^exit
+    %more = builtin.cmpi(%i, %0, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%more, #cfg.target(^inner, [%zero]), #cfg.target(^exit, []))
   ^inner(%j: !i32):
-    %again = cmpi %j, %0 {predicate = "slt"} : !i1
-    cfg.cond_br %again, ^body, ^next
+    %again = builtin.cmpi(%j, %0, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%again, #cfg.target(^body, []), #cfg.target(^next, []))
   ^body:
-    %acc = ptr.load %p : !i32
-    %prod = muli %i, %j : !i32
-    %sum = addi %acc, %prod : !i32
-    ptr.store %sum, %p
-    %j1 = addi %j, %one : !i32
-    cfg.br ^inner(%j1 : !i32)
+    %acc = ptr.load(%p, false) : !i32
+    %prod = builtin.muli(%i, %j) : !i32
+    %sum = builtin.addi(%acc, %prod, none, none) : !i32
+    ptr.store(%sum, %p, false)
+    %j1 = builtin.addi(%j, %one, none, none) : !i32
+    cfg.br(#cfg.target(^inner, [%j1]))
   ^next:
-    %i1 = addi %i, %one : !i32
-    cfg.br ^outer(%i1 : !i32)
+    %i1 = builtin.addi(%i, %one, none, none) : !i32
+    cfg.br(#cfg.target(^outer, [%i1]))
   ^exit:
-    %r = ptr.load %p : !i32
-    func.return %r
-  }
-  module_end
-}
+    %r = ptr.load(%p, false) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CFG-NOT: scf.
 // CFG: func.return

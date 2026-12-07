@@ -7,10 +7,10 @@ unary_counts:
 	dec rcx
 	inc r8
 
-# CHECK:      asm.symbol {name = "unary_counts"}
-# CHECK-NEXT: x86_64.inc {dst = rax}
-# CHECK-NEXT: x86_64.dec {dst = rcx}
-# CHECK-NEXT: x86_64.inc {dst = r8}
+# CHECK:      asm.symbol("unary_counts", {
+# CHECK-NEXT: x86_64.inc(#asm.phys_reg("x86_64", "GPR", 0))
+# CHECK-NEXT: x86_64.dec(#asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.inc(#asm.phys_reg("x86_64", "GPR", 8))
 
 # ENC:      [0x48, 0xFF, 0xC0]
 # ENC:      [0x48, 0xFF, 0xC9]

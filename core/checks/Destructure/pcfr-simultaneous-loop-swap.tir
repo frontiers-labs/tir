@@ -3,26 +3,27 @@
 // The continue edge swaps two carried values at once. The edge binding must
 // read both incoming values before either destination is assigned.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    %ten = constant {value = 10} : !i32
-    %twenty = constant {value = 20} : !i32
-    %hundred = constant {value = 100} : !i32
-    %result_i, %result_a, %result_b = scf.loop (%i = %zero, %a = %ten, %b = %twenty) {
-      %more = cmpi %i, %one {predicate = "slt"} : !i1
-      %next_i = addi %i, %one : !i32
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    %ten = builtin.constant(10) : !i32
+    %twenty = builtin.constant(20) : !i32
+    %hundred = builtin.constant(100) : !i32
+    %result_i, %result_a, %result_b = scf.loop(%zero, %ten, %twenty, {
+      (%i: !i32, %a: !i32, %b: !i32):
+      %more = builtin.cmpi(%i, %one, #builtin.int_pred("slt")) : !i1
+      %next_i = builtin.addi(%i, %one, none, none) : !i32
       -> %more, %next_i, %b, %a, %i, %a, %b
-    }
-    %scaled = muli %result_a, %hundred : !i32
-    %result = addi %scaled, %result_b : !i32
-    func.return %result
-  }
-  module_end
-}
+    }) : (!i32, !i32, !i32)
+    %scaled = builtin.muli(%result_a, %hundred) : !i32
+    %result = builtin.addi(%scaled, %result_b, none, none) : !i32
+    func.return(some(%result), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
 // CFG-NOT: scf.
 // CFG: ^[[LOOP:bb[0-9]+]](%[[I:[0-9]+]]: !i32, %[[A:[0-9]+]]: !i32, %[[B:[0-9]+]]: !i32):
-// CFG: %[[NEXT_I:[0-9]+]] = addi %[[I]], %{{[0-9]+}} : !i32
-// CFG: cfg.br ^[[LOOP]](%[[NEXT_I]], %[[B]], %[[A]] : !i32, !i32, !i32)
+// CFG: %[[NEXT_I:[0-9]+]] = builtin.addi(%[[I]], %{{[0-9]+}}, none, none) : !i32
+// CFG: cfg.br(#cfg.target(^[[LOOP]], [%[[NEXT_I]], %[[B]], %[[A]]]))

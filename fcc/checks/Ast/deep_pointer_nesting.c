@@ -5,4 +5,4 @@
 
 // CHECK: Global "deep" extern=false: Ptr(Ptr(Ptr({{.*}}Int{{\)+}}
 
-// IR: %{{[0-9]+}} = global @deep size 8 align 8
+// IR: %{{[0-9]+}} = builtin.global("deep") : !ptr.p @{{.*}}size = 8{{.*}}align = 8

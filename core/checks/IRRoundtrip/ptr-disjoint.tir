@@ -1,11 +1,19 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p, %1: !ptr.p, %2: !i64) -> !i1 {
-    %3 = ptr.disjoint %0, %2, %1, %2 : !i1
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i1, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p, %2: !i64):
+    %3 = ptr.disjoint(%0, %2, %1, %2) : !i1
+    func.return(some(%3), [])
+  }) : !fn<(!ptr.p, !ptr.p, !i64) -> !i1>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = ptr.disjoint %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} : !i1
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !i1, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: %{{[0-9]+}} = ptr.disjoint(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}) : !i1
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !ptr.p, !i64) -> !i1>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

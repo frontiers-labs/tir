@@ -5,7 +5,7 @@
 wide_multiply:
 	mul rcx
 
-# CHECK:      asm.symbol {name = "wide_multiply"}
-# CHECK-NEXT: x86_64.mul_wide {dst = rcx}
+# CHECK:      asm.symbol("wide_multiply", {
+# CHECK-NEXT: x86_64.mul_wide(#asm.phys_reg("x86_64", "GPR", 1))
 
 # ENC:      [0x48, 0xF7, 0xE1]

@@ -20,8 +20,8 @@ anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 tmdl.workspace = true
 tir.workspace = true
-tir-egglog.workspace = true
-tir-cdsl.workspace = true
+graphlog-core.workspace = true
+graphlog-lang.workspace = true
 tir-riscv.workspace = true
 tir-arm64.workspace = true
 tir-x86_64.workspace = true

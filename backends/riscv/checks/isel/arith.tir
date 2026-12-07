@@ -1,46 +1,52 @@
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
-module {
-  %fn_chain = func.func @chain(%0: !i32, %1: !i32) -> !i32 {
-    %2 = addi %0, %1 : !i32
-    %3 = subi %2, %1 : !i32
-    %4 = andi %3, %0 : !i32
-    %5 = ori %4, %1 : !i32
-    func.return %5
-  }
-  %fn_cmp_slt = func.func @cmp_i32_slt(%0: !i32, %1: !i32) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
-    func.return %2
-  }
-  %fn_cmp_ne = func.func @cmp_i32_ne(%0: !i32, %1: !i32) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "ne"} : !i1
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_chain = func.func("chain", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.addi(%0, %1, none, none) : !i32
+    %3 = builtin.subi(%2, %1, none, none) : !i32
+    %4 = builtin.andi(%3, %0) : !i32
+    %5 = builtin.ori(%4, %1) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  %fn_cmp_slt = func.func("cmp_i32_slt", !i1, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("slt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i1>
+  %fn_cmp_ne = func.func("cmp_i32_ne", !i1, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ne")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i1>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @chain(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
-// RV64: %[[V2:[0-9]+]] = riscv.addw %[[V0]], %[[V1]] : !riscv.GPR
-// RV64: %[[V3:[0-9]+]] = riscv.subw %[[V2]], %[[V1]] : !riscv.GPR
-// RV32: %[[V2:[0-9]+]] = riscv.add %[[V0]], %[[V1]] : !riscv.GPR
-// RV32: %[[V3:[0-9]+]] = riscv.sub %[[V2]], %[[V1]] : !riscv.GPR
-// CHECK: %[[V4:[0-9]+]] = riscv.and %[[V3]], %[[V0]] : !riscv.GPR
-// CHECK: %[[V5:[0-9]+]] = riscv.or %[[V4]], %[[V1]] : !riscv.GPR
-// CHECK: func.return %[[V5]]
+// CHECK-LABEL: func.func("chain",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32):
+// RV64: %[[V2:[0-9]+]] = riscv.addw(%[[V0]], %[[V1]]) : !riscv.GPR
+// RV64: %[[V3:[0-9]+]] = riscv.subw(%[[V2]], %[[V1]]) : !riscv.GPR
+// RV32: %[[V2:[0-9]+]] = riscv.add(%[[V0]], %[[V1]]) : !riscv.GPR
+// RV32: %[[V3:[0-9]+]] = riscv.sub(%[[V2]], %[[V1]]) : !riscv.GPR
+// CHECK: %[[V4:[0-9]+]] = riscv.and(%[[V3]], %[[V0]]) : !riscv.GPR
+// CHECK: %[[V5:[0-9]+]] = riscv.or(%[[V4]], %[[V1]]) : !riscv.GPR
+// CHECK: func.return(some(%[[V5]]), [])
 
-// CHECK-LABEL: func.func @cmp_i32_slt(%[[S0:[0-9]+]]: !i32, %[[S1:[0-9]+]]: !i32) -> !i1
-// RV64: %[[SL0:[0-9]+]] = riscv.slli %[[S0]] {imm = 32} : !riscv.GPR
-// RV64-NEXT: %[[SR0:[0-9]+]] = riscv.srai %[[SL0]] {imm = 32} : !riscv.GPR
-// RV64-NEXT: %[[SL1:[0-9]+]] = riscv.slli %[[S1]] {imm = 32} : !riscv.GPR
-// RV64-NEXT: %[[SR1:[0-9]+]] = riscv.srai %[[SL1]] {imm = 32} : !riscv.GPR
-// RV64-NEXT: %[[SC:[0-9]+]] = riscv.slt %[[SR0]], %[[SR1]] : !riscv.GPR
-// RV32: %[[SC:[0-9]+]] = riscv.slt %[[S0]], %[[S1]] : !riscv.GPR
-// CHECK-NEXT: func.return %[[SC]]
+// CHECK-LABEL: func.func("cmp_i32_slt",
+// CHECK-NEXT: ^bb0(%[[S0:[0-9]+]]: !i32, %[[S1:[0-9]+]]: !i32):
+// RV64: %[[SL0:[0-9]+]] = riscv.slli(%[[S0]], 32) : !riscv.GPR
+// RV64-NEXT: %[[SR0:[0-9]+]] = riscv.srai(%[[SL0]], 32) : !riscv.GPR
+// RV64-NEXT: %[[SL1:[0-9]+]] = riscv.slli(%[[S1]], 32) : !riscv.GPR
+// RV64-NEXT: %[[SR1:[0-9]+]] = riscv.srai(%[[SL1]], 32) : !riscv.GPR
+// RV64-NEXT: %[[SC:[0-9]+]] = riscv.slt(%[[SR0]], %[[SR1]]) : !riscv.GPR
+// RV32: %[[SC:[0-9]+]] = riscv.slt(%[[S0]], %[[S1]]) : !riscv.GPR
+// CHECK-NEXT: func.return(some(%[[SC]]), [])
 
-// CHECK-LABEL: func.func @cmp_i32_ne(%[[N0:[0-9]+]]: !i32, %[[N1:[0-9]+]]: !i32) -> !i1
-// CHECK: %[[NZ:[0-9]+]] = riscv.addi {rs1 = x0, imm = 0} : !riscv.GPR
-// RV64-NEXT: %[[ND:[0-9]+]] = riscv.subw %[[N0]], %[[N1]] : !riscv.GPR
-// RV32-NEXT: %[[ND:[0-9]+]] = riscv.sub %[[N0]], %[[N1]] : !riscv.GPR
-// CHECK-NEXT: %[[NC:[0-9]+]] = riscv.sltu %[[NZ]], %[[ND]] : !riscv.GPR
-// CHECK-NEXT: func.return %[[NC]]
+// CHECK-LABEL: func.func("cmp_i32_ne",
+// CHECK-NEXT: ^bb0(%[[N0:[0-9]+]]: !i32, %[[N1:[0-9]+]]: !i32):
+// CHECK: %[[NZ:[0-9]+]] = riscv.addi(#asm.phys_reg("riscv", "GPR", 0), 0) : !riscv.GPR
+// RV64-NEXT: %[[ND:[0-9]+]] = riscv.subw(%[[N0]], %[[N1]]) : !riscv.GPR
+// RV32-NEXT: %[[ND:[0-9]+]] = riscv.sub(%[[N0]], %[[N1]]) : !riscv.GPR
+// CHECK-NEXT: %[[NC:[0-9]+]] = riscv.sltu(%[[NZ]], %[[ND]]) : !riscv.GPR
+// CHECK-NEXT: func.return(some(%[[NC]]), [])

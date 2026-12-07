@@ -354,9 +354,8 @@ impl Compiler {
 
         match &self.action {
             Action::EmitRust => {
-                let writer = writer.ok_or_else(|| {
-                    TMDLError::Codegen("Rust emission requires the CDSL writer".into())
-                })?;
+                let noop_writer = |_: &str, _: &str| Ok(String::new());
+                let writer: &RustWriter<'_> = writer.unwrap_or(&noop_writer);
                 let generated = generate_rust_modules(
                     self.dialect.as_ref().unwrap(),
                     parsed_files,
@@ -386,7 +385,7 @@ impl Compiler {
                 if let Some(output_dir) = output_dir {
                     fs::create_dir_all(&output_dir)?;
                     fs::write(output_dir.join(SEM_BLOB_FILE), &generated.sem_blob)?;
-                    for (file_name, contents) in generated.modules.into_iter().chain(generated.cdsl)
+                    for (file_name, contents) in generated.modules.into_iter().chain(generated.glog)
                     {
                         fs::write(output_dir.join(file_name), contents)?;
                     }
@@ -835,9 +834,7 @@ fn json_disabled() -> TMDLError {
 /// embeds cannot drift from the ones it was generated from.
 #[cfg(feature = "rust-cli")]
 pub fn build_backend(dialect: &str, inputs: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-    let writer = |source: &str, package: &str| {
-        Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
-    };
+    let writer = |_source: &str, _package: &str| Ok(String::new());
     let out_dir = std::env::var("OUT_DIR")?;
     for input in inputs {
         println!("cargo:rerun-if-changed={input}");

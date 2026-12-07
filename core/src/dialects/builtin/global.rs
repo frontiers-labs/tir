@@ -1,10 +1,8 @@
 pub use super::generated::{GlobalOp, GlobalOpBuilder, global};
 
-use crate::attributes::AttributeValue;
+use crate::expr::{ExprId, ExprView};
 use crate::symbol_table::visibility_of;
-use crate::{Context, Error, Global, IRFormatter, Operation, Symbol, TypeId, Visibility};
-
-use crate as tir;
+use crate::{Context, Error, Global, Symbol, TypeId, Visibility};
 
 /// A truncated address difference patched into a global after data layout.
 pub struct SymbolDifference {
@@ -14,11 +12,6 @@ pub struct SymbolDifference {
     pub width: u64,
 }
 
-// A δ node: a global data object, producing the address of its storage.
-//
-// A definition carries an alignment and either an initializer (`bytes`, plus the
-// `relocations` patched into it) or a zero-filled `size`. A declaration of an
-// object another module defines carries `external` and neither.
 impl Global for GlobalOp {
     fn address(&self) -> crate::ValueId {
         self.result()
@@ -52,7 +45,16 @@ impl Symbol for GlobalOp {
     }
 }
 
+crate::register_op_interface!(GlobalOp, Global, Symbol);
+
 impl GlobalOp {
+    pub fn sym_name(&self) -> String {
+        match self.0.operand_view(0) {
+            Some(ExprView::String(sym)) => self.0.context.resolve(sym),
+            _ => String::new(),
+        }
+    }
+
     pub(crate) fn verify_storage(&self) -> Result<(), Error> {
         self.symbol_differences()?;
         let name = self.sym_name();
@@ -77,10 +79,9 @@ impl GlobalOp {
             ))),
         }
     }
-}
 
-impl GlobalOp {
     /// Symbol differences whose operands must resolve in the same object section.
+    /// Encoded as metadata list of `builtin.sym_diff(offset, symbol, base, width)` terms.
     pub fn symbol_differences(&self) -> Result<Vec<SymbolDifference>, Error> {
         let invalid = || {
             Error::VerificationError(format!(
@@ -88,10 +89,10 @@ impl GlobalOp {
                 self.sym_name()
             ))
         };
-        let Some(attribute) = self.attr("symbol_differences") else {
+        let Some(view) = self.0.meta_view("symbol_differences") else {
             return Ok(Vec::new());
         };
-        let AttributeValue::Array(entries) = attribute else {
+        let ExprView::List(entries) = view else {
             return Err(invalid());
         };
         let size = self
@@ -99,31 +100,33 @@ impl GlobalOp {
             .map(|bytes| bytes.len() as u64)
             .or_else(|| self.size())
             .ok_or_else(invalid)?;
-        let number = |attribute: &AttributeValue| match attribute {
-            AttributeValue::UInt(value) => Some(*value),
-            AttributeValue::Int(value) => u64::try_from(*value).ok(),
-            _ => None,
-        };
+        let ctx = &self.0.context;
+        let ir = ctx.view();
         entries
             .iter()
-            .map(|entry| {
-                let AttributeValue::Dict(fields) = entry else {
+            .map(|&entry| {
+                let ExprView::Term { args, .. } = ir.expr(entry) else {
                     return Err(invalid());
                 };
+                if args.len() != 4 {
+                    return Err(invalid());
+                }
                 let (
-                    Some(offset),
-                    Some(AttributeValue::Str(symbol)),
-                    Some(AttributeValue::Str(base)),
-                    Some(width),
+                    ExprView::Int(offset),
+                    ExprView::String(symbol),
+                    ExprView::String(base),
+                    ExprView::Int(width),
                 ) = (
-                    fields.get("offset").and_then(number),
-                    fields.get("symbol"),
-                    fields.get("base"),
-                    fields.get("width").and_then(number),
+                    ir.expr(args[0]),
+                    ir.expr(args[1]),
+                    ir.expr(args[2]),
+                    ir.expr(args[3]),
                 )
                 else {
                     return Err(invalid());
                 };
+                let offset = u64::try_from(offset).map_err(|_| invalid())?;
+                let width = u64::try_from(width).map_err(|_| invalid())?;
                 if !matches!(width, 1 | 2 | 4 | 8)
                     || offset.checked_add(width).is_none_or(|end| end > size)
                 {
@@ -131,216 +134,125 @@ impl GlobalOp {
                 }
                 Ok(SymbolDifference {
                     offset,
-                    symbol: symbol.to_string(),
-                    base: base.to_string(),
+                    symbol: ctx.resolve(symbol),
+                    base: ctx.resolve(base),
                     width,
                 })
             })
             .collect()
     }
 
-    /// The address of this object's storage.
     pub fn address(&self) -> crate::ValueId {
         self.result()
     }
 
-    /// Whether this only declares an object another module defines.
     pub fn is_external(&self) -> bool {
-        self.attr("external") == Some(AttributeValue::Bool(true))
+        matches!(self.0.meta_view("external"), Some(ExprView::Bool(true)))
     }
 
     pub fn align(&self) -> Option<u64> {
-        match self.attr("align")? {
-            AttributeValue::UInt(align) => Some(align),
+        match self.0.meta_view("align")? {
+            ExprView::Int(align) => u64::try_from(align).ok(),
             _ => None,
         }
     }
 
-    /// The zero-filled size, for an object with no initializer.
     pub fn size(&self) -> Option<u64> {
-        match self.attr("size")? {
-            AttributeValue::UInt(size) => Some(size),
+        match self.0.meta_view("size")? {
+            ExprView::Int(size) => u64::try_from(size).ok(),
             _ => None,
         }
     }
 
-    /// The initializer image, before relocations are patched in.
     pub fn bytes(&self) -> Option<Vec<u8>> {
-        let AttributeValue::Array(bytes) = self.attr("bytes")? else {
+        let ExprView::List(bytes) = self.0.meta_view("bytes")? else {
             return None;
         };
+        let ir = self.0.context.view();
         bytes
             .iter()
-            .map(|byte| match byte {
-                AttributeValue::UInt(value) => u8::try_from(*value).ok(),
-                AttributeValue::Int(value) => u8::try_from(*value).ok(),
+            .map(|&byte| match ir.expr(byte) {
+                ExprView::Int(value) => u8::try_from(value).ok(),
                 _ => None,
             })
             .collect()
     }
 
-    /// The section the object belongs to, when it is not the default for its
-    /// initializer.
     pub fn section(&self) -> Option<String> {
-        match self.attr("section")? {
-            AttributeValue::Str(name) => Some(name.to_string()),
+        match self.0.meta_view("section")? {
+            ExprView::String(name) => Some(self.0.context.resolve(name)),
             _ => None,
         }
     }
 
-    /// `(offset, symbol, addend, width)` for each address patched into `bytes`.
+    /// `(offset, symbol, addend, width)` for each address patched into `bytes`,
+    /// stored as metadata list of `builtin.reloc(offset, symbol, addend, width)` terms.
     pub fn relocations(&self) -> Vec<(u64, String, i64, u64)> {
-        let Some(AttributeValue::Array(relocations)) = self.attr("relocations") else {
+        let Some(ExprView::List(relocations)) = self.0.meta_view("relocations") else {
             return Vec::new();
         };
+        let ctx = &self.0.context;
+        let ir = ctx.view();
         relocations
             .iter()
-            .map(|relocation| {
-                let AttributeValue::Dict(fields) = relocation else {
-                    unreachable!("a global relocation is a dictionary")
+            .filter_map(|&reloc| {
+                let ExprView::Term { args, .. } = ir.expr(reloc) else {
+                    return None;
                 };
-                let AttributeValue::UInt(offset) = fields.get("offset").unwrap() else {
-                    unreachable!("a global relocation has an offset")
+                if args.len() != 4 {
+                    return None;
+                }
+                let (
+                    ExprView::Int(offset),
+                    ExprView::String(symbol),
+                    ExprView::Int(addend),
+                    ExprView::Int(width),
+                ) = (
+                    ir.expr(args[0]),
+                    ir.expr(args[1]),
+                    ir.expr(args[2]),
+                    ir.expr(args[3]),
+                )
+                else {
+                    return None;
                 };
-                let AttributeValue::Str(symbol) = fields.get("symbol").unwrap() else {
-                    unreachable!("a global relocation has a symbol")
-                };
-                let AttributeValue::Int(addend) = fields.get("addend").unwrap() else {
-                    unreachable!("a global relocation has an addend")
-                };
-                let AttributeValue::UInt(width) = fields.get("width").unwrap() else {
-                    unreachable!("a global relocation has a width")
-                };
-                (*offset, symbol.to_string(), *addend, *width)
+                Some((offset as u64, ctx.resolve(symbol), addend, width as u64))
             })
             .collect()
     }
-
-    pub(crate) fn custom_print(&self, fmt: &mut IRFormatter) -> Result<(), std::fmt::Error> {
-        let context = self.0.context.clone();
-        fmt.write(format!("%{} = global", self.address().number()))?;
-        if self.symbol_visibility() == Visibility::Private {
-            fmt.write(" private")?;
-        }
-        if self.is_external() {
-            fmt.write(" external")?;
-        }
-        fmt.write(format!(" @{}", self.sym_name()))?;
-        if let Some(size) = self.size() {
-            fmt.write(format!(" size {size}"))?;
-        }
-        if let Some(align) = self.align() {
-            fmt.write(format!(" align {align}"))?;
-        }
-        if let Some(section) = self.section() {
-            fmt.write(format!(" section \"{section}\""))?;
-        }
-        if let Some(bytes) = self.attr("bytes") {
-            fmt.write(" bytes ")?;
-            bytes.print(fmt, &context)?;
-        }
-        if let Some(relocations) = self.attr("relocations") {
-            fmt.write(" relocations ")?;
-            relocations.print(fmt, &context)?;
-        }
-        if let Some(differences) = self.attr("symbol_differences") {
-            fmt.write(" symbol_differences ")?;
-            differences.print(fmt, &context)?;
-        }
-        fmt.write("\n")
-    }
-
-    pub(crate) fn custom_parse(
-        parser: &mut tir::parse::text::Parser,
-        context: &Context,
-    ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
-        use tir::parse::common::Cursor;
-
-        let is_private = parser.parse_token("private");
-        let is_external = parser.parse_token("external");
-        let sym_name = parser
-            .parse_symbol_name()
-            .ok_or_else(|| (parser.span(), Error::ExpectedSymbolName))?
-            .to_string();
-
-        let mut builder = GlobalOpBuilder::new(context)
-            .attr("sym_name", AttributeValue::Str(sym_name.into()))
-            .result_type(crate::ptr::PtrType::opaque(context));
-        if is_private {
-            builder = builder.attr(
-                "sym_visibility",
-                AttributeValue::Str("private".to_string().into()),
-            );
-        }
-        if is_external {
-            builder = builder.attr("external", AttributeValue::Bool(true));
-        }
-        if parser.parse_token("size") {
-            builder = builder.attr("size", AttributeValue::UInt(parse_number(parser)?));
-        }
-        if parser.parse_token("align") {
-            builder = builder.attr("align", AttributeValue::UInt(parse_number(parser)?));
-        }
-        if parser.parse_token("section") {
-            let section = parser
-                .parse_string()
-                .ok_or_else(|| (parser.span(), Error::ExpectedToken("section name")))?
-                .to_string();
-            builder = builder.attr("section", AttributeValue::Str(section.into()));
-        }
-        for name in ["bytes", "relocations", "symbol_differences"] {
-            if !parser.parse_token(name) {
-                continue;
-            }
-            let value = parser
-                .parse_attribute_value(context)?
-                .ok_or_else(|| (parser.span(), Error::ExpectedToken("attribute value")))?;
-            builder = builder.attr(name, value);
-        }
-
-        Ok(Box::new(builder.build()))
-    }
-}
-
-fn parse_number(parser: &mut tir::parse::text::Parser) -> Result<u64, (tir::parse::Span, Error)> {
-    use tir::parse::common::Cursor;
-    parser
-        .parse_number()
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| (parser.span(), Error::ExpectedToken("a non-negative number")))
 }
 
 /// A δ definition holding `bytes`, aligned to `align`.
 pub fn global_bytes(context: &Context, name: &str, bytes: Vec<u8>, align: u64) -> GlobalOpBuilder {
+    let byte_exprs: Box<[ExprId]> = bytes
+        .into_iter()
+        .map(|b| context.expr(ExprView::Int(i64::from(b))))
+        .collect();
+    let bytes_list = context.expr(ExprView::List(byte_exprs));
+    let align_expr = context.expr(ExprView::Int(align as i64));
     GlobalOpBuilder::new(context)
-        .attr("sym_name", AttributeValue::Str(name.to_string().into()))
-        .attr(
-            "bytes",
-            AttributeValue::Array(
-                bytes
-                    .into_iter()
-                    .map(|byte| AttributeValue::UInt(u64::from(byte)))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-        )
-        .attr("align", AttributeValue::UInt(align))
+        .str(name)
         .result_type(crate::ptr::PtrType::opaque(context))
+        .meta("bytes", bytes_list)
+        .meta("align", align_expr)
 }
 
 /// A δ definition reserving `size` zero bytes, aligned to `align`.
 pub fn global_zero(context: &Context, name: &str, size: u64, align: u64) -> GlobalOpBuilder {
+    let size_expr = context.expr(ExprView::Int(size as i64));
+    let align_expr = context.expr(ExprView::Int(align as i64));
     GlobalOpBuilder::new(context)
-        .attr("sym_name", AttributeValue::Str(name.to_string().into()))
-        .attr("size", AttributeValue::UInt(size))
-        .attr("align", AttributeValue::UInt(align))
+        .str(name)
         .result_type(crate::ptr::PtrType::opaque(context))
+        .meta("size", size_expr)
+        .meta("align", align_expr)
 }
 
 /// A δ declaration of an object another module defines.
 pub fn global_external(context: &Context, name: &str) -> GlobalOpBuilder {
+    let ext_expr = context.expr(ExprView::Bool(true));
     GlobalOpBuilder::new(context)
-        .attr("sym_name", AttributeValue::Str(name.to_string().into()))
-        .attr("external", AttributeValue::Bool(true))
+        .str(name)
         .result_type(crate::ptr::PtrType::opaque(context))
+        .meta("external", ext_expr)
 }

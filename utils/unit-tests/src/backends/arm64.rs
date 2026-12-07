@@ -114,7 +114,12 @@ fn decoder_round_trips_golden_words() {
         (0x6F00F407, "fmov v7.2d, #2.0"),
     ];
 
-    let module = tir::builtin::ops::module(&context, None).build();
+    let mod_region = tir::RegionHandle::create(&context);
+    let mod_entry = tir::BlockHandle::create(&context, vec![]);
+    mod_region.add_block(mod_entry.id());
+    let module = tir::builtin::ModuleOpBuilder::new(&context)
+        .region(mod_region.id())
+        .build(tir::InsertionPoint::Root);
     let builder = context.builder();
     let region = tir::RegionHandle::create(&context);
     let block = tir::BlockHandle::create(&context, vec![]);
@@ -125,20 +130,12 @@ fn decoder_round_trips_golden_words() {
             .unwrap_or_else(|| panic!("failed to decode {asm} ({w:#010x})"));
         builder.insert(bb.end(), id);
     }
-    tir::backend::SymbolEndOpBuilder::new(&context)
-        .at(bb.end())
-        .build();
+    tir::backend::SymbolEndOpBuilder::new(&context).build(bb.end());
     tir::backend::SymbolOpBuilder::new(&context)
-        .body(region.id())
-        .attr(
-            "name",
-            tir::attributes::AttributeValue::Str("decoded".to_string().into()),
-        )
-        .at(module.body().end())
-        .build();
-    tir::builtin::ops::module_end(&context)
-        .at(module.body().end())
-        .build();
+        .str("decoded")
+        .region(region.id())
+        .build(module.body().end());
+    tir::builtin::ops::module_end(&context).build(module.body().end());
 
     let writer = tir::backend::binary::BinaryWriter::new();
     let format = target.object_format().unwrap();

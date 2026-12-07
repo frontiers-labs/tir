@@ -1,0 +1,62 @@
+use std::{List, Option};
+use core::*;
+
+pub let BackendReg = Type { name: "asm.reg", args: [] };
+
+pub let def_reg = Operation {
+    name: "dep.def",
+    operands: [],
+    results: [BackendReg],
+    ..op
+};
+
+pub let set_flags = Operation {
+    name: "dep.set_flags",
+    operands: [port("rs", ExprTy::Option(BackendReg))],
+    results: [BackendReg],
+    ..op
+};
+
+pub let read_flags = Operation {
+    name: "dep.read_flags",
+    operands: [port("rs", ExprTy::Option(BackendReg))],
+    results: [BackendReg],
+    ..op
+};
+
+pub let add = Operation {
+    name: "test.add",
+    operands: [port("rs", BackendReg)],
+    results: [BackendReg],
+    ..op
+};
+
+pub let beq = Operation {
+    name: "test.beq",
+    operands: [
+        port("rs1", ExprTy::Term("asm.phys_reg")),
+        port("imm", ExprTy::Int),
+    ],
+    results: [],
+    ..op
+};
+
+pub let cmv = Operation {
+    name: "test.cmv",
+    operands: [
+        port("rd", ExprTy::Term("asm.phys_reg")),
+        port("rs", ExprTy::Term("asm.phys_reg")),
+    ],
+    results: [],
+    ..op
+};
+
+pub let narrow = Operation {
+    name: "test.narrow",
+    operands: [
+        port("rc", ExprTy::Term("asm.phys_reg")),
+        port("rh", ExprTy::Term("asm.phys_reg")),
+    ],
+    results: [],
+    ..op
+};

@@ -3,23 +3,24 @@
 // A block label may follow an op with a nested region: the region parse scope
 // is saved and restored across nested regions instead of being clobbered.
 
-module {
-  %fn_f = func.func @f(%1: !i32) -> !i32 {
-  ^start:
-    %lb = constant {value = 0} : !i32
-    %ub = constant {value = 4} : !i32
-    %st = constant {value = 1} : !i32
-    %c, %2 = scf.ordered_for %i = %lb to %ub step %st (%a = %1) {
-      scf.yield %a
-    }
-    cfg.br ^tail(%2 : !i32)
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^start(%1: !i32):
+    %lb = builtin.constant(0) : !i32
+    %ub = builtin.constant(4) : !i32
+    %st = builtin.constant(1) : !i32
+    %c, %2 = scf.ordered_for(%lb, %ub, %st, %1, {
+      (%i: !i32, %a: !i32):
+      scf.yield(%a)
+    }) : (!i32, !i32)
+    cfg.br(#cfg.target(^tail, [%2]))
   ^tail(%3: !i32):
-    func.return %3
-  }
-  module_end
-}
+    func.return(some(%3), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: scf.ordered_for
-// CHECK: cfg.br ^bb1(%{{[0-9]+}} : !i32)
+// CHECK: cfg.br(#cfg.target(^bb1, [%{{[0-9]+}}]))
 // CHECK: ^bb1(%{{[0-9]+}}: !i32):
-// CHECK-NEXT: func.return
+// CHECK-NEXT: func.return(

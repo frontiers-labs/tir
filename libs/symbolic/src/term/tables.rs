@@ -1,18 +1,14 @@
-//! The three metadata relations shared with the IR context.
+//! Fixed Graphlog partitions shared between [`super::Terms`] and the IR context.
 
-use std::{
-    hash::{Hash, Hasher},
-    ptr,
-};
-use tir_egglog::{
-    BaseValue, Database, IndexId, TableId, Value,
-    sort::{BigInt, PairContainer, VecContainer},
-};
+use std::collections::HashMap;
+use std::ptr;
 
-use super::{Name, Param, TypeArg, TypeCtor, TypeId};
+use graphlog_core::ops::table as table_ops;
+use graphlog_core::{CtorId, CtorSchema, MergePolicy, Table, TableBuilder, Type};
+use tir_adt::{APInt, Sym};
 
-// The first declaration supplies the callbacks. Later declarations of the same
-// name can supply additional source-domain parameter shapes.
+use super::{CtorId as TypeCtorId, Kind, Name, Param, TypeArg, TypeCtor, TypeId};
+
 #[derive(Clone, Debug)]
 pub(super) struct Declaration {
     pub info: &'static TypeCtor,
@@ -30,216 +26,270 @@ impl PartialEq for Declaration {
 
 impl Eq for Declaration {}
 
-impl Hash for Declaration {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        ptr::hash(self.info, state);
-        self.additional.hash(state);
-        self.variadic_tail.hash(state);
-    }
+/// Fixed `CtorId` handles for the type and symbol partitions in a [`Table`].
+#[derive(Clone, Copy, Debug)]
+pub struct TermCtors {
+    pub arg_nat: CtorId,
+    pub arg_sym: CtorId,
+    pub arg_child: CtorId,
+    pub arg_bound: CtorId,
+    pub arg_lambda: CtorId,
+    pub arg_list: CtorId,
+    pub type_term: CtorId,
+    pub type_ctor: CtorId,
+    pub symbol: CtorId,
 }
 
-impl BaseValue for Declaration {}
-
-pub(super) struct Tables {
-    pub term: TableId,
-    pub ctor: TableId,
-    pub symbol: TableId,
-    pub term_id: IndexId,
-    pub ctor_id: IndexId,
-    pub ctor_name: IndexId,
-    pub symbol_id: IndexId,
-    pub spelling: IndexId,
-    pub entity: IndexId,
-    arguments: ArgTables,
-}
-
-impl Tables {
-    pub fn new(db: &mut Database) -> Self {
-        let term = super::ir_catalog::table_type_term(db).expect("type term table");
-        let ctor = super::ir_catalog::table_type_ctor(db).expect("type constructor table");
-        let symbol = super::ir_catalog::table_symbol(db).expect("symbol table");
-        for (table, key) in [
-            (term, &[2][..]),
-            (ctor, &[0]),
-            (ctor, &[1, 2]),
-            (symbol, &[0]),
-            (symbol, &[1]),
-        ] {
-            db.add_unique_key(table, key, None).expect("metadata key");
-        }
-        db.add_unique_key(symbol, &[2], Some((2, db.base(-1i64))))
-            .expect("type name key");
+impl TermCtors {
+    /// Registers the fixed type and symbol partitions on `builder`.
+    pub fn register(builder: &mut TableBuilder) -> Self {
         Self {
-            arguments: ArgTables::new(db),
-            term,
-            ctor,
-            symbol,
-            term_id: db.add_kept_index(term, &[2], &[]),
-            ctor_id: db.add_kept_index(ctor, &[0], &[]),
-            ctor_name: db.add_kept_index(ctor, &[1, 2], &[]),
-            symbol_id: db.add_kept_index(symbol, &[0], &[]),
-            spelling: db.add_kept_index(symbol, &[1], &[]),
-            entity: db.add_kept_index(symbol, &[2], &[]),
+            arg_nat: builder.add_ctor(CtorSchema::constructor("TypeArg::Nat", vec![Type::Bits])),
+            arg_sym: builder.add_ctor(CtorSchema::constructor("TypeArg::Symbol", vec![Type::Nat])),
+            arg_child: builder.add_ctor(CtorSchema::constructor("TypeArg::Child", vec![Type::Nat])),
+            arg_bound: builder.add_ctor(CtorSchema::constructor("TypeArg::Bound", vec![Type::Nat])),
+            arg_lambda: builder.add_ctor(CtorSchema::constructor(
+                "TypeArg::Lambda",
+                vec![Type::Nat, Type::Node],
+            )),
+            arg_list: builder.add_ctor(CtorSchema::constructor(
+                "TypeArg::List",
+                vec![Type::NodeList],
+            )),
+            type_term: builder.add_ctor(CtorSchema::function(
+                "TypeTerm",
+                vec![Type::Nat, Type::NodeList],
+                Type::Nat,
+            )),
+            type_ctor: builder.add_ctor(
+                CtorSchema::relation("TypeCtor", vec![Type::Nat])
+                    .with_payload(vec![
+                        Type::String,
+                        Type::String,
+                        Type::Nat,
+                        Type::Int,
+                        Type::NodeList,
+                    ])
+                    .with_merge(MergePolicy::New),
+            ),
+            symbol: builder.add_ctor(
+                CtorSchema::relation("Symbol", vec![Type::Nat])
+                    .with_payload(vec![Type::String, Type::Int, Type::Nat])
+                    .with_merge(MergePolicy::New),
+            ),
         }
     }
 
-    pub fn encode_args(&self, db: &mut Database, args: &[TypeArg]) -> Value {
-        self.arguments.encode_list(db, args)
-    }
-
-    pub fn decode_arg(&self, db: &Database, args: Value, index: usize) -> Option<TypeArg> {
-        let args = db.container_value::<VecContainer>(args)?;
-        args.data
-            .get(index)
-            .map(|&node| self.arguments.decode(db, node))
-    }
-
-    pub fn encode_default(&self, db: &mut Database, slot: i64, arg: Option<&TypeArg>) -> Value {
-        let args = self.encode_args(db, arg.map_or(&[], std::slice::from_ref));
-        db.container(PairContainer::new(vec![db.base(slot), args], [false, true]))
-    }
-
-    pub fn default(&self, db: &Database, default: Value) -> (i64, Option<TypeArg>) {
-        let pair = db
-            .container_value::<PairContainer>(default)
-            .expect("constructor default slot and value");
-        (
-            db.base_value(pair.data[0]),
-            self.decode_arg(db, pair.data[1], 0),
-        )
-    }
-
-    pub fn decode_args<'a>(
-        &'a self,
-        db: &'a Database,
-        args: Value,
-    ) -> impl Iterator<Item = TypeArg> + 'a {
-        self.arguments.decode_list(db, args)
-    }
-}
-
-struct ArgTables {
-    nat: ArgTable,
-    symbol: ArgTable,
-    child: ArgTable,
-    bound: ArgTable,
-    lambda: ArgTable,
-    list: ArgTable,
-}
-
-struct ArgTable {
-    table: TableId,
-    by_value: IndexId,
-}
-
-impl ArgTable {
-    fn new(db: &mut Database, table: TableId) -> Self {
-        let arity = db.schema().table(table).key_arity();
-        let by_value = db.add_kept_index(table, &[arity], &[]);
-        Self { table, by_value }
-    }
-
-    fn row<'a>(&self, db: &'a Database, value: Value) -> Option<tir_egglog::Row<'a>> {
-        db.listed_nth(self.by_value, &[value], 0)
-    }
-}
-
-impl ArgTables {
-    fn new(db: &mut Database) -> Self {
-        use super::ir_catalog::*;
-        let mut argument = |table: fn(&Database) -> Result<TableId, tir_egglog::Error>| {
-            let table = table(db).expect("type argument constructor");
-            ArgTable::new(db, table)
+    /// Resolves already-registered [`TermCtors`] from an existing [`Table`].
+    pub fn from_table(table: &Table) -> Option<Self> {
+        let find = |name: &str| -> Option<CtorId> {
+            (0..table.num_ctors()).find_map(|i| {
+                let id = CtorId(i as u32);
+                (table.partition(id).ok()?.schema().name == name).then_some(id)
+            })
         };
-        Self {
-            nat: argument(table_type_argument_nat),
-            symbol: argument(table_type_argument_symbol),
-            child: argument(table_type_argument_child),
-            bound: argument(table_type_argument_bound),
-            lambda: argument(table_type_argument_lambda),
-            list: argument(table_type_argument_list),
-        }
+        Some(Self {
+            arg_nat: find("TypeArg::Nat")?,
+            arg_sym: find("TypeArg::Symbol")?,
+            arg_child: find("TypeArg::Child")?,
+            arg_bound: find("TypeArg::Bound")?,
+            arg_lambda: find("TypeArg::Lambda")?,
+            arg_list: find("TypeArg::List")?,
+            type_term: find("TypeTerm")?,
+            type_ctor: find("TypeCtor")?,
+            symbol: find("Symbol")?,
+        })
+    }
+}
+
+/// Companion O(1) Rust lookup caches synchronized with the `Table` partitions.
+#[derive(Default)]
+pub(super) struct TermCache {
+    pub ctors_by_name: HashMap<(&'static str, &'static str), TypeCtorId>,
+    pub declarations: Vec<Declaration>,
+    pub term_rows: Vec<(TypeCtorId, u32)>,
+    pub sym_by_text: HashMap<String, Sym>,
+    pub sym_texts: Vec<String>,
+    pub sym_by_entity: HashMap<Name, Sym>,
+    pub arg_decode: HashMap<u32, TypeArg>,
+}
+
+impl TermCtors {
+    pub(super) fn encode_list(
+        &self,
+        table: &mut Table,
+        cache: &mut TermCache,
+        args: &[TypeArg],
+    ) -> u32 {
+        let nodes: Vec<u32> = args
+            .iter()
+            .map(|arg| self.encode_arg(table, cache, arg))
+            .collect();
+        table.intern_node_list(nodes)
     }
 
-    fn encode_list(&self, db: &mut Database, args: &[TypeArg]) -> Value {
-        let args = args.iter().map(|arg| self.encode(db, arg)).collect();
-        db.container(VecContainer::new(args, [true, true]))
-    }
-
-    fn encode(&self, db: &mut Database, arg: &TypeArg) -> Value {
-        let (table, scalar) = match arg {
-            TypeArg::Nat(n) => (&self.nat, db.base(BigInt::from(*n))),
-            TypeArg::Sym(name) => (&self.symbol, db.base(i64::from(name.number()))),
-            TypeArg::Type(id) => (&self.child, db.base(i64::from(id.number()))),
-            TypeArg::Var(index) => (&self.bound, db.base(i64::from(*index))),
-            TypeArg::List(args) => (&self.list, self.encode_list(db, args)),
+    pub(super) fn encode_arg(
+        &self,
+        table: &mut Table,
+        cache: &mut TermCache,
+        arg: &TypeArg,
+    ) -> u32 {
+        let node = match arg {
+            TypeArg::Nat(n) => {
+                let bits = table.intern_bits(APInt::new(64, *n));
+                table_ops::insert(table, self.arg_nat, &[bits], None, &[])
+                    .expect("TypeArg::Nat")
+                    .1
+            }
+            TypeArg::Sym(name) => {
+                table_ops::insert(table, self.arg_sym, &[name.number()], None, &[])
+                    .expect("TypeArg::Symbol")
+                    .1
+            }
+            TypeArg::Type(id) => {
+                table_ops::insert(table, self.arg_child, &[id.number()], None, &[])
+                    .expect("TypeArg::Child")
+                    .1
+            }
+            TypeArg::Var(index) => {
+                table_ops::insert(table, self.arg_bound, &[*index], None, &[])
+                    .expect("TypeArg::Bound")
+                    .1
+            }
             TypeArg::Lam(arity, body) => {
-                let body = self.encode(db, body);
-                return db
-                    .entry(self.lambda.table, &[db.base(i64::from(*arity)), body])
-                    .expect("type argument binder");
+                let body_node = self.encode_arg(table, cache, body);
+                table_ops::insert(table, self.arg_lambda, &[*arity, body_node], None, &[])
+                    .expect("TypeArg::Lambda")
+                    .1
+            }
+            TypeArg::List(items) => {
+                let list = self.encode_list(table, cache, items);
+                table_ops::insert(table, self.arg_list, &[list], None, &[])
+                    .expect("TypeArg::List")
+                    .1
             }
         };
-        db.entry(table.table, &[scalar]).expect("type argument")
+        cache.arg_decode.entry(node).or_insert_with(|| arg.clone());
+        node
     }
 
-    fn decode_list<'a>(
-        &'a self,
-        db: &'a Database,
-        args: Value,
-    ) -> impl Iterator<Item = TypeArg> + 'a {
-        db.container_value::<VecContainer>(args)
-            .expect("type argument vector")
-            .data
+    pub(super) fn decode_arg(&self, table: &Table, cache: &TermCache, node: u32) -> TypeArg {
+        let canon = table_ops::find(table, node);
+        if let Some(arg) = cache.arg_decode.get(&canon) {
+            return arg.clone();
+        }
+        decode_arg_from_table(table, self, canon).expect("encoded TypeArg")
+    }
+
+    pub(super) fn decode_list(
+        &self,
+        table: &Table,
+        cache: &TermCache,
+        list_id: u32,
+    ) -> Vec<TypeArg> {
+        let elems = table
+            .resolve_node_list(list_id)
+            .expect("interned TypeArg list");
+        elems
             .iter()
-            .map(|&arg| self.decode(db, arg))
+            .map(|&n| self.decode_arg(table, cache, n))
+            .collect()
     }
 
-    fn decode(&self, db: &Database, arg: Value) -> TypeArg {
-        let raw = |value| u32::try_from(db.base_value::<i64>(value)).expect("type argument index");
-        if let Some(row) = self.nat.row(db, arg) {
-            let n = db.base_value::<BigInt>(row[0]);
-            TypeArg::Nat(n.to_u64().expect("natural type argument"))
-        } else if let Some(row) = self.symbol.row(db, arg) {
-            TypeArg::Sym(Name::from_number(raw(row[0])))
-        } else if let Some(row) = self.child.row(db, arg) {
-            TypeArg::Type(TypeId::from_number(raw(row[0])))
-        } else if let Some(row) = self.bound.row(db, arg) {
-            TypeArg::Var(raw(row[0]))
-        } else if let Some(row) = self.lambda.row(db, arg) {
-            TypeArg::Lam(raw(row[0]), Box::new(self.decode(db, row[1])))
-        } else if let Some(row) = self.list.row(db, arg) {
-            TypeArg::List(self.decode_list(db, row[0]).collect())
-        } else {
-            panic!("missing type argument constructor")
-        }
+    pub(super) fn decode_arg_at(
+        &self,
+        table: &Table,
+        cache: &TermCache,
+        list_id: u32,
+        index: usize,
+    ) -> Option<TypeArg> {
+        let elems = table.resolve_node_list(list_id)?;
+        let &node = elems.get(index)?;
+        Some(self.decode_arg(table, cache, node))
+    }
+
+    pub(super) fn write_ctor_row(
+        &self,
+        table: &mut Table,
+        id: TypeCtorId,
+        info: &TypeCtor,
+        default_slot: i64,
+        default_list: u32,
+    ) {
+        let d = table.intern_string(info.dialect);
+        let n = table.intern_string(info.name);
+        let slot = table.intern_int(default_slot);
+        table_ops::insert(
+            table,
+            self.type_ctor,
+            &[id.number()],
+            None,
+            &[d, n, info.kind as u32, slot, default_list],
+        )
+        .expect("TypeCtor row");
+    }
+
+    pub(super) fn write_symbol_row(
+        &self,
+        table: &mut Table,
+        id: Sym,
+        spelling: &str,
+        entity: i64,
+        kind: Kind,
+    ) {
+        let s = table.intern_string(spelling);
+        let e = table.intern_int(entity);
+        table_ops::insert(
+            table,
+            self.symbol,
+            &[id.index() as u32],
+            None,
+            &[s, e, kind as u32],
+        )
+        .expect("Symbol row");
     }
 }
 
-pub(super) fn replace<const N: usize>(
-    db: &mut Database,
-    table: TableId,
-    old: [Value; N],
-    col: usize,
-    value: Value,
-) {
-    if old[col] != value {
-        let mut new = old;
-        new[col] = value;
-        db.remove(table, &old);
-        if let Err(error) = db.insert(table, &new) {
-            db.insert(table, &old).expect("previous metadata row");
-            panic!("invalid metadata edit: {error}");
-        }
+/// Decodes a `TypeArg` directly from `table` without needing a [`TermCache`].
+pub fn decode_arg_from_table(table: &Table, ctors: &TermCtors, node: u32) -> Option<TypeArg> {
+    let target = table_ops::find(table, node);
+    let find_out = |ctor: CtorId| -> Option<graphlog_core::RowId> {
+        let part = table.partition(ctor).ok()?;
+        part.live_rows().find(|&r| {
+            part.output(r)
+                .is_some_and(|o| table_ops::find(table, o) == target)
+        })
+    };
+    if let Some(row) = find_out(ctors.arg_nat) {
+        let bits_id = table.partition(ctors.arg_nat).ok()?.key(row, 0);
+        return Some(TypeArg::Nat(table.resolve_bits(bits_id)?.to_u64()));
     }
-}
-
-// The CDSL schema exposes typed base payloads as integer handles.
-pub(super) fn store<T: BaseValue>(db: &Database, value: T) -> Value {
-    db.base(i64::from(db.base(value).raw()))
-}
-
-pub(super) fn load<T: BaseValue>(db: &Database, handle: Value) -> T {
-    let raw = u32::try_from(db.base_value::<i64>(handle)).expect("metadata payload handle");
-    db.base_value(Value::new(raw))
+    if let Some(row) = find_out(ctors.arg_sym) {
+        let raw = table.partition(ctors.arg_sym).ok()?.key(row, 0);
+        return Some(TypeArg::Sym(Name::from_number(raw)));
+    }
+    if let Some(row) = find_out(ctors.arg_child) {
+        let raw = table.partition(ctors.arg_child).ok()?.key(row, 0);
+        return Some(TypeArg::Type(TypeId::from_number(raw)));
+    }
+    if let Some(row) = find_out(ctors.arg_bound) {
+        let raw = table.partition(ctors.arg_bound).ok()?.key(row, 0);
+        return Some(TypeArg::Var(raw));
+    }
+    if let Some(row) = find_out(ctors.arg_lambda) {
+        let part = table.partition(ctors.arg_lambda).ok()?;
+        let arity = part.key(row, 0);
+        let body = decode_arg_from_table(table, ctors, part.key(row, 1))?;
+        return Some(TypeArg::Lam(arity, Box::new(body)));
+    }
+    if let Some(row) = find_out(ctors.arg_list) {
+        let list_id = table.partition(ctors.arg_list).ok()?.key(row, 0);
+        let elems = table.resolve_node_list(list_id)?;
+        let decoded: Option<Vec<TypeArg>> = elems
+            .iter()
+            .map(|&e| decode_arg_from_table(table, ctors, e))
+            .collect();
+        return Some(TypeArg::List(decoded?.into()));
+    }
+    None
 }

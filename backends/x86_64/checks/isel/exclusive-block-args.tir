@@ -6,42 +6,43 @@
 // Use an independent subtrahend: %c is zero on the first path, so subtracting
 // it would fold away the consumer this fixture needs to check.
 
-module {
-  %fn_exclusive = func.func @exclusive(%c: !i64, %a: !i64, %b: !i64, %d: !i64) -> !i64 {
-    %z = constant {value = 0} : !i64
-    %sel = cmpi %c, %z {predicate = "eq"} : !i1
-    cfg.cond_br %sel, ^bb1, ^bb2
+builtin.module({
+  %fn_exclusive = func.func("exclusive", !i64, {
+    ^bb0(%c: !i64, %a: !i64, %b: !i64, %d: !i64):
+    %z = builtin.constant(0) : !i64
+    %sel = builtin.cmpi(%c, %z, #builtin.int_pred("eq")) : !i1
+    cfg.cond_br(%sel, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %p1 = cmpi %a, %z {predicate = "slt"} : !i1
-    cfg.cond_br %p1, ^bb3, ^bb4
+    %p1 = builtin.cmpi(%a, %z, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%p1, #cfg.target(^bb3, []), #cfg.target(^bb4, []))
   ^bb2:
-    %p2 = cmpi %a, %z {predicate = "slt"} : !i1
-    cfg.cond_br %p2, ^bb5, ^bb6
+    %p2 = builtin.cmpi(%a, %z, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%p2, #cfg.target(^bb5, []), #cfg.target(^bb6, []))
   ^bb3:
-    %x1 = muli %a, %b : !i64
-    cfg.br ^bb7(%x1 : !i64)
+    %x1 = builtin.muli(%a, %b) : !i64
+    cfg.br(#cfg.target(^bb7, [%x1]))
   ^bb4:
-    %y1 = addi %a, %b : !i64
-    cfg.br ^bb7(%y1 : !i64)
+    %y1 = builtin.addi(%a, %b, none, none) : !i64
+    cfg.br(#cfg.target(^bb7, [%y1]))
   ^bb5:
-    %x2 = muli %a, %b : !i64
-    cfg.br ^bb8(%x2 : !i64)
+    %x2 = builtin.muli(%a, %b) : !i64
+    cfg.br(#cfg.target(^bb8, [%x2]))
   ^bb6:
-    %y2 = addi %a, %b : !i64
-    cfg.br ^bb8(%y2 : !i64)
+    %y2 = builtin.addi(%a, %b, none, none) : !i64
+    cfg.br(#cfg.target(^bb8, [%y2]))
   ^bb7(%g1: !i64):
-    %r1 = subi %g1, %d : !i64
-    cfg.br ^bb9(%r1 : !i64)
+    %r1 = builtin.subi(%g1, %d, none, none) : !i64
+    cfg.br(#cfg.target(^bb9, [%r1]))
   ^bb8(%g2: !i64):
-    %r2 = subi %g2, %b : !i64
-    cfg.br ^bb9(%r2 : !i64)
+    %r2 = builtin.subi(%g2, %b, none, none) : !i64
+    cfg.br(#cfg.target(^bb9, [%r2]))
   ^bb9(%out: !i64):
-    func.return %out
-  }
-  module_end
-}
+    func.return(some(%out), [])
+  }) : !fn<(!i64, !i64, !i64, !i64) -> !i64>
+  builtin.module_end
+})
 
 // CHECK:      ^bb{{[0-9]+}}(%[[G1:[0-9]+]]: !i64):
-// CHECK-NEXT: %{{[0-9]+}} = x86_64.sub %[[G1]], %{{[0-9]+}} : !x86_64.GPR
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.sub(%[[G1]], %{{[0-9]+}}) : !x86_64.GPR
 // CHECK:      ^bb{{[0-9]+}}(%[[G2:[0-9]+]]: !i64):
-// CHECK-NEXT: %{{[0-9]+}} = x86_64.sub %[[G2]], %{{[0-9]+}} : !x86_64.GPR
+// CHECK-NEXT: %{{[0-9]+}} = x86_64.sub(%[[G2]], %{{[0-9]+}}) : !x86_64.GPR

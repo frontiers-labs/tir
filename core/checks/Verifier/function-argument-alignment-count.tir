@@ -2,9 +2,10 @@
 // XFAIL: *
 // RUN: not tir opt --verify %s
 
-module {
-  %fn_bad = func.func @bad(%0: !i64, %1: !i64) argument_alignments [16] {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !i64, %1: !i64):
+    func.return(none, [])
+  }) : !fn<(!i64, !i64) -> !unit> @{argument_alignments = [16]}
+  builtin.module_end
+})

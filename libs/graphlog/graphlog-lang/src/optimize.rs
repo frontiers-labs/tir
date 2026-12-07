@@ -64,6 +64,7 @@ pub fn optimize_program(lowered: &LoweredProgram) -> Result<(Program, OptStats),
     let prog = Program {
         ints: lowered.ints.clone(),
         strings: lowered.strings.clone(),
+        extern_slots: vec![0u32; lowered.extern_consts.len()],
         tables: lowered.tables.clone(),
         rulesets,
         n_schedule_regs: lowered.n_schedule_regs,
@@ -132,6 +133,51 @@ fn lower_schedule_op(op: &RawSchedule) -> ScheduleOp {
             table: *table,
             model_ctor: *model_ctor,
             sample_ctor: *sample_ctor,
+        },
+        RawSchedule::ComputeDomTree {
+            table,
+            edge_ctor,
+            root_reg,
+            idom_ctor,
+            df_ctor,
+            euler_ctor,
+        } => ScheduleOp::ComputeDomTree {
+            table: *table,
+            edge_ctor: *edge_ctor,
+            root: VmTerm::Reg(*root_reg),
+            idom_ctor: *idom_ctor,
+            df_ctor: *df_ctor,
+            euler_ctor: *euler_ctor,
+        },
+        RawSchedule::ComputeScc {
+            table,
+            edge_ctor,
+            scc_ctor,
+            cyclic_ctor,
+        } => ScheduleOp::ComputeScc {
+            table: *table,
+            edge_ctor: *edge_ctor,
+            scc_ctor: *scc_ctor,
+            cyclic_ctor: *cyclic_ctor,
+        },
+        RawSchedule::BitsetDataflow {
+            table,
+            edge_ctor,
+            gen_ctor,
+            kill_ctor,
+            direction,
+            meet,
+            out_in_ctor,
+            out_out_ctor,
+        } => ScheduleOp::BitsetDataflow {
+            table: *table,
+            edge_ctor: *edge_ctor,
+            gen_ctor: *gen_ctor,
+            kill_ctor: *kill_ctor,
+            direction: *direction,
+            meet: *meet,
+            out_in_ctor: *out_in_ctor,
+            out_out_ctor: *out_out_ctor,
         },
         RawSchedule::IntervalOverlap {
             table,
@@ -311,6 +357,10 @@ fn simplify_and_chase_fds(
                         .collect(),
                     expect,
                 }),
+                RawGuard::NotExists { ctor, keys } => next_guards.push(RawGuard::NotExists {
+                    ctor,
+                    keys: keys.iter().map(|t| resolve_term(t, &subst)).collect(),
+                }),
             }
         }
         rule.guards = next_guards;
@@ -404,28 +454,64 @@ fn term_mentions_var(t: &RawTerm, target: u32) -> bool {
     }
 }
 
+macro_rules! map_guard_terms {
+    ($g:expr, $out_ty:ident, $f:expr) => {{
+        #[allow(unused_mut)]
+        let mut f = $f;
+        match $g {
+            RawGuard::Eq(a, b) => $out_ty::Eq(f(a), f(b)),
+            RawGuard::Neq(a, b) => $out_ty::Neq(f(a), f(b)),
+            RawGuard::Refines { spec, refined } => $out_ty::Refines {
+                spec: f(spec),
+                refined: f(refined),
+            },
+            RawGuard::ExternPred { func, args } => $out_ty::ExternPred {
+                func: *func,
+                args: args.iter().map(|x| f(x)).collect(),
+            },
+            RawGuard::SmtCheck {
+                query,
+                assumptions,
+                expect,
+            } => $out_ty::SmtCheck {
+                query: f(query),
+                assumptions: assumptions.iter().map(|x| f(x)).collect(),
+                expect: *expect,
+            },
+            RawGuard::NotExists { ctor, keys } => $out_ty::NotExists {
+                ctor: *ctor,
+                keys: keys.iter().map(|x| f(x)).collect(),
+            },
+        }
+    }};
+}
+
+macro_rules! visit_guard_terms {
+    ($g:expr, $ty:ident, $visit:expr) => {{
+        let mut visit = $visit;
+        match $g {
+            $ty::Eq(a, b) | $ty::Neq(a, b) => {
+                visit(a);
+                visit(b);
+            }
+            $ty::Refines { spec, refined } => {
+                visit(spec);
+                visit(refined);
+            }
+            $ty::ExternPred { args, .. } => args.iter().for_each(|a| visit(a)),
+            $ty::SmtCheck {
+                query, assumptions, ..
+            } => {
+                visit(query);
+                assumptions.iter().for_each(|a| visit(a));
+            }
+            $ty::NotExists { keys, .. } => keys.iter().for_each(|k| visit(k)),
+        }
+    }};
+}
+
 fn subst_guard(g: &RawGuard, subst: &HashMap<u32, RawTerm>) -> RawGuard {
-    match g {
-        RawGuard::Eq(a, b) => RawGuard::Eq(resolve_term(a, subst), resolve_term(b, subst)),
-        RawGuard::Neq(a, b) => RawGuard::Neq(resolve_term(a, subst), resolve_term(b, subst)),
-        RawGuard::Refines { spec, refined } => RawGuard::Refines {
-            spec: resolve_term(spec, subst),
-            refined: resolve_term(refined, subst),
-        },
-        RawGuard::ExternPred { func, args } => RawGuard::ExternPred {
-            func: *func,
-            args: args.iter().map(|x| resolve_term(x, subst)).collect(),
-        },
-        RawGuard::SmtCheck {
-            query,
-            assumptions,
-            expect,
-        } => RawGuard::SmtCheck {
-            query: resolve_term(query, subst),
-            assumptions: assumptions.iter().map(|x| resolve_term(x, subst)).collect(),
-            expect: *expect,
-        },
-    }
+    map_guard_terms!(g, RawGuard, |t| resolve_term(t, subst))
 }
 
 fn subst_action(a: &RawAction, subst: &HashMap<u32, RawTerm>) -> RawAction {
@@ -633,6 +719,14 @@ fn canonical_rule_signature(rule: &RawRule, table: &TableDecl) -> String {
                 }
                 s.push(')');
             }
+            RawGuard::NotExists { ctor, keys } => {
+                s.push_str(&format!("not{}(", ctor.0));
+                for k in keys {
+                    append_canon_term(k, &mut map_var, &mut s);
+                    s.push(',');
+                }
+                s.push(')');
+            }
         }
     }
     for act in &rule.actions {
@@ -747,6 +841,14 @@ fn append_canon_guard(g: &RawGuard, map_var: &mut impl FnMut(u32) -> u32, s: &mu
             for a in assumptions {
                 s.push(',');
                 append_canon_term(a, map_var, s);
+            }
+            s.push(')');
+        }
+        RawGuard::NotExists { ctor, keys } => {
+            s.push_str(&format!("not{}(", ctor.0));
+            for k in keys {
+                append_canon_term(k, map_var, s);
+                s.push(',');
             }
             s.push(')');
         }
@@ -1450,6 +1552,11 @@ fn compute_live_vars(rule: &RawRule) -> HashSet<u32> {
                     count_term_vars(a, &mut counts, 2);
                 }
             }
+            RawGuard::NotExists { keys, .. } => {
+                for k in keys {
+                    count_term_vars(k, &mut counts, 2);
+                }
+            }
         }
     }
     for act in &rule.actions {
@@ -1512,6 +1619,11 @@ fn count_guard_vars(g: &RawGuard, counts: &mut HashMap<u32, usize>) {
                 count_term_vars(a, counts, 2);
             }
         }
+        RawGuard::NotExists { keys, .. } => {
+            for k in keys {
+                count_term_vars(k, counts, 2);
+            }
+        }
     }
 }
 
@@ -1561,6 +1673,11 @@ fn max_var_in_rule(rule: &RawRule) -> u32 {
                     collect_max_var(a, &mut m);
                 }
             }
+            RawGuard::NotExists { keys, .. } => {
+                for k in keys {
+                    collect_max_var(k, &mut m);
+                }
+            }
         }
     }
     for a in &rule.actions {
@@ -1606,29 +1723,7 @@ fn max_var_in_rule(rule: &RawRule) -> u32 {
 }
 
 fn collect_guard_max_var(g: &RawGuard, m: &mut u32) {
-    match g {
-        RawGuard::Eq(a, b) | RawGuard::Neq(a, b) => {
-            collect_max_var(a, m);
-            collect_max_var(b, m);
-        }
-        RawGuard::Refines { spec, refined } => {
-            collect_max_var(spec, m);
-            collect_max_var(refined, m);
-        }
-        RawGuard::ExternPred { args, .. } => {
-            for a in args {
-                collect_max_var(a, m);
-            }
-        }
-        RawGuard::SmtCheck {
-            query, assumptions, ..
-        } => {
-            collect_max_var(query, m);
-            for a in assumptions {
-                collect_max_var(a, m);
-            }
-        }
-    }
+    visit_guard_terms!(g, RawGuard, |t| collect_max_var(t, m));
 }
 
 fn collect_max_var(t: &RawTerm, max_v: &mut u32) {
@@ -1785,30 +1880,7 @@ fn alpha_rename_plan(steps: &[RawStep]) -> Vec<PlanOp> {
 }
 
 fn map_raw_guard(g: &RawGuard, reg_of: &mut impl FnMut(u32) -> u32) -> VmGuard {
-    match g {
-        RawGuard::Eq(a, b) => VmGuard::Eq(map_raw_term(a, reg_of), map_raw_term(b, reg_of)),
-        RawGuard::Neq(a, b) => VmGuard::Neq(map_raw_term(a, reg_of), map_raw_term(b, reg_of)),
-        RawGuard::Refines { spec, refined } => VmGuard::Refines {
-            spec: map_raw_term(spec, reg_of),
-            refined: map_raw_term(refined, reg_of),
-        },
-        RawGuard::ExternPred { func, args } => VmGuard::ExternPred {
-            func: *func,
-            args: args.iter().map(|a| map_raw_term(a, reg_of)).collect(),
-        },
-        RawGuard::SmtCheck {
-            query,
-            assumptions,
-            expect,
-        } => VmGuard::SmtCheck {
-            query: map_raw_term(query, reg_of),
-            assumptions: assumptions
-                .iter()
-                .map(|a| map_raw_term(a, reg_of))
-                .collect(),
-            expect: *expect,
-        },
-    }
+    map_guard_terms!(g, VmGuard, |t| map_raw_term(t, reg_of))
 }
 
 fn map_col_filter(f: &RawColFilter, reg_of: &mut impl FnMut(u32) -> u32) -> ColFilter {
@@ -1862,6 +1934,7 @@ fn guard_vars_bound(g: &RawGuard, bound: &BTreeSet<u32>) -> bool {
         RawGuard::SmtCheck {
             query, assumptions, ..
         } => term_vars_bound(query, bound) && assumptions.iter().all(|a| term_vars_bound(a, bound)),
+        RawGuard::NotExists { keys, .. } => keys.iter().all(|k| term_vars_bound(k, bound)),
     }
 }
 
@@ -2010,29 +2083,7 @@ fn record_op_resources(op: &PlanOp, n_regs: &mut u32, req_set: &mut BTreeSet<(Ct
 }
 
 fn record_guard_regs(g: &VmGuard, n_regs: &mut u32) {
-    match g {
-        VmGuard::Eq(a, b) | VmGuard::Neq(a, b) => {
-            record_term_regs(a, n_regs);
-            record_term_regs(b, n_regs);
-        }
-        VmGuard::Refines { spec, refined } => {
-            record_term_regs(spec, n_regs);
-            record_term_regs(refined, n_regs);
-        }
-        VmGuard::ExternPred { args, .. } => {
-            for a in args {
-                record_term_regs(a, n_regs);
-            }
-        }
-        VmGuard::SmtCheck {
-            query, assumptions, ..
-        } => {
-            record_term_regs(query, n_regs);
-            for a in assumptions {
-                record_term_regs(a, n_regs);
-            }
-        }
-    }
+    visit_guard_terms!(g, VmGuard, |t| record_term_regs(t, n_regs));
 }
 
 fn record_filters_binds_regs(filters: &[ColFilter], binds: &[ColBind], n_regs: &mut u32) {

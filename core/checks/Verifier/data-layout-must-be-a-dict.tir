@@ -1,9 +1,7 @@
-// IR migration: CDSL verifier checks signatures only.
-// XFAIL: *
 // RUN: not tir opt --verify %s
 
 // A data layout is a layout spec, never a bare value.
 
-module {layout.spec = 64} {
-  module_end
-}
+builtin.module({
+  builtin.module_end
+}) @{layout.spec = 64}

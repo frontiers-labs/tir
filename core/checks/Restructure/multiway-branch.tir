@@ -3,35 +3,36 @@
 // A switch lowered to a comparison chain: each test is a conditional, and the
 // arms rejoin in one place, so no continuation predicate is needed.
 
-module {
-  %fn_sw = func.func @sw(%0: !i32, %1: !i32) -> !i32 {
-    %2 = constant {value = 1} : !i32
-    %3 = cmpi %0, %2 {predicate = "eq"} : !i1
-    cfg.cond_br %3, ^bb3, ^bb1
+builtin.module({
+  %fn_sw = func.func("sw", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.constant(1) : !i32
+    %3 = builtin.cmpi(%0, %2, #builtin.int_pred("eq")) : !i1
+    cfg.cond_br(%3, #cfg.target(^bb3, []), #cfg.target(^bb1, []))
   ^bb1:
-    %4 = constant {value = 2} : !i32
-    %5 = cmpi %0, %4 {predicate = "eq"} : !i1
-    cfg.cond_br %5, ^bb4, ^bb2
+    %4 = builtin.constant(2) : !i32
+    %5 = builtin.cmpi(%0, %4, #builtin.int_pred("eq")) : !i1
+    cfg.cond_br(%5, #cfg.target(^bb4, []), #cfg.target(^bb2, []))
   ^bb2:
-    %6 = subi %1, %1 : !i32
-    cfg.br ^bb5(%6 : !i32)
+    %6 = builtin.subi(%1, %1, none, none) : !i32
+    cfg.br(#cfg.target(^bb5, [%6]))
   ^bb3:
-    cfg.br ^bb5(%1 : !i32)
+    cfg.br(#cfg.target(^bb5, [%1]))
   ^bb4:
-    %7 = addi %1, %1 : !i32
-    cfg.br ^bb5(%7 : !i32)
+    %7 = builtin.addi(%1, %1, none, none) : !i32
+    cfg.br(#cfg.target(^bb5, [%7]))
   ^bb5(%8: !i32):
-    func.return %8
-  }
-  module_end
-}
+    func.return(some(%8), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @sw
+// CHECK-LABEL: %{{[0-9]+}} = func.func("sw",
 // CHECK-NOT: br
 // CHECK-NOT: scf.loop
-// CHECK: %[[OUTER:[0-9]+]] = scf.switch %{{[0-9]+}} {
-// CHECK: %[[INNER:[0-9]+]] = scf.switch %{{[0-9]+}} {
-// CHECK-NEXT: subi
-// CHECK: addi
+// CHECK: %[[OUTER:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], [{
+// CHECK: %[[INNER:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], [{
+// CHECK-NEXT: builtin.subi
+// CHECK: builtin.addi
 // CHECK: -> %[[INNER]]
 // CHECK: -> %[[OUTER]]

@@ -5,7 +5,6 @@
 //! fingerprinting for CEGIS rule synthesis.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use tir_adt::APInt;
 
@@ -34,303 +33,129 @@ pub(crate) const fn sign_extend_u64(v: u64, w: u32) -> i64 {
     }
 }
 
-// ── 8 x u64 SIMD lane arithmetic kernels (AVX-512 / AVX2 / scalar) ──────────
+// ── 8 x u64 SIMD lane arithmetic kernels via `fearless_simd` ────────────────
 
 mod simd_u64x8 {
-    use super::OnceLock;
-
-    struct LaneKernels {
-        add_masked: unsafe fn(*mut u64, *const u64, *const u64, u64),
-        sub_masked: unsafe fn(*mut u64, *const u64, *const u64, u64),
-        and_lanes: unsafe fn(*mut u64, *const u64, *const u64),
-        or_lanes: unsafe fn(*mut u64, *const u64, *const u64),
-        xor_lanes: unsafe fn(*mut u64, *const u64, *const u64),
-        eq_lanes: unsafe fn(*mut u64, *const u64, *const u64),
-    }
-
-    fn kernels() -> &'static LaneKernels {
-        static K: OnceLock<LaneKernels> = OnceLock::new();
-        K.get_or_init(|| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx512f") {
-                    return LaneKernels {
-                        add_masked: x86::avx512_add,
-                        sub_masked: x86::avx512_sub,
-                        and_lanes: x86::avx512_and,
-                        or_lanes: x86::avx512_or,
-                        xor_lanes: x86::avx512_xor,
-                        eq_lanes: x86::avx512_eq,
-                    };
-                }
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    return LaneKernels {
-                        add_masked: x86::avx2_add,
-                        sub_masked: x86::avx2_sub,
-                        and_lanes: x86::avx2_and,
-                        or_lanes: x86::avx2_or,
-                        xor_lanes: x86::avx2_xor,
-                        eq_lanes: x86::avx2_eq,
-                    };
-                }
-            }
-            LaneKernels {
-                add_masked: scalar_add,
-                sub_masked: scalar_sub,
-                and_lanes: scalar_and,
-                or_lanes: scalar_or,
-                xor_lanes: scalar_xor,
-                eq_lanes: scalar_eq,
-            }
-        })
-    }
+    use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
     #[inline]
     pub(super) fn add(a: &[u64; 8], b: &[u64; 8], mask: u64) -> [u64; 8] {
-        let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().add_masked)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), mask) };
-        out
+        dispatch!(Level::new(), simd => add_simd(simd, a, b, mask))
     }
 
     #[inline]
     pub(super) fn sub(a: &[u64; 8], b: &[u64; 8], mask: u64) -> [u64; 8] {
-        let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().sub_masked)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), mask) };
-        out
+        dispatch!(Level::new(), simd => sub_simd(simd, a, b, mask))
     }
 
     #[inline]
     pub(super) fn and(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
-        let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().and_lanes)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
-        out
+        dispatch!(Level::new(), simd => and_simd(simd, a, b))
     }
 
     #[inline]
     pub(super) fn or(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
-        let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().or_lanes)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
-        out
+        dispatch!(Level::new(), simd => or_simd(simd, a, b))
     }
 
     #[inline]
     pub(super) fn xor(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
-        let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().xor_lanes)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
-        out
+        dispatch!(Level::new(), simd => xor_simd(simd, a, b))
     }
 
     #[inline]
     pub(super) fn eq(a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        dispatch!(Level::new(), simd => eq_simd(simd, a, b))
+    }
+
+    #[inline(always)]
+    fn add_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8], mask: u64) -> [u64; 8] {
         let mut out = [0u64; 8];
-        // SAFETY: all arrays hold 8 `u64` elements.
-        unsafe { (kernels().eq_lanes)(out.as_mut_ptr(), a.as_ptr(), b.as_ptr()) };
+        let lanes = S::u64s::LEN;
+        let vm = S::u64s::splat(simd, mask);
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            ((va + vb) & vm).store_slice(&mut out[i..i + lanes]);
+            i += lanes;
+        }
         out
     }
 
-    fn scalar_add(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = (*a.add(i)).wrapping_add(*b.add(i)) & mask };
+    #[inline(always)]
+    fn sub_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8], mask: u64) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lanes = S::u64s::LEN;
+        let vm = S::u64s::splat(simd, mask);
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            ((va - vb) & vm).store_slice(&mut out[i..i + lanes]);
+            i += lanes;
         }
+        out
     }
 
-    fn scalar_sub(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = (*a.add(i)).wrapping_sub(*b.add(i)) & mask };
+    #[inline(always)]
+    fn and_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lanes = S::u64s::LEN;
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            (va & vb).store_slice(&mut out[i..i + lanes]);
+            i += lanes;
         }
+        out
     }
 
-    fn scalar_and(dst: *mut u64, a: *const u64, b: *const u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = *a.add(i) & *b.add(i) };
+    #[inline(always)]
+    fn or_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lanes = S::u64s::LEN;
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            (va | vb).store_slice(&mut out[i..i + lanes]);
+            i += lanes;
         }
+        out
     }
 
-    fn scalar_or(dst: *mut u64, a: *const u64, b: *const u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = *a.add(i) | *b.add(i) };
+    #[inline(always)]
+    fn xor_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lanes = S::u64s::LEN;
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            (va ^ vb).store_slice(&mut out[i..i + lanes]);
+            i += lanes;
         }
+        out
     }
 
-    fn scalar_xor(dst: *mut u64, a: *const u64, b: *const u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = *a.add(i) ^ *b.add(i) };
+    #[inline(always)]
+    fn eq_simd<S: Simd>(simd: S, a: &[u64; 8], b: &[u64; 8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        let lanes = S::u64s::LEN;
+        let one = S::u64s::splat(simd, 1);
+        let zero = S::u64s::splat(simd, 0);
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let va = S::u64s::from_slice(simd, &a[i..i + lanes]);
+            let vb = S::u64s::from_slice(simd, &b[i..i + lanes]);
+            va.simd_eq(vb)
+                .select(one, zero)
+                .store_slice(&mut out[i..i + lanes]);
+            i += lanes;
         }
-    }
-
-    fn scalar_eq(dst: *mut u64, a: *const u64, b: *const u64) {
-        for i in 0..8 {
-            // SAFETY: `[u64; 8]` pointers.
-            unsafe { *dst.add(i) = u64::from(*a.add(i) == *b.add(i)) };
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    mod x86 {
-        use std::arch::x86_64::*;
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_add(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let va = _mm512_loadu_si512(a.cast());
-                let vb = _mm512_loadu_si512(b.cast());
-                let vm = _mm512_set1_epi64(mask as i64);
-                _mm512_storeu_si512(dst.cast(), _mm512_and_si512(_mm512_add_epi64(va, vb), vm));
-            }
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_sub(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let va = _mm512_loadu_si512(a.cast());
-                let vb = _mm512_loadu_si512(b.cast());
-                let vm = _mm512_set1_epi64(mask as i64);
-                _mm512_storeu_si512(dst.cast(), _mm512_and_si512(_mm512_sub_epi64(va, vb), vm));
-            }
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_and(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let r =
-                    _mm512_and_si512(_mm512_loadu_si512(a.cast()), _mm512_loadu_si512(b.cast()));
-                _mm512_storeu_si512(dst.cast(), r);
-            }
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_or(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let r = _mm512_or_si512(_mm512_loadu_si512(a.cast()), _mm512_loadu_si512(b.cast()));
-                _mm512_storeu_si512(dst.cast(), r);
-            }
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_xor(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let r =
-                    _mm512_xor_si512(_mm512_loadu_si512(a.cast()), _mm512_loadu_si512(b.cast()));
-                _mm512_storeu_si512(dst.cast(), r);
-            }
-        }
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_eq(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                let mask = _mm512_cmpeq_epi64_mask(
-                    _mm512_loadu_si512(a.cast()),
-                    _mm512_loadu_si512(b.cast()),
-                );
-                let ones = _mm512_set1_epi64(1);
-                _mm512_storeu_si512(dst.cast(), _mm512_maskz_mov_epi64(mask, ones));
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_add(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-            let vm = _mm256_set1_epi64x(mask as i64);
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let va = _mm256_loadu_si256(a.add(off).cast());
-                    let vb = _mm256_loadu_si256(b.add(off).cast());
-                    _mm256_storeu_si256(
-                        dst.add(off).cast(),
-                        _mm256_and_si256(_mm256_add_epi64(va, vb), vm),
-                    );
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_sub(dst: *mut u64, a: *const u64, b: *const u64, mask: u64) {
-            let vm = _mm256_set1_epi64x(mask as i64);
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let va = _mm256_loadu_si256(a.add(off).cast());
-                    let vb = _mm256_loadu_si256(b.add(off).cast());
-                    _mm256_storeu_si256(
-                        dst.add(off).cast(),
-                        _mm256_and_si256(_mm256_sub_epi64(va, vb), vm),
-                    );
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_and(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let r = _mm256_and_si256(
-                        _mm256_loadu_si256(a.add(off).cast()),
-                        _mm256_loadu_si256(b.add(off).cast()),
-                    );
-                    _mm256_storeu_si256(dst.add(off).cast(), r);
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_or(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let r = _mm256_or_si256(
-                        _mm256_loadu_si256(a.add(off).cast()),
-                        _mm256_loadu_si256(b.add(off).cast()),
-                    );
-                    _mm256_storeu_si256(dst.add(off).cast(), r);
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_xor(dst: *mut u64, a: *const u64, b: *const u64) {
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let r = _mm256_xor_si256(
-                        _mm256_loadu_si256(a.add(off).cast()),
-                        _mm256_loadu_si256(b.add(off).cast()),
-                    );
-                    _mm256_storeu_si256(dst.add(off).cast(), r);
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_eq(dst: *mut u64, a: *const u64, b: *const u64) {
-            let one = _mm256_set1_epi64x(1);
-            // SAFETY: pointers reference `[u64; 8]`.
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let cmp = _mm256_cmpeq_epi64(
-                        _mm256_loadu_si256(a.add(off).cast()),
-                        _mm256_loadu_si256(b.add(off).cast()),
-                    );
-                    _mm256_storeu_si256(dst.add(off).cast(), _mm256_and_si256(cmp, one));
-                }
-            }
-        }
+        out
     }
 }
 

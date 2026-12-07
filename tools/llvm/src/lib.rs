@@ -23,8 +23,8 @@ use tir::builtin::ModuleOp;
 pub fn import_str(
     context: &Context,
     src: &str,
-    data_layout: Option<&tir::attributes::AttributeValue>,
-    target_env: Option<&tir::attributes::AttributeValue>,
+    data_layout: Option<tir::ExprId>,
+    target_env: Option<tir::ExprId>,
 ) -> Result<ModuleOp, Error> {
     import(context, &parse_module(src)?, data_layout, target_env)
 }

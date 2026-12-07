@@ -1,0 +1,90 @@
+use core::*;
+
+pub let VaList = Type { name: "cir.va_list", args: [] };
+
+pub let va_start = Operation {
+    name: "cir.va_start",
+    operands: [],
+    results: [VaList],
+    ..op
+};
+
+pub let va_arg<t: Type> = Operation {
+    name: "cir.va_arg",
+    operands: [port("list", VaList)],
+    results: [t],
+    ..op
+};
+
+pub let va_end = Operation {
+    name: "cir.va_end",
+    operands: [port("list", VaList)],
+    results: [],
+    ..op
+};
+
+pub let r#for = Operation {
+    name: "cir.for",
+    operands: [
+        port("condition_region", ExprTy::Region),
+        port("step_region", ExprTy::Region),
+        port("body_region", ExprTy::Region),
+    ],
+    results: [],
+    interfaces: [Interface::ExitScope],
+    ..op
+};
+
+pub let r#while = Operation {
+    name: "cir.while",
+    operands: [
+        port("condition_region", ExprTy::Region),
+        port("body_region", ExprTy::Region),
+    ],
+    results: [],
+    interfaces: [Interface::ExitScope],
+    ..op
+};
+
+pub let r#do = Operation {
+    name: "cir.do",
+    operands: [
+        port("body_region", ExprTy::Region),
+        port("condition_region", ExprTy::Region),
+    ],
+    results: [],
+    interfaces: [Interface::ExitScope],
+    ..op
+};
+
+pub let condition = Operation {
+    name: "cir.condition",
+    operands: [port("condition", Integer<1>)],
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};
+
+pub let r#yield = Operation {
+    name: "cir.yield",
+    operands: [],
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};
+
+pub let r#break = Operation {
+    name: "cir.break",
+    operands: [],
+    results: [],
+    interfaces: [Interface::Terminator, Interface::NonLocalExit],
+    ..op
+};
+
+pub let r#continue = Operation {
+    name: "cir.continue",
+    operands: [],
+    results: [],
+    interfaces: [Interface::Terminator, Interface::NonLocalExit],
+    ..op
+};

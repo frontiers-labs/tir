@@ -231,9 +231,8 @@ fn exception_handler_controls_run_outcome() {
 
 #[test]
 fn arm64_branch_link_writes_the_link_register_and_pc() {
-    use tir::attributes::AttributeValue;
     use tir::backend::{MachineContext, MachineInstruction};
-    use tir::Operation;
+    use tir::{InsertionPoint, Operation};
 
     let context = Context::with_default_dialects();
     context
@@ -246,9 +245,8 @@ fn arm64_branch_link_writes_the_link_register_and_pc() {
     let mut ex = Executor::new(64);
     MachineContext::write_pc(&mut ex, 0x2000);
     let bl = tir_arm64::BranchLinkOpBuilder::new(&context)
-        .attr("imm", AttributeValue::Int(3))
-        .try_build()
-        .unwrap();
+        .int(3)
+        .build(InsertionPoint::Root);
     let mi = context
         .get_op(bl.id())
         .as_interface::<dyn MachineInstruction>()

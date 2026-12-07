@@ -1,23 +1,9 @@
 //! Descriptor-driven assembly parsing and printing for the flat assembler.
-//!
-//! An instruction's assembly syntax is regular: parsing and printing are the
-//! same ordered walk over literal text and typed operand slots, differing only
-//! in the operand names, register classes and immediate ranges. Emitting that
-//! walk as Rust code once per instruction made the generated backend sources
-//! tens of thousands of lines of near-identical function bodies and dominated
-//! the backend crates' compile time, so TMDL rustgen emits one static
-//! [`InstrDesc`] per instruction instead — reached through its
-//! [`InstrInfo::asm`](crate::backend::InstrInfo::asm) — and these helpers
-//! interpret it at run time.
-//!
-//! An instruction whose syntax this table cannot express keeps a generated
-//! parser/printer of its own; nothing here silently accepts a syntax the
-//! descriptor does not describe.
 
-use tir::attributes::{AttributeValue, NamedAttribute, RegisterAttr, find_attribute};
-use tir::backend::{RegAssignment, register_attr};
+use tir::backend::{RegAssignment, phys_expr, register_operand};
+use tir::expr::{ExprId, ExprView};
 use tir::parse::tokens::Parser;
-use tir::{Context, OpHandle, Operation};
+use tir::{Context, OpHandle};
 
 use crate::backend::Token;
 use crate::backend::operand::{ImmediateConstraint, check_immediate};
@@ -46,19 +32,10 @@ pub type RegisterNamePrinter = fn(u16, bool) -> Option<String>;
 #[derive(Debug, Clone, Copy)]
 pub enum ParseStep {
     Symbol(AsmSymbol),
-    /// A `+` separating a base from an immediate: the sign it carries (or a
-    /// `-`, or a negative literal in its place) applies to that immediate.
     Sign,
-    /// A literal number in the syntax (x86 `shl dst, 1`).
     Number(&'static str),
-    /// A literal identifier in the syntax (arm64 `lsl`).
     Keyword(&'static str),
-    /// A register operand: attribute name, its class, and the class's parser.
     Register(&'static str, RegClassId, RegisterTokenParser),
-    /// An immediate operand: attribute name, whether a preceding
-    /// [`ParseStep::Sign`] applies to it, and the values it admits. A value
-    /// outside them fails the candidate so per-mnemonic dispatch can backtrack
-    /// to a wider form.
     Immediate(&'static str, bool, ImmediateConstraint),
 }
 
@@ -66,11 +43,8 @@ pub enum ParseStep {
 #[derive(Debug, Clone, Copy)]
 pub enum PrintPart {
     Text(&'static str),
-    /// A register operand: attribute name and its class's name table.
     Register(&'static str, RegisterNamePrinter),
-    /// An immediate operand, printed as a number, symbol or block label.
     Immediate(&'static str),
-    /// A string-valued operand.
     Str(&'static str),
 }
 
@@ -85,34 +59,28 @@ pub struct InstrDesc {
 }
 
 /// Parse an instruction body (the tokens after its mnemonic) per `desc`, build
-/// the op from the parsed attributes and insert it.
+/// the op from the parsed named operand expressions, and insert it.
 #[allow(clippy::result_unit_err)]
-pub fn parse_and_insert<
-    'src,
-    T: Operation,
-    F: FnOnce(Vec<NamedAttribute>) -> Result<T, tir::Error>,
->(
+pub fn parse_and_insert<'src>(
     context: &Context,
     desc: &InstrDesc,
     encode: Option<&'static super::binary::EncodeSpec>,
+    declaration: tir::NativeIdentity,
+    op_desc: &'static tir::ir_schema::OpDesc,
     parser: &mut Parser<'src, Token<'src>>,
     insertion: tir::InsertionPoint,
-    build: F,
 ) -> Result<(), ()> {
-    let attributes = parse_operands(context, desc, parser)?;
-    // A trailing comma means the input has more operands than this form — another
-    // candidate with the same mnemonic (e.g. a masked ", v0.t" twin) must get its
-    // turn.
+    let operands = parse_operands(context, desc, parser)?;
     if matches!(parser.peek(), Some(Token::Comma)) {
         return Err(());
     }
     if let Some(encoding) = encode
-        && !super::binary::can_encode_attributes(context, &attributes, encoding)
+        && !super::binary::can_encode_operands(context, &operands, encoding)
     {
         return Err(());
     }
-    let op = build(attributes).map_err(|_| ())?;
-    context.builder().insert(insertion, op.id());
+    tir::operation::new_op_from_named_desc(context, declaration, op_desc, &operands)
+        .insert(context, insertion);
     Ok(())
 }
 
@@ -120,8 +88,8 @@ fn parse_operands<'src>(
     context: &Context,
     desc: &InstrDesc,
     parser: &mut Parser<'src, Token<'src>>,
-) -> Result<Vec<NamedAttribute>, ()> {
-    let mut attributes = Vec::new();
+) -> Result<Vec<(&'static str, ExprId)>, ()> {
+    let mut operands = Vec::new();
     let mut sign = 1i64;
     for step in desc.parse {
         match step {
@@ -140,7 +108,6 @@ fn parse_operands<'src>(
                         let _ = parser.bump();
                         -1
                     }
-                    // A negative literal carries its own sign.
                     Some(Token::DecNumber(value) | Token::HexNumber(value))
                         if value.starts_with('-') =>
                     {
@@ -159,13 +126,8 @@ fn parse_operands<'src>(
             },
             ParseStep::Register(name, class, parse) => {
                 let index = parse(parser).ok_or(())?;
-                attributes.push(NamedAttribute::new(
-                    context.intern(name),
-                    AttributeValue::Register(RegisterAttr::Physical {
-                        class: *class,
-                        index,
-                    }),
-                ));
+                let expr = phys_expr(context, (*class, index));
+                operands.push((*name, expr));
             }
             ParseStep::Immediate(name, signed, constraint) => {
                 if let Some(Token::Ident(symbol)) = parser.peek()
@@ -173,12 +135,12 @@ fn parse_operands<'src>(
                 {
                     return Err(());
                 }
-                let value = parse_immediate(parser, *signed, sign, *constraint)?;
-                attributes.push(NamedAttribute::new(context.intern(name), value));
+                let expr = parse_immediate(context, parser, *signed, sign, *constraint)?;
+                operands.push((*name, expr));
             }
         }
     }
-    Ok(attributes)
+    Ok(operands)
 }
 
 fn matches_symbol(token: Option<&Token<'_>>, symbol: AsmSymbol) -> bool {
@@ -195,23 +157,22 @@ fn matches_symbol(token: Option<&Token<'_>>, symbol: AsmSymbol) -> bool {
 }
 
 fn parse_immediate<'src>(
+    context: &Context,
     parser: &mut Parser<'src, Token<'src>>,
     signed: bool,
     sign: i64,
     constraint: ImmediateConstraint,
-) -> Result<AttributeValue, ()> {
+) -> Result<ExprId, ()> {
     let value = match parser.peek() {
         Some(Token::DecNumber(number)) => number.parse::<i64>().map_err(|_| ())?,
         Some(Token::HexNumber(number)) => parse_hex(number)?,
-        // A bare identifier in an immediate position is a symbol reference,
-        // resolved at object emission. It carries no sign to negate.
         Some(Token::Ident(name)) => {
             if signed && sign < 0 {
                 return Err(());
             }
-            let symbol = (*name).to_string();
+            let sym = context.intern(name);
             let _ = parser.bump();
-            return Ok(AttributeValue::Str(symbol.into()));
+            return Ok(context.expr(ExprView::String(sym)));
         }
         _ => return Err(()),
     };
@@ -220,40 +181,34 @@ fn parse_immediate<'src>(
     } else {
         value
     };
-    let value = AttributeValue::Int(value);
-    check_immediate(constraint, &value).map_err(|_| ())?;
+    let view = ExprView::Int(value);
+    check_immediate(constraint, &view).map_err(|_| ())?;
     let _ = parser.bump();
-    Ok(value)
+    Ok(context.expr(view))
 }
 
-/// Render an instruction's assembly per `desc`, or `None` if an operand
-/// attribute is missing or holds a value the syntax cannot print.
-///
-/// A register slot holding a value prints the register `assignment` placed it
-/// in; a slot naming a physical register prints that one.
+/// Render an instruction's assembly per `desc`, or `None` if an operand is
+/// missing or holds a value the syntax cannot print.
 pub fn print(
     desc: &InstrDesc,
     context: &Context,
     op: &OpHandle,
     _assignment: &RegAssignment,
 ) -> Option<String> {
-    let attributes = &op.attributes();
     let mut out = String::new();
     for part in desc.print {
         match part {
             PrintPart::Text(text) => out.push_str(text),
             PrintPart::Register(name, print) => {
-                let (_, index) = register_attr(op, name)?;
+                let (_, index) = register_operand(op, name)?;
                 out.push_str(&print(index, false)?)
             }
-            PrintPart::Immediate(name) => match &find_attribute(context, attributes, name)?.value {
-                AttributeValue::Int(value) => out.push_str(&value.to_string()),
-                AttributeValue::UInt(value) => out.push_str(&value.to_string()),
-                AttributeValue::Str(symbol) => out.push_str(symbol),
-                // A local branch target: print the block's label, falling back
-                // to `.L<n>` for unnamed blocks.
-                AttributeValue::Block(block) => match context.get_block(*block).attr("name") {
-                    Some(AttributeValue::Str(label)) => out.push_str(&label),
+            PrintPart::Immediate(name) => match op.field_view(name)? {
+                ExprView::Int(value) => out.push_str(&value.to_string()),
+                ExprView::Bits(bits) => out.push_str(&bits.to_u64().to_string()),
+                ExprView::String(symbol) => out.push_str(&context.resolve(symbol)),
+                ExprView::Block(block) => match context.get_block(block).meta_view("name") {
+                    Some(ExprView::String(label)) => out.push_str(&context.resolve(label)),
                     _ => {
                         out.push_str(".L");
                         out.push_str(&block.number().to_string());
@@ -261,8 +216,8 @@ pub fn print(
                 },
                 _ => return None,
             },
-            PrintPart::Str(name) => match &find_attribute(context, attributes, name)?.value {
-                AttributeValue::Str(value) => out.push_str(value),
+            PrintPart::Str(name) => match op.field_view(name)? {
+                ExprView::String(value) => out.push_str(&context.resolve(value)),
                 _ => return None,
             },
         }

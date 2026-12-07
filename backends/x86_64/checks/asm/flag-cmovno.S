@@ -17,8 +17,8 @@ _start:
     test rax, rax
     cmovno r8, r9
 
-# IR: x86_64.cmovno {dst = rbx, src = rdx}
-# IR: x86_64.cmovno {dst = r8, src = r9}
+# IR: x86_64.cmovno(#asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 2))
+# IR: x86_64.cmovno(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 9))
 # ENC: [0x48, 0x0F, 0x41, 0xDA]
 # ENC: [0x4D, 0x0F, 0x41, 0xC1]
 # EXEC: final registers:

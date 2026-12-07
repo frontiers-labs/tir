@@ -455,8 +455,11 @@ pub(super) fn emit_instruction_decoder(
     let spec = quote! {
         static #spec_ident: tir::backend::binary::DecodeSpec =
             tir::backend::binary::DecodeSpec {
-                construct: |ctx, attributes| tir::NewOp::new::<#operation>(
-                    ctx.clone(), vec![], vec![], vec![], tir::NewOpParts { attributes },
+                construct: |ctx, operands| tir::operation::new_op_from_named_desc(
+                    ctx,
+                    #operation::native_identity(),
+                    #operation::DESC,
+                    operands,
                 ),
                 shapes: &[#(#shape_specs),*],
                 attrs: &[#(#attr_lits),*],

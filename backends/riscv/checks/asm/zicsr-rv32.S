@@ -12,11 +12,11 @@ f:
     csrrs  x13, cycleh, x0
     csrrs  x14, instreth, x0
 
-# CHECK:      riscv.csrrw {rd = x5, csr = mscratch, rs1 = x6}
-# CHECK-NEXT: riscv.csrrs {rd = x7, csr = cycle, rs1 = x0}
-# CHECK-NEXT: riscv.csrrc {rd = x8, csr = instret, rs1 = x9}
-# CHECK-NEXT: riscv.csrrwi {rd = x10, csr = time, zimm = 1}
-# CHECK-NEXT: riscv.csrrsi {rd = x11, csr = mscratch, zimm = 2}
-# CHECK-NEXT: riscv.csrrci {rd = x12, csr = mscratch, zimm = 31}
-# CHECK-NEXT: riscv.csrrs {rd = x13, csr = cycleh, rs1 = x0}
-# CHECK-NEXT: riscv.csrrs {rd = x14, csr = instreth, rs1 = x0}
+# CHECK:      riscv.csrrw(#asm.phys_reg("riscv", "GPR", 5), #asm.phys_reg("riscv", "CSR", 832), #asm.phys_reg("riscv", "GPR", 6))
+# CHECK-NEXT: riscv.csrrs(#asm.phys_reg("riscv", "GPR", 7), #asm.phys_reg("riscv", "CSR", 3072), #asm.phys_reg("riscv", "GPR", 0))
+# CHECK-NEXT: riscv.csrrc(#asm.phys_reg("riscv", "GPR", 8), #asm.phys_reg("riscv", "CSR", 3074), #asm.phys_reg("riscv", "GPR", 9))
+# CHECK-NEXT: riscv.csrrwi(#asm.phys_reg("riscv", "GPR", 10), #asm.phys_reg("riscv", "CSR", 3073), 1)
+# CHECK-NEXT: riscv.csrrsi(#asm.phys_reg("riscv", "GPR", 11), #asm.phys_reg("riscv", "CSR", 832), 2)
+# CHECK-NEXT: riscv.csrrci(#asm.phys_reg("riscv", "GPR", 12), #asm.phys_reg("riscv", "CSR", 832), 31)
+# CHECK-NEXT: riscv.csrrs(#asm.phys_reg("riscv", "GPR", 13), #asm.phys_reg("riscv", "CSR", 3200), #asm.phys_reg("riscv", "GPR", 0))
+# CHECK-NEXT: riscv.csrrs(#asm.phys_reg("riscv", "GPR", 14), #asm.phys_reg("riscv", "CSR", 3202), #asm.phys_reg("riscv", "GPR", 0))

@@ -1,62 +1,120 @@
-//! Memoized IR analyses backed by CDSL programs.
+//! IR analyses backed directly by `graphlog-core`'s native graph and dataflow solvers.
 
-use tir_egglog::Value as EggValue;
+use std::collections::{HashMap, HashSet};
 
-use crate::{Context, OpId, PassError, RegionId, db};
+use graphlog_core::ops::graph::{compute_dom_tree, compute_scc};
+use graphlog_core::ops::table as table_ops;
+use graphlog_core::{CtorSchema, DomTree, SccGraph, TableBuilder, Type};
 
-#[allow(dead_code)]
-pub(crate) mod cfg_analysis {
-    include!(concat!(env!("OUT_DIR"), "/analyses.rs"));
+use crate::expr::{ExprId, ExprView};
+use crate::{BlockId, Context, OpId, PassError, RegionId};
+
+/// CFG dominator tree and SCC facts computed directly by `graphlog-core`.
+pub struct CfgScopeFacts {
+    pub entry: BlockId,
+    pub dom_tree: DomTree,
+    pub scc: SccGraph,
+    pub edges: Vec<(BlockId, BlockId)>,
 }
 
-pub use cfg_analysis::CfgAnalyzeResult as CfgScopeFacts;
+/// Compute CFG dominators, dominance frontiers, and SCCs for a CFG region using
+/// `graphlog-core`'s native Cooper-Harvey-Kennedy and Tarjan solvers.
+pub fn cfg_region_facts(context: &Context, region: RegionId) -> Result<CfgScopeFacts, PassError> {
+    let view = context.view();
+    let entry = view
+        .region_entry(region)
+        .ok_or_else(|| PassError::InvalidRuleSet("CFG region has no entry block".into()))?;
+    let blocks = view.region_blocks(region);
 
-/// Read memoized CFG facts for `root` from `core/defs/analysis/cfg.cdsl`.
-pub fn cfg_scope(context: &Context, root: OpId) -> Result<CfgScopeFacts, PassError> {
-    let revision = context.subtree_revision(root);
-    let mut db = context.database_mut();
-    cfg_analysis::cfg_analyze(
-        &mut db,
-        revision,
-        cfg_analysis::OperationId::from_raw(root.number()),
-    )
-    .map_err(|error| PassError::InvalidRuleSet(error.to_string()))
+    let mut tb = TableBuilder::new("CfgAnalysis");
+    let c_edge = tb.add_ctor(CtorSchema::relation("edge", vec![Type::Nat, Type::Nat]));
+    let mut tbl = tb.build();
+    let mut edges = Vec::new();
+
+    for &blk in &blocks {
+        let ops = view.block_ops(blk);
+        let Some(&term) = ops.last() else {
+            continue;
+        };
+        let mut succs = Vec::new();
+        for expr in view.op_expr_operands(term) {
+            collect_block_targets(context, expr, &mut succs);
+        }
+        for succ in succs {
+            edges.push((blk, succ));
+            table_ops::insert(&mut tbl, c_edge, &[blk.raw(), succ.raw()], None, &[])
+                .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+        }
+    }
+
+    let dom_tree = compute_dom_tree(&tbl, c_edge, entry.raw())
+        .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+    let scc = compute_scc(&tbl, c_edge).map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+
+    Ok(CfgScopeFacts {
+        entry,
+        dom_tree,
+        scc,
+        edges,
+    })
 }
 
-pub(crate) fn subtree_ops(context: &Context, roots: &[OpId]) -> Vec<OpId> {
-    let scoped = db::reader_at(&mut context.database_mut());
-    roots
-        .iter()
-        .filter(|&&root| context.view().has_operation(root))
-        .flat_map(|&root| {
-            let mut ops = vec![root];
-            for region in context.view().op_regions(root) {
-                let mut db = context.database_mut();
-                let table = scoped.id(&db).expect("live reader table");
-                let index = db.add_kept_index(table, &[1], &[]);
-                let key = [db.find(EggValue::new(region.raw()))];
-                ops.extend(
-                    db.listed(index, &key)
-                        .map(|r| OpId::new(db.find(r[0]).raw())),
-                );
+fn collect_block_targets(context: &Context, expr: ExprId, out: &mut Vec<BlockId>) {
+    match context.view().expr(expr) {
+        ExprView::Block(b) => out.push(b),
+        ExprView::Option(Some(inner)) => collect_block_targets(context, inner, out),
+        ExprView::List(items) | ExprView::Term { args: items, .. } => {
+            for item in items {
+                collect_block_targets(context, item, out);
             }
-            ops
-        })
-        .collect()
+        }
+        _ => {}
+    }
 }
 
-pub(crate) fn sibling_reads(context: &Context, root: RegionId) -> Vec<(OpId, OpId)> {
-    let mut db = context.database_mut();
-    let scoped = db::depends_on(&mut db);
-    let table = scoped.id(&db).expect("live dependency table");
-    let index = db.add_kept_index(table, &[0], &[]);
-    let key = [db.find(EggValue::new(root.raw()))];
-    db.listed(index, &key)
-        .map(|r| {
-            (
-                OpId::new(db.find(r[1]).raw()),
-                OpId::new(db.find(r[2]).raw()),
-            )
-        })
-        .collect()
+// All operations contained within `roots` (inclusive), in structural pre-order.
+pub(crate) fn subtree_ops(context: &Context, roots: &[OpId]) -> Vec<OpId> {
+    let view = context.view();
+    let mut out = Vec::new();
+    let mut stack: Vec<OpId> = roots.iter().copied().rev().collect();
+    while let Some(op) = stack.pop() {
+        if !view.has_operation(op) {
+            continue;
+        }
+        out.push(op);
+        let regions = view.op_regions(op);
+        let mut children = Vec::new();
+        for r in regions {
+            if view.region_is_nodes(r) {
+                children.extend(view.region_ops(r));
+            } else {
+                for b in view.region_blocks(r) {
+                    children.extend(view.block_ops(b));
+                }
+            }
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    out
+}
+
+// Direct def-use edges `(consumer, producer)` among operations inside `region`.
+pub(crate) fn sibling_reads(context: &Context, region: RegionId) -> Vec<(OpId, OpId)> {
+    let view = context.view();
+    let ops = view.region_ops(region);
+    let member_set: HashSet<OpId> = ops.iter().copied().collect();
+    let mut seen: HashMap<(OpId, OpId), ()> = HashMap::new();
+    let mut edges = Vec::new();
+    for &op in &ops {
+        for val in view.op_operands(op) {
+            if let Some(def_op) = view.get_value(val).defining_op()
+                && def_op != op
+                && member_set.contains(&def_op)
+                && seen.insert((op, def_op), ()).is_none()
+            {
+                edges.push((op, def_op));
+            }
+        }
+    }
+    edges
 }

@@ -1,0 +1,135 @@
+
+use std::{Nat, Bool, Option, mem};
+
+pub let alloca = Operation {
+    name: "ptr.alloca",
+    operands: [port("size", ExprTy::Int), port("align", ExprTy::Int)],
+    results: [Ptr, Memory],
+    interfaces: [Interface::PromotableAllocation],
+    ..op
+};
+
+pub let null = Operation {
+    name: "ptr.null",
+    operands: [],
+    results: [Ptr],
+    interfaces: [Interface::ConstantLike],
+    ..op
+};
+
+pub let cmp = Operation {
+    name: "ptr.cmp",
+    operands: [
+        port("lhs", Ptr),
+        port("rhs", Ptr),
+        port("predicate", ExprTy::Term("ptr.pred")),
+    ],
+    results: [Integer<1>],
+    ..op
+};
+
+pub let ptradd<w: Nat> = Operation {
+    name: "ptr.ptradd",
+    operands: [port("base", Ptr), port("offset", Integer<w>)],
+    results: [Ptr],
+    interfaces: [Interface::Additive],
+    ..op
+};
+
+pub let ptrdiff<w: Nat> = Operation {
+    name: "ptr.ptrdiff",
+    operands: [port("lhs", Ptr), port("rhs", Ptr)],
+    results: [Integer<w>],
+    interfaces: [Interface::Subtractive],
+    ..op
+};
+
+pub let disjoint<w0: Nat, w1: Nat> = Operation {
+    name: "ptr.disjoint",
+    operands: [
+        port("lhs", Ptr),
+        port("lhs_size", Integer<w0>),
+        port("rhs", Ptr),
+        port("rhs_size", Integer<w1>),
+    ],
+    results: [Integer<1>],
+    ..op
+};
+
+pub let load<t: Type> = Operation {
+    name: "ptr.load",
+    operands: [
+        port("ptr", Ptr),
+        port("volatile", ExprTy::Bool),
+        port("state", Memory),
+    ],
+    results: [t, Memory],
+    interfaces: [Interface::MemoryRead, Interface::ResourceEffects],
+    exec: Option::Some(|ptr, _vol, state| (mem::load(ptr, state), state)),
+    ..op
+};
+
+pub let store<t: Type> = Operation {
+    name: "ptr.store",
+    operands: [
+        port("value", t),
+        port("ptr", Ptr),
+        port("volatile", ExprTy::Bool),
+        port("state", Memory),
+    ],
+    results: [Memory],
+    interfaces: [Interface::MemoryWrite, Interface::ResourceEffects],
+    exec: Option::Some(|value, ptr, _vol, state| mem::store(value, ptr, state)),
+    ..op
+};
+
+pub let memcpy = Operation {
+    name: "ptr.memcpy",
+    operands: [
+        port("destination", Ptr),
+        port("source", Ptr),
+        port("size", Integer<64>),
+        port("state", Memory),
+    ],
+    results: [Memory],
+    interfaces: [Interface::ResourceEffects],
+    ..op
+};
+
+pub let memset = Operation {
+    name: "ptr.memset",
+    operands: [
+        port("destination", Ptr),
+        port("value", Integer<8>),
+        port("size", Integer<64>),
+        port("state", Memory),
+    ],
+    results: [Memory],
+    interfaces: [Interface::MemoryWrite, Interface::ResourceEffects],
+    ..op
+};
+
+pub let field = Operation {
+    name: "ptr.field",
+    operands: [
+        port("base", Ptr),
+        port("ty", ExprTy::Type),
+        port("field", ExprTy::String),
+    ],
+    results: [Ptr],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let copy = Operation {
+    name: "ptr.copy",
+    operands: [
+        port("destination", Ptr),
+        port("source", Ptr),
+        port("ty", ExprTy::Type),
+        port("state", Memory),
+    ],
+    results: [Memory],
+    interfaces: [Interface::ResourceEffects, Interface::Congruent],
+    ..op
+};

@@ -8,9 +8,9 @@ lzcnt_ops:
 	lzcnt rax, rbx
 	lzcnt eax, ebx
 
-# CHECK:      asm.symbol {name = "lzcnt_ops"}
-# CHECK-NEXT: x86_64.lzcnt {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.lzcnt32 {dst = eax, src = ebx}
+# CHECK:      asm.symbol("lzcnt_ops", {
+# CHECK-NEXT: x86_64.lzcnt(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.lzcnt32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
 
 # ENC:      [0xF3, 0x48, 0x0F, 0xBD, 0xC3]
 # ENC:      [0xF3, 0x0F, 0xBD, 0xC3]

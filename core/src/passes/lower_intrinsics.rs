@@ -1,4 +1,4 @@
-use crate::{Executable, OpId, Pass, PassError};
+use crate::{CompiledPass, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct LowerIntrinsicsPass;
@@ -18,7 +18,7 @@ impl Pass for LowerIntrinsicsPass {
     fn name(&self) -> &'static str {
         "lower-intrinsics"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::empty())
     }
 }

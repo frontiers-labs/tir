@@ -6,103 +6,115 @@
 // from the flag semantics, so it matches the predicate (eq -> cset.eq, not a
 // bare flag-less cset).
 
-module {
-  %fn_eq_val = func.func @eq_val(%0: !i64, %1: !i64) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "eq"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @eq_val(
-  // CHECK: arm64.cmp %[[V0:[0-9]+]], %[[V1:[0-9]+]]
+builtin.module({
+  %fn_eq_val = func.func("eq_val", !i1, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("eq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i1>
+  // CHECK: func.func("eq_val",
+  // CHECK: arm64.cmp(%[[V0:[0-9]+]], %[[V1:[0-9]+]])
   // CHECK-NEXT: %[[V2:[0-9]+]] = arm64.cset_eq : !arm64.GPR
   // CHECK-NEXT: func.return
 
-  %fn_ne_val = func.func @ne_val(%0: !i64, %1: !i64) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "ne"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @ne_val(
+  %fn_ne_val = func.func("ne_val", !i1, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ne")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i1>
+  // CHECK: func.func("ne_val",
   // CHECK: arm64.cmp
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ne : !arm64.GPR
 
-  %fn_slt_val = func.func @slt_val(%0: !i64, %1: !i64) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @slt_val(
+  %fn_slt_val = func.func("slt_val", !i1, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("slt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i1>
+  // CHECK: func.func("slt_val",
   // CHECK: arm64.cmp
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lt : !arm64.GPR
 
-  %fn_ult_val = func.func @ult_val(%0: !i64, %1: !i64) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "ult"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @ult_val(
+  %fn_ult_val = func.func("ult_val", !i1, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ult")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i1>
+  // CHECK: func.func("ult_val",
   // CHECK: arm64.cmp
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
 
-  %fn_eq_val_i32 = func.func @eq_val_i32(%0: !i32, %1: !i32) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "eq"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @eq_val_i32(
+  %fn_eq_val_i32 = func.func("eq_val_i32", !i1, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("eq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i1>
+  // CHECK: func.func("eq_val_i32",
   // CHECK: arm64.cmp_w
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_eq : !arm64.GPR
 
-  %fn_ult_val_i32 = func.func @ult_val_i32(%0: !i32, %1: !i32) -> !i1 {
-    %2 = cmpi %0, %1 {predicate = "ult"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @ult_val_i32(
+  %fn_ult_val_i32 = func.func("ult_val_i32", !i1, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ult")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i1>
+  // CHECK: func.func("ult_val_i32",
   // CHECK: arm64.cmp_w
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
 
-  %fn_fp_olt = func.func @fp_olt_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_olt_f64(
+  %fn_fp_olt = func.func("fp_olt_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("olt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_olt_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_lo : !arm64.GPR
 
-  %fn_fp_ole = func.func @fp_ole_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ole"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_ole_f64(
+  %fn_fp_ole = func.func("fp_ole_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("ole")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_ole_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ls : !arm64.GPR
 
-  %fn_fp_ogt = func.func @fp_ogt_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ogt"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_ogt_f64(
+  %fn_fp_ogt = func.func("fp_ogt_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("ogt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_ogt_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_gt : !arm64.GPR
 
-  %fn_fp_oge = func.func @fp_oge_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oge"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_oge_f64(
+  %fn_fp_oge = func.func("fp_oge_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("oge")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_oge_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ge : !arm64.GPR
 
-  %fn_fp_oeq = func.func @fp_oeq_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_oeq_f64(
+  %fn_fp_oeq = func.func("fp_oeq_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("oeq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_oeq_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_eq : !arm64.GPR
 
-  %fn_fp_une = func.func @fp_une_f64(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "une"} : !i1
-    func.return %2
-  }
-  // CHECK: func.func @fp_une_f64(
+  %fn_fp_une = func.func("fp_une_f64", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("une")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK: func.func("fp_une_f64",
   // CHECK: arm64.fcmp_d
   // CHECK-NEXT: %{{[0-9]+}} = arm64.cset_ne : !arm64.GPR
 
-  module_end
-}
+  builtin.module_end
+})

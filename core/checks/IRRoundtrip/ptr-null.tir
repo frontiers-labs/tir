@@ -1,15 +1,20 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_null = func.func @null() -> !ptr.p {
+builtin.module({
+  %fn_null = func.func("null", !ptr.p, {
     %0 = ptr.null : !ptr.p
-    func.return %0
-  }
-  module_end
-}
+    func.return(some(%0), [])
+  }) : !fn<() -> !ptr.p>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK: %{{[0-9]+}} = func.func @null() -> !ptr.p {
+// CHECK: #layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("null", !ptr.p, {
 // CHECK-NEXT: %{{[0-9]+}} = ptr.null : !ptr.p
-// CHECK-NEXT: func.return %{{[0-9]+}}
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !ptr.p>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: }) @{layout.spec = #layout_spec}

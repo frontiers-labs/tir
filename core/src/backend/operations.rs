@@ -1,8 +1,22 @@
 use tir::{
-    Operation, ResourceAccess, ResourceEffect, ResourceEffects, Terminator, builtin::StateResource,
+    BlockHandle, ResourceAccess, ResourceEffect, ResourceEffects, Terminator,
+    builtin::StateResource,
 };
 
 use super::{ControlFlow, InstrInfo, MachineInstruction};
+
+include!(concat!(env!("OUT_DIR"), "/asm_ops.rs"));
+
+pub type VirtualReturnOp = VretOp;
+pub type VirtualReturnOpBuilder = VretOpBuilder;
+pub type VirtualBranchOp = VbrOp;
+pub type VirtualBranchOpBuilder = VbrOpBuilder;
+pub type ParallelCopyOp = PcopyOp;
+pub type ParallelCopyOpBuilder = PcopyOpBuilder;
+pub type VirtualCallOp = VcallOp;
+pub type VirtualCallOpBuilder = VcallOpBuilder;
+pub type VirtualIndirectCallOp = VcallIndirectOp;
+pub type VirtualIndirectCallOpBuilder = VcallIndirectOpBuilder;
 
 const fn virtual_info(name: &'static str, control_flow: ControlFlow) -> InstrInfo {
     InstrInfo {
@@ -24,61 +38,36 @@ const fn virtual_call_info(name: &'static str) -> InstrInfo {
     }
 }
 
-__cdsl_asm_SectionOp!();
+impl SectionOp {
+    pub fn body(&self) -> BlockHandle {
+        let region_id = self.0.regions()[0];
+        let entry = self.0.context.get_region(region_id).entry_block();
+        self.0.context.get_block(entry)
+    }
+}
 
-__cdsl_asm_SectionEndOp!();
+impl SymbolOp {
+    pub fn body(&self) -> BlockHandle {
+        let region_id = self.0.regions()[0];
+        let entry = self.0.context.get_region(region_id).entry_block();
+        self.0.context.get_block(entry)
+    }
+}
 
 impl Terminator for SectionEndOp {}
-
-__cdsl_asm_SymbolOp!();
-
-__cdsl_asm_SymbolEndOp!();
+tir::register_op_interface!(SectionEndOp, Terminator);
 
 impl Terminator for SymbolEndOp {}
-
-// A data definition directive (`.dword 42`, `.string "hi"`, `.space 16`).
-// `kind` names the directive, `value` holds the literal (Int or Str).
-__cdsl_asm_LiteralOp!();
-
-// The address of a symbol, materialized inside a function. Module-level λ and δ
-// values are not reachable from machine code, so the module prologue rewrites
-// the uses of one into this op, and each target lowers it to the
-// relocation-bearing form its assembler spells.
-__cdsl_asm_SymbolAddressOp!();
+tir::register_op_interface!(SymbolEndOp, Terminator);
 
 impl tir::Speculatable for SymbolAddressOp {}
-
 impl tir::Pure for SymbolAddressOp {}
-
-__cdsl_asm_DataRelocOp!();
-
-__cdsl_asm_BlockEndOp!();
+tir::register_op_interface!(SymbolAddressOp, tir::Speculatable, tir::Pure);
 
 impl Terminator for BlockEndOp {}
-
-__cdsl_asm_VirtualReturnOp!(tir::backend::MachineInstruction);
-
-impl VirtualReturnOp {
-    fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
-        super::print_branch(fmt, self)
-    }
-
-    fn custom_parse(
-        parser: &mut tir::parse::text::Parser,
-        _context: &tir::Context,
-    ) -> Result<Box<dyn Operation>, (tir::parse::Span, tir::Error)> {
-        Err((tir::parse::Span(parser.pos()), tir::Error::ExpectedOpName))
-    }
-}
-
-impl VirtualReturnOpBuilder {
-    pub fn value(self, value: tir::ValueId) -> Self {
-        self.values(vec![value])
-    }
-}
+tir::register_op_interface!(BlockEndOp, Terminator);
 
 impl Terminator for VirtualReturnOp {}
-
 impl MachineInstruction for VirtualReturnOp {
     fn info(&self) -> &'static InstrInfo {
         static INFO: InstrInfo = virtual_info("vret", ControlFlow::Unconditional);
@@ -89,9 +78,13 @@ impl MachineInstruction for VirtualReturnOp {
         &self.0
     }
 }
+tir::register_op_interface!(VirtualReturnOp, Terminator, MachineInstruction);
 
-__cdsl_asm_VirtualBranchOp!(tir::backend::MachineInstruction);
-
+impl Terminator for VirtualBranchOp {
+    fn successors(&self) -> Vec<tir::BlockId> {
+        super::branch_successors(self)
+    }
+}
 impl MachineInstruction for VirtualBranchOp {
     fn info(&self) -> &'static InstrInfo {
         static INFO: InstrInfo = virtual_info("vbr", ControlFlow::Unconditional);
@@ -102,30 +95,7 @@ impl MachineInstruction for VirtualBranchOp {
         &self.0
     }
 }
-
-impl Terminator for VirtualBranchOp {
-    fn successors(&self) -> Vec<tir::BlockId> {
-        super::branch_successors(self)
-    }
-}
-
-impl VirtualBranchOp {
-    fn custom_print(&self, fmt: &mut tir::IRFormatter) -> Result<(), std::fmt::Error> {
-        super::print_branch(fmt, self)
-    }
-
-    fn custom_parse(
-        parser: &mut tir::parse::text::Parser,
-        _context: &tir::Context,
-    ) -> Result<Box<dyn Operation>, (tir::parse::Span, tir::Error)> {
-        Err((tir::parse::Span(parser.pos()), tir::Error::ExpectedOpName))
-    }
-}
-
-// A parallel copy: every result takes its source at once, as one point. The
-// register allocator splits the live ranges at a constrained instruction with
-// one (Hack's thesis, paper § 4) and sequences it on the assigned registers.
-__cdsl_asm_ParallelCopyOp!(tir::backend::MachineInstruction);
+tir::register_op_interface!(VirtualBranchOp, Terminator, MachineInstruction);
 
 impl MachineInstruction for ParallelCopyOp {
     fn info(&self) -> &'static InstrInfo {
@@ -137,8 +107,7 @@ impl MachineInstruction for ParallelCopyOp {
         &self.0
     }
 }
-
-__cdsl_asm_VirtualCallOp!(tir::backend::MachineInstruction);
+tir::register_op_interface!(ParallelCopyOp, MachineInstruction);
 
 impl MachineInstruction for VirtualCallOp {
     fn info(&self) -> &'static InstrInfo {
@@ -150,8 +119,6 @@ impl MachineInstruction for VirtualCallOp {
         &self.0
     }
 }
-
-__cdsl_asm_VirtualIndirectCallOp!(tir::backend::MachineInstruction);
 
 impl MachineInstruction for VirtualIndirectCallOp {
     fn info(&self) -> &'static InstrInfo {
@@ -184,3 +151,6 @@ impl ResourceEffects for VirtualIndirectCallOp {
         call_effects(&self.0)
     }
 }
+
+tir::register_op_interface!(VirtualCallOp, MachineInstruction, ResourceEffects);
+tir::register_op_interface!(VirtualIndirectCallOp, MachineInstruction, ResourceEffects);

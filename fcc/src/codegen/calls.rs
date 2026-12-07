@@ -8,19 +8,21 @@ use crate::ast::{AstKind, AstLeaf};
 use crate::diagnostics::Diagnostic;
 use crate::sema::{QualType, TypeKind};
 use tir::NodeId;
-use tir::ValueId;
 use tir::backend::abi::{ValueKind, type_kind};
 use tir::builtin::{FnType, IntegerType, NamedType, TupleType, ops as b};
 use tir::func::ops as func_ops;
 use tir::ptr::{PtrType, ops as p};
+use tir::{ExprId, ExprView, ValueId};
 
 impl FnCodegen<'_> {
     pub(super) fn materialize(&mut self, expression: LoweredExpr) -> ValueId {
         match expression {
             LoweredExpr::Value(value) => value,
-            LoweredExpr::Address { ptr, elem } => p::load(self.context, ptr, elem)
-                .at(self.builder.end())
-                .build()
+            LoweredExpr::Address { ptr, elem } => p::load(self.context)
+                .val(ptr)
+                .bool(false)
+                .result_type(elem)
+                .build(self.builder.end())
                 .result(),
         }
     }
@@ -40,23 +42,24 @@ impl FnCodegen<'_> {
         };
         if self.ast.get_node(node).kind == AstKind::Call {
             let (size, _) = source_type_layout(self.typed, node_type(self.typed, node));
-            let size = b::constant(
-                self.context,
-                size as i64,
-                IntegerType::new(self.context, 64),
-            )
-            .at(self.builder.end())
-            .build()
-            .result();
-            p::memcpy(self.context, destination, source, size)
-                .at(self.builder.end())
-                .build();
+            let size = b::constant(self.context)
+                .int(size as i64)
+                .result_type(IntegerType::new(self.context, 64))
+                .build(self.builder.end())
+                .result();
+            p::memcpy(self.context)
+                .val(destination)
+                .val(source)
+                .val(size)
+                .build(self.builder.end());
             return Ok(());
         }
         let record = NamedType::new(self.context, record);
-        p::copy(self.context, destination, source, record)
-            .at(self.builder.end())
-            .build();
+        p::copy(self.context)
+            .val(destination)
+            .val(source)
+            .ty(record)
+            .build(self.builder.end());
         Ok(())
     }
 
@@ -76,21 +79,22 @@ impl FnCodegen<'_> {
             };
             let source_ty = node_type(self.typed, node);
             let (size, align) = source_type_layout(self.typed, source_ty);
-            let destination = p::alloca(self.context, size, align, PtrType::opaque(self.context))
-                .at(self.builder.end())
-                .build()
+            let destination = p::alloca(self.context)
+                .int(size as i64)
+                .int(align as i64)
+                .result_type(PtrType::opaque(self.context))
+                .build(self.builder.end())
                 .result();
-            let size = b::constant(
-                self.context,
-                size as i64,
-                IntegerType::new(self.context, 64),
-            )
-            .at(self.builder.end())
-            .build()
-            .result();
-            p::memcpy(self.context, destination, source, size)
-                .at(self.builder.end())
-                .build();
+            let size = b::constant(self.context)
+                .int(size as i64)
+                .result_type(IntegerType::new(self.context, 64))
+                .build(self.builder.end())
+                .result();
+            p::memcpy(self.context)
+                .val(destination)
+                .val(source)
+                .val(size)
+                .build(self.builder.end());
             return Ok(vec![destination]);
         }
         if matches!(
@@ -114,9 +118,11 @@ impl FnCodegen<'_> {
                 .iter()
                 .map(|piece| {
                     let address = self.offset_address(ptr, piece.offset);
-                    p::load(self.context, address, piece.ty)
-                        .at(self.builder.end())
-                        .build()
+                    p::load(self.context)
+                        .val(address)
+                        .bool(false)
+                        .result_type(piece.ty)
+                        .build(self.builder.end())
                         .result()
                 })
                 .collect::<Vec<_>>();
@@ -125,13 +131,12 @@ impl FnCodegen<'_> {
                     self.context,
                     parameter.pieces.iter().map(|piece| piece.ty).collect(),
                 );
+                let mut tuple = b::MakeTupleOpBuilder::new(self.context);
+                for value in values {
+                    tuple = tuple.val(value);
+                }
                 return Ok(vec![
-                    b::MakeTupleOpBuilder::new(self.context)
-                        .elements(values)
-                        .result_type(ty)
-                        .at(self.builder.end())
-                        .build()
-                        .result(),
+                    tuple.result_type(ty).build(self.builder.end()).result(),
                 ]);
             }
             return Ok(values);
@@ -153,40 +158,39 @@ impl FnCodegen<'_> {
             return source;
         }
 
-        let destination = p::alloca(
-            self.context,
-            abi_size,
-            align.max(abi_align),
-            PtrType::opaque(self.context),
-        )
-        .at(self.builder.end())
-        .build()
-        .result();
+        let destination = p::alloca(self.context)
+            .int(abi_size as i64)
+            .int(align.max(abi_align) as i64)
+            .result_type(PtrType::opaque(self.context))
+            .build(self.builder.end())
+            .result();
         for piece in pieces {
             let zero = match type_kind(self.context, piece.ty) {
                 ValueKind::Float => self.float_zero(piece.ty),
-                ValueKind::Int => b::constant(self.context, 0, piece.ty)
-                    .at(self.builder.end())
-                    .build()
+                ValueKind::Int => b::constant(self.context)
+                    .int(0)
+                    .result_type(piece.ty)
+                    .build(self.builder.end())
                     .result(),
                 ValueKind::Vector => unreachable!("ABI padding uses scalar carriers"),
             };
             let address = self.offset_address(destination, piece.offset);
-            p::store(self.context, zero, address)
-                .at(self.builder.end())
-                .build();
+            p::store(self.context)
+                .val(zero)
+                .val(address)
+                .bool(false)
+                .build(self.builder.end());
         }
-        let size = b::constant(
-            self.context,
-            size as i64,
-            IntegerType::new(self.context, 64),
-        )
-        .at(self.builder.end())
-        .build()
-        .result();
-        p::memcpy(self.context, destination, source, size)
-            .at(self.builder.end())
-            .build();
+        let size = b::constant(self.context)
+            .int(size as i64)
+            .result_type(IntegerType::new(self.context, 64))
+            .build(self.builder.end())
+            .result();
+        p::memcpy(self.context)
+            .val(destination)
+            .val(source)
+            .val(size)
+            .build(self.builder.end());
         destination
     }
 
@@ -197,20 +201,24 @@ impl FnCodegen<'_> {
             .iter()
             .map(|piece| {
                 let address = self.offset_address(ptr, piece.offset);
-                p::load(self.context, address, piece.ty)
-                    .at(self.builder.end())
-                    .build()
+                p::load(self.context)
+                    .val(address)
+                    .bool(false)
+                    .result_type(piece.ty)
+                    .build(self.builder.end())
                     .result()
             })
             .collect::<Vec<_>>();
         if let [value] = values.as_slice() {
             return *value;
         }
-        b::MakeTupleOpBuilder::new(self.context)
-            .elements(values)
+        let mut tuple = b::MakeTupleOpBuilder::new(self.context);
+        for value in values {
+            tuple = tuple.val(value);
+        }
+        tuple
             .result_type(self.return_abi.ty)
-            .at(self.builder.end())
-            .build()
+            .build(self.builder.end())
             .result()
     }
 
@@ -228,17 +236,16 @@ impl FnCodegen<'_> {
                     ));
                 };
                 let (size, _) = source_type_layout(self.typed, node_type(self.typed, node));
-                let size = b::constant(
-                    self.context,
-                    size as i64,
-                    IntegerType::new(self.context, 64),
-                )
-                .at(self.builder.end())
-                .build()
-                .result();
-                p::memcpy(self.context, slot.ptr, source, size)
-                    .at(self.builder.end())
-                    .build();
+                let size = b::constant(self.context)
+                    .int(size as i64)
+                    .result_type(IntegerType::new(self.context, 64))
+                    .build(self.builder.end())
+                    .result();
+                p::memcpy(self.context)
+                    .val(slot.ptr)
+                    .val(source)
+                    .val(size)
+                    .build(self.builder.end());
             }
             Some(node) => {
                 let slot = self.return_slot.unwrap();
@@ -247,9 +254,11 @@ impl FnCodegen<'_> {
                 let source_ty = lower_type(self.context, self.typed, source);
                 let value = self.promote_boolean_result(value, source_ty);
                 let value = self.convert_scalar(value, source, self.result_type.unwrap());
-                p::store(self.context, value, slot.ptr)
-                    .at(self.builder.end())
-                    .build();
+                p::store(self.context)
+                    .val(value)
+                    .val(slot.ptr)
+                    .bool(false)
+                    .build(self.builder.end());
             }
             None => {}
         }
@@ -262,23 +271,19 @@ impl FnCodegen<'_> {
             unreachable!("aggregate return expressions lower to addresses");
         };
         let (size, _) = source_type_layout(self.typed, node_type(self.typed, node));
-        let size = b::constant(
-            self.context,
-            size as i64,
-            IntegerType::new(self.context, 64),
-        )
-        .at(self.builder.end())
-        .build()
-        .result();
-        p::memcpy(
-            self.context,
-            self.indirect_return
-                .expect("indirect return has a destination argument"),
-            source,
-            size,
-        )
-        .at(self.builder.end())
-        .build();
+        let size = b::constant(self.context)
+            .int(size as i64)
+            .result_type(IntegerType::new(self.context, 64))
+            .build(self.builder.end())
+            .result();
+        p::memcpy(self.context)
+            .val(
+                self.indirect_return
+                    .expect("indirect return has a destination argument"),
+            )
+            .val(source)
+            .val(size)
+            .build(self.builder.end());
         Ok(())
     }
 
@@ -367,9 +372,10 @@ impl FnCodegen<'_> {
         let callee = match callee {
             Some(address) => {
                 let ty = FnType::new(self.context, &sig.argument_types(self.context), sig.ret.ty);
-                b::ptr_to_fn(self.context, address, ty)
-                    .at(self.builder.end())
-                    .build()
+                b::ptr_to_fn(self.context)
+                    .val(address)
+                    .result_type(ty)
+                    .build(self.builder.end())
                     .result()
             }
             None => {
@@ -382,29 +388,47 @@ impl FnCodegen<'_> {
             let slot = self.alloca(elem, size, align);
             args.insert(0, slot.ptr);
             argument_alignments.insert(0, 1);
-            let mut call = func_ops::CallOpBuilder::new(self.context)
-                .callee(callee)
-                .args(args)
-                .result_address()
+            let mut call = func_ops::CallOpBuilder::new(self.context).val(callee);
+            for arg in args {
+                call = call.val(arg);
+            }
+            call = call
+                .list([])
+                .meta("result_address", self.context.expr(ExprView::Bool(true)))
                 .result_type(sig.ret.ty);
             if argument_alignments.iter().any(|&alignment| alignment > 1) {
-                call = call.argument_alignments(&argument_alignments);
+                let aligns: Box<[ExprId]> = argument_alignments
+                    .iter()
+                    .map(|&a| self.context.expr(ExprView::Int(a as i64)))
+                    .collect();
+                call = call.meta(
+                    "argument_alignments",
+                    self.context.expr(ExprView::List(aligns)),
+                );
             }
-            call.at(self.builder.end()).build();
+            call.build(self.builder.end());
             LoweredExpr::Address {
                 ptr: slot.ptr,
                 elem,
             }
         } else {
             let result = {
-                let mut call = func_ops::CallOpBuilder::new(self.context)
-                    .callee(callee)
-                    .args(args)
-                    .result_type(sig.ret.ty);
-                if argument_alignments.iter().any(|&alignment| alignment > 1) {
-                    call = call.argument_alignments(&argument_alignments);
+                let mut call = func_ops::CallOpBuilder::new(self.context).val(callee);
+                for arg in args {
+                    call = call.val(arg);
                 }
-                call.at(self.builder.end()).build().result()
+                call = call.list([]).result_type(sig.ret.ty);
+                if argument_alignments.iter().any(|&alignment| alignment > 1) {
+                    let aligns: Box<[ExprId]> = argument_alignments
+                        .iter()
+                        .map(|&a| self.context.expr(ExprView::Int(a as i64)))
+                        .collect();
+                    call = call.meta(
+                        "argument_alignments",
+                        self.context.expr(ExprView::List(aligns)),
+                    );
+                }
+                call.build(self.builder.end()).result()
             };
             if let Some(pieces) = sig.ret.aggregate.as_deref() {
                 let (size, align) = source_type_layout(self.typed, source_ty);
@@ -416,17 +440,18 @@ impl FnCodegen<'_> {
                         result
                     } else {
                         b::TupleGetOpBuilder::new(self.context)
-                            .tuple(result)
-                            .index(index as u64)
+                            .val(result)
+                            .int(index as i64)
                             .result_type(piece.ty)
-                            .at(self.builder.end())
-                            .build()
+                            .build(self.builder.end())
                             .result()
                     };
                     let address = self.offset_address(slot.ptr, piece.offset);
-                    p::store(self.context, value, address)
-                        .at(self.builder.end())
-                        .build();
+                    p::store(self.context)
+                        .val(value)
+                        .val(address)
+                        .bool(false)
+                        .build(self.builder.end());
                 }
                 LoweredExpr::Address {
                     ptr: slot.ptr,

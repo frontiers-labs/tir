@@ -6,4 +6,4 @@
 f:
     csrrs x10, fcsr, x0
 
-# CHECK: riscv.csrrs {rd = x10, csr = fcsr, rs1 = x0}
+# CHECK: riscv.csrrs(#asm.phys_reg("riscv", "GPR", 10), #asm.phys_reg("riscv", "CSR", 3), #asm.phys_reg("riscv", "GPR", 0))

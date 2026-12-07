@@ -1,14 +1,16 @@
 // RUN: not tir opt %s 2>&1 | filecheck %s
 
-module {
-  %fn_main = func.func @main(%0: !i32, %1: !i64) -> !i32 {
-    %2 = scf.loop (%3 = %0) {
-      %4 = constant {value = 0} : !i1
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32, %1: !i64):
+    %2 = scf.loop(%0, {
+      (%3: !i32):
+      %4 = builtin.constant(0) : !i1
       -> %4, %1, %3
-    }
-    func.return %2
-  }
-  module_end
-}
+    }) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i64) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: region feedback mismatch

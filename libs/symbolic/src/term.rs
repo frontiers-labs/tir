@@ -2,14 +2,12 @@
 
 mod tables;
 
-#[allow(dead_code)]
-mod ir_catalog {
-    include!(concat!(env!("OUT_DIR"), "/ir_catalog.rs"));
-}
+pub use tables::TermCtors;
 
+use graphlog_core::ops::table as table_ops;
+use graphlog_core::{Table, TableBuilder};
 use std::{cell::RefCell, fmt, rc::Rc};
-use tables::{Declaration, Tables, load, replace, store};
-use tir_egglog::Database;
+use tables::{Declaration, TermCache};
 
 use std::sync::{
     Arc,
@@ -320,8 +318,9 @@ pub const FIXED_INT_WIDTHS: u64 = 128;
 
 /// Context-local type handles are positions in insertion order.
 pub struct Terms {
-    engine: Rc<RefCell<Database>>,
-    tables: Tables,
+    table: Rc<RefCell<Table>>,
+    ctors: TermCtors,
+    cache: RefCell<TermCache>,
     next_entity: Arc<AtomicU32>,
 }
 
@@ -344,33 +343,24 @@ impl Terms {
 
     /// Allocate type names from the context's shared entity sequence.
     pub fn with_entity_ids(next_entity: Arc<AtomicU32>) -> Self {
-        let mut db = Database::new();
-        ir_catalog::install_schema(&mut db).expect("the compiled structural IR schema loads");
-        Self::with_engine(Rc::new(RefCell::new(db)), next_entity)
+        let mut builder = TableBuilder::new("Terms");
+        let ctors = TermCtors::register(&mut builder);
+        let table = Rc::new(RefCell::new(builder.build()));
+        Self::with_table(table, ctors, next_entity)
     }
 
-    /// Install the metadata tables in the context's engine.
-    pub fn with_engine(engine: Rc<RefCell<Database>>, next_entity: Arc<AtomicU32>) -> Self {
-        let tables = Tables::new(&mut engine.borrow_mut());
+    /// Share the type and symbol partitions inside the context's [`Table`].
+    pub fn with_table(
+        table: Rc<RefCell<Table>>,
+        ctors: TermCtors,
+        next_entity: Arc<AtomicU32>,
+    ) -> Self {
         let terms = Self {
-            engine,
+            table,
+            ctors,
+            cache: RefCell::new(TermCache::default()),
             next_entity,
-            tables,
         };
-        if !terms.is_empty() {
-            let db = terms.engine.borrow();
-            if let Some(last) = db
-                .rows(terms.tables.symbol)
-                .map(|r| db.base_value::<i64>(r[2]))
-                .max()
-            {
-                terms
-                    .next_entity
-                    .fetch_max((last + 1) as u32, Ordering::Relaxed);
-            }
-            drop(db);
-            return terms;
-        }
         for ctor in &ctor::BASE {
             terms.register(ctor);
         }
@@ -389,129 +379,87 @@ impl Terms {
         terms
     }
 
+    /// Returns the fixed [`TermCtors`] handles registered in the backing table.
+    pub fn term_ctors(&self) -> TermCtors {
+        self.ctors
+    }
+
     /// Register a constructor under its qualified name.
     pub fn register(&self, ctor: &'static TypeCtor) -> CtorId {
-        let mut guard = self.engine.borrow_mut();
-        let db = &mut *guard;
-        let name = [
-            db.base(ctor.dialect.to_owned()),
-            db.base(ctor.name.to_owned()),
-        ];
-        if let Some(row) = db.listed(self.tables.ctor_name, &name).next() {
-            let id = CtorId(db.base_value::<i64>(row[0]) as u32);
-            let mut decl = load::<Declaration>(db, row[3]);
+        let mut cache = self.cache.borrow_mut();
+        if let Some(&id) = cache.ctors_by_name.get(&(ctor.dialect, ctor.name)) {
+            let decl = &mut cache.declarations[id.0 as usize];
             if decl.info.params != ctor.params && !decl.additional.contains(&ctor.params) {
                 decl.additional.push(ctor.params);
-                let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
-                replace(db, self.tables.ctor, old, 3, store(db, decl));
             }
             return id;
         }
-        let id = db.row_count(self.tables.ctor) as u32;
-        let decl = Declaration {
+        let id = CtorId(cache.declarations.len() as u32);
+        cache.ctors_by_name.insert((ctor.dialect, ctor.name), id);
+        cache.declarations.push(Declaration {
             info: ctor,
             additional: Vec::new(),
             variadic_tail: false,
-        };
+        });
         let default_slot = match ctor.params.last() {
             Some((_, Param::Opt(_) | Param::Optional(_))) => ctor.params.len() as i64 - 1,
             _ => -1,
         };
-        let no_default = self.tables.encode_default(db, default_slot, None);
-        db.insert(
-            self.tables.ctor,
-            &[
-                db.base(i64::from(id)),
-                name[0],
-                name[1],
-                store(db, decl),
-                no_default,
-                db.base(ctor.kind as i64),
-            ],
-        )
-        .expect("type constructor");
-        CtorId(id)
+        let mut table = self.table.borrow_mut();
+        let empty = table.intern_node_list(Vec::new());
+        self.ctors
+            .write_ctor_row(&mut table, id, ctor, default_slot, empty);
+        id
     }
 
     pub fn ctor_named(&self, dialect: &str, name: &str) -> Option<CtorId> {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let row = db
-            .listed(
-                self.tables.ctor_name,
-                &[db.base(dialect.to_owned()), db.base(name.to_owned())],
-            )
-            .next()?;
-        Some(CtorId(db.base_value::<i64>(row[0]) as u32))
-    }
-
-    fn ctor_row<'a>(&self, db: &'a Database, ctor: CtorId) -> tir_egglog::Row<'a> {
-        db.listed_nth(self.tables.ctor_id, &[db.base(i64::from(ctor.0))], 0)
-            .expect("registered type constructor")
+        let cache = self.cache.borrow();
+        cache.declarations.iter().enumerate().find_map(|(idx, d)| {
+            (d.info.dialect == dialect && d.info.name == name).then_some(CtorId(idx as u32))
+        })
     }
 
     pub fn ctor_info(&self, ctor: CtorId) -> &'static TypeCtor {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        load::<Declaration>(db, self.ctor_row(db, ctor)[3]).info
+        self.cache.borrow().declarations[ctor.0 as usize].info
     }
 
     /// Mark a constructor as the open tail of a function parameter list.
     pub fn mark_variadic_tail(&self, ctor: CtorId) {
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let row = self.ctor_row(db, ctor);
-        let mut declaration = load::<Declaration>(db, row[3]);
-        if !declaration.variadic_tail {
-            declaration.variadic_tail = true;
-            let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
-            replace(db, self.tables.ctor, old, 3, store(db, declaration));
-        }
+        self.cache.borrow_mut().declarations[ctor.0 as usize].variadic_tail = true;
     }
 
     /// Whether this type denotes an open function parameter tail.
     pub fn is_variadic_tail(&self, ty: TypeId) -> bool {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let ctor = CtorId(db.base_value::<i64>(self.term_row(db, ty)[0]) as u32);
-        load::<Declaration>(db, self.ctor_row(db, ctor)[3]).variadic_tail
+        let cache = self.cache.borrow();
+        let ctor = cache.term_rows[ty.0 as usize].0;
+        cache.declarations[ctor.0 as usize].variadic_tail
     }
 
     /// Every constructor registered so far, in registration order.
     pub fn ctors(&self) -> Vec<CtorId> {
-        (0..self.engine.borrow().row_count(self.tables.ctor) as u32)
+        (0..self.cache.borrow().declarations.len() as u32)
             .map(CtorId)
             .collect()
     }
 
     /// Intern a spelling for use in this context.
     pub fn intern_symbol(&self, text: &str) -> Sym {
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let spelling = db.base(text.to_owned());
-        if let Some(row) = db.listed_nth(self.tables.spelling, &[spelling], 0) {
-            return Sym::from_number(db.base_value::<i64>(row[0]) as u32);
+        let mut cache = self.cache.borrow_mut();
+        if let Some(&sym) = cache.sym_by_text.get(text) {
+            return sym;
         }
-        let id = db.row_count(self.tables.symbol) as u32;
-        db.insert(
-            self.tables.symbol,
-            &[
-                db.base(i64::from(id)),
-                spelling,
-                db.base(-1i64),
-                db.base(Kind::Data as i64),
-            ],
-        )
-        .expect("symbol");
-        Sym::from_number(id)
+        let id = Sym::from_number(cache.sym_texts.len() as u32);
+        cache.sym_texts.push(text.to_owned());
+        cache.sym_by_text.insert(text.to_owned(), id);
+        let mut table = self.table.borrow_mut();
+        self.ctors
+            .write_symbol_row(&mut table, id, text, -1, Kind::Data);
+        id
     }
 
     /// Find a spelling already interned in this context.
     pub fn symbol_lookup(&self, text: &str) -> Option<Sym> {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let row = db.listed_nth(self.tables.spelling, &[db.base(text.to_owned())], 0)?;
-        Some(Sym::from_number(db.base_value::<i64>(row[0]) as u32))
+        self.cache.borrow().sym_by_text.get(text).copied()
     }
 
     /// Read a spelling by its symbol handle.
@@ -521,38 +469,39 @@ impl Terms {
 
     /// Read a spelling by its position in this context.
     pub fn symbol_at(&self, index: usize) -> Option<String> {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let key = db.base(i64::try_from(index).ok()?);
-        Some(db.base_value(db.listed_nth(self.tables.symbol_id, &[key], 0)?[1]))
+        self.cache.borrow().sym_texts.get(index).cloned()
     }
 
     pub fn name(&self, text: &str) -> Name {
         let sym = self.intern_symbol(text);
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let row = db
-            .listed_nth(self.tables.symbol_id, &[db.base(sym.index() as i64)], 0)
+        let mut table = self.table.borrow_mut();
+        let row = table_ops::lookup(&table, self.ctors.symbol, &[sym.index() as u32])
+            .expect("symbol lookup")
             .expect("interned symbol");
-        let entity = db.base_value::<i64>(row[2]);
+        let part = table.partition(self.ctors.symbol).expect("symbol part");
+        let entity_id = part.payload(row, 1);
+        let entity = table.resolve_int(entity_id).expect("entity int");
         if entity >= 0 {
             return Name(entity as u32);
         }
-        let old = std::array::from_fn::<_, 4, _>(|i| row[i]);
+        let kind = Kind::from_number(i64::from(part.payload(row, 2)));
         let id = self.next_entity.fetch_add(1, Ordering::Relaxed);
-        replace(db, self.tables.symbol, old, 2, db.base(i64::from(id)));
-        Name(id)
-    }
-
-    fn name_row<'a>(&self, db: &'a Database, name: Name) -> tir_egglog::Row<'a> {
-        db.listed_nth(self.tables.entity, &[db.base(i64::from(name.0))], 0)
-            .expect("interned type name")
+        self.ctors
+            .write_symbol_row(&mut table, sym, text, i64::from(id), kind);
+        let name = Name(id);
+        self.cache.borrow_mut().sym_by_entity.insert(name, sym);
+        name
     }
 
     pub fn name_text(&self, name: Name) -> String {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        db.base_value(self.name_row(db, name)[1])
+        let sym = self
+            .cache
+            .borrow()
+            .sym_by_entity
+            .get(&name)
+            .copied()
+            .expect("interned type name");
+        self.symbol_text(sym)
     }
 
     /// Intern `ctor` applied to `args`; see [`Terms::try_intern`].
@@ -579,52 +528,72 @@ impl Terms {
     }
 
     fn intern_application(&self, ctor: CtorId, args: &[TypeArg]) -> TypeId {
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let arguments = self.tables.encode_args(db, args);
-        let constructor = db.base(i64::from(ctor.0));
-        if let Some(id) = db.lookup(self.tables.term, &[constructor, arguments]) {
-            return TypeId(db.base_value::<i64>(id) as u32);
+        let mut table = self.table.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
+        let arguments = self.ctors.encode_list(&mut table, &mut cache, args);
+        if let Ok(Some(row)) = table_ops::lookup(&table, self.ctors.type_term, &[ctor.0, arguments])
+        {
+            let id = table
+                .partition(self.ctors.type_term)
+                .expect("TypeTerm part")
+                .output(row)
+                .expect("TypeTerm out");
+            return TypeId(id);
         }
-        let id = db.row_count(self.tables.term) as u32;
-        db.insert(
-            self.tables.term,
-            &[constructor, arguments, db.base(i64::from(id))],
+        let id = cache.term_rows.len() as u32;
+        table_ops::insert(
+            &mut table,
+            self.ctors.type_term,
+            &[ctor.0, arguments],
+            Some(id),
+            &[],
         )
-        .expect("type application");
+        .expect("TypeTerm insert");
+        cache.term_rows.push((ctor, arguments));
         TypeId(id)
     }
 
     /// Let the optional last argument of `ctor` default to `value`. A term
     /// that spells the default out interns as the one that omits it.
     pub fn set_default(&self, ctor: CtorId, value: TypeArg) -> Result<(), String> {
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let row = self.ctor_row(db, ctor);
-        let (slot, previous) = self.tables.default(db, row[4]);
+        let (slot, previous) = self.ctor_default(ctor);
         if let Some(previous) = previous {
             if previous == value {
                 return Ok(());
             }
-            let name = load::<Declaration>(db, row[3]).info.name;
-            drop(engine);
+            let name = self.ctor_info(ctor).name;
             return Err(format!(
                 "type '{name}' already defaults to {}",
                 self.display_arg(&previous)
             ));
         }
-        let old = std::array::from_fn::<_, 6, _>(|i| row[i]);
-        let default = self.tables.encode_default(db, slot, Some(&value));
-        replace(db, self.tables.ctor, old, 4, default);
+        let info = self.ctor_info(ctor);
+        let mut table = self.table.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
+        let list = self.ctors.encode_list(&mut table, &mut cache, &[value]);
+        self.ctors
+            .write_ctor_row(&mut table, ctor, info, slot, list);
         Ok(())
+    }
+
+    fn ctor_default(&self, ctor: CtorId) -> (i64, Option<TypeArg>) {
+        let table = self.table.borrow();
+        let cache = self.cache.borrow();
+        let row = table_ops::lookup(&table, self.ctors.type_ctor, &[ctor.0])
+            .expect("TypeCtor lookup")
+            .expect("registered TypeCtor");
+        let part = table.partition(self.ctors.type_ctor).expect("TypeCtor");
+        let slot = table
+            .resolve_int(part.payload(row, 3))
+            .expect("default slot");
+        let list = part.payload(row, 4);
+        let arg = self.ctors.decode_arg_at(&table, &cache, list, 0);
+        (slot, arg)
     }
 
     fn without_default(&self, ctor: CtorId, args: &[TypeArg]) -> Option<Box<[TypeArg]>> {
         let (last, rest) = args.split_last()?;
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let row = self.ctor_row(db, ctor);
-        let (slot, default) = self.tables.default(db, row[4]);
+        let (slot, default) = self.ctor_default(ctor);
         (slot == rest.len() as i64 && default.as_ref() == Some(last)).then(|| rest.into())
     }
 
@@ -694,11 +663,7 @@ impl Terms {
                     return false;
                 }
                 visiting.push((domain, arg));
-                let engine = self.engine.borrow();
-                let db = &*engine;
-                let registered = db
-                    .rows(self.tables.ctor)
-                    .map(|row| load::<Declaration>(db, row[3]));
+                let registered = self.cache.borrow().declarations.clone();
                 let declared = match shape {
                     Param::Encoded(_, alternatives) => *alternatives,
                     _ => &[],
@@ -809,57 +774,60 @@ impl Terms {
     }
 
     pub fn ctor(&self, id: TypeId) -> CtorId {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        CtorId(db.base_value::<i64>(self.term_row(db, id)[0]) as u32)
+        self.cache.borrow().term_rows[id.0 as usize].0
     }
 
     pub fn kind(&self, id: TypeId) -> Kind {
         let ctor = self.ctor(id);
         if ctor == ctor::NAMED
             && let Some(TypeArg::Sym(name)) = self.arg(id, 0)
+            && let Some(&sym) = self.cache.borrow().sym_by_entity.get(&name)
         {
-            let engine = self.engine.borrow();
-            let db = &*engine;
-            return Kind::from_number(db.base_value(self.name_row(db, name)[3]));
+            let table = self.table.borrow();
+            if let Ok(Some(row)) =
+                table_ops::lookup(&table, self.ctors.symbol, &[sym.index() as u32])
+            {
+                let raw = table
+                    .partition(self.ctors.symbol)
+                    .expect("Symbol part")
+                    .payload(row, 2);
+                return Kind::from_number(i64::from(raw));
+            }
         }
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        Kind::from_number(db.base_value(self.ctor_row(db, ctor)[5]))
+        self.ctor_info(ctor).kind
     }
 
     /// Record the kind of the most recent definition of `name`.
     pub fn define(&self, name: Name, kind: Kind) {
-        let mut engine = self.engine.borrow_mut();
-        let db = &mut *engine;
-        let row = self.name_row(db, name);
-        let old = std::array::from_fn::<_, 4, _>(|i| row[i]);
-        replace(db, self.tables.symbol, old, 3, db.base(kind as i64));
+        let sym = self
+            .cache
+            .borrow()
+            .sym_by_entity
+            .get(&name)
+            .copied()
+            .expect("interned type name");
+        let text = self.symbol_text(sym);
+        let mut table = self.table.borrow_mut();
+        self.ctors
+            .write_symbol_row(&mut table, sym, &text, i64::from(name.0), kind);
     }
 
     /// Whether this ID has an application and a registered constructor.
     pub fn has_type(&self, id: TypeId) -> bool {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        self.find_term(db, id)
-            .is_some_and(|row| db.listed_nth(self.tables.ctor_id, &[row[0]], 0).is_some())
-    }
-
-    fn find_term<'a>(&self, db: &'a Database, id: TypeId) -> Option<tir_egglog::Row<'a>> {
-        db.listed_nth(self.tables.term_id, &[db.base(i64::from(id.0))], 0)
-    }
-
-    fn term_row<'a>(&self, db: &'a Database, id: TypeId) -> tir_egglog::Row<'a> {
-        self.find_term(db, id).expect("interned type")
+        let cache = self.cache.borrow();
+        cache
+            .term_rows
+            .get(id.0 as usize)
+            .is_some_and(|&(ctor, _)| (ctor.0 as usize) < cache.declarations.len())
     }
 
     pub fn term(&self, id: TypeId) -> TypeTerm {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        let row = self.term_row(db, id);
+        let table = self.table.borrow();
+        let cache = self.cache.borrow();
+        let (ctor, list_id) = cache.term_rows[id.0 as usize];
         TypeTerm {
-            ctor: CtorId(db.base_value::<i64>(row[0]) as u32),
-            args: self.tables.decode_args(db, row[1]).collect(),
+            ctor,
+            args: self.ctors.decode_list(&table, &cache, list_id).into(),
         }
     }
 
@@ -870,9 +838,10 @@ impl Terms {
 
     /// Argument `index` of `id`, read without cloning the others.
     pub fn arg(&self, id: TypeId, index: usize) -> Option<TypeArg> {
-        let engine = self.engine.borrow();
-        let db = &*engine;
-        self.tables.decode_arg(db, self.term_row(db, id)[1], index)
+        let table = self.table.borrow();
+        let cache = self.cache.borrow();
+        let (_, list_id) = *cache.term_rows.get(id.0 as usize)?;
+        self.ctors.decode_arg_at(&table, &cache, list_id, index)
     }
 
     /// Argument `index` of `id` when it is a constant [`TypeArg::Nat`].
@@ -930,7 +899,7 @@ impl Terms {
 
     /// Ids published so far: every id below it names a row a reader loads.
     pub fn len(&self) -> u32 {
-        self.engine.borrow().row_count(self.tables.term) as u32
+        self.cache.borrow().term_rows.len() as u32
     }
 
     pub fn is_empty(&self) -> bool {
@@ -986,76 +955,38 @@ fn has_encoding(shape: &Param, domain: &str, accepts: &mut impl FnMut(&Param) ->
     }
 }
 
-/// Convert a positive natural width to the index range the bitvector rules use.
-pub fn integer_width(_: &tir_egglog::PrimCtx, n: tir_egglog::sort::BigInt) -> Option<i64> {
-    n.to_i64().filter(|&width| width > 0)
-}
-
-/// Read the variadic-tail capability of a type constructor declaration.
-pub fn ctor_variadic_tail(context: &tir_egglog::PrimCtx<'_>, declaration: i64) -> Option<bool> {
-    let handle = tir_egglog::Value::new(u32::try_from(declaration).ok()?);
-    let declaration = context.base_values().try_read::<Declaration>(handle)?;
-    Some(declaration.variadic_tail)
-}
-
-/// Read an interned type term directly from a primitive context.
-pub fn type_term_in_prim(p: &tir_egglog::PrimCtx<'_>, ty: TypeId) -> Option<TypeTerm> {
-    let row = p
-        .rows(p.table("TypeTerm")?)
-        .find(|row| p.base_value::<i64>(row[2]) == i64::from(ty.number()))?;
+/// Read an interned type term directly from a Graphlog [`Table`].
+pub fn type_term_in_table(table: &Table, ctors: &TermCtors, ty: TypeId) -> Option<TypeTerm> {
+    let part = table.partition(ctors.type_term).ok()?;
+    let row = part
+        .live_rows()
+        .find(|&r| part.output(r) == Some(ty.number()))?;
+    let ctor = CtorId(part.key(row, 0));
+    let list_id = part.key(row, 1);
+    let elems = table.resolve_node_list(list_id)?;
+    let args: Option<Vec<TypeArg>> = elems
+        .iter()
+        .map(|&n| tables::decode_arg_from_table(table, ctors, n))
+        .collect();
     Some(TypeTerm {
-        ctor: CtorId(u32::try_from(p.base_value::<i64>(row[0])).ok()?),
-        args: type_args_in_prim(p, row[1])?.into(),
+        ctor,
+        args: args?.into(),
     })
 }
 
-fn type_args_in_prim(
-    p: &tir_egglog::PrimCtx<'_>,
-    value: tir_egglog::Value,
-) -> Option<Vec<TypeArg>> {
-    p.container_value::<tir_egglog::sort::VecContainer>(value)?
-        .data
-        .iter()
-        .map(|&arg| decode_type_arg_in_prim(p, arg))
-        .collect()
-}
-
-fn decode_type_arg_in_prim(p: &tir_egglog::PrimCtx<'_>, arg: tir_egglog::Value) -> Option<TypeArg> {
-    let arg = p.find(arg);
-    let row = |name: &str, output: usize| {
-        p.rows(p.table(name)?)
-            .find(|row| p.find(row[output]) == arg)
-    };
-    let raw = |value| u32::try_from(p.base_value::<i64>(value)).ok();
-    if let Some(fields) = row("TypeArgument::Nat", 1) {
-        Some(TypeArg::Nat(
-            p.base_value::<tir_egglog::sort::BigInt>(fields[0])
-                .to_u64()?,
-        ))
-    } else if let Some(fields) = row("TypeArgument::Symbol", 1) {
-        Some(TypeArg::Sym(Name::from_number(raw(fields[0])?)))
-    } else if let Some(fields) = row("TypeArgument::Child", 1) {
-        Some(TypeArg::Type(TypeId::from_number(raw(fields[0])?)))
-    } else if let Some(fields) = row("TypeArgument::Bound", 1) {
-        Some(TypeArg::Var(raw(fields[0])?))
-    } else if let Some(fields) = row("TypeArgument::Lambda", 2) {
-        Some(TypeArg::Lam(
-            raw(fields[0])?,
-            Box::new(decode_type_arg_in_prim(p, fields[1])?),
-        ))
-    } else {
-        Some(TypeArg::List(
-            type_args_in_prim(p, row("TypeArgument::List", 1)?[0])?.into(),
-        ))
-    }
-}
-
-/// Resolve a registered type constructor directly from a primitive context.
-pub fn type_ctor_in_prim(p: &tir_egglog::PrimCtx<'_>, dialect: &str, name: &str) -> Option<CtorId> {
-    let table = p.table("TypeCtor")?;
-    for row in p.rows(table) {
-        if p.base_value::<String>(row[1]) == dialect && p.base_value::<String>(row[2]) == name {
-            return Some(CtorId(u32::try_from(p.base_value::<i64>(row[0])).ok()?));
+/// Resolve a registered type constructor directly from a Graphlog [`Table`].
+pub fn type_ctor_in_table(
+    table: &Table,
+    ctors: &TermCtors,
+    dialect: &str,
+    name: &str,
+) -> Option<CtorId> {
+    let part = table.partition(ctors.type_ctor).ok()?;
+    for row in part.live_rows() {
+        let d = table.resolve_string(part.payload(row, 0))?;
+        let n = table.resolve_string(part.payload(row, 1))?;
+        if d == dialect && n == name {
+            return Some(CtorId(part.key(row, 0)));
         }
     }
     None

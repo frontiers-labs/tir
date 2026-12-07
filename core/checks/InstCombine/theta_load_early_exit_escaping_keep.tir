@@ -4,39 +4,41 @@
 // handed to a call, so the term graph does not see every access of it. No port
 // grows, the exit carries no value, and the loop keeps reading memory.
 
-module {
-  %fn_sink = func.declare @sink(!ptr.p<!i32>) -> !i32
-  %fn_escapes = func.func @escapes(%0: !i1, %1: !i32) -> !i32 {
-    %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
+builtin.module({
+  %fn_sink = func.declare("sink") : !fn<(!ptr.p<!i32>) -> !i32>
+  %fn_escapes = func.func("escapes", !i32, {
+    (%0: !i1, %1: !i32):
+    %2 = ptr.alloca(4, 4) : !ptr.p<!i32>
     %3 = state.entry_state : !state<memory>
-    %4 = ptr.store %1, %2 state(%3)
-    %5 = scf.loop (%6 = %4) {
-      %7, %8 = scf.switch %0 args(%6) (%9) {
-        %10 = constant {value = 0} : !i1
+    %4 = ptr.store(%1, %2, false, %3) : !state<memory>
+    %5 = scf.loop(%4, {
+      (%6: !state<memory>):
+      %7, %8 = scf.switch(%0, [], %6, [{
+        (%9: !state<memory>):
+        %10 = builtin.constant(0) : !i1
         -> %10, %9
-      }
-      (%11) {
-        %12, %13 = func.call %fn_sink(%2 : !ptr.p<!i32>) -> !i32 state(%11)
-        %14 = ptr.store %12, %2 state(%13)
-        %15 = scf.switch %0 {
-          %16 = constant {value = 1} : !i1
+      }, {
+        (%11: !state<memory>):
+        %12, %13 = func.call(%fn_sink, %2, %11) : (!i32, !state<memory>)
+        %14 = ptr.store(%12, %2, false, %13) : !state<memory>
+        %15 = scf.switch(%0, [], [{
+          %16 = builtin.constant(1) : !i1
           -> %16
-        }
-        {
-          %17 = constant {value = 0} : !i1
+        }, {
+          %17 = builtin.constant(0) : !i1
           -> %17
-        }
+        }]) : !i1
         -> %15, %14
-      }
+      }]) : (!i1, !state<memory>)
       -> %7, %8, %8
-    }
-    %18, %19 = ptr.load %2 state(%5) : !i32
+    }) : !state<memory>
+    %18, %19 = ptr.load(%2, false, %5) : (!i32, !state<memory>)
     -> %18, %19
-  }
-  module_end
-}
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @escapes
+// CHECK-LABEL: %{{[0-9]+}} = func.func("escapes",
 // CHECK: ptr.alloca
 // CHECK: ptr.store
 // CHECK: scf.loop

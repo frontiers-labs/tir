@@ -5,30 +5,30 @@
 // the first write, and the second write takes the read's state, so x is 1 and
 // the memory ends at 2 in whatever order the nodes are inserted.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %one = constant {value = 1} : !i32
-    %two = constant {value = 2} : !i32
-    %ten = constant {value = 10} : !i32
-    ptr.store %one, %p
-    %x = ptr.load %p : !i32
-    ptr.store %two, %p
-    %final = ptr.load %p : !i32
-    %scaled = muli %x, %ten : !i32
-    %sum = addi %scaled, %final : !i32
-    func.return %sum
-  }
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %one = builtin.constant(1) : !i32
+    %two = builtin.constant(2) : !i32
+    %ten = builtin.constant(10) : !i32
+    ptr.store(%one, %p, false)
+    %x = ptr.load(%p, false) : !i32
+    ptr.store(%two, %p, false)
+    %final = ptr.load(%p, false) : !i32
+    %scaled = builtin.muli(%x, %ten) : !i32
+    %sum = builtin.addi(%scaled, %final, none, none) : !i32
+    func.return(some(%sum), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @main() -> !i32 {
-// CHECK-NEXT: %[[P:[0-9]+]] = ptr.alloca
-// CHECK: %[[E:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[P]] state(%[[E]])
-// CHECK-NEXT: %[[X:[0-9]+]], %[[R1:[0-9]+]] = ptr.load %[[P]] state(%[[S1]]) : !i32
-// CHECK-NEXT: %[[S2:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[P]] state(%[[R1]])
-// CHECK-NEXT: %[[F:[0-9]+]], %[[R2:[0-9]+]] = ptr.load %[[P]] state(%[[S2]]) : !i32
-// CHECK: %[[SUM:[0-9]+]] = addi
+// CHECK: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: %[[E:[0-9]+]] = state.entry_state : !state<memory>
+// CHECK-NEXT: %[[P:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK: %[[S1:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[P]], false, %[[E]]) : !state<memory>
+// CHECK-NEXT: %[[V1:[0-9]+]], %[[R1:[0-9]+]] = ptr.load(%[[P]], false, %[[S1]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %[[S2:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[P]], false, %[[R1]]) : !state<memory>
+// CHECK-NEXT: %[[V2:[0-9]+]], %[[R2:[0-9]+]] = ptr.load(%[[P]], false, %[[S2]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %[[M:[0-9]+]] = builtin.muli(%[[V1]], %{{[0-9]+}}) : !i32
+// CHECK-NEXT: %[[SUM:[0-9]+]] = builtin.addi(%[[M]], %[[V2]], none, none) : !i32
 // CHECK-NEXT: -> %[[SUM]], %[[R2]]
-// CHECK-NEXT: }

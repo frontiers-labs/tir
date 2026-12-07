@@ -1,36 +1,40 @@
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
-module {
-  %fn_chain = func.func @chain(%0: !i32, %1: !i32) -> !i32 {
-    %2 = addi %0, %1 : !i32
-    %3 = subi %2, %1 : !i32
-    %4 = andi %3, %0 : !i32
-    %5 = ori %4, %1 : !i32
-    func.return %5
-  }
+builtin.module({
+  %fn_chain = func.func("chain", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.addi(%0, %1, none, none) : !i32
+    %3 = builtin.subi(%2, %1, none, none) : !i32
+    %4 = builtin.andi(%3, %0) : !i32
+    %5 = builtin.ori(%4, %1) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32) -> !i32>
 
-  %fn_chain64 = func.func @chain64(%0: !i64, %1: !i64, %2: !i64) -> !i64 {
-    %3 = addi %0, %1 : !i64
-    %4 = subi %3, %2 : !i64
-    %5 = andi %4, %0 : !i64
-    %6 = ori %5, %1 : !i64
-    func.return %6
-  }
-  module_end
-}
+  %fn_chain64 = func.func("chain64", !i64, {
+    ^bb0(%0: !i64, %1: !i64, %2: !i64):
+    %3 = builtin.addi(%0, %1, none, none) : !i64
+    %4 = builtin.subi(%3, %2, none, none) : !i64
+    %5 = builtin.andi(%4, %0) : !i64
+    %6 = builtin.ori(%5, %1) : !i64
+    func.return(some(%6), [])
+  }) : !fn<(!i64, !i64, !i64) -> !i64>
+  builtin.module_end
+})
 
 // i32 arithmetic selects the w-register forms.
-// CHECK-LABEL: func.func @chain(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
-// CHECK: %[[V2:[0-9]+]] = arm64.add_w %[[V0]], %[[V1]] : !arm64.GPR32
-// CHECK: %[[V3:[0-9]+]] = arm64.sub_w %[[V2]], %[[V1]] : !arm64.GPR32
-// CHECK: %[[V4:[0-9]+]] = arm64.and_w %[[V3]], %[[V0]] : !arm64.GPR32
-// CHECK: %[[V5:[0-9]+]] = arm64.orr_w %[[V4]], %[[V1]] : !arm64.GPR32
-// CHECK: func.return %[[V5]]
+// CHECK-LABEL: func.func("chain",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32):
+// CHECK: %[[V2:[0-9]+]] = arm64.add_w(%[[V0]], %[[V1]]) : !arm64.GPR32
+// CHECK: %[[V3:[0-9]+]] = arm64.sub_w(%[[V2]], %[[V1]]) : !arm64.GPR32
+// CHECK: %[[V4:[0-9]+]] = arm64.and_w(%[[V3]], %[[V0]]) : !arm64.GPR32
+// CHECK: %[[V5:[0-9]+]] = arm64.orr_w(%[[V4]], %[[V1]]) : !arm64.GPR32
+// CHECK: func.return(some(%[[V5]]), [])
 
 // i64 arithmetic selects the x-register forms.
-// CHECK-LABEL: func.func @chain64(%[[V7:[0-9]+]]: !i64, %[[V8:[0-9]+]]: !i64, %[[V9:[0-9]+]]: !i64) -> !i64
-// CHECK: %[[V10:[0-9]+]] = arm64.add %[[V7]], %[[V8]] : !arm64.GPR
-// CHECK: %[[V11:[0-9]+]] = arm64.sub %[[V10]], %[[V9]] : !arm64.GPR
-// CHECK: %[[V12:[0-9]+]] = arm64.and %[[V11]], %[[V7]] : !arm64.GPR
-// CHECK: %[[V13:[0-9]+]] = arm64.orr %[[V12]], %[[V8]] : !arm64.GPR
-// CHECK: func.return %[[V13]]
+// CHECK-LABEL: func.func("chain64",
+// CHECK-NEXT: ^bb0(%[[V7:[0-9]+]]: !i64, %[[V8:[0-9]+]]: !i64, %[[V9:[0-9]+]]: !i64):
+// CHECK: %[[V10:[0-9]+]] = arm64.add(%[[V7]], %[[V8]]) : !arm64.GPR
+// CHECK: %[[V11:[0-9]+]] = arm64.sub(%[[V10]], %[[V9]]) : !arm64.GPR
+// CHECK: %[[V12:[0-9]+]] = arm64.and(%[[V11]], %[[V7]]) : !arm64.GPR
+// CHECK: %[[V13:[0-9]+]] = arm64.orr(%[[V12]], %[[V8]]) : !arm64.GPR
+// CHECK: func.return(some(%[[V13]]), [])

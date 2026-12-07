@@ -1,12 +1,7 @@
-//! RVSDG Control Tree Translation pass (Reissmann §5.1.2 Algorithm III).
-//!
-//! CFG analysis runs in `core/defs/analysis/cfg.cdsl` and restructuring runs
-//! directly on the live IR tables in `core/defs/passes/restructure.cdsl`.
+//! RVSDG Control Tree Translation pass (`core/defs/passes/restructure.glog`).
 
-use crate::{OpId, Pass, PassError, analysis::cfg_analysis};
-use tir_egglog::Executable;
+use crate::{CompiledPass, OpId, Pass, PassError};
 
-#[allow(dead_code)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/restructure.rs"));
 }
@@ -27,11 +22,7 @@ impl Pass for RestructureNodesPass {
         "restructure-nodes"
     }
 
-    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
-        Ok(
-            generated::run().with_analysis(cfg_analysis::cfg_analyze_spec(
-                cfg_analysis::OperationId::from_raw(root.number()),
-            )),
-        )
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        CompiledPass::from_bitcode(generated::BITCODE, Vec::new())
     }
 }

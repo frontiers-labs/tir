@@ -3,7 +3,7 @@ use tir::backend::{
     MachineBlockLayoutPass, MachineInstruction, RegAssignment, SectionOp, SymbolOp,
 };
 use tir::builtin::ModuleOp;
-use tir::{BlockId, Context, Operation, Pass};
+use tir::{BlockId, Context, Operation};
 
 struct Assembly {
     context: Context,
@@ -38,11 +38,9 @@ impl Assembly {
     }
 
     fn layout(&self) {
-        MachineBlockLayoutPass::new(self.format)
-            .schedule(self.symbol.id())
-            .unwrap()
-            .run(&mut self.context.database_mut())
-            .unwrap();
+        let mut pm = tir::PassManager::new();
+        pm.add_pass(MachineBlockLayoutPass::new(self.format));
+        pm.run(&self.context, self.symbol.id()).unwrap();
     }
 
     fn order(&self) -> Vec<BlockId> {

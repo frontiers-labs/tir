@@ -1,12 +1,12 @@
 id: eqsat-native-entry
 valid:
-  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { Ok(generated::run(generated::OperationId::from_raw(root.number()))) }'
+  - 'fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> { CompiledPass::from_bitcode(generated::BITCODE, vec![root.number()]) }'
 invalid:
   - 'let rule = RuleCollection::from_static(bytes, name, install);'
   - 'commit_operand_edits(context, edits)?;'
   - 'db.insert(operands, row)?;'
   - 'let operations = context.subtree_ops(&[root]);'
-  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { todo!() }'
+  - 'fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> { todo!() }'
   - 'let _ = RootSpec::Table("Yield");'
-  - 'generated::run(generated::OperationId::from_raw(root.number())).run_schedule(custom)'
-  - 'fn schedule(&self, root: OpId) -> Result<Executable, PassError> { generated::run(generated::OperationId::from_raw(root.number())); Ok(fallback) }'
+  - 'CompiledPass::from_bitcode(generated::BITCODE, vec![root.number()]).with_externs(custom)'
+  - 'fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> { let _ = generated::BITCODE; Ok(fallback) }'

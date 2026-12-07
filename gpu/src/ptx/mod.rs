@@ -1,4 +1,4 @@
-use tir::helpers::dialect;
+use tir::dialect;
 
 mod ptx_asm;
 
@@ -33,7 +33,7 @@ impl tir::backend::TargetMachine for PtxTarget {
         tir::backend::isel::InstructionSelectPass::new()
     }
 
-    fn data_layout(&self, context: &tir::Context) -> Option<tir::attributes::AttributeValue> {
+    fn data_layout(&self, context: &tir::Context) -> Option<tir::ExprId> {
         Some(tir::data_layout_spec(
             context,
             tir::Endianness::Little,
@@ -53,12 +53,12 @@ impl tir::backend::TargetMachine for PtxTarget {
         ))
     }
 
-    fn target_env(&self) -> Option<tir::attributes::AttributeValue> {
+    fn target_env(&self, context: &tir::Context) -> Option<tir::ExprId> {
         let features: Vec<String> = Feature::ALL
             .iter()
             .map(|feature| feature.name().to_ascii_lowercase())
             .collect();
-        Some(tir::target_env_spec(self.name(), &features))
+        Some(tir::target_env_spec(context, self.name(), &features))
     }
 
     fn register_info(&self) -> tir::backend::regalloc::RegisterInfo {

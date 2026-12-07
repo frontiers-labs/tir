@@ -3,21 +3,24 @@
 // A δ node produces the address of its object: an initialized definition, a
 // zero-filled one, and a declaration of storage another module owns.
 
-module {
-  %counter = global @counter align 4 bytes [1, 0, 0, 0]
-  %scratch = global private @scratch size 8 align 8 section ".bss"
-  %errno = global external @errno
-  %fn_main = func.func @main() -> !ptr.p {
-    ptr.store %counter, %scratch
-    func.return %errno
-  }
-  module_end
-}
+builtin.module({
+  %counter = builtin.global("counter") : !ptr.p @{bytes = [1, 0, 0, 0], align = 4}
+  %scratch = builtin.global("scratch") : !ptr.p @{size = 8, align = 8, sym_visibility = "private", section = ".bss"}
+  %errno = builtin.global("errno") : !ptr.p @{external = true}
+  %fn_main = func.func("main", !ptr.p, {
+    ptr.store(%counter, %scratch, false)
+    func.return(some(%errno), [])
+  }) : !fn<() -> !ptr.p>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %[[COUNTER:[0-9]+]] = global @counter align 4 bytes [1, 0, 0, 0]
-// CHECK-NEXT: %[[SCRATCH:[0-9]+]] = global private @scratch size 8 align 8 section ".bss"
-// CHECK-NEXT: %[[ERRNO:[0-9]+]] = global external @errno
-// CHECK-NEXT: %{{[0-9]+}} = func.func @main() -> !ptr.p {
-// CHECK-NEXT: ptr.store %[[COUNTER]], %[[SCRATCH]]
-// CHECK-NEXT: func.return %[[ERRNO]]
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = builtin.global("counter") : !ptr.p @{bytes = [1, 0, 0, 0], align = 4}
+// CHECK-NEXT: %{{[0-9]+}} = builtin.global("scratch") : !ptr.p @{size = 8, align = 8, sym_visibility = "private", section = ".bss"}
+// CHECK-NEXT: %{{[0-9]+}} = builtin.global("errno") : !ptr.p @{external = true}
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !ptr.p, {
+// CHECK-NEXT: ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false)
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !ptr.p>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

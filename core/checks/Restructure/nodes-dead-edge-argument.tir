@@ -1,25 +1,30 @@
 // RUN: tir opt --pass restructure-nodes --verify %s | filecheck %s
 
-module {
-  %f = func.func @count(%n: !i32) -> !i32 {
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    cfg.br ^body(%zero : !i32)
+builtin.module({
+  %f = func.func("count", !i32, {
+    ^bb0(%n: !i32):
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    cfg.br(#cfg.target(^body, [%zero]))
   ^body(%i: !i32):
-    %dead = addi %i, %n : !i32
-    cfg.br ^tail
+    %dead = builtin.addi(%i, %n, none, none) : !i32
+    cfg.br(#cfg.target(^tail, []))
   ^tail:
-    %next = addi %i, %one : !i32
-    %again = cmpi %next, %n {predicate = "slt"} : !i1
-    cfg.cond_br %again, ^body(%next : !i32), ^exit(%dead : !i32)
+    %next = builtin.addi(%i, %one, none, none) : !i32
+    %again = builtin.cmpi(%next, %n, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%again, #cfg.target(^body, [%next]), #cfg.target(^exit, [%dead]))
   ^exit(%unused: !i32):
-    func.return %i
-  }
-  module_end
-}
+    func.return(some(%i), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @count
-// CHECK: %[[ONE:[0-9]+]] = constant {value = 1}
-// CHECK: scf.loop (%[[I:[0-9]+]] = %{{[0-9]+}}) {
-// CHECK: %[[NEXT:[0-9]+]] = addi %[[I]], %[[ONE]]
-// CHECK: -> %{{[0-9]+}}, %[[NEXT]], %[[I]]
+// CHECK-LABEL: func.func("count",
+// CHECK: %[[ONE:[0-9]+]] = builtin.constant(1) : !i32
+// CHECK: scf.loop(%{{[0-9]+}}, {
+// CHECK-NEXT: (%[[I:[0-9]+]]: !i32):
+// CHECK: %[[NEXT:[0-9]+]] = builtin.addi(%[[I]], %[[ONE]], none, none) : !i32
+// CHECK: scf.switch(%{{[0-9]+}}, [], [{
+// CHECK: -> %[[I]], %{{[0-9]+}}
+// CHECK: }, {
+// CHECK: -> %[[NEXT]], %{{[0-9]+}}

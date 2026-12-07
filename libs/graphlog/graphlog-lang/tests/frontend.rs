@@ -91,8 +91,9 @@ fn tir_glog_compiles_optimizes_roundtrips_bitcode_and_executes_on_vm() {
     let c_muli = ctor_id("builtin.muli");
     let c_load = ctor_id("ptr.load");
     let c_store = ctor_id("ptr.store");
+    let c_proj0 = ctor_id("tuple::proj_0");
 
-    let (x, c0, c2, c5, add_x0, add_23, mul_20, load_stored, v_val) = {
+    let (x, c0, c2, c5, add_x0, add_23, mul_20, load_val, v_val) = {
         let tbl = db.table_mut(TableId(0)).expect("table 0");
         let i0 = tbl.intern_int(0);
         let i2 = tbl.intern_int(2);
@@ -116,7 +117,9 @@ fn tir_glog_compiles_optimizes_roundtrips_bitcode_and_executes_on_vm() {
         let (_, mul_20) = table_ops::insert(tbl, c_muli, &[c2, c0], None, &[]).expect("m20");
         let (_, st) = table_ops::insert(tbl, c_store, &[v_val, p, m], None, &[]).expect("st");
         let (_, load_stored) = table_ops::insert(tbl, c_load, &[p, st], None, &[]).expect("ld");
-        (x, c0, c2, c5, add_x0, add_23, mul_20, load_stored, v_val)
+        let (_, load_val) =
+            table_ops::insert(tbl, c_proj0, &[load_stored], None, &[]).expect("ld.0");
+        (x, c0, c2, c5, add_x0, add_23, mul_20, load_val, v_val)
     };
 
     // Pass manager runs the compiled `run(root)` program with `root = add_23`.
@@ -136,11 +139,8 @@ fn tir_glog_compiles_optimizes_roundtrips_bitcode_and_executes_on_vm() {
     assert_eq!(table_ops::find(tbl, add_23), table_ops::find(tbl, c5));
     // `const_defined` + `mul_zero`: `muli(constant(2), constant(0)) == constant(0)`
     assert_eq!(table_ops::find(tbl, mul_20), table_ops::find(tbl, c0));
-    // `store_load`: `load(p, store(v, p, m)) == v`
-    assert_eq!(
-        table_ops::find(tbl, load_stored),
-        table_ops::find(tbl, v_val)
-    );
+    // `store_load`: `load(p, store(v, p, m)).0 == v`
+    assert_eq!(table_ops::find(tbl, load_val), table_ops::find(tbl, v_val));
     let _ = c2;
 }
 
@@ -437,6 +437,7 @@ proptest! {
         let prog = Program {
             ints: vec![0, 1],
             strings: vec![],
+            extern_slots: vec![],
             tables: vec![table_decl],
             rulesets: vec![rs_plan],
             n_schedule_regs: 0,

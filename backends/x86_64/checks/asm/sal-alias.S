@@ -5,7 +5,7 @@
 arithmetic_shift_left:
 	sal rcx, cl
 
-# CHECK:      asm.symbol {name = "arithmetic_shift_left"}
-# CHECK-NEXT: x86_64.sal_cl {dst = rcx}
+# CHECK:      asm.symbol("arithmetic_shift_left", {
+# CHECK-NEXT: x86_64.sal_cl(#asm.phys_reg("x86_64", "GPR", 1))
 
 # ENC:      [0x48, 0xD3, 0xE1]

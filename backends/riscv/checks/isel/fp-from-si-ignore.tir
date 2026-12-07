@@ -1,13 +1,14 @@
 // RUN: tir mc --march=rv64ifd --stage=isel %s | filecheck %s
 
-module {
-  %fn_main = func.func @main(%lhs: !i64) -> !f64 {
-    %result = fp.from_si %lhs : !f64
-    func.return %result
-  }
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !f64, {
+    ^bb0(%lhs: !i64):
+    %result = fp.from_si(%lhs) : !f64
+    func.return(some(%result), [])
+  }) : !fn<(!i64) -> !f64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @main(
+// CHECK-LABEL: func.func("main",
 // CHECK: riscv.fcvt.d.l.rne
 // CHECK-NOT: riscv.fcvt.d.l

@@ -62,7 +62,7 @@ pub(super) fn lower_to_ir(
         options,
         target,
         layout,
-        machine.target_env(),
+        machine.target_env(context),
     )
     .unwrap_or_else(|diagnostics| {
         for diagnostic in diagnostics {

@@ -1,16 +1,11 @@
 use crate::{
     Context, OpId, Value,
-    attributes::{AttributeValue, NamedAttribute},
+    expr::{ExprId, MetaEntry},
 };
 
 id_newtype!(BlockId);
 
 /// A reference to a basic block: the context that owns it, and its id.
-///
-/// Like [`crate::OpHandle`], reads go to the context's storage as they are asked
-/// for, so a handle always answers with the block as it stands now. A handle to
-/// an erased block reads as a panic, never as some other block: ids are never
-/// reused.
 #[derive(Clone)]
 pub struct BlockHandle {
     pub context: Context,
@@ -50,18 +45,22 @@ impl BlockHandle {
         self.context().view().block_arguments(self.id)
     }
 
-    pub fn attributes(&self) -> Vec<NamedAttribute> {
-        self.context().view().block_attributes(self.id)
+    pub fn meta(&self) -> Vec<MetaEntry> {
+        self.context().view().block_meta(self.id)
     }
 
-    /// The value of the attribute called `name`, resolving the name through the
-    /// owning context's interner.
-    pub fn attr(&self, name: &str) -> Option<AttributeValue> {
-        self.context().view().block_attr(self.id, name)
+    pub fn meta_value(&self, name: &str) -> Option<ExprId> {
+        self.context().view().block_meta_value(self.id, name)
+    }
+
+    pub fn meta_view(&self, name: &str) -> Option<crate::ExprView> {
+        let ctx = self.context();
+        let id = ctx.view().block_meta_value(self.id, name)?;
+        Some(ctx.view().expr(id))
     }
 
     pub fn len(&self) -> usize {
-        self.op_ids().len()
+        self.context().view().block_len(self.id)
     }
 
     pub fn is_empty(&self) -> bool {

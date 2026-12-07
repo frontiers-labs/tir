@@ -1,29 +1,30 @@
 // RUN: tir opt --pass restructure-nodes --verify %s | filecheck %s
 
-module {
-  %f = func.func @exit_value(%n: !i64) -> !i64 {
-    %zero = constant {value = 0} : !i64
-    %one = constant {value = 1} : !i64
-    %five = constant {value = 5} : !i64
-    cfg.br ^head(%zero : !i64)
+builtin.module({
+  %f = func.func("exit_value", !i64, {
+    ^bb0(%n: !i64):
+    %zero = builtin.constant(0) : !i64
+    %one = builtin.constant(1) : !i64
+    %five = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^head, [%zero]))
   ^head(%i: !i64):
-    %more = cmpi %i, %five {predicate = "slt"} : !i1
-    cfg.cond_br %more, ^body, ^done
+    %more = builtin.cmpi(%i, %five, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%more, #cfg.target(^body, []), #cfg.target(^done, []))
   ^body:
-    %hit = cmpi %i, %n {predicate = "eq"} : !i1
-    cfg.cond_br %hit, ^found, ^step
+    %hit = builtin.cmpi(%i, %n, #builtin.int_pred("eq")) : !i1
+    cfg.cond_br(%hit, #cfg.target(^found, []), #cfg.target(^step, []))
   ^step:
-    %next = addi %i, %one : !i64
-    cfg.br ^head(%next : !i64)
+    %next = builtin.addi(%i, %one, none, none) : !i64
+    cfg.br(#cfg.target(^head, [%next]))
   ^found:
-    func.return %one
+    func.return(some(%one), [])
   ^done:
-    func.return %zero
-  }
-  module_end
-}
+    func.return(some(%zero), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @exit_value
-// CHECK: %[[INIT:[0-9]+]] = constant {value = 0} : !i1
-// CHECK-NEXT: %{{[0-9]+}}, %[[EXIT:[0-9]+]] = scf.loop (%{{[0-9]+}} = %{{[0-9]+}}, %{{[0-9]+}} = %[[INIT]]) {
-// CHECK: scf.switch %[[EXIT]]
+// CHECK-LABEL: func.func("exit_value",
+// CHECK: %[[INIT:[0-9]+]] = builtin.constant(0) : !i1
+// CHECK-NEXT: %{{[0-9]+}}, %[[EXIT:[0-9]+]] = scf.loop(%{{[0-9]+}}, %[[INIT]], {
+// CHECK: scf.switch(%[[EXIT]], [], [{

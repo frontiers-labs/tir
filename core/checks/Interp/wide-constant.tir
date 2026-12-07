@@ -3,33 +3,35 @@
 // An integer is as wide as its type. A constant an `i64` cannot spell keeps
 // its limbs and prints as its unsigned value.
 
-module {
-  %fn_main = func.func @main(%0: !i200) -> !i200 {
-    %1 = constant {value = 1606938044258990275541962092341162602522202993782792835301374} : !i200
-    %2 = addi %0, %1 : !i200
-    %3 = constant {value = 18446744073709551616} : !i200
-    %4 = muli %2, %3 : !i200
-    func.return %4
-  }
-  %fn_shift = func.func @shift() -> !i128 {
-    %0 = constant {value = 1} : !i128
-    %1 = constant {value = 18446744073709551616} : !i128
-    %2 = shli %0, %1 : !i128
-    func.return %2
-  }
-  %fn_limbs = func.func @limbs(%0: !i128) -> !i128 {
-    %1 = constant {value = 0} : !i128
-    %2 = constant {value = 18446744073709551616} : !i128
-    %3 = addi %0, %1 : !i128
-    %4 = addi %0, %2 : !i128
-    %5 = addi %3, %4 : !i128
-    func.return %5
-  }
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !i200, {
+    ^bb0(%0: !i200):
+    %1 = builtin.constant(1606938044258990275541962092341162602522202993782792835301374) : !i200
+    %2 = builtin.addi(%0, %1, none, none) : !i200
+    %3 = builtin.constant(18446744073709551616) : !i200
+    %4 = builtin.muli(%2, %3) : !i200
+    func.return(some(%4), [])
+  }) : !fn<(!i200) -> !i200>
+  %fn_shift = func.func("shift", !i128, {
+    %0 = builtin.constant(1) : !i128
+    %1 = builtin.constant(18446744073709551616) : !i128
+    %2 = builtin.shli(%0, %1) : !i128
+    func.return(some(%2), [])
+  }) : !fn<() -> !i128>
+  %fn_limbs = func.func("limbs", !i128, {
+    ^bb0(%0: !i128):
+    %1 = builtin.constant(0) : !i128
+    %2 = builtin.constant(18446744073709551616) : !i128
+    %3 = builtin.addi(%0, %1, none, none) : !i128
+    %4 = builtin.addi(%0, %2, none, none) : !i128
+    %5 = builtin.addi(%3, %4, none, none) : !i128
+    func.return(some(%5), [])
+  }) : !fn<(!i128) -> !i128>
+  builtin.module_end
+})
 
-// CHECK: constant {value = 1606938044258990275541962092341162602522202993782792835301374} : !i200
-// CHECK: constant {value = 18446744073709551616} : !i200
+// CHECK: builtin.constant(1606938044258990275541962092341162602522202993782792835301374) : !i200
+// CHECK: builtin.constant(18446744073709551616) : !i200
 
 // (5 + 2^200 - 2) * 2^64 at 200 bits.
 

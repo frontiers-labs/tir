@@ -14,11 +14,13 @@
 
 use std::collections::HashMap;
 
-use tir::attributes::{AttributeValue, NamedAttribute, RegisterAttr};
 use tir::backend::asm_syntax::{AsmSyntaxPart, InstrSyntax};
-use tir::backend::{SectionOp, SymbolEndOp, SymbolOp};
+use tir::backend::{SectionOp, SymbolEndOp, SymbolOp, decode_phys_view, phys_expr};
 use tir::builtin::{ModuleEndOpBuilder, ModuleOp, ModuleOpBuilder};
-use tir::{Context, NewOp, OpHandle, OpId};
+use tir::{
+    BlockHandle, Context, ExprId, ExprView, InsertionPoint, MetaEntry, NewOp, OpHandle, OpId,
+    RegionHandle,
+};
 
 use super::{LabelOp, LabelOpBuilder};
 
@@ -409,9 +411,9 @@ fn match_syntax(
     context: &Context,
     syntax: &InstrSyntax,
     toks: &[Tok],
-) -> Option<Vec<NamedAttribute>> {
+) -> Option<Vec<(&'static str, ExprId)>> {
     let mut pos = 0;
-    let mut attrs = Vec::new();
+    let mut fields = Vec::new();
     for part in syntax.parts {
         match part {
             AsmSyntaxPart::Text(text) => {
@@ -431,10 +433,7 @@ fn match_syntax(
                     };
                     let (bank, index) = split_reg(reg)?;
                     let class = super::register_info().class(&bank.to_uppercase())?;
-                    attrs.push(context.named_attribute(
-                        name,
-                        AttributeValue::Register(RegisterAttr::Physical { class, index }),
-                    ));
+                    fields.push((*name, phys_expr(context, (class, index))));
                     pos += 1;
                 }
                 None => {
@@ -467,12 +466,13 @@ fn match_syntax(
                         pos += 1;
                         text
                     };
-                    attrs.push(context.named_attribute(name, AttributeValue::Str(text.into())));
+                    let sym = context.intern(&text);
+                    fields.push((*name, context.expr(ExprView::String(sym))));
                 }
             },
         }
     }
-    (pos == toks.len()).then_some(attrs)
+    (pos == toks.len()).then_some(fields)
 }
 
 fn syntax_index() -> HashMap<String, Vec<&'static InstrSyntax>> {
@@ -492,11 +492,17 @@ fn lex_first(entry: &InstrSyntax) -> Option<Tok> {
     }
 }
 
+type ParsedInstruction = (
+    tir::NativeIdentity,
+    Vec<(&'static str, ExprId)>,
+    Vec<MetaEntry>,
+);
+
 fn parse_instruction(
     context: &Context,
     index: &HashMap<String, Vec<&'static InstrSyntax>>,
     line: &str,
-) -> Result<(&'static str, Vec<NamedAttribute>), String> {
+) -> Result<ParsedInstruction, String> {
     let toks = lex(line);
     let mut cursor = 0;
     let mut pred: Option<(String, bool)> = None;
@@ -527,15 +533,22 @@ fn parse_instruction(
         .get(mnemonic)
         .ok_or_else(|| format!("unsupported PTX instruction `{line}`"))?;
     for syntax in candidates {
-        if let Some(mut attrs) = match_syntax(context, syntax, rest) {
+        if let Some(fields) = match_syntax(context, syntax, rest) {
+            let mut meta = Vec::new();
             if let Some((p, neg)) = &pred {
-                attrs.push(context.named_attribute("pred", AttributeValue::Str(p.clone().into())));
-                attrs.push(context.named_attribute("pred_not", AttributeValue::Bool(*neg)));
+                let psym = context.intern(p);
+                meta.push(context.meta("pred", context.expr(ExprView::String(psym))));
+                meta.push(context.meta("pred_not", context.expr(ExprView::Bool(*neg))));
             }
-            return Ok((syntax.op_name, attrs));
+            return Ok(((syntax.kind)(), fields, meta));
         }
     }
     Err(format!("no matching form for `{line}`"))
+}
+
+fn str_expr(context: &Context, s: &str) -> ExprId {
+    let sym = context.intern(s);
+    context.expr(ExprView::String(sym))
 }
 
 /// Parse PTX assembly text into a module.
@@ -544,51 +557,69 @@ pub fn parse(context: &Context, text: &str) -> Result<ModuleOp, String> {
     let (preamble, kernels) = split_kernels(&cleaned);
     let index = syntax_index();
 
-    let module = ModuleOpBuilder::new(context).build();
+    let mod_region = RegionHandle::create(context);
+    let mod_entry = BlockHandle::create(context, vec![]);
+    mod_region.add_block(mod_entry.id());
+    let module = ModuleOpBuilder::new(context)
+        .region(mod_region.id())
+        .build(InsertionPoint::Root);
     let module_body = module.body();
+
+    let sec_region = RegionHandle::create(context);
+    let sec_entry = BlockHandle::create(context, vec![]);
+    sec_region.add_block(sec_entry.id());
     let section = tir::backend::SectionOpBuilder::new(context)
-        .attr("ptx_preamble", AttributeValue::Str(preamble.into()))
-        .at(module_body.end())
-        .build();
-    ModuleEndOpBuilder::new(context)
-        .at(module_body.end())
-        .build();
+        .str(".text")
+        .region(sec_region.id())
+        .meta("ptx_preamble", str_expr(context, &preamble))
+        .build(module_body.end());
+    ModuleEndOpBuilder::new(context).build(module_body.end());
 
     let section_body = section.body();
     for kernel in kernels {
+        let sym_region = RegionHandle::create(context);
+        let sym_entry = BlockHandle::create(context, vec![]);
+        sym_region.add_block(sym_entry.id());
         let symbol = tir::backend::SymbolOpBuilder::new(context)
-            .attr("name", AttributeValue::Str(kernel.name.into()))
-            .attr("ptx_header", AttributeValue::Str(kernel.header.into()))
-            .attr("ptx_regs", AttributeValue::Str(kernel.regs.into()))
-            .at(section_body.end())
-            .build();
+            .str(&kernel.name)
+            .region(sym_region.id())
+            .meta("ptx_header", str_expr(context, &kernel.header))
+            .meta("ptx_regs", str_expr(context, &kernel.regs))
+            .build(section_body.end());
         let body = symbol.body();
         for item in body_items(&kernel.body) {
             match item {
                 BodyItem::Label(name) => {
-                    LabelOpBuilder::new(context)
-                        .name(name)
-                        .at(body.end())
-                        .try_build()
-                        .map_err(|error| error.to_string())?;
+                    LabelOpBuilder::new(context).str(&name).build(body.end());
                 }
                 BodyItem::Instruction(line) => {
-                    let (op_name, attrs) = parse_instruction(context, &index, line.trim())?;
-                    let instance = NewOp::new_dynamic(
-                        ("ptx", op_name),
-                        context.clone(),
-                        vec![],
-                        vec![],
-                        vec![],
-                        attrs,
-                    );
+                    let (kind, fields, mut meta) = parse_instruction(context, &index, line.trim())?;
+                    let mut operands = Vec::new();
+                    if let Some(schema) = tir::registry::schema_for_kind(kind) {
+                        let none = context.expr(ExprView::Option(None));
+                        for port in schema.desc.operands {
+                            if let Some((_, expr)) = fields.iter().find(|(k, _)| *k == port.name) {
+                                operands.push(*expr);
+                            } else {
+                                operands.push(none);
+                            }
+                        }
+                        for (k, expr) in &fields {
+                            if !schema.desc.operands.iter().any(|p| p.name == *k) {
+                                meta.push(context.meta(k, *expr));
+                            }
+                        }
+                    } else {
+                        for (k, expr) in &fields {
+                            meta.push(context.meta(k, *expr));
+                        }
+                    }
+                    let instance = NewOp::from_declaration(kind, operands, vec![], meta);
                     instance.insert(context, body.end());
                 }
             }
         }
-        tir::backend::SymbolEndOpBuilder::new(context)
-            .at(body.end())
-            .build();
+        tir::backend::SymbolEndOpBuilder::new(context).build(body.end());
     }
 
     Ok(module)
@@ -598,44 +629,40 @@ pub fn parse(context: &Context, text: &str) -> Result<ModuleOp, String> {
 // Printing
 // ---------------------------------------------------------------------------
 
-fn attr_str(op: &OpHandle, name: &str) -> Option<String> {
-    match op.attr(name)? {
-        AttributeValue::Str(s) => Some(s.to_string()),
+fn field_str(op: &OpHandle, name: &str) -> Option<String> {
+    match op.field_view(name)? {
+        ExprView::String(s) => Some(op.context.resolve(s).to_owned()),
         _ => None,
     }
 }
 
-fn attr_bool(op: &OpHandle, name: &str) -> bool {
-    matches!(op.attr(name), Some(AttributeValue::Bool(true)))
+fn field_bool(op: &OpHandle, name: &str) -> bool {
+    matches!(op.field_view(name), Some(ExprView::Bool(true)))
 }
 
 fn render_operand(op: &OpHandle, name: &str) -> Result<String, String> {
     let value = op
-        .attr(name)
-        .ok_or_else(|| format!("op `{}` missing operand `{name}`", op.name().as_str()))?;
+        .field_view(name)
+        .ok_or_else(|| format!("op `{}` missing operand `{name}`", op.name()))?;
+    if let Some((class, index)) = decode_phys_view(&op.context, &value) {
+        return Ok(format!("{}{index}", class.name().to_ascii_lowercase()));
+    }
     Ok(match value {
-        AttributeValue::Register(RegisterAttr::Physical { class, index }) => {
-            format!("{}{index}", class.name().to_ascii_lowercase())
-        }
-
-        AttributeValue::Str(s) => s.to_string(),
-        AttributeValue::Int(i) => i.to_string(),
-        AttributeValue::UInt(i) => i.to_string(),
+        ExprView::String(s) => op.context.resolve(s).to_owned(),
+        ExprView::Int(i) => i.to_string(),
+        ExprView::Bits(b) => b.to_u64().to_string(),
         other => format!("{other:?}"),
     })
 }
 
 fn print_instruction(op: &OpHandle, syntax: &InstrSyntax, out: &mut String) -> Result<(), String> {
     if !op.operands().is_empty() || !op.results().is_empty() {
-        return Err(format!(
-            "op `{}` requires assembly form",
-            op.name().as_str()
-        ));
+        return Err(format!("op `{}` requires assembly form", op.name()));
     }
     out.push('\t');
-    if let Some(pred) = attr_str(op, "pred") {
+    if let Some(pred) = field_str(op, "pred") {
         out.push('@');
-        if attr_bool(op, "pred_not") {
+        if field_bool(op, "pred_not") {
             out.push('!');
         }
         out.push_str(&pred);
@@ -653,9 +680,9 @@ fn print_instruction(op: &OpHandle, syntax: &InstrSyntax, out: &mut String) -> R
 
 /// Print a module as PTX assembly text.
 pub fn print(context: &Context, module: &ModuleOp) -> Result<String, String> {
-    let by_op: HashMap<&'static str, &'static InstrSyntax> = crate::ptx::asm_syntax()
+    let by_op: HashMap<tir::NativeIdentity, &'static InstrSyntax> = crate::ptx::asm_syntax()
         .iter()
-        .map(|s| (s.op_name, s))
+        .map(|s| ((s.kind)(), s))
         .collect();
 
     let mut out = String::new();
@@ -664,7 +691,7 @@ pub fn print(context: &Context, module: &ModuleOp) -> Result<String, String> {
         if !op.is::<SectionOp>() {
             continue;
         }
-        if let Some(preamble) = attr_str(&op, "ptx_preamble")
+        if let Some(preamble) = field_str(&op, "ptx_preamble")
             && !preamble.is_empty()
         {
             out.push_str(&preamble);
@@ -676,12 +703,12 @@ pub fn print(context: &Context, module: &ModuleOp) -> Result<String, String> {
                 continue;
             }
             out.push('\n');
-            if let Some(header) = attr_str(&sym, "ptx_header") {
+            if let Some(header) = field_str(&sym, "ptx_header") {
                 out.push_str(&header);
                 out.push('\n');
             }
             out.push_str("{\n");
-            if let Some(regs) = attr_str(&sym, "ptx_regs")
+            if let Some(regs) = field_str(&sym, "ptx_regs")
                 && !regs.is_empty()
             {
                 out.push_str(&regs);
@@ -693,15 +720,15 @@ pub fn print(context: &Context, module: &ModuleOp) -> Result<String, String> {
                     continue;
                 }
                 if body_op.is::<LabelOp>() {
-                    let name = attr_str(&body_op, "name").unwrap_or_default();
+                    let name = field_str(&body_op, "name").unwrap_or_default();
                     out.push('\n');
                     out.push_str(&name);
                     out.push_str(":\n");
                 } else {
-                    let name = body_op.name().as_str();
+                    let kind = body_op.kind();
                     let syntax = by_op
-                        .get(name)
-                        .ok_or_else(|| format!("no syntax for op `{name}`"))?;
+                        .get(&kind)
+                        .ok_or_else(|| format!("no syntax for op `{}`", body_op.name()))?;
                     print_instruction(&body_op, syntax, &mut out)?;
                 }
             }

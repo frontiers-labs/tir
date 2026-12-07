@@ -4,26 +4,28 @@
 // ptr.store becomes a sw and each ptr.load a lw, with the base pointer bound
 // and a zero immediate offset.
 
-module {
-  %fn_sum = func.func @sum(%0: !i32, %1: !i32) -> !i32 {
-    %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %0, %2
-    %3 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %1, %3
-    %4 = ptr.load %2 : !i32
-    %5 = ptr.load %3 : !i32
-    %6 = addi %4, %5 : !i32
-    func.return %6
-  }
-  module_end
-}
+builtin.module({
+  %fn_sum = func.func("sum", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%0, %2, false)
+    %3 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%1, %3, false)
+    %4 = ptr.load(%2, false) : !i32
+    %5 = ptr.load(%3, false) : !i32
+    %6 = builtin.addi(%4, %5, none, none) : !i32
+    func.return(some(%6), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @sum(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("sum",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32):
 // CHECK: %[[V2:[0-9]+]] = ptr.alloca
-// CHECK: riscv.sw %[[V2]], %[[V0]] {imm = 0}
+// CHECK: riscv.sw(%[[V2]], %[[V0]], 0)
 // CHECK: %[[V3:[0-9]+]] = ptr.alloca
-// CHECK: riscv.sw %[[V3]], %[[V1]] {imm = 0}
-// CHECK: %[[V4:[0-9]+]] = riscv.lw %[[V2]] {imm = 0} : !riscv.GPR
-// CHECK: %[[V5:[0-9]+]] = riscv.lw %[[V3]] {imm = 0} : !riscv.GPR
-// CHECK: %[[V6:[0-9]+]] = riscv.addw %[[V4]], %[[V5]] : !riscv.GPR
-// CHECK: func.return %[[V6]]
+// CHECK: riscv.sw(%[[V3]], %[[V1]], 0)
+// CHECK: %[[V4:[0-9]+]] = riscv.lw(%[[V2]], 0) : !riscv.GPR
+// CHECK: %[[V5:[0-9]+]] = riscv.lw(%[[V3]], 0) : !riscv.GPR
+// CHECK: %[[V6:[0-9]+]] = riscv.addw(%[[V4]], %[[V5]]) : !riscv.GPR
+// CHECK: func.return(some(%[[V6]]), [])

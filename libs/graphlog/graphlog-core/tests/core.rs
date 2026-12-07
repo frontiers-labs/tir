@@ -1076,6 +1076,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
     let prog = Program {
         ints: vec![0],
         strings: vec!["x".into()],
+        extern_slots: vec![],
         tables: vec![TableDecl {
             name: "OpNode".into(),
             ctors: vec![
@@ -1606,6 +1607,7 @@ fn vm_graph_schedule_ops_roundtrip_and_materialize_relations() {
     let prog = Program {
         ints: vec![],
         strings: vec![],
+        extern_slots: vec![],
         tables: vec![TableDecl {
             name: "Cfg".into(),
             ctors: vec![
@@ -2043,6 +2045,7 @@ fn vm_interval_overlap_and_wcsp_bitcode_roundtrip() {
     let prog = Program {
         ints: vec![],
         strings: vec![],
+        extern_slots: vec![],
         tables: vec![TableDecl {
             name: "MiniRa".into(),
             ctors: vec![
@@ -3059,6 +3062,7 @@ fn vm_smt_bitcode_roundtrip_guards_scopes_and_cegis_loop() {
     let prog = Program {
         ints: vec![],
         strings: vec![],
+        extern_slots: vec![],
         tables: vec![TableDecl {
             name: "SmtVm".into(),
             ctors: vec![

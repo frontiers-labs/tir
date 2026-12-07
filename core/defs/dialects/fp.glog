@@ -1,0 +1,112 @@
+
+use std::{Nat, String};
+
+pub let Float<e: Nat, m: Nat> = Type {
+    name: "builtin.f",
+    args: [TypeArg::Nat(e), TypeArg::Nat(m)],
+};
+
+pub let Computation<storage: Type, r: String, c: String> = Type {
+    name: "fp.computation",
+    args: [TypeArg::Child(storage), TypeArg::Symbol(r), TypeArg::Symbol(c)],
+};
+
+pub let capture<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.capture",
+    operands: [port("input", Float<e, m>)],
+    results: [Computation<Float<e, m>, r, c>],
+    ..op
+};
+
+pub let add<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.add",
+    operands: [
+        port("lhs", Computation<Float<e, m>, r, c>),
+        port("rhs", Computation<Float<e, m>, r, c>),
+    ],
+    results: [Computation<Float<e, m>, r, c>],
+    ..op
+};
+
+pub let sub<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.sub",
+    operands: [
+        port("lhs", Computation<Float<e, m>, r, c>),
+        port("rhs", Computation<Float<e, m>, r, c>),
+    ],
+    results: [Computation<Float<e, m>, r, c>],
+    ..op
+};
+
+pub let mul<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.mul",
+    operands: [
+        port("lhs", Computation<Float<e, m>, r, c>),
+        port("rhs", Computation<Float<e, m>, r, c>),
+    ],
+    results: [Computation<Float<e, m>, r, c>],
+    ..op
+};
+
+pub let div<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.div",
+    operands: [
+        port("lhs", Computation<Float<e, m>, r, c>),
+        port("rhs", Computation<Float<e, m>, r, c>),
+    ],
+    results: [Computation<Float<e, m>, r, c>],
+    ..op
+};
+
+pub let materialize<e: Nat, m: Nat, r: String, c: String> = Operation {
+    name: "fp.materialize",
+    operands: [port("input", Computation<Float<e, m>, r, c>)],
+    results: [Float<e, m>],
+    ..op
+};
+
+pub let cmp<e: Nat, m: Nat> = Operation {
+    name: "fp.cmp",
+    operands: [
+        port("lhs", Float<e, m>),
+        port("rhs", Float<e, m>),
+        port("predicate", ExprTy::Term("fp.pred")),
+    ],
+    results: [Integer<1>],
+    ..op
+};
+
+pub let from_si<e: Nat, m: Nat, w: Nat> = Operation {
+    name: "fp.from_si",
+    operands: [port("input", Integer<w>)],
+    results: [Float<e, m>],
+    ..op
+};
+
+pub let from_ui<e: Nat, m: Nat, w: Nat> = Operation {
+    name: "fp.from_ui",
+    operands: [port("input", Integer<w>)],
+    results: [Float<e, m>],
+    ..op
+};
+
+pub let to_si<e: Nat, m: Nat, w: Nat> = Operation {
+    name: "fp.to_si",
+    operands: [port("input", Float<e, m>)],
+    results: [Integer<w>],
+    ..op
+};
+
+pub let to_ui<e: Nat, m: Nat, w: Nat> = Operation {
+    name: "fp.to_ui",
+    operands: [port("input", Float<e, m>)],
+    results: [Integer<w>],
+    ..op
+};
+
+pub let convert<e0: Nat, m0: Nat, e1: Nat, m1: Nat> = Operation {
+    name: "fp.convert",
+    operands: [port("input", Float<e0, m0>)],
+    results: [Float<e1, m1>],
+    ..op
+};

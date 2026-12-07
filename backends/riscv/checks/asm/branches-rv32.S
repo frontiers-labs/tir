@@ -15,9 +15,9 @@ done:
 
 # The forward branches to `mismatch` and `done` resolve to local blocks, so the
 # immediates print as block references rather than symbol strings.
-# CHECK:      riscv.bne {rs1 = x1, rs2 = x2, imm = ^bb1}
-# CHECK:      riscv.jal {rd = x0, imm = ^bb2}
-# CHECK:      ^bb1 {name = "mismatch"}:
-# CHECK-NEXT: riscv.addi {rd = x3, rs1 = x0, imm = -1}
-# CHECK:      ^bb2 {name = "done"}:
-# CHECK-NEXT: riscv.addi {rd = x0, rs1 = x0, imm = 0}
+# CHECK:      riscv.bne(#asm.phys_reg("riscv", "GPR", 1), #asm.phys_reg("riscv", "GPR", 2), ^bb1)
+# CHECK:      riscv.jal(#asm.phys_reg("riscv", "GPR", 0), ^bb2)
+# CHECK:      ^bb1 @{name = "mismatch"}:
+# CHECK-NEXT: riscv.addi(#asm.phys_reg("riscv", "GPR", 3), #asm.phys_reg("riscv", "GPR", 0), -1)
+# CHECK:      ^bb2 @{name = "done"}:
+# CHECK-NEXT: riscv.addi(#asm.phys_reg("riscv", "GPR", 0), #asm.phys_reg("riscv", "GPR", 0), 0)

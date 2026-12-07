@@ -2,12 +2,13 @@
 // XFAIL: *
 // RUN: not tir opt --verify %s 2>&1 | filecheck %s
 
-module {
-  %fn_f = func.func @f(%input: !f64) -> !f32 {
-    %result = fp.convert %input {semantics = {exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "before_rounding"}} : !f32
-    func.return %result
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !f32, {
+    ^bb0(%input: !f64):
+    %result = fp.convert(%input {semantics =}) : !f32 @{exceptions = "ignore", kind = "arithmetic", nan = "any_quiet", rounding = "nearest_even", subnormals = "gradual", tininess = "before_rounding"}
+    func.return(some(%result), [])
+  }) : !fn<(!f64) -> !f32>
+  builtin.module_end
+})
 
 // CHECK: floating-point policies belong in the computation type

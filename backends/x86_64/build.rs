@@ -1,6 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tmdl::build_backend_package_with_isel(
-        "../../core/defs/lib.cdsl",
+        "core",
         &[
             "core::dialects::builtin::*",
             "core::dialects::fp::*",

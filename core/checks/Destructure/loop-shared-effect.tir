@@ -4,24 +4,25 @@
 // operation runs once per iteration however many cones demand it, so the
 // cell counts iterations and the loop produces the count.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %0 = constant {value = 0} : !i32
-    %1 = constant {value = 1} : !i32
-    %2 = constant {value = 3} : !i32
-    %3, %4 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %5 = ptr.store %0, %3 state(%4)
-    %6, %7 = scf.loop (%8 = %0, %9 = %5) {
-      %10, %17 = ptr.load %3 state(%9) : !i32
-      %11 = addi %10, %1 : !i32
-      %12 = ptr.store %11, %3 state(%17)
-      %13 = ptr.load %3 state(%12) : !i32
-      %14 = cmpi %13, %2 {predicate = "slt"} : !i1
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %0 = builtin.constant(0) : !i32
+    %1 = builtin.constant(1) : !i32
+    %2 = builtin.constant(3) : !i32
+    %3, %4 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %5 = ptr.store(%0, %3, false, %4) : !state<memory>
+    %6, %7 = scf.loop(%0, %5, {
+      (%8: !i32, %9: !state<memory>):
+      %10, %17 = ptr.load(%3, false, %9) : (!i32, !state<memory>)
+      %11 = builtin.addi(%10, %1, none, none) : !i32
+      %12 = ptr.store(%11, %3, false, %17) : !state<memory>
+      %13 = ptr.load(%3, false, %12) : !i32
+      %14 = builtin.cmpi(%13, %2, #builtin.int_pred("slt")) : !i1
       -> %14, %8, %13, %12, %12
-    }
-    %15 = ptr.load %3 state(%7) : !i32
-    %16 = addi %6, %15 : !i32
-    func.return %16
-  }
-  module_end
-}
+    }) : (!i32, !state<memory>)
+    %15 = ptr.load(%3, false, %7) : !i32
+    %16 = builtin.addi(%6, %15, none, none) : !i32
+    func.return(some(%16), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

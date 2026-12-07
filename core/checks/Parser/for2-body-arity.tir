@@ -2,14 +2,16 @@
 
 // The body of a counted loop names one continue value per carried port.
 
-module {
-  %fn_main = func.func @main(%0: !i32, %1: !i32, %2: !i32, %3: !i32) -> !i32 {
-    %4, %5 = scf.for %6 = %0 to %1 step %2 (%7 = %3) {
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32, %1: !i32, %2: !i32, %3: !i32):
+    %4, %5 = scf.for(%0, %1, %2, %3, {
+      (%6: !i32, %7: !i32):
       -> %7, %7
-    }
-    func.return %5
-  }
-  module_end
-}
+    }) : (!i32, !i32)
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32, !i32, !i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: scf.for carries 1 values but its body names 2

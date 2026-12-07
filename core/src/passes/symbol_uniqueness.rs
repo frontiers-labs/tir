@@ -1,4 +1,4 @@
-use crate::{Executable, OpId, Pass, PassError};
+use crate::{CompiledPass, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct CheckUniqueSymbolsPass;
@@ -15,7 +15,7 @@ impl Pass for CheckUniqueSymbolsPass {
     fn name(&self) -> &'static str {
         "check-unique-symbols"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::empty())
     }
 }

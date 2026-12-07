@@ -21,7 +21,10 @@ int exposed(int x)
     return hidden(x) + declared_first(x);
 }
 
-// CHECK: func.func private @hidden
-// CHECK: func.func private @declared_first
-// CHECK: func.func @exposed
-// CHECK-NOT: func.func private @exposed
+// CHECK: func.func("hidden",
+// CHECK: visibility = "private"
+// CHECK: func.func("declared_first",
+// CHECK: visibility = "private"
+// CHECK: func.func("exposed",
+// CHECK-NOT: func.func("exposed",
+// CHECK-NOT: visibility = "private"

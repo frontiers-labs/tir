@@ -62,7 +62,7 @@ static FN: Ctor = Ctor::new(TypeCtor {
 ///
 /// A λ node produces one of these, and a call consumes it, so "which function
 /// runs here" is a def-use question. A variadic signature ends in a
-/// variadic-tail parameter type (see [`crate::Registry::is_variadic_tail`]) rather
+/// variadic-tail parameter type (see [`crate::Terms::is_variadic_tail`]) rather
 /// than carrying a separate flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnType {

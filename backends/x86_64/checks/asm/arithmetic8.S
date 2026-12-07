@@ -25,26 +25,26 @@ alu8:
 	add ah, 42
 	shl bh, 2
 
-# CHECK:      asm.symbol {name = "alu8"}
-# CHECK-NEXT: x86_64.add8 {dst = al, src = bl}
-# CHECK-NEXT: x86_64.sub8 {dst = cl, src = dl}
-# CHECK-NEXT: x86_64.and8 {dst = sil, src = dil}
-# CHECK-NEXT: x86_64.or8 {dst = bpl, src = spl}
-# CHECK-NEXT: x86_64.xor8 {dst = al, src = al}
-# CHECK-NEXT: x86_64.mov8 {dst = bl, src = cl}
-# CHECK-NEXT: x86_64.add_imm8 {dst = al, imm = 42}
-# CHECK-NEXT: x86_64.and_imm8 {dst = cl, imm = 255}
-# CHECK-NEXT: x86_64.or_imm8 {dst = dl, imm = 1}
-# CHECK-NEXT: x86_64.xor_imm8 {dst = sil, imm = 7}
-# CHECK-NEXT: x86_64.mov_imm8 {dst = dil, imm = 100}
-# CHECK-NEXT: x86_64.shl8 {dst = al, imm = 3}
-# CHECK-NEXT: x86_64.shr8 {dst = bl, imm = 1}
-# CHECK-NEXT: x86_64.sar8 {dst = cl, imm = 7}
-# CHECK-NEXT: x86_64.add8 {dst = r8b, src = r9b}
-# CHECK-NEXT: x86_64.mov8 {dst = r15b, src = r10b}
-# CHECK-NEXT: x86_64.add_imm8 {dst = r12b, imm = 42}
-# CHECK-NEXT: x86_64.add8h {dst = ah, src = bh}
-# CHECK-NEXT: x86_64.mov8h {dst = ch, src = dh}
-# CHECK-NEXT: x86_64.xor8h {dst = ah, src = ah}
-# CHECK-NEXT: x86_64.add_imm8h {dst = ah, imm = 42}
-# CHECK-NEXT: x86_64.shl8h {dst = bh, imm = 2}
+# CHECK:      asm.symbol("alu8", {
+# CHECK-NEXT: x86_64.add8(#asm.phys_reg("x86_64", "GPR8", 0), #asm.phys_reg("x86_64", "GPR8", 3))
+# CHECK-NEXT: x86_64.sub8(#asm.phys_reg("x86_64", "GPR8", 1), #asm.phys_reg("x86_64", "GPR8", 2))
+# CHECK-NEXT: x86_64.and8(#asm.phys_reg("x86_64", "GPR8", 6), #asm.phys_reg("x86_64", "GPR8", 7))
+# CHECK-NEXT: x86_64.or8(#asm.phys_reg("x86_64", "GPR8", 5), #asm.phys_reg("x86_64", "GPR8", 4))
+# CHECK-NEXT: x86_64.xor8(#asm.phys_reg("x86_64", "GPR8", 0), #asm.phys_reg("x86_64", "GPR8", 0))
+# CHECK-NEXT: x86_64.mov8(#asm.phys_reg("x86_64", "GPR8", 3), #asm.phys_reg("x86_64", "GPR8", 1))
+# CHECK-NEXT: x86_64.add_imm8(#asm.phys_reg("x86_64", "GPR8", 0), 42)
+# CHECK-NEXT: x86_64.and_imm8(#asm.phys_reg("x86_64", "GPR8", 1), 255)
+# CHECK-NEXT: x86_64.or_imm8(#asm.phys_reg("x86_64", "GPR8", 2), 1)
+# CHECK-NEXT: x86_64.xor_imm8(#asm.phys_reg("x86_64", "GPR8", 6), 7)
+# CHECK-NEXT: x86_64.mov_imm8(#asm.phys_reg("x86_64", "GPR8", 7), 100)
+# CHECK-NEXT: x86_64.shl8(#asm.phys_reg("x86_64", "GPR8", 0), 3)
+# CHECK-NEXT: x86_64.shr8(#asm.phys_reg("x86_64", "GPR8", 3), 1)
+# CHECK-NEXT: x86_64.sar8(#asm.phys_reg("x86_64", "GPR8", 1), 7)
+# CHECK-NEXT: x86_64.add8(#asm.phys_reg("x86_64", "GPR8", 8), #asm.phys_reg("x86_64", "GPR8", 9))
+# CHECK-NEXT: x86_64.mov8(#asm.phys_reg("x86_64", "GPR8", 15), #asm.phys_reg("x86_64", "GPR8", 10))
+# CHECK-NEXT: x86_64.add_imm8(#asm.phys_reg("x86_64", "GPR8", 12), 42)
+# CHECK-NEXT: x86_64.add8h(#asm.phys_reg("x86_64", "GPR8H", 0), #asm.phys_reg("x86_64", "GPR8H", 3))
+# CHECK-NEXT: x86_64.mov8h(#asm.phys_reg("x86_64", "GPR8H", 1), #asm.phys_reg("x86_64", "GPR8H", 2))
+# CHECK-NEXT: x86_64.xor8h(#asm.phys_reg("x86_64", "GPR8H", 0), #asm.phys_reg("x86_64", "GPR8H", 0))
+# CHECK-NEXT: x86_64.add_imm8h(#asm.phys_reg("x86_64", "GPR8H", 0), 42)
+# CHECK-NEXT: x86_64.shl8h(#asm.phys_reg("x86_64", "GPR8H", 3), 2)

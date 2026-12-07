@@ -385,12 +385,46 @@ pub mod smt {
 
 // Vectorized graph and sweep-line schedule operators.
 pub mod graph {
-    use std::{Option, Pass};
+    use std::{Nat, Option, Pass};
 
     pub enum PointMatch {
         StrictInside,
         HalfOpen,
     }
+
+    pub enum Direction {
+        Forward,
+        Backward,
+    }
+
+    pub enum Meet {
+        Union,
+        Intersect,
+    }
+
+    pub let dom_tree<N: Set, E: Type_1, I: Type_1, D: Type_1, T: Type_1>(
+        edges: E,
+        root: N,
+        idom: Option<I>,
+        df: Option<D>,
+        euler: Option<T>,
+    ): Pass<()>;
+
+    pub let scc<E: Type_1, S: Type_1, C: Type_1>(
+        edges: E,
+        scc_out: Option<S>,
+        cyclic: Option<C>,
+    ): Pass<()>;
+
+    pub let dataflow<E: Type_1, G: Type_1, K: Type_1, I: Type_1, O: Type_1>(
+        edges: E,
+        gen: G,
+        kill: Option<K>,
+        direction: Direction,
+        meet: Meet,
+        out_in: Option<I>,
+        out_out: Option<O>,
+    ): Pass<()>;
 
     pub let interval_overlap<I: Type_1, P: Type_1, C: Type_1, H: Type_1>(
         intervals: I,
@@ -443,6 +477,7 @@ pub mod target {
 
     pub enum RustTypeDecl {
         Path(String),
+        Annotated(String, String),
     }
 
     pub enum RustExpr {
@@ -479,9 +514,13 @@ pub mod target {
         pub fn path(p: String) -> RustTypeDecl {
             RustTypeDecl::Path(p)
         }
+        pub fn annotated(p: String, item_macro: String) -> RustTypeDecl {
+            RustTypeDecl::Annotated(p, item_macro)
+        }
         pub fn call(callee: String, args: List<RustExpr>) -> RustExpr {
             RustExpr::Call(callee, args)
         }
+        pub let pascal_path(prefix: String, dotted: String, suffix: String): String;
     }
 
     pub mod lean {

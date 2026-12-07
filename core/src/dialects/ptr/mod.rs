@@ -125,9 +125,23 @@ impl PtrType {
     }
 }
 
-__cdsl_ptr_AllocaOp!();
+#[allow(dead_code, unused_imports)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/ptr_ops.rs"));
 
-__cdsl_ptr_NullOp!();
+    pub type PtrAddOp = PtraddOp;
+    pub type PtrAddOpBuilder = PtraddOpBuilder;
+    pub type PtrDiffOp = PtrdiffOp;
+    pub type PtrDiffOpBuilder = PtrdiffOpBuilder;
+}
+
+pub use generated::{
+    AllocaOp, AllocaOpBuilder, CmpOp, CmpOpBuilder, CopyOp, CopyOpBuilder, DisjointOp,
+    DisjointOpBuilder, FieldOp, FieldOpBuilder, LoadOp, LoadOpBuilder, MemcpyOp, MemcpyOpBuilder,
+    MemsetOp, MemsetOpBuilder, NullOp, NullOpBuilder, PtrAddOp, PtrAddOpBuilder, PtrDiffOp,
+    PtrDiffOpBuilder, PtraddOp, PtrdiffOp, StoreOp, StoreOpBuilder, alloca, cmp, copy, disjoint,
+    field, load, memcpy, memset, null, ptradd, ptrdiff, store,
+};
 
 impl crate::ConstantLike for NullOp {
     fn constant_value(&self) -> tir::utils::APInt {
@@ -137,25 +151,22 @@ impl crate::ConstantLike for NullOp {
         tir::utils::APInt::new(u64::from(width.unwrap_or(64)), 0)
     }
 }
+impl crate::Speculatable for NullOp {}
+crate::register_op_interface!(NullOp, crate::ConstantLike, crate::Speculatable);
 
-__cdsl_ptr_CmpOp!();
-
-// `base + offset` modulo 2^W, W the pointer width. The offset is exactly W bits
-// wide: a narrower or wider index is sign- or zero-extended or truncated by an
-// op of its own, so the IR spells which one the source language means.
-__cdsl_ptr_PtrAddOp!();
+impl crate::Speculatable for CmpOp {}
+crate::register_op_interface!(CmpOp, crate::Speculatable);
 
 impl crate::Additive for PtrAddOp {}
-
-// `lhs - rhs` modulo 2^W, as a W-bit integer, W the pointer width. A narrower
-// or wider result is a truncation or extension of its own.
-__cdsl_ptr_PtrDiffOp!();
+impl crate::Speculatable for PtrAddOp {}
+crate::register_op_interface!(PtrAddOp, crate::Additive, crate::Speculatable);
 
 impl crate::Subtractive for PtrDiffOp {}
+impl crate::Speculatable for PtrDiffOp {}
+crate::register_op_interface!(PtrDiffOp, crate::Subtractive, crate::Speculatable);
 
 /// The integer type of a pointer offset at `op`: as wide as the pointer the
-/// layout in scope declares. With no layout nothing fixes the width or checks
-/// it, so it is 64 bits, the width every byte count in this dialect has.
+/// layout in scope declares.
 pub fn offset_type(context: &Context, op: crate::OpId) -> TypeId {
     let width = crate::DataLayout::for_op(context, op)
         .and_then(|layout| layout.pointer_size())
@@ -163,52 +174,27 @@ pub fn offset_type(context: &Context, op: crate::OpId) -> TypeId {
     crate::builtin::IntegerType::new(context, u64::from(width))
 }
 
-// `lhs + lhs_size <= rhs || rhs + rhs_size <= lhs`, the addresses unsigned: the
-// two ranges share no byte, provided neither wraps past the end of the address
-// space, which is what the producer of the op has to know. The sizes are as
-// wide as a pointer, since they are added to one. Where a range is
-// empty the answer is the formula's, not emptiness's — an empty range inside
-// another is not reported disjoint.
-//
-// The no-alias fact in IR form: whoever proves it — a `restrict` qualifier, a
-// runtime range check guarding a copy of a loop — emits this op, and the alias
-// analysis reads it by name rather than pattern-matching a tree of compares.
-// It reads addresses, not memory, so it is pure and takes no state.
-__cdsl_ptr_DisjointOp!();
-
-__cdsl_ptr_LoadOp!();
-
-__cdsl_ptr_StoreOp!();
-
-// Copy exactly `size` bytes between non-overlapping ranges. A zero-sized copy
-// accesses neither pointer. This operation has no volatile or atomic semantics.
-__cdsl_ptr_MemcpyOp!();
-
-__cdsl_ptr_MemsetOp!();
-
-// The address of field `field` of the `ty` that `base` points at: a field by
-// name, never a byte offset, which the layout in scope gives.
-__cdsl_ptr_FieldOp!();
+impl crate::Pure for DisjointOp {}
+impl crate::Speculatable for DisjointOp {}
+crate::register_op_interface!(DisjointOp, crate::Pure, crate::Speculatable);
 
 impl crate::Speculatable for FieldOp {}
-
-// Copy one `ty` from `source` to `destination`: a struct assignment, as many
-// bytes as the layout in scope gives `ty`.
-__cdsl_ptr_CopyOp!();
+crate::register_op_interface!(FieldOp, crate::Speculatable);
 
 impl crate::Congruent for CopyOp {}
-
 impl ResourceEffects for CopyOp {
     fn resource_effects(&self) -> Vec<ResourceEffect> {
         memory_effect(&self.0, ResourceAccess::Change)
     }
 }
+crate::register_op_interface!(CopyOp, crate::Congruent, ResourceEffects);
 
 impl PromotableAllocation for AllocaOp {
     fn promoted_location(&self) -> tir::ValueId {
         self.result()
     }
 }
+crate::register_op_interface!(AllocaOp, PromotableAllocation);
 
 impl MemoryRead for LoadOp {
     fn read_location(&self) -> tir::ValueId {
@@ -272,3 +258,8 @@ impl ResourceEffects for MemsetOp {
         memory_effect(&self.0, ResourceAccess::Change)
     }
 }
+
+crate::register_op_interface!(LoadOp, MemoryRead, ResourceEffects);
+crate::register_op_interface!(StoreOp, MemoryWrite, ResourceEffects);
+crate::register_op_interface!(MemcpyOp, ResourceEffects);
+crate::register_op_interface!(MemsetOp, MemoryWrite, ResourceEffects);

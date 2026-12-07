@@ -171,7 +171,7 @@ tir::impl_target_machine! {
     pointer_bits: |_| 64,
     abis: arm64_abis,
     sources: MODEL_CHECK_SOURCES,
-    isel: |root| isel_generated::run(isel_generated::OperationId::from_raw(root.number())),
+    isel: &isel_generated::ISEL_TABLE,
 
     fn unaligned_scalar_bytes(&self) -> &'static [u32] {
         &[1, 2, 4, 8]

@@ -3,25 +3,28 @@
 // An attribute the op does not declare is no part of what it computes, so
 // the multiplication selects as it would without one.
 
-module {
-  %fn_f = func.func @f(%a: !i32, %b: !i32) -> !i32 {
-    %c = muli %a, %b {debug = 1} : !i32
-    func.return %c
-  }
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%a: !i32, %b: !i32):
+    %c = builtin.muli(%a, %b) : !i32 @{debug = 1}
+    func.return(some(%c), [])
+  }) : !fn<(!i32, !i32) -> !i32>
 
-  %fn_value_attr = func.func @value_attr_not_constant(%a: !i64, %b: !i64, %c: !i64) -> !i64 {
-    %x = addi %b, %c {value = 7} : !i64
-    %y = addi %a, %x : !i64
-    func.return %y
-  }
-  module_end
-}
+  %fn_value_attr = func.func("value_attr_not_constant", !i64, {
+    ^bb0(%a: !i64, %b: !i64, %c: !i64):
+    %x = builtin.addi(%b, %c, none, none) : !i64 @{value = 7}
+    %y = builtin.addi(%a, %x, none, none) : !i64
+    func.return(some(%y), [])
+  }) : !fn<(!i64, !i64, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f(
+// CHECK-LABEL: func.func("f",
 // CHECK: x86_64.imul32
-// CHECK-LABEL: func.func @value_attr_not_constant(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64, %[[C:[0-9]+]]: !i64) -> !i64
+// CHECK-LABEL: func.func("value_attr_not_constant",
+// CHECK-NEXT: ^bb0(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64, %[[C:[0-9]+]]: !i64):
 // CHECK-NOT: x86_64.add_imm
 // CHECK-NOT: x86_64.lea_base_disp
-// CHECK: %[[X:[0-9]+]] = x86_64.add %[[B]], %[[C]] : !x86_64.GPR
-// CHECK: %[[Y:[0-9]+]] = x86_64.add %[[A]], %[[X]] : !x86_64.GPR
-// CHECK: func.return %[[Y]]
+// CHECK: %[[X:[0-9]+]] = x86_64.add(%[[B]], %[[C]]) : !x86_64.GPR
+// CHECK: %[[Y:[0-9]+]] = x86_64.add(%[[A]], %[[X]]) : !x86_64.GPR
+// CHECK: func.return(some(%[[Y]]), [])

@@ -1,0 +1,314 @@
+
+use std::{Nat, Bool, Option, List, bits};
+
+pub let constant<w: Nat> = Operation {
+    name: "builtin.constant",
+    operands: [port("value", ExprTy::Int)],
+    results: [Integer<w>],
+    interfaces: [Interface::ConstantLike, Interface::Speculatable],
+    exec: Option::Some(|value| bits::from_int(value)),
+    ..op
+};
+
+pub let addi<w: Nat> = Operation {
+    name: "builtin.addi",
+    operands: [
+        port("lhs", Integer<w>),
+        port("rhs", Integer<w>),
+        port("nsw", ExprTy::Option(ExprTy::Bool)),
+        port("nuw", ExprTy::Option(ExprTy::Bool)),
+    ],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Additive,
+        Interface::Commutative,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs, _nsw, _nuw| bits::add_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let subi<w: Nat> = Operation {
+    name: "builtin.subi",
+    operands: [
+        port("lhs", Integer<w>),
+        port("rhs", Integer<w>),
+        port("nsw", ExprTy::Option(ExprTy::Bool)),
+        port("nuw", ExprTy::Option(ExprTy::Bool)),
+    ],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Subtractive,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs, _nsw, _nuw| bits::sub_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let muli<w: Nat> = Operation {
+    name: "builtin.muli",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Commutative,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+        Interface::OpCost(4),
+    ],
+    exec: Option::Some(|lhs, rhs| bits::mul_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let divsi<w: Nat> = Operation {
+    name: "builtin.divsi",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::OpCost(16),
+    ],
+    ..op
+};
+
+pub let divui<w: Nat> = Operation {
+    name: "builtin.divui",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::OpCost(16),
+    ],
+    ..op
+};
+
+pub let remsi<w: Nat> = Operation {
+    name: "builtin.remsi",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::OpCost(16),
+    ],
+    ..op
+};
+
+pub let remui<w: Nat> = Operation {
+    name: "builtin.remui",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::OpCost(16),
+    ],
+    ..op
+};
+
+pub let andi<w: Nat> = Operation {
+    name: "builtin.andi",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Commutative,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs| bits::and(lhs, rhs)),
+    ..op
+};
+
+pub let ori<w: Nat> = Operation {
+    name: "builtin.ori",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Commutative,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs| bits::or(lhs, rhs)),
+    ..op
+};
+
+pub let xori<w: Nat> = Operation {
+    name: "builtin.xori",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::Commutative,
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs| bits::xor(lhs, rhs)),
+    ..op
+};
+
+pub let shli<w: Nat> = Operation {
+    name: "builtin.shli",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    exec: Option::Some(|lhs, rhs| bits::shl(lhs, rhs)),
+    ..op
+};
+
+pub let shrui<w: Nat> = Operation {
+    name: "builtin.shrui",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    ..op
+};
+
+pub let shrsi<w: Nat> = Operation {
+    name: "builtin.shrsi",
+    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    results: [Integer<w>],
+    interfaces: [
+        Interface::SameOperandAndResultType,
+        Interface::IntegerArithmetic,
+        Interface::Speculatable,
+    ],
+    ..op
+};
+
+pub let extsi<in_w: Nat, out_w: Nat> = Operation {
+    name: "builtin.extsi",
+    operands: [port("input", Integer<in_w>)],
+    results: [Integer<out_w>],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let extui<in_w: Nat, out_w: Nat> = Operation {
+    name: "builtin.extui",
+    operands: [port("input", Integer<in_w>)],
+    results: [Integer<out_w>],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let trunci<in_w: Nat, out_w: Nat> = Operation {
+    name: "builtin.trunci",
+    operands: [port("input", Integer<in_w>)],
+    results: [Integer<out_w>],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let bitcast<src: Type, dst: Type> = Operation {
+    name: "builtin.bitcast",
+    operands: [port("input", src)],
+    results: [dst],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let assume = Operation {
+    name: "builtin.assume",
+    operands: [port("condition", Integer<1>)],
+    results: [],
+    ..op
+};
+
+pub let freeze<t: Type> = Operation {
+    name: "builtin.freeze",
+    operands: [port("input", t)],
+    results: [t],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let refine<t: Type> = Operation {
+    name: "builtin.refine",
+    operands: [port("input", t), port("predicate", Integer<1>)],
+    results: [t],
+    interfaces: [Interface::Congruent],
+    ..op
+};
+
+pub let cmpi<w: Nat> = Operation {
+    name: "builtin.cmpi",
+    operands: [
+        port("lhs", Integer<w>),
+        port("rhs", Integer<w>),
+        port("predicate", ExprTy::Term("builtin.int_pred")),
+    ],
+    results: [Integer<1>],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let module = Operation {
+    name: "builtin.module",
+    operands: [port("body", ExprTy::Region)],
+    results: [],
+    ..op
+};
+
+pub let module_end = Operation {
+    name: "builtin.module_end",
+    operands: [],
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};
+
+pub let global = Operation {
+    name: "builtin.global",
+    operands: [port("sym_name", ExprTy::String)],
+    results: [Ptr],
+    interfaces: [Interface::Symbol, Interface::Global],
+    ..op
+};
+
+pub let fn_to_ptr<ins: List<Type>, out: Type> = Operation {
+    name: "builtin.fn_to_ptr",
+    operands: [port("callee", Function<ins, out>)],
+    results: [Ptr],
+    interfaces: [Interface::PureInterface, Interface::Speculatable],
+    ..op
+};
+
+pub let ptr_to_fn<ins: List<Type>, out: Type> = Operation {
+    name: "builtin.ptr_to_fn",
+    operands: [port("address", Ptr)],
+    results: [Function<ins, out>],
+    interfaces: [Interface::PureInterface, Interface::Speculatable],
+    ..op
+};
+
+pub let make_tuple<ts: List<Type>> = Operation {
+    name: "builtin.make_tuple",
+    operands: ports("elements", ts),
+    results: [Tuple<ts>],
+    interfaces: [Interface::Speculatable],
+    ..op
+};
+
+pub let tuple_get<ts: List<Type>, out: Type> = Operation {
+    name: "builtin.tuple_get",
+    operands: [port("tuple", Tuple<ts>), port("index", ExprTy::Int)],
+    results: [out],
+    interfaces: [Interface::Speculatable],
+    ..op
+};

@@ -5,30 +5,32 @@
 // switch says no more about such a write than distributing over two, so the
 // read is not one the law may distribute: the slot stays in memory.
 
-module {
-  %fn_stored_pointer = func.func @stored_pointer(%0: !i32, %1: !i32, %2: !i32) -> !i32 {
-    %3 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %4 = ptr.alloca {size = 8, align = 8} : !ptr.p<!ptr.p<!i32>>
+builtin.module({
+  %fn_stored_pointer = func.func("stored_pointer", !i32, {
+    (%0: !i32, %1: !i32, %2: !i32):
+    %3 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %4 = ptr.alloca(8, 8) : !ptr.p<!ptr.p<!i32>>
     %s0 = state.entry_state : !state<memory>
-    %s1 = ptr.store %3, %4 state(%s0)
-    %s2 = scf.switch %0 args(%s1) (%a) {
-      %a1 = ptr.store %1, %3 state(%a)
+    %s1 = ptr.store(%3, %4, false, %s0) : !state<memory>
+    %s2 = scf.switch(%0, [], %s1, [{
+      (%a: !state<memory>):
+      %a1 = ptr.store(%1, %3, false, %a) : !state<memory>
       -> %a1
-    }
-    (%b) {
-      %b1 = ptr.store %2, %3 state(%b)
+    }, {
+      (%b: !state<memory>):
+      %b1 = ptr.store(%2, %3, false, %b) : !state<memory>
       -> %b1
-    }
-    (%c) {
+    }, {
+      (%c: !state<memory>):
       -> %c
-    }
-    %5, %s3 = ptr.load %3 state(%s2) : !i32
+    }]) : !state<memory>
+    %5, %s3 = ptr.load(%3, false, %s2) : (!i32, !state<memory>)
     -> %5, %s3
-  }
-  module_end
-}
+  }) : !fn<(!i32, !i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @stored_pointer(%[[COND:[0-9]+]]:
-// CHECK: %[[JOIN:[0-9]+]] = scf.switch %[[COND]]
-// CHECK: %[[RESULT:[0-9]+]], %{{[0-9]+}} = ptr.load {{.*}} state(%[[JOIN]])
+// CHECK-LABEL: %{{[0-9]+}} = func.func("stored_pointer",
+// CHECK: %[[JOIN:[0-9]+]] = scf.switch(
+// CHECK: %[[RESULT:[0-9]+]], %{{[0-9]+}} = ptr.load({{.*}}, false, %[[JOIN]])
 // CHECK: -> %[[RESULT]]

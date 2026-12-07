@@ -6,16 +6,17 @@
 // which the fork check rejects the same way it rejects two changers of any
 // other state.
 
-module {
-  %fn_f = func.func @f(%a: !ptr.p<!i32>, %b: !ptr.p<!i32>, %v: !i32) {
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%a: !ptr.p<!i32>, %b: !ptr.p<!i32>, %v: !i32):
     %s0 = state.entry_state : !state<memory>
-    %s1, %s2 = state.split state(%s0)
-    %s3 = ptr.store %v, %a state(%s1)
-    %s4 = ptr.store %v, %b state(%s1)
-    %s5 = state.join state(%s3, %s4, %s2)
-    func.return state(%s5)
-  }
-  module_end
-}
+    %s1, %s2 = state.split(%s0) : (!state<memory>, !state<memory>)
+    %s3 = ptr.store(%v, %a, false, %s1) : !state<memory>
+    %s4 = ptr.store(%v, %b, false, %s1) : !state<memory>
+    %s5 = state.join([%s3, %s4, %s2]) : !state<memory>
+    func.return(none, [%s5])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>, !i32) -> !unit>
+  builtin.module_end
+})
 
 // CHECK: state %{{[0-9]+}} has incompatible concurrent uses

@@ -6,13 +6,14 @@
 // takes none says so rather than letting the text fall through to the parser's
 // "unexpected trailing input", which named the grammar instead of the pass.
 
-module {
-  %0 = func.func @f(%1: !i32) -> !i32 {
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %0 = func.func("f", !i32, {
+    ^bb0(%1: !i32):
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // NOARGS: pass 'dce' takes no arguments
 // UNCLOSED: missing '>'
-// PLAIN: func.func @f
+// PLAIN: func.func("f",

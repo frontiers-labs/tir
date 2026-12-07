@@ -23,11 +23,21 @@ pub fn elaborate_source(source: &str, label: &str) -> Result<(Interner, Vec<Decl
     elaborate_ast(&ast)
 }
 
-/// Elaborates a `.glog` root file, recursively loading `mod foo;` submodules.
+/// Elaborates a `.glog` root file, recursively loading `mod foo;` submodules
+/// and resolving external workspace package imports (`use core::...;`).
 pub fn elaborate_file(file: &Path) -> Result<(Interner, Vec<Decl>, BTreeSet<PathBuf>), Error> {
+    elaborate_file_with_packages(file, &[])
+}
+
+/// Elaborates a `.glog` root file with explicit external package root overrides
+/// (`(package_name, path_to_defs_lib_glog)`).
+pub fn elaborate_file_with_packages(
+    file: &Path,
+    packages: &[(String, PathBuf)],
+) -> Result<(Interner, Vec<Decl>, BTreeSet<PathBuf>), Error> {
     let mut loaded = BTreeSet::new();
     let root = load_module_file(file, &mut loaded)?;
-    let (interner, decls) = elaborate_module_tree(&root)?;
+    let (interner, decls) = elaborate_module_tree(&root, packages, &mut loaded)?;
     Ok((interner, decls, loaded))
 }
 
@@ -41,11 +51,11 @@ pub fn elaborate_ast(ast: &Ast<'_>) -> Result<(Interner, Vec<Decl>), Error> {
         let std_ast = parse_ast(stdlib::STD_SOURCE, "std/mod.glog")?;
         ctx.collect_module_exports(&std_ast, std_ast.root_decls(), "std");
         ctx.collect_module_exports(ast, ast.root_decls(), "");
-        ctx.elaborate_module(&std_ast, std_ast.root_decls(), "std")?;
-        ctx.elaborate_module(ast, ast.root_decls(), "")?;
+        ctx.elaborate_module(&std_ast, std_ast.root_decls(), "std", "std")?;
+        ctx.elaborate_module(ast, ast.root_decls(), "", "")?;
     } else {
         ctx.collect_module_exports(ast, ast.root_decls(), "");
-        ctx.elaborate_module(ast, ast.root_decls(), "")?;
+        ctx.elaborate_module(ast, ast.root_decls(), "", "")?;
     }
 
     let decls = ctx.out;
@@ -55,7 +65,7 @@ pub fn elaborate_ast(ast: &Ast<'_>) -> Result<(Interner, Vec<Decl>), Error> {
 struct ModuleFile {
     source: String,
     label: String,
-    children: HashMap<String, ModuleFile>,
+    children: Vec<(String, ModuleFile)>,
 }
 
 fn load_module_file(path: &Path, loaded: &mut BTreeSet<PathBuf>) -> Result<ModuleFile, Error> {
@@ -66,7 +76,7 @@ fn load_module_file(path: &Path, loaded: &mut BTreeSet<PathBuf>) -> Result<Modul
     let label = path.display().to_string();
     let ast = parse_ast(&source, &label)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut children = HashMap::new();
+    let mut children = Vec::new();
     for &did in ast.root_decls() {
         if let SDecl::Mod {
             name, body: None, ..
@@ -84,7 +94,7 @@ fn load_module_file(path: &Path, loaded: &mut BTreeSet<PathBuf>) -> Result<Modul
                     path.display()
                 )));
             };
-            children.insert(name.to_owned(), load_module_file(&child_path, loaded)?);
+            children.push((name.to_owned(), load_module_file(&child_path, loaded)?));
         }
     }
     Ok(ModuleFile {
@@ -94,10 +104,159 @@ fn load_module_file(path: &Path, loaded: &mut BTreeSet<PathBuf>) -> Result<Modul
     })
 }
 
-fn elaborate_module_tree(root: &ModuleFile) -> Result<(Interner, Vec<Decl>), Error> {
+fn collect_use_tree_root(ast: &Ast<'_>, tree: UseTreeId, out: &mut BTreeSet<String>) {
+    let segs = match ast.use_tree(tree) {
+        UseTree::Path { path, .. } | UseTree::Glob { path } | UseTree::Group { path, .. } => {
+            ast.ident_slice(path)
+        }
+    };
+    if let Some(&first) = segs.first() {
+        out.insert(first.to_owned());
+    }
+}
+
+fn collect_external_roots_in_decls(
+    ast: &Ast<'_>,
+    decls: &[DeclId],
+    known_local: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut local = known_local.clone();
+    for &did in decls {
+        match ast.decl(did) {
+            SDecl::Mod { name, .. }
+            | SDecl::Type { name, .. }
+            | SDecl::Enum { name, .. }
+            | SDecl::Trait { name, .. }
+            | SDecl::Let { name, .. }
+            | SDecl::Fn { name, .. } => {
+                local.insert((*name).to_owned());
+            }
+            _ => {}
+        }
+    }
+    for &did in decls {
+        match ast.decl(did) {
+            SDecl::Use { tree, .. } => {
+                let mut roots = BTreeSet::new();
+                collect_use_tree_root(ast, tree, &mut roots);
+                for r in roots {
+                    if r != "std" && !local.contains(&r) {
+                        out.insert(r);
+                    }
+                }
+            }
+            SDecl::Mod {
+                body: Some(sub), ..
+            } => {
+                collect_external_roots_in_decls(ast, ast.decl_slice(sub), &local, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_file_external_roots(
+    file: &ModuleFile,
+    known_root: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) -> Result<(), Error> {
+    let ast = parse_ast(&file.source, &file.label)?;
+    collect_external_roots_in_decls(&ast, ast.root_decls(), known_root, out);
+    for (_, child) in &file.children {
+        collect_file_external_roots(child, known_root, out)?;
+    }
+    Ok(())
+}
+
+fn collect_root_names(file: &ModuleFile) -> Result<BTreeSet<String>, Error> {
+    let ast = parse_ast(&file.source, &file.label)?;
+    let mut names = BTreeSet::new();
+    for &did in ast.root_decls() {
+        match ast.decl(did) {
+            SDecl::Mod { name, .. }
+            | SDecl::Type { name, .. }
+            | SDecl::Enum { name, .. }
+            | SDecl::Trait { name, .. }
+            | SDecl::Let { name, .. }
+            | SDecl::Fn { name, .. } => {
+                names.insert((*name).to_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
+fn file_tree_references_std(file: &ModuleFile) -> Result<bool, Error> {
+    let ast = parse_ast(&file.source, &file.label)?;
+    if ast.idents.contains(&"std") {
+        return Ok(true);
+    }
+    for (_, child) in &file.children {
+        if file_tree_references_std(child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn elaborate_module_tree(
+    root: &ModuleFile,
+    packages: &[(String, PathBuf)],
+    loaded: &mut BTreeSet<PathBuf>,
+) -> Result<(Interner, Vec<Decl>), Error> {
     let root_ast = parse_ast(&root.source, &root.label)?;
-    let needs_std = root_ast.idents.contains(&"std")
-        && !has_top_level_mod(&root_ast, root_ast.root_decls(), "std");
+    let root_names = collect_root_names(root)?;
+    let mut pending_ext = BTreeSet::new();
+    collect_file_external_roots(root, &root_names, &mut pending_ext)?;
+
+    let mut loaded_ext: Vec<(String, ModuleFile)> = Vec::new();
+    let mut seen_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut cargo_meta: Option<crate::compiler_sources::CargoMetadata> = None;
+
+    while let Some(pkg) = pending_ext.pop_first() {
+        if !seen_pkgs.insert(pkg.clone()) {
+            continue;
+        }
+        let root_path = packages
+            .iter()
+            .find(|(name, _)| name == &pkg)
+            .map(|(_, p)| p.clone())
+            .or_else(|| {
+                if cargo_meta.is_none() {
+                    cargo_meta = crate::compiler_sources::CargoMetadata::read(None).ok();
+                }
+                cargo_meta
+                    .as_ref()
+                    .and_then(|m| m.workspace_defs(&pkg, true).ok())
+            });
+        if let Some(root_path) = root_path
+            && root_path.is_file()
+        {
+            let ext_file = load_module_file(&root_path, loaded)?;
+            let ext_names = collect_root_names(&ext_file)?;
+            let mut transitive = BTreeSet::new();
+            collect_file_external_roots(&ext_file, &ext_names, &mut transitive)?;
+            for dep in transitive {
+                if !seen_pkgs.contains(&dep) {
+                    pending_ext.insert(dep);
+                }
+            }
+            loaded_ext.push((pkg, ext_file));
+        }
+    }
+
+    let mut needs_std = file_tree_references_std(root)?;
+    if !needs_std {
+        for (_, ext) in &loaded_ext {
+            if file_tree_references_std(ext)? {
+                needs_std = true;
+                break;
+            }
+        }
+    }
+    needs_std = needs_std && !has_top_level_mod(&root_ast, root_ast.root_decls(), "std");
 
     let mut interner = Interner::new();
     let mut ctx = ElabState::new(&mut interner);
@@ -109,11 +268,20 @@ fn elaborate_module_tree(root: &ModuleFile) -> Result<(Interner, Vec<Decl>), Err
     } else {
         None
     };
-    collect_file_exports(&mut ctx, root, "")?;
-    if let Some(ref sa) = std_ast {
-        ctx.elaborate_module(sa, sa.root_decls(), "std")?;
+    for (pkg, ext) in &loaded_ext {
+        ctx.items.insert(pkg.clone(), ItemKind::Mod);
+        collect_file_exports(&mut ctx, ext, pkg)?;
     }
-    elaborate_file_node(&mut ctx, root, "")?;
+    collect_file_exports(&mut ctx, root, "")?;
+
+    if let Some(ref sa) = std_ast {
+        ctx.elaborate_module(sa, sa.root_decls(), "std", "std")?;
+    }
+    // Elaborate dependency packages before dependents (reverse discovery order).
+    for (pkg, ext) in loaded_ext.iter().rev() {
+        elaborate_file_node(&mut ctx, ext, pkg, pkg)?;
+    }
+    elaborate_file_node(&mut ctx, root, "", "")?;
     let decls = ctx.out;
     Ok((interner, decls))
 }
@@ -136,12 +304,13 @@ fn elaborate_file_node(
     ctx: &mut ElabState<'_>,
     file: &ModuleFile,
     prefix: &str,
+    pkg_root: &str,
 ) -> Result<(), Error> {
     let ast = parse_ast(&file.source, &file.label)?;
-    ctx.elaborate_module(&ast, ast.root_decls(), prefix)?;
+    ctx.elaborate_module(&ast, ast.root_decls(), prefix, pkg_root)?;
     for (name, child) in &file.children {
         let child_prefix = join_mod(prefix, name);
-        elaborate_file_node(ctx, child, &child_prefix)?;
+        elaborate_file_node(ctx, child, &child_prefix, pkg_root)?;
     }
     Ok(())
 }
@@ -225,6 +394,7 @@ struct ElabState<'a> {
 
 struct ModScope {
     prefix: String,
+    pkg_root: String,
     imports: HashMap<String, String>,
     locals: Vec<String>,
     self_ty: Option<Term>,
@@ -232,9 +402,10 @@ struct ModScope {
 }
 
 impl ModScope {
-    fn new(prefix: &str) -> Self {
+    fn new(prefix: &str, pkg_root: &str) -> Self {
         Self {
             prefix: prefix.to_owned(),
+            pkg_root: pkg_root.to_owned(),
             imports: HashMap::new(),
             locals: Vec::new(),
             self_ty: None,
@@ -388,8 +559,9 @@ impl<'a> ElabState<'a> {
         ast: &Ast<'_>,
         decls: &[DeclId],
         prefix: &str,
+        pkg_root: &str,
     ) -> Result<(), Error> {
-        let mut scope = ModScope::new(prefix);
+        let mut scope = ModScope::new(prefix, pkg_root);
         // Process all `use` statements first so imports are visible in any order.
         for &did in decls {
             if let SDecl::Use { tree, .. } = ast.decl(did) {
@@ -403,7 +575,7 @@ impl<'a> ElabState<'a> {
                 SDecl::Mod { name, body, .. } => {
                     if let Some(sub) = body {
                         let sub_prefix = join_mod(prefix, name);
-                        self.elaborate_module(ast, ast.decl_slice(sub), &sub_prefix)?;
+                        self.elaborate_module(ast, ast.decl_slice(sub), &sub_prefix, pkg_root)?;
                     }
                 }
                 SDecl::Type {
@@ -475,16 +647,30 @@ impl<'a> ElabState<'a> {
         Ok(())
     }
 
+    fn qualify_use_path(&self, base: &str, segs: &[&str], pkg_root: &str) -> String {
+        let full = join_path(base, segs);
+        if !pkg_root.is_empty()
+            && !self.items.contains_key(&full)
+            && !self.mod_exports.contains_key(&full)
+        {
+            let rooted = join_mod(pkg_root, &full);
+            if self.items.contains_key(&rooted) || self.mod_exports.contains_key(&rooted) {
+                return rooted;
+            }
+        }
+        full
+    }
+
     fn apply_use_tree(&self, ast: &Ast<'_>, tree: UseTreeId, base: &str, scope: &mut ModScope) {
         match ast.use_tree(tree) {
             UseTree::Path { path, alias } => {
                 let segs = ast.ident_slice(path);
-                let full = join_path(base, segs);
+                let full = self.qualify_use_path(base, segs, &scope.pkg_root);
                 let local_name = alias.or_else(|| segs.last().copied()).unwrap_or("");
                 scope.imports.insert(local_name.to_owned(), full);
             }
             UseTree::Glob { path } => {
-                let full = join_path(base, ast.ident_slice(path));
+                let full = self.qualify_use_path(base, ast.ident_slice(path), &scope.pkg_root);
                 if let Some(names) = self.mod_exports.get(&full) {
                     for n in names {
                         scope.imports.insert(n.clone(), join_mod(&full, n));
@@ -492,7 +678,7 @@ impl<'a> ElabState<'a> {
                 }
             }
             UseTree::Group { path, trees } => {
-                let next_base = join_path(base, ast.ident_slice(path));
+                let next_base = self.qualify_use_path(base, ast.ident_slice(path), &scope.pkg_root);
                 for &sub in ast.use_tree_slice(trees) {
                     self.apply_use_tree(ast, sub, &next_base, scope);
                 }
@@ -522,7 +708,14 @@ impl<'a> ElabState<'a> {
         if self.items.contains_key(&in_mod) {
             return Some(in_mod);
         }
-        // 3. Check root namespace directly.
+        // 3. Check current package root.
+        if !scope.pkg_root.is_empty() {
+            let in_pkg = join_path(&scope.pkg_root, segs);
+            if self.items.contains_key(&in_pkg) {
+                return Some(in_pkg);
+            }
+        }
+        // 4. Check root namespace directly.
         let direct = segs.join("::");
         if self.items.contains_key(&direct) {
             return Some(direct);

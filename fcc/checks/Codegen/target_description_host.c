@@ -5,6 +5,6 @@
 
 int id(int value) { return value; }
 
-// CHECK: #layout_spec = #layout.spec<endianness =
-// CHECK: #target_env = {arch =
-// CHECK: module {layout.spec = #layout_spec, target_env = #target_env} {
+// CHECK: #layout_spec = #layout.spec(
+// CHECK: #target_env = #target.env(#target.entry("arch",
+// CHECK: }) @{layout.spec = #layout_spec, target.env = #target_env}

@@ -40,11 +40,10 @@ modules = [
     "tir::print::**",
 ]
 
-[selectors.egglog_engine]
+[selectors.graphlog_engine]
 modules = [
-    "tir_egglog::core::**",
-    "tir_egglog::sort::**",
-    "tir_egglog::termdag::**",
+    "graphlog_core::vm::**",
+    "graphlog_core::database::**",
 ]
 
 [selectors.adt_collections]
@@ -109,15 +108,15 @@ kind = "forbid-dependencies"
 from = "passes"
 to = "imperative_ir"
 scope = "actual"
-because = "passes must declare CDSL/egglog schedules rather than touching Context, IrBuilder, IrView, Registry, or imperative IR handles"
+because = "passes must declare Graphlog programs rather than touching Context, IrBuilder, IrView, Registry, or imperative IR handles"
 
 [[rule]]
-id = "passes-no-egglog-engine"
+id = "passes-no-graphlog-engine"
 kind = "forbid-dependencies"
 from = "passes"
-to = "egglog_engine"
+to = "graphlog_engine"
 scope = "actual"
-because = "passes return checked CDSL programs without access to Database or EGraph"
+because = "passes return compiled Graphlog bitcode without direct access to VM or Database"
 
 [[rule]]
 id = "passes-no-std"

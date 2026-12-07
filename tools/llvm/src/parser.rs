@@ -1,817 +1,881 @@
-//! Parser from an LLVM textual-IR token stream into [`ast`], built with
-//! `chumsky`. The parser reads definitions, declarations, globals, and named
-//! types from one token stream. Unrecognised top-level lines are skipped; each
-//! recognised instruction is parsed into a typed node, and anything else on an
-//! instruction line becomes [`ast::Inst::Unsupported`] so conversion can report
-//! precisely what it cannot lower.
-
-use chumsky::input::ValueInput;
-use chumsky::prelude::*;
+//! Single-pass recursive-descent parser from an LLVM textual-IR token stream
+//! into [`ast`]. Unrecognised top-level lines are skipped; each recognised
+//! instruction is parsed into a typed node, and anything else on an instruction
+//! line becomes [`ast::Inst::Unsupported`] so conversion can report precisely
+//! what it cannot lower.
 
 use crate::ast::*;
 use crate::error::Error;
-use crate::lexer::{Span, Token, lex};
+use crate::lexer::{Token, lex};
 
-/// Attribute, linkage and flag keywords that decorate instructions and
-/// signatures. Individual instruction parsers retain the flags they support;
-/// the rest are skipped. None collide with a type, opcode or operand keyword.
-const SKIP: &[&str] = &[
-    "nsw",
-    "nuw",
-    "exact",
-    "disjoint",
-    "fast",
-    "volatile",
-    "inbounds",
-    "dso_local",
-    "dso_preemptable",
-    "local_unnamed_addr",
-    "unnamed_addr",
-    "internal",
-    "external",
-    "private",
-    "weak",
-    "weak_odr",
-    "linkonce",
-    "linkonce_odr",
-    "hidden",
-    "protected",
-    "noundef",
-    "signext",
-    "zeroext",
-    "inreg",
-    "nonnull",
-    "noalias",
-    "nocapture",
-    "readonly",
-    "readnone",
-    "returned",
-    "writeonly",
-    "fastcc",
-    "coldcc",
-    "tailcc",
-];
-
-pub fn parse_module(src: &str) -> Result<Module, Error> {
-    let normalized = normalize_constant_geps(&normalize_attributes(src));
-    let tokens = lex(&normalized);
-    let eoi = Span::from(normalized.len()..normalized.len());
-    let input = tokens.as_slice().map(eoi, |(t, s)| (t, s));
-
-    let (out, errors) = module().parse(input).into_output_errors();
-    match out {
-        Some(Ok(module)) if errors.is_empty() => Ok(module),
-        Some(Err(error)) if errors.is_empty() => Err(error),
-        _ => Err(Error::Parse(
-            errors
-                .iter()
-                .map(|e| format!("{e:?}"))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )),
-    }
+fn is_skip_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "nsw"
+            | "nuw"
+            | "exact"
+            | "disjoint"
+            | "fast"
+            | "volatile"
+            | "inbounds"
+            | "dso_local"
+            | "dso_preemptable"
+            | "local_unnamed_addr"
+            | "unnamed_addr"
+            | "internal"
+            | "external"
+            | "private"
+            | "weak"
+            | "weak_odr"
+            | "linkonce"
+            | "linkonce_odr"
+            | "hidden"
+            | "protected"
+            | "noundef"
+            | "signext"
+            | "zeroext"
+            | "inreg"
+            | "nonnull"
+            | "noalias"
+            | "nocapture"
+            | "readonly"
+            | "readnone"
+            | "returned"
+            | "writeonly"
+            | "fastcc"
+            | "coldcc"
+            | "tailcc"
+    )
 }
 
-fn normalize_attributes(src: &str) -> String {
-    const NAMES: &[&str] = &[
-        "range",
-        "captures",
-        "initializes",
-        "dereferenceable",
-        "dereferenceable_or_null",
-    ];
-    let mut text = src.to_string();
-    loop {
-        let found = NAMES
-            .iter()
-            .filter_map(|name| {
-                find_unquoted(&text, &format!("{name}(")).map(|index| (index, *name))
-            })
-            .min_by_key(|(index, _)| *index);
-        let Some((start, name)) = found else {
-            break;
-        };
-        let open = start + name.len();
-        let Some(close) = matching_paren(&text, open) else {
-            break;
-        };
-        text.replace_range(start..=close, "");
-    }
-    text
-}
-
-fn find_unquoted(text: &str, needle: &str) -> Option<usize> {
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, character) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quoted && character == '\\' {
-            escaped = true;
-            continue;
-        }
-        if character == '"' {
-            quoted = !quoted;
-        } else if !quoted && text[index..].starts_with(needle) {
-            return Some(index);
-        }
-    }
-    None
-}
-
-fn normalize_constant_geps(src: &str) -> String {
-    let mut next = 0;
-    let mut output = String::new();
-    for original in src.lines() {
-        let mut line = original.to_string();
-        let mut definitions = Vec::new();
-        while let Some((start, end)) = innermost_constant_gep(&line) {
-            let name = format!("%llvm.gep.{next}");
-            next += 1;
-            let expression = &line[start..end];
-            let arguments = expression
-                .find('(')
-                .map(|open| &expression[open + 1..expression.len() - 1])
-                .unwrap();
-            definitions.push(format!("  {name} = getelementptr {arguments}"));
-            line.replace_range(start..end, &name);
-        }
-        for definition in definitions {
-            output.push_str(&definition);
-            output.push('\n');
-        }
-        output.push_str(&line);
-        output.push('\n');
-    }
-    output
-}
-
-fn innermost_constant_gep(line: &str) -> Option<(usize, usize)> {
-    let mut search = 0;
-    let mut found = None;
-    while let Some(relative) = find_unquoted(&line[search..], "getelementptr") {
-        let start = search + relative;
-        let open = line[start..].find('(').map(|index| start + index)?;
-        let mut depth = 0;
-        for (relative, byte) in line[open..].bytes().enumerate() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        found = Some((start, open + relative + 1));
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        search = open + 1;
-    }
-    found
-}
-
-type Extra<'src> = extra::Err<Rich<'src, Token<'src>, Span>>;
-
-fn type_parser<'src, I>() -> impl Parser<'src, I, Type, Extra<'src>> + Clone
-where
-    I: ValueInput<'src, Token = Token<'src>, Span = Span>,
-{
-    recursive(|ty| {
-        let array = select! { Token::Int(n) if n >= 0 => n as u64 }
-            .then_ignore(just(Token::Ident("x")))
-            .then(ty.clone())
-            .delimited_by(just(Token::LBracket), just(Token::RBracket))
-            .map(|(count, elem)| Type::Array(count, Box::new(elem)));
-        let structure = ty
-            .clone()
-            .separated_by(just(Token::Comma))
-            .collect::<Vec<_>>()
-            .delimited_by(just(Token::LBrace), just(Token::RBrace))
-            .map(Type::Struct);
-        choice((
-            select! { Token::IntTy(w) => Type::Int(w) },
-            select! { Token::Local(n) => Type::Named(n.to_string()) },
-            select! {
-                Token::Ident("void") => Type::Void,
-                Token::Ident("ptr") => Type::Ptr(None),
-                Token::Ident("half") => Type::Float(16),
-                Token::Ident("float") => Type::Float(32),
-                Token::Ident("double") => Type::Float(64),
-            },
-            array,
-            structure,
-        ))
-        .then(just(Token::Star).repeated().collect::<Vec<_>>())
-        .map(|(base, stars)| {
-            stars
-                .into_iter()
-                .fold(base, |ty, _| Type::Ptr(Some(Box::new(ty))))
-        })
-    })
-}
-
-fn operand_parser<'src, I>() -> impl Parser<'src, I, Operand, Extra<'src>> + Clone
-where
-    I: ValueInput<'src, Token = Token<'src>, Span = Span>,
-{
-    select! {
-        Token::Local(n) => Operand::Ref(n.to_string()),
-        Token::Int(v) => Operand::ConstInt(v),
-        Token::Float(v) => Operand::ConstFloat(v),
-        Token::HexFloat(bits) => Operand::ConstFloat(f64::from_bits(bits)),
-        Token::Ident("true") => Operand::ConstInt(1),
-        Token::Ident("false") => Operand::ConstInt(0),
-        Token::Global(n) => Operand::Global(n.to_string()),
-        Token::Ident("null") => Operand::Null,
-        Token::Ident("undef") => Operand::Undef,
-    }
-}
-
-fn binop_parser<'src, I>() -> impl Parser<'src, I, BinOp, Extra<'src>> + Clone
-where
-    I: ValueInput<'src, Token = Token<'src>, Span = Span>,
-{
-    select! {
-        Token::Ident("add") => BinOp::Add,
-        Token::Ident("sub") => BinOp::Sub,
-        Token::Ident("mul") => BinOp::Mul,
-        Token::Ident("and") => BinOp::And,
-        Token::Ident("or") => BinOp::Or,
-        Token::Ident("xor") => BinOp::Xor,
-        Token::Ident("shl") => BinOp::Shl,
-        Token::Ident("lshr") => BinOp::LShr,
-        Token::Ident("ashr") => BinOp::AShr,
-        Token::Ident("sdiv") => BinOp::SDiv,
-        Token::Ident("udiv") => BinOp::UDiv,
-        Token::Ident("srem") => BinOp::SRem,
-        Token::Ident("urem") => BinOp::URem,
-        Token::Ident("fadd") => BinOp::FAdd,
-        Token::Ident("fsub") => BinOp::FSub,
-        Token::Ident("fmul") => BinOp::FMul,
-        Token::Ident("fdiv") => BinOp::FDiv,
-    }
-}
-
-fn signed_abi_extension(token: &Token<'_>) -> Option<bool> {
-    match token {
-        Token::Ident("signext") => Some(true),
-        Token::Ident("zeroext") => Some(false),
+fn signed_abi_extension(s: &str) -> Option<bool> {
+    match s {
+        "signext" => Some(true),
+        "zeroext" => Some(false),
         _ => None,
     }
 }
 
-fn module<'src, I>() -> impl Parser<'src, I, Result<Module, Error>, Extra<'src>>
-where
-    I: ValueInput<'src, Token = Token<'src>, Span = Span>,
-{
-    // Skip attribute/linkage keywords wherever they decorate an operand or type.
-    let skip = any()
-        .filter(|t: &Token| matches!(t, Token::Ident(s) if SKIP.contains(s)))
-        .repeated();
-
-    let ty = type_parser();
-    let operand = operand_parser();
-
-    let local = select! { Token::Local(n) => n.to_string() };
-    // A branch target, `%name`; matches the stripped label defined at a block.
-    let target = select! { Token::Local(n) => n.to_string() };
-    // A block-label definition: a bare identifier or number followed by `:`.
-    let block_label = select! {
-        Token::Ident(s) => s.to_string(),
-        Token::Int(n) => n.to_string(),
-    };
-    let binding = local.then_ignore(just(Token::Eq));
-
-    let binop = binop_parser();
-    let binary = binding
-        .clone()
-        .then(binop)
-        .then(skip.collect::<Vec<_>>())
-        .then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then(operand.clone())
-        .map(|(((((result, op), flags), ty), lhs), rhs)| Inst::Binary {
-            result,
-            // Disjoint inputs have no carries; overlapping bits produce LLVM poison.
-            op: if matches!(op, BinOp::Or) && flags.contains(&Token::Ident("disjoint")) {
-                BinOp::Add
-            } else {
-                op
-            },
-            no_signed_wrap: flags.contains(&Token::Ident("nsw")),
-            no_unsigned_wrap: flags.contains(&Token::Ident("nuw")),
-            ty,
-            lhs,
-            rhs,
-        });
-
-    let fneg = binding
-        .clone()
-        .then_ignore(just(Token::Ident("fneg")))
-        .then(ty.clone())
-        .then(operand.clone())
-        .map(|((result, ty), value)| Inst::FNeg { result, ty, value });
-
-    let icmp = binding
-        .clone()
-        .then_ignore(just(Token::Ident("icmp")))
-        .then_ignore(just(Token::Ident("samesign")).or_not())
-        .then(select! { Token::Ident(p) => p.to_string() })
-        .then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then(operand.clone())
-        .map(|((((result, pred), ty), lhs), rhs)| Inst::ICmp {
-            result,
-            pred,
-            ty,
-            lhs,
-            rhs,
-        });
-    let fcmp = binding
-        .clone()
-        .then_ignore(just(Token::Ident("fcmp")))
-        .then(select! { Token::Ident(p) => p.to_string() })
-        .then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then(operand.clone())
-        .map(|((((result, pred), ty), lhs), rhs)| Inst::FCmp {
-            result,
-            pred,
-            ty,
-            lhs,
-            rhs,
-        });
-
-    let castop = select! {
-        Token::Ident("sext") => CastOp::SExt,
-        Token::Ident("zext") => CastOp::ZExt,
-        Token::Ident("trunc") => CastOp::Trunc,
-        Token::Ident("ptrtoint") => CastOp::PtrToInt,
-        Token::Ident("inttoptr") => CastOp::IntToPtr,
-        Token::Ident("sitofp") => CastOp::SIToFP,
-        Token::Ident("uitofp") => CastOp::UIToFP,
-        Token::Ident("fptosi") => CastOp::FPToSI,
-        Token::Ident("fptoui") => CastOp::FPToUI,
-        Token::Ident("fpext") => CastOp::FPExt,
-        Token::Ident("fptrunc") => CastOp::FPTrunc,
-    };
-    let cast = binding
-        .clone()
-        .then(castop)
-        .then(just(Token::Ident("nneg")).or_not())
-        .then_ignore(skip)
-        .then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Ident("to")))
-        .then(ty.clone())
-        .map(
-            |(((((result, op), non_negative), from), value), to)| Inst::Cast {
-                result,
-                op,
-                non_negative: non_negative.is_some(),
-                from,
-                value,
-                to,
-            },
-        );
-
-    let alloca = binding
-        .clone()
-        .then_ignore(just(Token::Ident("alloca")))
-        .then_ignore(skip)
-        .then(ty.clone())
-        .then(
-            just(Token::Comma)
-                .ignore_then(just(Token::Ident("align")))
-                .ignore_then(select! { Token::Int(value) if value >= 0 => value as u64 })
-                .or_not(),
-        )
-        .map(|((result, ty), align)| Inst::Alloca { result, ty, align });
-
-    let gep_args = ty
-        .clone()
-        .then_ignore(just(Token::Comma))
-        .then_ignore(ty.clone())
-        .then(operand.clone())
-        .then(
-            just(Token::Comma)
-                .ignore_then(ty.clone().then(operand.clone()))
-                .repeated()
-                .collect::<Vec<_>>(),
-        )
-        .map(|((source, base), indices)| Operand::GetElementPtr {
-            source,
-            base: Box::new(base),
-            indices,
-        });
-    let gep_value = just(Token::Ident("getelementptr"))
-        .ignore_then(skip)
-        .ignore_then(
-            gep_args
-                .clone()
-                .delimited_by(just(Token::LParen), just(Token::RParen))
-                .or(gep_args),
-        );
-
-    let address = gep_value.or(operand.clone());
-    let load = binding
-        .clone()
-        .then_ignore(just(Token::Ident("load")))
-        .then_ignore(skip)
-        .then(ty.clone())
-        .then_ignore(just(Token::Comma))
-        .then_ignore(ty.clone())
-        .then(address.clone())
-        .map(|((result, ty), ptr)| Inst::Load { result, ty, ptr });
-
-    let store = just(Token::Ident("store"))
-        .ignore_then(skip)
-        .ignore_then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then_ignore(ty.clone())
-        .then(address)
-        .map(|((ty, value), ptr)| Inst::Store { ty, value, ptr });
-
-    let gep = binding
-        .clone()
-        .then_ignore(just(Token::Ident("getelementptr")))
-        .then_ignore(skip)
-        .then(ty.clone())
-        .then_ignore(just(Token::Comma))
-        .then_ignore(ty.clone())
-        .then(operand.clone())
-        .then(
-            just(Token::Comma)
-                .ignore_then(ty.clone().then(operand.clone()))
-                .repeated()
-                .collect::<Vec<_>>(),
-        )
-        .map(|(((result, source), base), indices)| Inst::GetElementPtr {
-            result,
-            source,
-            base,
-            indices,
-        });
-
-    let incoming = operand
-        .clone()
-        .then_ignore(just(Token::Comma))
-        .then(target)
-        .delimited_by(just(Token::LBracket), just(Token::RBracket));
-    let phi = binding
-        .clone()
-        .then_ignore(just(Token::Ident("phi")))
-        .then(ty.clone())
-        .then(
-            incoming
-                .separated_by(just(Token::Comma))
-                .at_least(1)
-                .collect::<Vec<_>>(),
-        )
-        .map(|((result, ty), incoming)| Inst::Phi {
-            result,
-            ty,
-            incoming,
-        });
-
-    let select = binding
-        .clone()
-        .then_ignore(just(Token::Ident("select")))
-        .then_ignore(skip)
-        .then_ignore(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then(ty.clone())
-        .then(operand.clone())
-        .then_ignore(just(Token::Comma))
-        .then_ignore(ty.clone())
-        .then(operand.clone())
-        .map(|((((result, cond), ty), if_true), if_false)| Inst::Select {
-            result,
-            cond,
-            ty,
-            if_true,
-            if_false,
-        });
-
-    let br = {
-        let dest = just(Token::Ident("label")).ignore_then(target);
-        let uncond = dest.clone().map(|dest| Inst::Br { dest });
-        let cond = ty
-            .clone()
-            .ignore_then(operand.clone())
-            .then_ignore(just(Token::Comma))
-            .then(dest.clone())
-            .then_ignore(just(Token::Comma))
-            .then(dest.clone())
-            .map(|((cond, if_true), if_false)| Inst::CondBr {
-                cond,
-                if_true,
-                if_false,
-            });
-        just(Token::Ident("br")).ignore_then(uncond.or(cond))
-    };
-
-    // `switch i32 %x, label %default [ i32 1, label %one ... ]`, one case to a
-    // line.
-    let switch = {
-        let dest = just(Token::Ident("label")).ignore_then(target);
-        let newlines = just(Token::Newline).repeated();
-        let value = select! {
-            Token::Int(value) => value,
-            Token::Ident("true") => 1,
-            Token::Ident("false") => 0,
-        };
-        let case = ty
-            .clone()
-            .ignore_then(value)
-            .then_ignore(just(Token::Comma))
-            .then(dest.clone());
-        let cases = newlines
-            .clone()
-            .ignore_then(case)
-            .repeated()
-            .collect::<Vec<_>>()
-            .then_ignore(newlines)
-            .delimited_by(just(Token::LBracket), just(Token::RBracket));
-        just(Token::Ident("switch"))
-            .ignore_then(ty.clone())
-            .then(operand.clone())
-            .then_ignore(just(Token::Comma))
-            .then(dest)
-            .then(cases)
-            .map(|(((ty, value), default), cases)| Inst::Switch {
-                ty,
-                value,
-                default,
-                cases,
-            })
-    };
-
-    let ret = {
-        let void = just(Token::Ident("void")).to(Inst::Ret { value: None });
-        let val = ty.clone().then(operand.clone()).map(|(ty, op)| Inst::Ret {
-            value: Some((ty, op)),
-        });
-        just(Token::Ident("ret")).ignore_then(void.or(val))
-    };
-
-    let call = {
-        let arg_attr = choice((
-            any()
-                .filter(|t: &Token| matches!(t, Token::Ident(s) if SKIP.contains(s)))
-                .map(|token| signed_abi_extension(&token)),
-            just(Token::Ident("align")).ignore_then(select! { Token::Int(_) => None }),
-            just(Token::Ident("dereferenceable")).ignore_then(
-                select! { Token::Int(_) => None }
-                    .delimited_by(just(Token::LParen), just(Token::RParen)),
-            ),
-            just(Token::Ident("captures")).ignore_then(
-                any()
-                    .and_is(just(Token::RParen).not())
-                    .repeated()
-                    .delimited_by(just(Token::LParen), just(Token::RParen))
-                    .to(None),
-            ),
-        ))
-        .repeated();
-        let arg = ty
-            .clone()
-            .then(arg_attr.collect::<Vec<_>>())
-            .then(operand.clone())
-            .map(|((ty, attrs), value)| CallArgument {
-                ty,
-                value,
-                signed_extension: attrs.into_iter().flatten().next(),
-            });
-        let args = arg
-            .separated_by(just(Token::Comma))
-            .collect::<Vec<_>>()
-            .delimited_by(just(Token::LParen), just(Token::RParen));
-        binding
-            .clone()
-            .or_not()
-            .then_ignore(just(Token::Ident("tail")).or_not())
-            .then_ignore(just(Token::Ident("musttail")).or_not())
-            .then_ignore(just(Token::Ident("call")))
-            .then_ignore(skip)
-            .then(ty.clone())
-            .then_ignore(
-                any()
-                    .and_is(select! { Token::Global(_) | Token::Local(_) => () }.not())
-                    .repeated(),
-            )
-            .then(select! {
-                Token::Global(n) => Operand::Global(n.to_string()),
-                Token::Local(n) => Operand::Ref(n.to_string()),
-            })
-            .then(args)
-            .map(|(((result, ret), callee), args)| Inst::Call {
-                result,
-                ret,
-                callee,
-                args,
-            })
-    };
-
-    // Any other instruction: capture its opcode (after an optional result
-    // binding and `tail` marker) so lowering can report it as unsupported.
-    let unsupported = binding
-        .clone()
-        .or_not()
-        .then_ignore(just(Token::Ident("tail")).or_not())
-        .ignore_then(select! { Token::Ident(s) => s.to_string() })
-        .map(Inst::Unsupported);
-
-    let inst = choice((
-        binary,
-        fneg,
-        icmp,
-        fcmp,
-        cast,
-        alloca,
-        load,
-        gep,
-        phi,
-        select,
-        call,
-        store,
-        br,
-        switch,
-        ret,
-        unsupported,
-    ));
-
-    // Trailing tokens on an instruction line (`, align 4`, `!tbaa !3`, ...) are
-    // irrelevant here; drop everything up to the newline.
-    let rest_of_line = any().and_is(just(Token::Newline).not()).repeated();
-
-    let label_line = block_label.then_ignore(just(Token::Colon)).map(Item::Label);
-    let stmt = label_line
-        .or(inst.map(|inst| Item::Inst(Box::new(inst))))
-        .then_ignore(rest_of_line.clone());
-
-    let body = choice((
-        just(Token::Newline).to(Option::<Item>::None),
-        stmt.map(Some),
-    ))
-    .repeated()
-    .collect::<Vec<_>>();
-
-    let param = ty
-        .clone()
-        .then(skip.collect::<Vec<_>>())
-        .then(local)
-        .map(|((ty, attrs), name)| Param {
-            name,
-            ty,
-            noundef: attrs.contains(&Token::Ident("noundef")),
-        });
-    let params = param
-        .separated_by(just(Token::Comma))
-        .collect::<Vec<_>>()
-        .delimited_by(just(Token::LParen), just(Token::RParen));
-
-    let function = just(Token::Ident("define"))
-        .ignore_then(skip.collect::<Vec<_>>())
-        .then(ty.clone())
-        .then(select! { Token::Global(n) => n.to_string() })
-        .then(params)
-        // Skip anything between the signature and the opening brace: attribute
-        // groups, `unnamed_addr`, `personality`, alignment, ...
-        .then_ignore(any().and_is(just(Token::LBrace).not()).repeated())
-        .then_ignore(just(Token::LBrace))
-        .then(body)
-        .then_ignore(just(Token::RBrace))
-        .map(|((((attrs, ret), name), params), items)| {
-            let signed_return_extension = attrs.iter().find_map(signed_abi_extension);
-            build_function(name, ret, signed_return_extension, params, items)
-        });
-
-    choice((
-        function.map(|function| Ok(Some(TopItem::Function(function)))),
-        non_function_top_level(),
-    ))
-    .repeated()
-    .collect::<Vec<_>>()
-    .then_ignore(end())
-    .map(build_module)
+fn binop_for(s: &str) -> Option<BinOp> {
+    Some(match s {
+        "add" => BinOp::Add,
+        "sub" => BinOp::Sub,
+        "mul" => BinOp::Mul,
+        "and" => BinOp::And,
+        "or" => BinOp::Or,
+        "xor" => BinOp::Xor,
+        "shl" => BinOp::Shl,
+        "lshr" => BinOp::LShr,
+        "ashr" => BinOp::AShr,
+        "sdiv" => BinOp::SDiv,
+        "udiv" => BinOp::UDiv,
+        "srem" => BinOp::SRem,
+        "urem" => BinOp::URem,
+        "fadd" => BinOp::FAdd,
+        "fsub" => BinOp::FSub,
+        "fmul" => BinOp::FMul,
+        "fdiv" => BinOp::FDiv,
+        _ => return None,
+    })
 }
 
-fn non_function_top_level<'src, I>()
--> impl Parser<'src, I, Result<Option<TopItem>, Error>, Extra<'src>>
-where
-    I: ValueInput<'src, Token = Token<'src>, Span = Span>,
-{
-    let named_type = select! { Token::Local(name) => name.to_string() }
-        .then_ignore(just(Token::Eq))
-        .then_ignore(just(Token::Ident("type")))
-        .then(type_parser())
-        .map(|(name, ty)| TopItem::NamedType(name, ty));
-    let top_line = any()
-        .and_is(just(Token::Newline).not())
-        .repeated()
-        .collect::<Vec<_>>()
-        .then_ignore(just(Token::Newline).or_not());
-    let global = select! { Token::Global(name) => name.to_string() }
-        .then_ignore(just(Token::Eq))
-        .then(top_line.clone())
-        .map(|(name, tokens)| parse_global_tokens(name, &tokens).map(TopItem::Global));
-    let declaration = just(Token::Ident("declare"))
-        .ignore_then(top_line)
-        .map(|tokens| parse_declaration_tokens(&tokens).map(TopItem::Declaration));
-    let skip_line = choice((
-        just(Token::Newline).ignored(),
-        any()
-            .and_is(just(Token::Newline).not())
-            .and_is(just(Token::Ident("define")).not())
-            .repeated()
-            .at_least(1)
-            .collect::<Vec<_>>()
-            .then_ignore(just(Token::Newline).or_not())
-            .ignored(),
-    ));
-    choice((
-        named_type.map(|item| Ok(Some(item))),
-        global.map(|item| item.map(Some)),
-        declaration.map(|item| item.map(Some)),
-        skip_line.map(|()| Ok(None)),
-    ))
+fn castop_for(s: &str) -> Option<CastOp> {
+    Some(match s {
+        "sext" => CastOp::SExt,
+        "zext" => CastOp::ZExt,
+        "trunc" => CastOp::Trunc,
+        "ptrtoint" => CastOp::PtrToInt,
+        "inttoptr" => CastOp::IntToPtr,
+        "sitofp" => CastOp::SIToFP,
+        "uitofp" => CastOp::UIToFP,
+        "fptosi" => CastOp::FPToSI,
+        "fptoui" => CastOp::FPToUI,
+        "fpext" => CastOp::FPExt,
+        "fptrunc" => CastOp::FPTrunc,
+        _ => return None,
+    })
 }
 
-fn build_module(items: Vec<Result<Option<TopItem>, Error>>) -> Result<Module, Error> {
-    let mut module = Module {
-        named_types: Vec::new(),
-        globals: Vec::new(),
-        declarations: Vec::new(),
-        functions: Vec::new(),
-    };
-    for item in items {
-        match item? {
-            Some(TopItem::NamedType(name, ty)) => module.named_types.push((name, ty)),
-            Some(TopItem::Global(global)) => module.globals.push(global),
-            Some(TopItem::Declaration(declaration)) => module.declarations.push(declaration),
-            Some(TopItem::Function(function)) => module.functions.push(function),
-            None => {}
+pub fn parse_module(src: &str) -> Result<Module, Error> {
+    let tokens = lex(src);
+    let mut parser = Cursor::new(&tokens);
+    parser.parse_module()
+}
+
+struct Cursor<'a, 'src> {
+    tokens: &'a [Token<'src>],
+    pos: usize,
+    next_gep: usize,
+}
+
+impl<'a, 'src> Cursor<'a, 'src> {
+    fn new(tokens: &'a [Token<'src>]) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            next_gep: 0,
         }
     }
-    Ok(module)
-}
 
-enum TopItem {
-    NamedType(String, Type),
-    Global(Global),
-    Declaration(Declaration),
-    Function(Function),
-}
+    #[inline]
+    fn peek(&self) -> Option<Token<'src>> {
+        self.tokens.get(self.pos).copied()
+    }
 
-#[derive(Clone)]
-enum Item {
-    Label(String),
-    Inst(Box<Inst>),
-}
+    #[inline]
+    fn peek_at(&self, offset: usize) -> Option<Token<'src>> {
+        self.tokens.get(self.pos + offset).copied()
+    }
 
-fn build_function(
-    name: String,
-    ret: Type,
-    signed_return_extension: Option<bool>,
-    params: Vec<Param>,
-    items: Vec<Option<Item>>,
-) -> Function {
-    let mut blocks = vec![Block {
-        label: None,
-        insts: Vec::new(),
-    }];
-    for item in items.into_iter().flatten() {
-        match item {
-            Item::Label(label) => {
-                let entry_empty =
-                    blocks.len() == 1 && blocks[0].label.is_none() && blocks[0].insts.is_empty();
-                if entry_empty {
-                    blocks[0].label = Some(label);
-                } else {
-                    blocks.push(Block {
-                        label: Some(label),
-                        insts: Vec::new(),
-                    });
+    #[inline]
+    fn bump(&mut self) -> Option<Token<'src>> {
+        let tok = self.tokens.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    #[inline]
+    fn eat(&mut self, expected: Token<'_>) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: Token<'_>) -> Result<(), Error> {
+        match self.bump() {
+            Some(tok) if tok == expected => Ok(()),
+            other => Err(Error::Parse(format!(
+                "expected {expected:?}, found {other:?}"
+            ))),
+        }
+    }
+
+    fn skip_attrs(&mut self) {
+        while let Some(Token::Ident(s)) = self.peek() {
+            if is_skip_keyword(s) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_to_newline(&mut self) {
+        while let Some(tok) = self.peek() {
+            if tok == Token::Newline {
+                self.pos += 1;
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn take_rest_of_line(&mut self) -> &'a [Token<'src>] {
+        let start = self.pos;
+        while let Some(tok) = self.peek() {
+            if tok == Token::Newline {
+                let end = self.pos;
+                self.pos += 1;
+                return &self.tokens[start..end];
+            }
+            self.pos += 1;
+        }
+        &self.tokens[start..self.pos]
+    }
+
+    fn skip_rest_of_inst_line(&mut self) {
+        while let Some(tok) = self.peek() {
+            if tok == Token::Newline || tok == Token::RBrace {
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_module(&mut self) -> Result<Module, Error> {
+        let mut module = Module {
+            named_types: Vec::new(),
+            globals: Vec::new(),
+            declarations: Vec::new(),
+            functions: Vec::new(),
+        };
+        while let Some(tok) = self.peek() {
+            match tok {
+                Token::Newline => {
+                    self.pos += 1;
+                }
+                Token::Ident("define") => {
+                    module.functions.push(self.parse_function()?);
+                }
+                Token::Local(name)
+                    if self.peek_at(1) == Some(Token::Eq)
+                        && self.peek_at(2) == Some(Token::Ident("type")) =>
+                {
+                    self.pos += 3;
+                    let ty = self.parse_type()?;
+                    module.named_types.push((name.to_string(), ty));
+                    self.skip_to_newline();
+                }
+                Token::Global(name) if self.peek_at(1) == Some(Token::Eq) => {
+                    self.pos += 2;
+                    let line = self.take_rest_of_line();
+                    module
+                        .globals
+                        .push(parse_global_tokens(name.to_string(), line)?);
+                }
+                Token::Ident("declare") => {
+                    self.pos += 1;
+                    let line = self.take_rest_of_line();
+                    module.declarations.push(parse_declaration_tokens(line)?);
+                }
+                _ => {
+                    self.skip_to_newline();
                 }
             }
-            Item::Inst(inst) => blocks.last_mut().unwrap().insts.push(*inst),
+        }
+        Ok(module)
+    }
+
+    fn parse_type(&mut self) -> Result<Type, Error> {
+        let base = match self.bump() {
+            Some(Token::IntTy(w)) => Type::Int(w),
+            Some(Token::Local(n)) => Type::Named(n.to_string()),
+            Some(Token::Ident("void")) => Type::Void,
+            Some(Token::Ident("ptr")) => Type::Ptr(None),
+            Some(Token::Ident("half")) => Type::Float(16),
+            Some(Token::Ident("float")) => Type::Float(32),
+            Some(Token::Ident("double")) => Type::Float(64),
+            Some(Token::LBracket) => {
+                let count = match self.bump() {
+                    Some(Token::Int(n)) if n >= 0 => n as u64,
+                    other => {
+                        return Err(Error::Parse(format!(
+                            "expected non-negative array length, found {other:?}"
+                        )));
+                    }
+                };
+                self.expect(Token::Ident("x"))?;
+                let elem = self.parse_type()?;
+                self.expect(Token::RBracket)?;
+                Type::Array(count, Box::new(elem))
+            }
+            Some(Token::LBrace) => {
+                let mut fields = Vec::new();
+                if self.peek() != Some(Token::RBrace) {
+                    loop {
+                        fields.push(self.parse_type()?);
+                        if !self.eat(Token::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Token::RBrace)?;
+                Type::Struct(fields)
+            }
+            other => {
+                return Err(Error::Parse(format!("expected LLVM type, found {other:?}")));
+            }
+        };
+        let mut ty = base;
+        while self.eat(Token::Star) {
+            ty = Type::Ptr(Some(Box::new(ty)));
+        }
+        Ok(ty)
+    }
+
+    fn parse_operand(&mut self, pending: &mut Vec<Inst>) -> Result<Operand, Error> {
+        if self.peek() == Some(Token::Ident("getelementptr")) {
+            return self.parse_inline_gep(pending);
+        }
+        self.parse_atom_operand()
+    }
+
+    fn parse_atom_operand(&mut self) -> Result<Operand, Error> {
+        match self.bump() {
+            Some(Token::Local(n)) => Ok(Operand::Ref(n.to_string())),
+            Some(Token::Int(v)) => Ok(Operand::ConstInt(v)),
+            Some(Token::Float(v)) => Ok(Operand::ConstFloat(v)),
+            Some(Token::HexFloat(bits)) => Ok(Operand::ConstFloat(f64::from_bits(bits))),
+            Some(Token::Ident("true")) => Ok(Operand::ConstInt(1)),
+            Some(Token::Ident("false")) => Ok(Operand::ConstInt(0)),
+            Some(Token::Global(n)) => Ok(Operand::Global(n.to_string())),
+            Some(Token::Ident("null")) => Ok(Operand::Null),
+            Some(Token::Ident("undef")) => Ok(Operand::Undef),
+            other => Err(Error::Parse(format!("expected operand, found {other:?}"))),
         }
     }
-    Function {
-        name,
-        ret,
-        signed_return_extension,
-        params,
-        blocks,
+
+    fn parse_inline_gep(&mut self, pending: &mut Vec<Inst>) -> Result<Operand, Error> {
+        self.expect(Token::Ident("getelementptr"))?;
+        self.skip_attrs();
+        let delimited = self.eat(Token::LParen);
+        let source = self.parse_type()?;
+        self.expect(Token::Comma)?;
+        let _base_ty = self.parse_type()?;
+        let base = self.parse_operand(pending)?;
+        let mut indices = Vec::new();
+        while self.eat(Token::Comma) {
+            let idx_ty = self.parse_type()?;
+            let idx_val = self.parse_operand(pending)?;
+            indices.push((idx_ty, idx_val));
+        }
+        if delimited {
+            self.expect(Token::RParen)?;
+            let name = format!("llvm.gep.{}", self.next_gep);
+            self.next_gep += 1;
+            pending.push(Inst::GetElementPtr {
+                result: name.clone(),
+                source,
+                base,
+                indices,
+            });
+            Ok(Operand::Ref(name))
+        } else {
+            Ok(Operand::GetElementPtr {
+                source,
+                base: Box::new(base),
+                indices,
+            })
+        }
+    }
+
+    fn parse_target(&mut self) -> Result<String, Error> {
+        match self.bump() {
+            Some(Token::Local(n)) => Ok(n.to_string()),
+            other => Err(Error::Parse(format!(
+                "expected branch target, found {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_label_dest(&mut self) -> Result<String, Error> {
+        self.expect(Token::Ident("label"))?;
+        self.parse_target()
+    }
+
+    fn parse_function(&mut self) -> Result<Function, Error> {
+        self.expect(Token::Ident("define"))?;
+        let mut signed_return_extension = None;
+        while let Some(Token::Ident(s)) = self.peek() {
+            if is_skip_keyword(s) {
+                if signed_return_extension.is_none() {
+                    signed_return_extension = signed_abi_extension(s);
+                }
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let ret = self.parse_type()?;
+        let name = match self.bump() {
+            Some(Token::Global(n)) => n.to_string(),
+            other => {
+                return Err(Error::Parse(format!(
+                    "expected function name, found {other:?}"
+                )));
+            }
+        };
+        self.expect(Token::LParen)?;
+        let mut params = Vec::new();
+        if self.peek() != Some(Token::RParen) {
+            loop {
+                let ty = self.parse_type()?;
+                let mut noundef = false;
+                while let Some(Token::Ident(s)) = self.peek() {
+                    if is_skip_keyword(s) {
+                        if s == "noundef" {
+                            noundef = true;
+                        }
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let param_name = match self.bump() {
+                    Some(Token::Local(n)) => n.to_string(),
+                    other => {
+                        return Err(Error::Parse(format!(
+                            "expected parameter name, found {other:?}"
+                        )));
+                    }
+                };
+                params.push(Param {
+                    name: param_name,
+                    ty,
+                    noundef,
+                });
+                if !self.eat(Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen)?;
+        // Skip anything between signature and `{`: attribute groups, personality, etc.
+        while let Some(tok) = self.peek() {
+            if tok == Token::LBrace {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.expect(Token::LBrace)?;
+
+        let mut blocks = vec![Block {
+            label: None,
+            insts: Vec::new(),
+        }];
+        let mut pending = Vec::new();
+        while let Some(tok) = self.peek() {
+            match tok {
+                Token::Newline => {
+                    self.pos += 1;
+                }
+                Token::RBrace => {
+                    self.pos += 1;
+                    return Ok(Function {
+                        name,
+                        ret,
+                        signed_return_extension,
+                        params,
+                        blocks,
+                    });
+                }
+                Token::Ident(s) if self.peek_at(1) == Some(Token::Colon) => {
+                    self.pos += 2;
+                    push_label(&mut blocks, s.to_string());
+                    self.skip_rest_of_inst_line();
+                }
+                Token::Int(n) if self.peek_at(1) == Some(Token::Colon) => {
+                    self.pos += 2;
+                    push_label(&mut blocks, n.to_string());
+                    self.skip_rest_of_inst_line();
+                }
+                _ => {
+                    pending.clear();
+                    let inst = self.parse_inst(&mut pending)?;
+                    let cur = blocks.last_mut().expect("entry block");
+                    cur.insts.append(&mut pending);
+                    cur.insts.push(inst);
+                    self.skip_rest_of_inst_line();
+                }
+            }
+        }
+        Err(Error::Parse(format!("unterminated function @{name}")))
+    }
+
+    fn parse_inst(&mut self, pending: &mut Vec<Inst>) -> Result<Inst, Error> {
+        let result = if let Some(Token::Local(res)) = self.peek()
+            && self.peek_at(1) == Some(Token::Eq)
+        {
+            self.pos += 2;
+            Some(res.to_string())
+        } else {
+            None
+        };
+
+        let tail_marker = if self.eat(Token::Ident("tail")) {
+            true
+        } else {
+            self.eat(Token::Ident("musttail"))
+        };
+
+        let Some(Token::Ident(opcode)) = self.bump() else {
+            return Err(Error::Parse(format!(
+                "expected instruction opcode near {:?}",
+                self.peek()
+            )));
+        };
+
+        if let Some(op) = binop_for(opcode) {
+            if let Some(result) = result
+                && !tail_marker
+            {
+                return self.parse_binary(result, op, pending);
+            }
+            return Ok(Inst::Unsupported(opcode.to_string()));
+        }
+        if let Some(op) = castop_for(opcode) {
+            if let Some(result) = result
+                && !tail_marker
+            {
+                return self.parse_cast(result, op, pending);
+            }
+            return Ok(Inst::Unsupported(opcode.to_string()));
+        }
+
+        match opcode {
+            "fneg" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                let ty = self.parse_type()?;
+                let value = self.parse_operand(pending)?;
+                Ok(Inst::FNeg { result, ty, value })
+            }
+            "icmp" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                self.eat(Token::Ident("samesign"));
+                let pred = match self.bump() {
+                    Some(Token::Ident(p)) => p.to_string(),
+                    other => {
+                        return Err(Error::Parse(format!(
+                            "expected icmp predicate, found {other:?}"
+                        )));
+                    }
+                };
+                let ty = self.parse_type()?;
+                let lhs = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let rhs = self.parse_operand(pending)?;
+                Ok(Inst::ICmp {
+                    result,
+                    pred,
+                    ty,
+                    lhs,
+                    rhs,
+                })
+            }
+            "fcmp" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                let pred = match self.bump() {
+                    Some(Token::Ident(p)) => p.to_string(),
+                    other => {
+                        return Err(Error::Parse(format!(
+                            "expected fcmp predicate, found {other:?}"
+                        )));
+                    }
+                };
+                let ty = self.parse_type()?;
+                let lhs = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let rhs = self.parse_operand(pending)?;
+                Ok(Inst::FCmp {
+                    result,
+                    pred,
+                    ty,
+                    lhs,
+                    rhs,
+                })
+            }
+            "alloca" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                self.skip_attrs();
+                let ty = self.parse_type()?;
+                let align = if self.peek() == Some(Token::Comma)
+                    && self.peek_at(1) == Some(Token::Ident("align"))
+                {
+                    self.pos += 2;
+                    match self.bump() {
+                        Some(Token::Int(v)) if v >= 0 => Some(v as u64),
+                        other => {
+                            return Err(Error::Parse(format!(
+                                "expected non-negative alignment, found {other:?}"
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok(Inst::Alloca { result, ty, align })
+            }
+            "load" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                self.skip_attrs();
+                let ty = self.parse_type()?;
+                self.expect(Token::Comma)?;
+                let _ptr_ty = self.parse_type()?;
+                let ptr = self.parse_operand(pending)?;
+                Ok(Inst::Load { result, ty, ptr })
+            }
+            "store" if result.is_none() && !tail_marker => {
+                self.skip_attrs();
+                let ty = self.parse_type()?;
+                let value = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let _ptr_ty = self.parse_type()?;
+                let ptr = self.parse_operand(pending)?;
+                Ok(Inst::Store { ty, value, ptr })
+            }
+            "getelementptr" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                self.skip_attrs();
+                let source = self.parse_type()?;
+                self.expect(Token::Comma)?;
+                let _base_ty = self.parse_type()?;
+                let base = self.parse_operand(pending)?;
+                let mut indices = Vec::new();
+                while self.peek() == Some(Token::Comma) {
+                    // Stop before trailing metadata / keywords that are not types.
+                    let saved = self.pos;
+                    self.pos += 1;
+                    if let Ok(idx_ty) = self.parse_type()
+                        && let Ok(idx_val) = self.parse_operand(pending)
+                    {
+                        indices.push((idx_ty, idx_val));
+                    } else {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+                Ok(Inst::GetElementPtr {
+                    result,
+                    source,
+                    base,
+                    indices,
+                })
+            }
+            "phi" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                let ty = self.parse_type()?;
+                let mut incoming = Vec::new();
+                loop {
+                    self.expect(Token::LBracket)?;
+                    let val = self.parse_operand(pending)?;
+                    self.expect(Token::Comma)?;
+                    let label = self.parse_target()?;
+                    self.expect(Token::RBracket)?;
+                    incoming.push((val, label));
+                    if !self.eat(Token::Comma) {
+                        break;
+                    }
+                }
+                Ok(Inst::Phi {
+                    result,
+                    ty,
+                    incoming,
+                })
+            }
+            "select" => {
+                let Some(result) = result else {
+                    return Ok(Inst::Unsupported(opcode.to_string()));
+                };
+                self.skip_attrs();
+                let _cond_ty = self.parse_type()?;
+                let cond = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let ty = self.parse_type()?;
+                let if_true = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let _false_ty = self.parse_type()?;
+                let if_false = self.parse_operand(pending)?;
+                Ok(Inst::Select {
+                    result,
+                    cond,
+                    ty,
+                    if_true,
+                    if_false,
+                })
+            }
+            "br" if result.is_none() && !tail_marker => {
+                if self.eat(Token::Ident("label")) {
+                    let dest = self.parse_target()?;
+                    Ok(Inst::Br { dest })
+                } else {
+                    let _cond_ty = self.parse_type()?;
+                    let cond = self.parse_operand(pending)?;
+                    self.expect(Token::Comma)?;
+                    let if_true = self.parse_label_dest()?;
+                    self.expect(Token::Comma)?;
+                    let if_false = self.parse_label_dest()?;
+                    Ok(Inst::CondBr {
+                        cond,
+                        if_true,
+                        if_false,
+                    })
+                }
+            }
+            "switch" if result.is_none() && !tail_marker => {
+                let ty = self.parse_type()?;
+                let value = self.parse_operand(pending)?;
+                self.expect(Token::Comma)?;
+                let default = self.parse_label_dest()?;
+                self.expect(Token::LBracket)?;
+                let mut cases = Vec::new();
+                loop {
+                    while self.eat(Token::Newline) {}
+                    if self.eat(Token::RBracket) {
+                        break;
+                    }
+                    let _case_ty = self.parse_type()?;
+                    let case_val = match self.bump() {
+                        Some(Token::Int(v)) => v,
+                        Some(Token::Ident("true")) => 1,
+                        Some(Token::Ident("false")) => 0,
+                        other => {
+                            return Err(Error::Parse(format!(
+                                "expected switch case value, found {other:?}"
+                            )));
+                        }
+                    };
+                    self.expect(Token::Comma)?;
+                    let dest = self.parse_label_dest()?;
+                    cases.push((case_val, dest));
+                }
+                Ok(Inst::Switch {
+                    ty,
+                    value,
+                    default,
+                    cases,
+                })
+            }
+            "ret" if result.is_none() && !tail_marker => {
+                if self.eat(Token::Ident("void")) {
+                    Ok(Inst::Ret { value: None })
+                } else {
+                    let ty = self.parse_type()?;
+                    let op = self.parse_operand(pending)?;
+                    Ok(Inst::Ret {
+                        value: Some((ty, op)),
+                    })
+                }
+            }
+            "call" => {
+                self.skip_attrs();
+                let ret = self.parse_type()?;
+                // Skip optional function pointer signature / attributes before callee.
+                while let Some(tok) = self.peek() {
+                    if matches!(tok, Token::Global(_) | Token::Local(_)) {
+                        break;
+                    }
+                    if tok == Token::Newline || tok == Token::RBrace {
+                        return Err(Error::Parse("missing call callee".into()));
+                    }
+                    self.pos += 1;
+                }
+                let callee = match self.bump() {
+                    Some(Token::Global(n)) => Operand::Global(n.to_string()),
+                    Some(Token::Local(n)) => Operand::Ref(n.to_string()),
+                    other => {
+                        return Err(Error::Parse(format!(
+                            "expected call callee, found {other:?}"
+                        )));
+                    }
+                };
+                self.expect(Token::LParen)?;
+                let mut args = Vec::new();
+                if self.peek() != Some(Token::RParen) {
+                    loop {
+                        let arg_ty = self.parse_type()?;
+                        let mut signed_extension = None;
+                        while let Some(Token::Ident(s)) = self.peek() {
+                            if is_skip_keyword(s) {
+                                if signed_extension.is_none() {
+                                    signed_extension = signed_abi_extension(s);
+                                }
+                                self.pos += 1;
+                            } else if s == "align" {
+                                self.pos += 1;
+                                let _ = self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        let value = self.parse_operand(pending)?;
+                        args.push(CallArgument {
+                            ty: arg_ty,
+                            value,
+                            signed_extension,
+                        });
+                        if !self.eat(Token::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Token::RParen)?;
+                Ok(Inst::Call {
+                    result,
+                    ret,
+                    callee,
+                    args,
+                })
+            }
+            _ => Ok(Inst::Unsupported(opcode.to_string())),
+        }
+    }
+
+    fn parse_binary(
+        &mut self,
+        result: String,
+        mut op: BinOp,
+        pending: &mut Vec<Inst>,
+    ) -> Result<Inst, Error> {
+        let mut no_signed_wrap = false;
+        let mut no_unsigned_wrap = false;
+        while let Some(Token::Ident(s)) = self.peek() {
+            if is_skip_keyword(s) {
+                match s {
+                    "nsw" => no_signed_wrap = true,
+                    "nuw" => no_unsigned_wrap = true,
+                    // Disjoint inputs have no carries; overlapping bits produce LLVM poison.
+                    "disjoint" if matches!(op, BinOp::Or) => op = BinOp::Add,
+                    _ => {}
+                }
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let ty = self.parse_type()?;
+        let lhs = self.parse_operand(pending)?;
+        self.expect(Token::Comma)?;
+        let rhs = self.parse_operand(pending)?;
+        Ok(Inst::Binary {
+            result,
+            op,
+            no_signed_wrap,
+            no_unsigned_wrap,
+            ty,
+            lhs,
+            rhs,
+        })
+    }
+
+    fn parse_cast(
+        &mut self,
+        result: String,
+        op: CastOp,
+        pending: &mut Vec<Inst>,
+    ) -> Result<Inst, Error> {
+        let non_negative = self.eat(Token::Ident("nneg"));
+        self.skip_attrs();
+        let from = self.parse_type()?;
+        let value = self.parse_operand(pending)?;
+        self.expect(Token::Ident("to"))?;
+        let to = self.parse_type()?;
+        Ok(Inst::Cast {
+            result,
+            op,
+            non_negative,
+            from,
+            value,
+            to,
+        })
+    }
+}
+
+fn push_label(blocks: &mut Vec<Block>, label: String) {
+    let entry_empty = blocks.len() == 1 && blocks[0].label.is_none() && blocks[0].insts.is_empty();
+    if entry_empty {
+        blocks[0].label = Some(label);
+    } else {
+        blocks.push(Block {
+            label: Some(label),
+            insts: Vec::new(),
+        });
     }
 }
 
@@ -825,21 +889,9 @@ fn parse_type_tokens(tokens: &[Token<'_>]) -> Result<Type, Error> {
 }
 
 fn type_prefix(tokens: &[Token<'_>]) -> Result<(Type, usize), Error> {
-    let spanned = tokens
-        .iter()
-        .cloned()
-        .enumerate()
-        .map(|(index, token)| (token, Span::from(index..index + 1)))
-        .collect::<Vec<_>>();
-    let eoi = Span::from(tokens.len()..tokens.len());
-    let input = spanned.as_slice().map(eoi, |(token, span)| (token, span));
-    type_parser()
-        .then(any().repeated().collect::<Vec<_>>())
-        .then_ignore(end())
-        .parse(input)
-        .into_result()
-        .map(|(ty, remainder)| (ty, tokens.len() - remainder.len()))
-        .map_err(|errors| Error::Parse(format!("invalid type: {errors:?}")))
+    let mut cursor = Cursor::new(tokens);
+    let ty = cursor.parse_type()?;
+    Ok((ty, cursor.pos))
 }
 
 fn parse_declaration_tokens(tokens: &[Token<'_>]) -> Result<Declaration, Error> {
@@ -887,23 +939,6 @@ fn parse_declaration_tokens(tokens: &[Token<'_>]) -> Result<Declaration, Error> 
         params,
         variadic,
     })
-}
-
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    let mut depth = 0;
-    for (relative, byte) in text[open..].bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(open + relative);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn parse_global_tokens(name: String, tokens: &[Token<'_>]) -> Result<Global, Error> {

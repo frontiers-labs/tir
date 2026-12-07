@@ -6,9 +6,9 @@
 //! means a generated op carries a table of [`SymSource`]s and one call per
 //! effect instead of an inlined copy of the interpreter plumbing.
 
-use crate::attributes::AttributeValue;
 use crate::backend::regalloc::RegClassId;
 use crate::backend::{InstrInfo, MachineContext, MachineMemory, SimTrap};
+use crate::expr::ExprView;
 
 mod footprint;
 mod frame;
@@ -46,7 +46,7 @@ fn register_phys(
 ) -> Result<(RegClassId, u16), SimTrap> {
     // Execution runs on instructions whose registers are physical: decoded or
     // assembled input, or emitted code read back through its assignment.
-    crate::backend::register_attr(instance, name).ok_or(SimTrap::MissingAttribute {
+    crate::backend::register_operand(instance, name).ok_or(SimTrap::MissingAttribute {
         op: mnemonic,
         attribute: name,
     })
@@ -82,14 +82,16 @@ pub fn init_syms(
                 tir::sem::value_from_raw_bits(machine.read_register_bits(class.name(), index)?)
             }
             SymSource::IntAttr(name, width) => {
-                let value = instance
-                    .attr(name)
-                    .as_ref()
-                    .and_then(AttributeValue::as_int)
-                    .ok_or(SimTrap::MissingAttribute {
-                        op: mnemonic,
-                        attribute: name,
-                    })?;
+                let value = match instance.field_view(name) {
+                    Some(ExprView::Int(v)) => v,
+                    Some(ExprView::Bits(b)) => b.to_u64() as i64,
+                    _ => {
+                        return Err(SimTrap::MissingAttribute {
+                            op: mnemonic,
+                            attribute: name,
+                        });
+                    }
+                };
                 tir::sem::int_value_signed(*width, value)
             }
             SymSource::IsaParam(name, default) => {

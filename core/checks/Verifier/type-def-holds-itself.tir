@@ -2,10 +2,10 @@
 
 // A type cannot hold itself by value; through a pointer it can.
 
-module {
-  type.def !Fine = !struct<{next: !ptr.p<!Fine>}>
-  type.def !Bad = !struct<{inner: !struct<{again: !Bad}>}>
-  module_end
-}
+builtin.module({
+  type.def("Fine", none, none, some(!struct<{next: !ptr.p<!Fine>}>))
+  type.def("Bad", none, none, some(!struct<{inner: !struct<{again: !Bad}>}>))
+  builtin.module_end
+})
 
 // CHECK: type `!Bad` contains itself by value

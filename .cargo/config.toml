@@ -5,7 +5,7 @@ xtask = "run --package xtask --"
 [target.'cfg(target_os = "linux")']
 # The parallel frontend shortens the generated backends, which gate every
 # build that follows a core edit.
-rustflags = ["-C", "link-arg=-fuse-ld=mold", "-Zunstable-options", "--jobs-frontend=0"]
+rustflags = ["-C", "link-arg=-fuse-ld=mold", "-C", "link-arg=-Wl,-z,pack-relative-relocs", "-Zunstable-options", "--jobs-frontend=0"]
 
 # Every cargo command resolves features for the whole workspace, so cargo xtask,
 # cargo build -p and cargo bench reuse the crates a workspace build compiled

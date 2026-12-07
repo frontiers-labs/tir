@@ -7,6 +7,6 @@ _exit:
     addi x17, x0, 93  # ECALL: exit
     ecall
 
-# CHECK: riscv.addi {rd = x10, rs1 = x0, imm = 0}
-# CHECK-NEXT: riscv.addi {rd = x17, rs1 = x0, imm = 93}
-# CHECK-NEXT: ecall
+# CHECK: riscv.addi(#asm.phys_reg("riscv", "GPR", 10), #asm.phys_reg("riscv", "GPR", 0), 0)
+# CHECK-NEXT: riscv.addi(#asm.phys_reg("riscv", "GPR", 17), #asm.phys_reg("riscv", "GPR", 0), 93)
+# CHECK-NEXT: riscv.ecall

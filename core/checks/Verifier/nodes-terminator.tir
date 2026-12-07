@@ -5,12 +5,13 @@
 // An unordered region has no control to transfer, so it has no place for a
 // terminator.
 
-module {
-  %fn_a = func.func @a(%0: !i32) -> !i32 {
-    func.return %0
+builtin.module({
+  %fn_a = func.func("a", !i32, {
+    (%0: !i32):
+    func.return(some(%0), [])
     -> %0
-  }
-  module_end
-}
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: failed typechecking: terminator in unordered region

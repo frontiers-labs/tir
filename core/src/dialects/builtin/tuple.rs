@@ -4,8 +4,6 @@ use crate::parse::common::Cursor;
 use crate::ty::{Terms, TypeArg, TypeSpelling};
 use crate::{Context, Error, Operation, TypeId};
 
-use crate as tir;
-
 /// `builtin.tuple<[T]>`, written `!tuple<!a, !b>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TupleType(Vec<TypeId>);
@@ -72,13 +70,15 @@ pub(crate) fn type_list(arg: Option<TypeArg>) -> Vec<TypeId> {
         .collect()
 }
 
-__cdsl_builtin_MakeTupleOp!();
+pub use super::generated::{
+    MakeTupleOp, MakeTupleOpBuilder, TupleGetOp, TupleGetOpBuilder, make_tuple, tuple_get,
+};
 
 impl crate::Speculatable for MakeTupleOp {}
-
-__cdsl_builtin_TupleGetOp!();
+crate::register_op_interface!(MakeTupleOp, crate::Speculatable);
 
 impl crate::Speculatable for TupleGetOp {}
+crate::register_op_interface!(TupleGetOp, crate::Speculatable);
 
 impl TupleGetOp {
     pub fn tuple(&self) -> crate::ValueId {

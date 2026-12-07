@@ -6,7 +6,7 @@
 
 int load_unsigned(int *p, unsigned u) { return p[u]; }
 
-// CHECK-LABEL: func.func @load_unsigned
-// CHECK: %[[INDEX:[0-9]+]] = extui %{{[0-9]+}} : !i64
-// CHECK: %[[OFFSET:[0-9]+]] = muli %[[INDEX]], %{{[0-9]+}} : !i64
-// CHECK: ptr.ptradd %{{[0-9]+}}, %[[OFFSET]] : !ptr.p
+// CHECK-LABEL: func.func("load_unsigned",
+// CHECK: %[[INDEX:[0-9]+]] = builtin.extui(%{{[0-9]+}}) : !i64
+// CHECK: %[[OFFSET:[0-9]+]] = builtin.muli(%[[INDEX]], %{{[0-9]+}}) : !i64
+// CHECK: ptr.ptradd(%{{[0-9]+}}, %[[OFFSET]]) : !ptr.p

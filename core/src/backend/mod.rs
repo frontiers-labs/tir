@@ -1,6 +1,5 @@
-use tir::attributes::AttributeValue::{Array, UInt};
+use tir::expr::ExprView;
 use tir::helpers::dialect;
-use tir::parse::common::Cursor;
 
 pub mod abi;
 pub mod asm_desc;
@@ -34,9 +33,11 @@ pub use target::{
 pub use target_boilerplate::{apply_mattr, normalize_name};
 
 pub use registers::{
-    ASSIGNMENT_ATTR, CLOBBERS_ATTR, OpRegs, PINS_ATTR, PhysReg, RegAssignment, RegClassType,
-    SPILL_SLOTS_ATTR, USES_ATTR, execution_regs, op_regs, phys_attr, reg_class_type_parser,
-    register_attr, slot_pin, spill_slots_of, type_class, value_class,
+    ASSIGNMENT_KEY, CLOBBERS_KEY, ImplicitReg, OpRegs, PHYS_REG_TERM, PINS_KEY, PhysReg,
+    REG_ASSIGN_TERM, RegAssignment, RegClassType, RegRole, SLOT_PIN_TERM, SPILL_SLOT_TERM,
+    SPILL_SLOTS_KEY, USES_KEY, decode_phys_expr, decode_phys_view, execution_regs, op_regs,
+    phys_expr, reg_class_type_parser, register_operand, slot_pin, spill_slots_of, type_class,
+    value_class,
 };
 
 pub use block_layout::MachineBlockLayoutPass;
@@ -48,7 +49,6 @@ pub use lexer::Token;
 pub use lexer::lex;
 pub use parser::{AsmInstructionParser, AsmParser};
 pub use printer::{AsmPrintError, AsmPrinter};
-use tir::attributes::{AttributeValue, NamedAttribute, RegisterAttr};
 use tir::sem::{AtomicRmwOp, MemOrdering};
 use tir::utils::APInt;
 
@@ -364,10 +364,10 @@ pub struct InstrInfo {
     pub width_bytes: (u8, u8),
     pub control_flow: ControlFlow,
     pub program: exec::Program,
-    /// Physical register attributes in the assembly form and their access roles.
-    pub register_attrs: &'static [(&'static str, tir::attributes::AttributeRole)],
+    /// Physical register operands in the assembly form and their access roles.
+    pub register_operands: &'static [(&'static str, RegRole)],
     /// Fixed registers the behavior touches without naming them in an operand.
-    pub implicit_regs: &'static [tir::attributes::ImplicitReg],
+    pub implicit_regs: &'static [ImplicitReg],
     /// FP flag accumulations that an out-of-order scheduler may rename independently.
     pub implicit_or_updates: &'static [PhysReg],
     /// A plain register-to-register copy recognized from the TMDL behavior.
@@ -396,7 +396,7 @@ impl InstrInfo {
         width_bytes: (0, 0),
         control_flow: ControlFlow::None,
         program: exec::Program::Unsupported("instruction has no behavior"),
-        register_attrs: &[],
+        register_operands: &[],
         implicit_regs: &[],
         implicit_or_updates: &[],
         copy: None,
@@ -449,14 +449,52 @@ impl InstrInfo {
             .copied()
             .unwrap_or(sched::InstrSchedClass::DEFAULT)
     }
+
+    /// How many bytes this instruction encodes to for `instance`, falling back
+    /// to the widest declared encoding when no shape matches.
+    pub fn width_bytes_for(&self, instance: &tir::OpHandle) -> u8 {
+        match self.encode {
+            Some(spec) => binary::encoded_width(instance, spec, &RegAssignment::default()),
+            None => self.width_bytes.1,
+        }
+    }
+}
+
+/// Build the memory resource effect entry for a machine op that touches memory.
+pub fn memory_resource_effects(
+    op: &tir::OpHandle,
+    writes_memory: bool,
+) -> Vec<tir::ResourceEffect> {
+    let resource = tir::builtin::StateResource::Memory;
+    let access = if writes_memory {
+        tir::ResourceAccess::Change
+    } else {
+        tir::ResourceAccess::Read
+    };
+    let view = op.context.view();
+    let matches_resource = |value: &tir::ValueId| {
+        tir::builtin::StateType::view(view.get_value(*value).ty()).map(|state| state.resource())
+            == Some(resource)
+    };
+    vec![tir::ResourceEffect {
+        resource,
+        access,
+        observed: op
+            .state_operands()
+            .into_iter()
+            .filter(matches_resource)
+            .collect(),
+        produced: op
+            .state_results()
+            .into_iter()
+            .filter(matches_resource)
+            .collect(),
+    }]
 }
 
 pub trait MachineInstruction {
     fn info(&self) -> &'static InstrInfo;
     fn instance(&self) -> &tir::OpHandle;
-    fn assembly_layout(&self) -> Option<&'static tir::schema::OpLayout> {
-        None
-    }
     fn verify_immediates(&self, _context: &tir::Context) -> Result<(), tir::Error> {
         Ok(())
     }
@@ -477,11 +515,7 @@ pub trait MachineInstruction {
     /// Operands still holding values (before register allocation) select no
     /// shape, and the widest is reported.
     fn width_bytes(&self) -> u8 {
-        let info = self.info();
-        match info.encode {
-            Some(spec) => binary::encoded_width(self.instance(), spec, &RegAssignment::default()),
-            None => info.width_bytes.1,
-        }
+        self.info().width_bytes_for(self.instance())
     }
     fn execute(&self, machine: &mut dyn MachineContext) -> Result<(), SimTrap> {
         exec::run(self.instance(), self.info(), machine)
@@ -491,153 +525,22 @@ pub trait MachineInstruction {
     }
 }
 
-/// Print instruction data as SSA and physical operands as assembly attributes.
+/// Print a machine operation in generic attribute-free syntax.
 pub fn print_machine_op<T: tir::Operation + MachineInstruction>(
     fmt: &mut tir::IRFormatter,
     op: &T,
 ) -> Result<(), std::fmt::Error> {
-    let handle = op.handle();
-    let context = &handle.context;
-    tir::region_format::print_result_prefix(fmt, handle)?;
-    fmt.write(format!("{}.{}", T::dialect(), T::name()))?;
-    let values = handle.value_operands();
-    if !values.is_empty() {
-        fmt.write(" ")?;
-        tir::region_format::print_value_list(fmt, &values)?;
-    }
-    tir::region_format::print_state_operands(fmt, handle)?;
-    let mut attributes = op.attributes();
-    attributes.retain(
-        |attr| match (context.resolve(attr.name).as_str(), &attr.value) {
-            ("operand_segment_sizes", Array(sizes)) => sizes
-                .iter()
-                .take(values.len())
-                .any(|n| n.as_int() == Some(0)),
-            _ => true,
-        },
-    );
-    attributes.sort_by_key(|a| !matches!(a.value, AttributeValue::Register(_)));
-    let mut first = true;
-    let open = |fmt: &mut tir::IRFormatter, first: &mut bool| {
-        let text = if *first { " {" } else { ", " };
-        *first = false;
-        fmt.write(text)
-    };
-    for attr in attributes {
-        let name = context.resolve(attr.name);
-        open(fmt, &mut first)?;
-        fmt.write(format!("{name} = "))?;
-        match &attr.value {
-            AttributeValue::Register(RegisterAttr::Physical { class, index })
-                if op.info().asm.is_some_and(|desc| {
-                    desc.parse.iter().any(|step| {
-                        matches!(step, asm_desc::ParseStep::Register(field, expected, _) if *field == name && expected == class)
-                    })
-                }) => print_register(fmt, *class, *index)?,
-            value => value.print(fmt, context)?,
-        }
-    }
-    if !first {
-        fmt.write("}")?;
-    }
-    if let Some((fallthrough, _)) = context.view().op_successors(handle.id).get(1) {
-        fmt.write(format!(" ^bb{}", fmt.region_block_number(*fallthrough)))?;
-    }
-    for (index, result) in handle.value_results().iter().enumerate() {
-        fmt.write(if index == 0 { " : " } else { ", " })?;
-        context
-            .registry()
-            .print_type(context.view().get_value(*result).ty(), fmt)?;
-    }
+    tir::operation::print_generic_op(op.handle(), fmt)?;
     fmt.write("\n")
 }
 
-/// Parse the instruction-specific IR syntax emitted by [`print_machine_op`].
+/// Parse a machine operation in generic attribute-free syntax.
 pub fn parse_machine_op<T: tir::Operation>(
     parser: &mut tir::parse::text::Parser,
     context: &tir::Context,
-    info: &InstrInfo,
+    _info: &InstrInfo,
 ) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)> {
-    let mut operands = Vec::new();
-    while let Some(name) = parser.parse_value_ref() {
-        operands.push(parser.resolve_value(context, name));
-        if !parser.parse_token(",") {
-            break;
-        }
-    }
-    let value_count = operands.len();
-    operands.extend(parser.parse_state_operands(context)?);
-    let mut attributes = parser
-        .parse_delimited("{", "}", |parser| {
-            let name = parser
-                .parse_attribute_name()
-                .ok_or((parser.span(), tir::Error::ExpectedToken("attribute name")))?;
-            if !parser.parse_token("=") {
-                return Err((parser.span(), tir::Error::ExpectedToken("=")));
-            }
-            let value = if let Some(value) = parser.parse_attribute_value(context)? {
-                value
-            } else {
-                let register = parser
-                    .parse_ident()
-                    .ok_or((parser.span(), tir::Error::ExpectedType))?;
-                let desc = info.asm.ok_or((parser.span(), tir::Error::ExpectedType))?;
-                let (class, parse) = desc
-                    .parse
-                    .iter()
-                    .find_map(|step| match step {
-                        asm_desc::ParseStep::Register(field, class, parse) if *field == name => {
-                            Some((*class, *parse))
-                        }
-                        _ => None,
-                    })
-                    .ok_or((parser.span(), tir::Error::ExpectedType))?;
-                let index = parse(&mut tir::parse::tokens::Parser::new(&[Token::Ident(
-                    register,
-                )]))
-                .ok_or((parser.span(), tir::Error::ExpectedType))?;
-                AttributeValue::Register(RegisterAttr::Physical { class, index })
-            };
-            Ok(NamedAttribute::new(context.intern(&name), value))
-        })?
-        .unwrap_or_default();
-    let segments = context.intern("operand_segment_sizes");
-    if !attributes.iter().any(|attr| attr.name == segments)
-        && let Some(schema) = crate::OP_SCHEMAS
-            .iter()
-            .find(|s| s.dialect == T::dialect() && s.name == T::name())
-    {
-        let sizes = schema.operands.iter().enumerate().map(|(index, field)| {
-            UInt(if field.variadic {
-                (operands.len() - value_count) as u64
-            } else {
-                u64::from(index < value_count)
-            })
-        });
-        attributes.push(NamedAttribute::new(segments, Array(sizes.collect())));
-    }
-    let mut results = Vec::new();
-    if parser.parse_token(":") {
-        loop {
-            let ty = parser
-                .parse_type(context)?
-                .ok_or((parser.span(), tir::Error::ExpectedType))?;
-            results.push(context.builder().create_value(ty, None).id());
-            if !parser.parse_token(",") {
-                break;
-            }
-        }
-    }
-    Ok(T::from_op_instance_dyn(
-        tir::NewOp::new::<T>(
-            context.clone(),
-            operands,
-            results,
-            Vec::new(),
-            tir::NewOpParts { attributes },
-        )
-        .insert(context, tir::InsertionPoint::Root),
-    ))
+    tir::parse::ir::parse_generic_op::<T>(parser, context)
 }
 
 /// Whether the operation exists only to name a memory state: the root of a
@@ -649,55 +552,47 @@ pub fn names_memory_state(op: &tir::OpHandle) -> bool {
         || op.is::<tir::state::SplitOp>()
 }
 
-fn print_register(
-    fmt: &mut tir::IRFormatter,
-    class: tir::backend::regalloc::RegClassId,
-    index: u16,
-) -> Result<(), std::fmt::Error> {
-    match (class.print_name)(index, false) {
-        Some(name) => fmt.write(name),
-        None => fmt.write(format!("{}[{}]", class.name(), index)),
-    }
-}
-
-/// Print a virtual branch/terminator op for debugging: its mnemonic, operands as
-/// `%N`, then each block-reference attribute as `^bbN`. Shared by the targets'
-/// virtual branch ops so successor formatting is not duplicated per target.
+/// Print a virtual branch/terminator op for debugging.
 pub fn print_branch<T: tir::Operation>(
     fmt: &mut tir::IRFormatter,
     op: &T,
 ) -> Result<(), std::fmt::Error> {
-    fmt.write(format!("{}.{}", T::dialect(), T::name()))?;
-    for (i, value) in op.operands().iter().enumerate() {
-        fmt.write(if i == 0 { " " } else { ", " })?;
-        fmt.write(format!("%{}", value.number()))?;
-    }
-    for attr in op.attributes() {
-        if let AttributeValue::Block(block) = &attr.value {
-            fmt.write(format!(" ^bb{}", fmt.region_block_number(*block)))?;
-        }
-    }
+    tir::operation::print_generic_op(op.handle(), fmt)?;
     fmt.write("\n")
 }
 
 /// The successor blocks a branch-shaped op transfers control to: every block
-/// referenced by one of its attributes. Target branch instructions store their
-/// destination as an `AttributeValue::Block` (the immediate operand rewritten by
-/// branch selection); the virtual branch op carries its `dest` the same way. A
-/// register-indirect or return transfer references no block and so has no static
-/// successors. Shared by the generated `Terminator` impls.
+/// referenced by one of its typed operands (directly or inside `cfg.target`).
 pub fn branch_successors(op: &dyn tir::Operation) -> Vec<tir::BlockId> {
     let edges = op.handle().context.view().op_successors(op.id());
     if !edges.is_empty() {
         return edges.into_iter().map(|(block, _)| block).collect();
     }
-    op.attributes()
-        .iter()
-        .filter_map(|attr| match &attr.value {
-            AttributeValue::Block(block) => Some(*block),
-            _ => None,
-        })
-        .collect()
+    let ctx = &op.handle().context;
+    let ir = ctx.view();
+    let mut blocks = Vec::new();
+    for expr in op.expr_operands() {
+        collect_expr_blocks(&ir, expr, &mut blocks);
+    }
+    blocks
+}
+
+fn collect_expr_blocks(ir: &tir::IrView<'_>, expr: tir::ExprId, out: &mut Vec<tir::BlockId>) {
+    match ir.expr(expr) {
+        ExprView::Block(b) => out.push(b),
+        ExprView::Option(Some(inner)) => collect_expr_blocks(ir, inner, out),
+        ExprView::List(items) => {
+            for &item in items.iter() {
+                collect_expr_blocks(ir, item, out);
+            }
+        }
+        ExprView::Term { args, .. } => {
+            for &arg in args.iter() {
+                collect_expr_blocks(ir, arg, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn fallthrough_branch(
@@ -725,16 +620,19 @@ pub(crate) fn fallthrough_branch(
     None
 }
 
-/// The integer an attribute holds. Reading through an [`tir::OpHandle`], which
-/// is not a [`tir::Operation`], goes through here.
-pub fn as_int_attr(attribute: Option<AttributeValue>) -> Option<i64> {
-    attribute.as_ref().and_then(AttributeValue::as_int)
+/// Extract an integer from a typed expression view.
+pub fn as_int_expr(expr: Option<ExprView>) -> Option<i64> {
+    match expr? {
+        ExprView::Int(v) => Some(v),
+        ExprView::Bits(b) => Some(b.to_u64() as i64),
+        _ => None,
+    }
 }
 
-/// The string an attribute holds.
-pub fn as_string_attr(attribute: Option<AttributeValue>) -> Option<String> {
-    match attribute? {
-        AttributeValue::Str(value) => Some(value.into_string()),
+/// Extract a string from a typed expression view.
+pub fn as_string_expr(context: &tir::Context, expr: Option<ExprView>) -> Option<String> {
+    match expr? {
+        ExprView::String(sym) => Some(context.resolve(sym)),
         _ => None,
     }
 }

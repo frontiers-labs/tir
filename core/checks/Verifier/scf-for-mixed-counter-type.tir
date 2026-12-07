@@ -4,13 +4,15 @@
 // the counter's arithmetic — and so its trip count — undefined, so they fail
 // verification.
 
-module {
-  %fn_bad = func.func @bad(%0: !i32, %1: !i64, %2: !i32) -> !i32 {
-    %i1_end = scf.ordered_for %i1 = %0 to %1 step %2 {
+builtin.module({
+  %fn_bad = func.func("bad", !i32, {
+    ^bb0(%0: !i32, %1: !i64, %2: !i32):
+    %i1_end = scf.ordered_for(%0, %1, %2, {
+      (%i1: !i32):
       scf.yield
-    }
-    %3 = constant {value = 0} : !i32
-    func.return %3
-  }
-  module_end
-}
+    }) : !i32
+    %3 = builtin.constant(0) : !i32
+    func.return(some(%3), [])
+  }) : !fn<(!i32, !i64, !i32) -> !i32>
+  builtin.module_end
+})

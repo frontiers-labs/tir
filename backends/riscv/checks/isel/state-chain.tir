@@ -4,22 +4,24 @@
 // the store observes the first load's output state and the second load observes
 // the store's output state, preserving every state SSA edge through selection.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !i32) -> !i32 {
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !i32):
     %s0 = state.entry_state : !state<memory>
-    %2, %s1 = ptr.load %0 state(%s0) : !i32
-    %s2 = ptr.store %1, %0 state(%s1)
-    %3, %s3 = ptr.load %0 state(%s2) : !i32
-    %4 = addi %2, %3 : !i32
-    func.return %4 state(%s3)
-  }
-  module_end
-}
+    %2, %s1 = ptr.load(%0, false, %s0) : (!i32, !state<memory>)
+    %s2 = ptr.store(%1, %0, false, %s1) : !state<memory>
+    %3, %s3 = ptr.load(%0, false, %s2) : (!i32, !state<memory>)
+    %4 = builtin.addi(%2, %3, none, none) : !i32
+    func.return(some(%4), [%s3])
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("f",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32):
 // CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[L1:[0-9]+]], %[[S1:[0-9]+]] = riscv.{{(c\.)?}}lw %[[P]] state(%[[ENTRY]]) {imm = 0} : !riscv.GPR{{C?}}
-// CHECK-NEXT: %[[S2:[0-9]+]] = riscv.{{(c\.)?}}sw %[[P]], %[[V]] state(%[[S1]]) {imm = 0}
-// CHECK-NEXT: %[[L2:[0-9]+]], %[[S3:[0-9]+]] = riscv.{{(c\.)?}}lw %[[P]] state(%[[S2]]) {imm = 0} : !riscv.GPR{{C?}}
-// CHECK-NEXT: %[[SUM:[0-9]+]] = riscv.{{(c\.)?}}addw %[[L1]], %[[L2]] : !riscv.GPR{{C?}}
-// CHECK-NEXT: func.return %[[SUM]] state(%[[S3]])
+// CHECK-NEXT: %[[L1:[0-9]+]], %[[S1:[0-9]+]] = riscv.{{(c\.)?}}lw(%[[P]], 0, %[[ENTRY]]) : (!riscv.GPR{{C?}}, !state<memory>)
+// CHECK-NEXT: %[[S2:[0-9]+]] = riscv.{{(c\.)?}}sw(%[[P]], %[[V]], 0, %[[S1]]) : !state<memory>
+// CHECK-NEXT: %[[L2:[0-9]+]], %[[S3:[0-9]+]] = riscv.{{(c\.)?}}lw(%[[P]], 0, %[[S2]]) : (!riscv.GPR{{C?}}, !state<memory>)
+// CHECK-NEXT: %[[SUM:[0-9]+]] = riscv.{{(c\.)?}}addw(%[[L1]], %[[L2]]) : !riscv.GPR{{C?}}
+// CHECK-NEXT: func.return(some(%[[SUM]]), [%[[S3]]])

@@ -1,7 +1,7 @@
-use crate::{OpId, Pass, PassError};
-use tir_egglog::Executable;
+//! RVSDG-to-CFG destructuring pass (`core/defs/passes/destructure.glog`).
 
-#[allow(dead_code)]
+use crate::{CompiledPass, OpId, Pass, PassError};
+
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/destructure.rs"));
 }
@@ -23,9 +23,7 @@ impl Pass for DestructurePass {
         "destructure"
     }
 
-    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
-        Ok(generated::run(generated::OperationId::from_raw(
-            root.number(),
-        )))
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        CompiledPass::from_bitcode(generated::BITCODE, Vec::new())
     }
 }

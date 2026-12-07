@@ -5,36 +5,41 @@
 // each: the arm that leaves a chain alone hands back the state it was entered
 // on.
 
-module {
-  %fn_f = func.func @f(%c: !i32) -> !i32 {
-    %a = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %b = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    %two = constant {value = 2} : !i32
-    ptr.store %zero, %a
-    ptr.store %zero, %b
-    %t = cmpi %c, %zero {predicate = "ne"} : !i1
-    cfg.cond_br %t, ^then, ^else
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%c: !i32):
+    %a = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %b = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    %two = builtin.constant(2) : !i32
+    ptr.store(%zero, %a, false)
+    ptr.store(%zero, %b, false)
+    %t = builtin.cmpi(%c, %zero, #builtin.int_pred("ne")) : !i1
+    cfg.cond_br(%t, #cfg.target(^then, []), #cfg.target(^else, []))
   ^then:
-    ptr.store %one, %a
-    cfg.br ^join
+    ptr.store(%one, %a, false)
+    cfg.br(#cfg.target(^join, []))
   ^else:
-    ptr.store %two, %b
-    cfg.br ^join
+    ptr.store(%two, %b, false)
+    cfg.br(#cfg.target(^join, []))
   ^join:
-    %x = ptr.load %a : !i32
-    %y = ptr.load %b : !i32
-    %s = addi %x, %y : !i32
-    func.return %s
-  }
-  module_end
-}
+    %x = ptr.load(%a, false) : !i32
+    %y = ptr.load(%b, false) : !i32
+    %s = builtin.addi(%x, %y, none, none) : !i32
+    func.return(some(%s), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @f(%[[C:[0-9]+]]: !i32) -> !i32 {
-// CHECK: scf.switch %{{[0-9]+}} args(%{{[0-9]+}}, %{{[0-9]+}}) (%[[EA:[0-9]+]], %[[EB:[0-9]+]]) {
-// CHECK: %[[SB:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[EB]])
-// CHECK-NEXT: -> %[[EA]], %[[SB]]
-// CHECK: (%[[TA:[0-9]+]], %[[TB:[0-9]+]]) {
-// CHECK: %[[SA:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[TA]])
-// CHECK-NEXT: -> %[[SA]], %[[TB]]
+// CHECK: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: (%[[C:[0-9]+]]: !i32):
+// CHECK: scf.switch(%{{[0-9]+}}, [], %{{[0-9]+}}, %{{[0-9]+}}, [{
+// CHECK-NEXT: (%[[EA:[0-9]+]]: !state<memory>, %[[EB:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[ES:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[EB]]) : !state<memory>
+// CHECK-NEXT: -> %[[EA]], %[[ES]]
+// CHECK-NEXT: }, {
+// CHECK-NEXT: (%[[TA:[0-9]+]]: !state<memory>, %[[TB:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[TS:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[TA]]) : !state<memory>
+// CHECK-NEXT: -> %[[TS]], %[[TB]]
+// CHECK-NEXT: }]) : (!state<memory>, !state<memory>)

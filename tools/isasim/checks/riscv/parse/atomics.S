@@ -24,14 +24,14 @@ _start:
   fence.i
 
 # CHECK: lr.w rd=GPR[5], rs1=GPR[10]
-# CHECK-NEXT: sc.w rd=GPR[6], rs2=GPR[7], rs1=GPR[10]
-# CHECK-NEXT: amoadd.w rd=GPR[8], rs2=GPR[9], rs1=GPR[10]
-# CHECK-NEXT: amoadd.w.aq rd=GPR[8], rs2=GPR[9], rs1=GPR[10]
-# CHECK-NEXT: amoadd.w.rl rd=GPR[8], rs2=GPR[9], rs1=GPR[10]
-# CHECK-NEXT: amoadd.w.aqrl rd=GPR[8], rs2=GPR[9], rs1=GPR[10]
-# CHECK-NEXT: amomaxu.w rd=GPR[18], rs2=GPR[19], rs1=GPR[10]
+# CHECK-NEXT: sc.w rd=GPR[6], rs1=GPR[10], rs2=GPR[7]
+# CHECK-NEXT: amoadd.w rd=GPR[8], rs1=GPR[10], rs2=GPR[9]
+# CHECK-NEXT: amoadd.w.aq rd=GPR[8], rs1=GPR[10], rs2=GPR[9]
+# CHECK-NEXT: amoadd.w.rl rd=GPR[8], rs1=GPR[10], rs2=GPR[9]
+# CHECK-NEXT: amoadd.w.aqrl rd=GPR[8], rs1=GPR[10], rs2=GPR[9]
+# CHECK-NEXT: amomaxu.w rd=GPR[18], rs1=GPR[10], rs2=GPR[19]
 # CHECK-NEXT: lr.d rd=GPR[5], rs1=GPR[10]
-# CHECK-NEXT: sc.d rd=GPR[6], rs2=GPR[7], rs1=GPR[10]
-# CHECK-NEXT: amoadd.d rd=GPR[8], rs2=GPR[9], rs1=GPR[10]
+# CHECK-NEXT: sc.d rd=GPR[6], rs1=GPR[10], rs2=GPR[7]
+# CHECK-NEXT: amoadd.d rd=GPR[8], rs1=GPR[10], rs2=GPR[9]
 # CHECK-NEXT: fence pred=3, succ=3
 # CHECK-NEXT: fence.i

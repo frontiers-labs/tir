@@ -3,22 +3,24 @@
 // Pointer arithmetic reaches part of the slot, so no single value stands for
 // what it holds and the allocation stays.
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}, !i32 = {size = 32, abi = 32}, !i64 = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none), #layout.entry(!i32, [], 32, 32, none), #layout.entry(!i64, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_f = func.func @f(%0: !i32, %1: !i32) -> !i32 {
-    %2 = ptr.alloca {size = 8, align = 4} : !ptr.p<!i32>
-    %3 = constant {value = 4} : !i64
-    %4 = ptr.ptradd %2, %3 : !ptr.p<!i32>
-    ptr.store %0, %2
-    ptr.store %1, %4
-    %5 = ptr.load %2 : !i32
-    func.return %5
-  }
-  module_end
-}
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%[[A:[0-9]+]]: !i32, %[[B:[0-9]+]]: !i32)
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = ptr.alloca(8, 4) : !ptr.p<!i32>
+    %3 = builtin.constant(4) : !i64
+    %4 = ptr.ptradd(%2, %3) : !ptr.p<!i32>
+    ptr.store(%0, %2, false)
+    ptr.store(%1, %4, false)
+    %5 = ptr.load(%2, false) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: (%[[A:[0-9]+]]: !i32, %[[B:[0-9]+]]: !i32):
 // CHECK: ptr.alloca
-// CHECK: ptr.store %[[A]]
-// CHECK: ptr.store %[[B]]
+// CHECK: ptr.store(%[[A]],
+// CHECK: ptr.store(%[[B]],
 // CHECK: ptr.load

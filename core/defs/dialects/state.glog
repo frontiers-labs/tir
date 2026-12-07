@@ -1,0 +1,21 @@
+
+pub let entry_state = Operation {
+    name: "state.entry_state",
+    operands: [],
+    results: [Memory],
+    ..op
+};
+
+pub let join = Operation {
+    name: "state.join",
+    operands: [port("states", ExprTy::List(Memory))],
+    results: [Memory],
+    ..op
+};
+
+pub let split = Operation {
+    name: "state.split",
+    operands: [port("state", Memory)],
+    results: [Memory],
+    ..op
+};

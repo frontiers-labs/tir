@@ -1,12 +1,102 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::cmp::Ordering;
 
 use crate::{
     BlockId, Context, Error,
+    expr::{ExprId, ExprView, MetaEntry},
     ir_formatter::IRFormatter,
     parse::{Span, text::Parser as IRParser},
     region::RegionId,
     value::ValueId,
 };
+
+/// A declaration imported from Rust, identified by its owning Rust type.
+pub trait NativeDeclaration: 'static {
+    const NAME: &'static str;
+    fn label() -> &'static str {
+        Self::NAME
+    }
+}
+
+/// An opaque identity for a registered Rust operation type. Its label is
+/// diagnostic only; equality and hashing compare the Rust [`TypeId`].
+#[derive(Clone, Copy)]
+pub struct NativeIdentity {
+    owner: TypeId,
+    label: &'static str,
+    schema: Option<&'static crate::OpSchema>,
+}
+
+impl std::fmt::Debug for NativeIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeIdentity")
+            .field("owner", &self.owner)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl PartialEq for NativeIdentity {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.label == other.label
+    }
+}
+
+impl Eq for NativeIdentity {}
+
+impl std::hash::Hash for NativeIdentity {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.owner.hash(state);
+        self.label.hash(state);
+    }
+}
+
+impl Ord for NativeIdentity {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.label, self.owner).cmp(&(other.label, other.owner))
+    }
+}
+
+impl PartialOrd for NativeIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl NativeIdentity {
+    pub fn of<T: NativeDeclaration>() -> Self {
+        Self {
+            owner: TypeId::of::<T>(),
+            label: T::label(),
+            schema: None,
+        }
+    }
+
+    pub fn with_schema(mut self, schema: &'static crate::OpSchema) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn schema(self) -> Option<&'static crate::OpSchema> {
+        self.schema
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.label
+    }
+}
+
+struct RustOperation<T>(std::marker::PhantomData<T>);
+
+impl<T: Operation> NativeDeclaration for RustOperation<T> {
+    const NAME: &'static str = "";
+    fn label() -> &'static str {
+        T::name()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OperationName(&'static str);
@@ -16,7 +106,6 @@ impl OperationName {
         Self(T::name())
     }
 
-    /// Returns the textual spelling used by IR parsers and printers.
     pub fn as_str(self) -> &'static str {
         self.0
     }
@@ -46,7 +135,6 @@ impl DialectName {
         Self(T::dialect())
     }
 
-    /// Returns the textual spelling used by IR parsers and printers.
     pub fn as_str(self) -> &'static str {
         self.0
     }
@@ -70,50 +158,40 @@ pub trait ImplementsOpInterface<I: ?Sized + 'static>: Operation {
 
 id_newtype!(OpId);
 
-/// Core trait for all operations in TIR’s intermediate representation.
-///
-/// An `Operation` is the fundamental building block of the IR graph,
-/// forming nodes that represent everything from high-level constructs to low-level code.
-/// Each operation models a transformation or computation in the program,
-/// and is used to describe program modules, functions, control flow, arithmetic, memory access,
-/// and target-specific instructions.
-///
-/// All language constructs, from an entire module to a single arithmetic instruction,
-/// are expressed as operations. This unified abstraction allows for powerful analyses,
-/// transformations, and extension with new operation kinds through custom dialects.
-///
-/// Because all operations implement this trait, generic IR passes can inspect,
-/// transform, or analyze any construct in the IR using the same programming model.
-struct RustOperation<T>(std::marker::PhantomData<T>);
-
-impl<T: Operation> tir_egglog::NativeDeclaration for RustOperation<T> {
-    const NAME: &'static str = "";
-    fn label() -> &'static str {
-        T::name()
-    }
-}
-
+/// Core trait for all operations in TIR.
 pub trait Operation: 'static + Any {
-    fn native_identity() -> tir_egglog::NativeIdentity
-    where
-        Self: Sized,
-    {
-        tir_egglog::NativeIdentity::of::<RustOperation<Self>>()
-    }
-
     fn name() -> &'static str
     where
         Self: Sized;
+
     fn dialect() -> &'static str
     where
         Self: Sized;
+
+    /// Static schema entry when declared via `define_op!`.
+    fn op_schema() -> Option<&'static crate::OpSchema>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Unforgeable type-backed identity for this operation.
+    fn native_identity() -> NativeIdentity
+    where
+        Self: Sized,
+    {
+        let id = NativeIdentity::of::<RustOperation<Self>>();
+        match Self::op_schema() {
+            Some(schema) => id.with_schema(schema),
+            None => id,
+        }
+    }
 
     fn id(&self) -> OpId {
         self.handle().id
     }
 
-    /// The handle naming this op's storage. Most trait methods delegate to it so
-    /// generated ops carry no per-op copies of the plumbing.
     #[doc(hidden)]
     fn handle(&self) -> &OpHandle;
 
@@ -128,6 +206,7 @@ pub trait Operation: 'static + Any {
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 
     fn print<'a, 'b: 'a>(&'a self, fmt: &'a mut IRFormatter<'b>) -> Result<(), std::fmt::Error>;
+
     fn parse<'src>(
         parser: &mut IRParser<'src>,
         context: &Context,
@@ -135,37 +214,36 @@ pub trait Operation: 'static + Any {
     where
         Self: Sized;
 
+    fn expr_operands(&self) -> ExprIds {
+        self.handle().expr_operands()
+    }
+
     fn operands(&self) -> ValueIds {
         self.handle().operands()
     }
 
-    /// The operands that are not memory states; see [`OpHandle::value_operands`].
     fn value_operands(&self) -> ValueIds {
         self.handle().value_operands()
     }
 
-    /// The operands that are memory states; see [`OpHandle::state_operands`].
     fn state_operands(&self) -> ValueIds {
         self.handle().state_operands()
     }
 
-    /// The results that are not memory states; see [`OpHandle::value_results`].
     fn value_results(&self) -> ValueIds {
         self.handle().value_results()
     }
 
-    /// The results that are memory states; see [`OpHandle::state_results`].
     fn state_results(&self) -> ValueIds {
         self.handle().state_results()
     }
 
-    fn attributes(&self) -> Vec<crate::attributes::NamedAttribute> {
-        self.handle().attributes()
+    fn meta(&self) -> Vec<MetaEntry> {
+        self.handle().meta()
     }
 
-    /// The value of the attribute called `name`; see [`OpHandle::attr`].
-    fn attr(&self, name: &str) -> Option<crate::attributes::AttributeValue> {
-        self.handle().attr(name)
+    fn meta_value(&self, name: &str) -> Option<ExprId> {
+        self.handle().meta_value(name)
     }
 
     fn register_interfaces(_registry: &mut crate::Registry)
@@ -179,198 +257,114 @@ pub trait Operation: 'static + Any {
     }
 }
 
-pub(crate) fn attr_type_matches(
-    attr_type: &str,
-    value: &crate::attributes::AttributeValue,
-) -> bool {
-    use crate::attributes::AttributeValue as V;
-    match attr_type {
-        "any" => true,
-        "Str" => matches!(value, V::Str(_)),
-        "Int" => matches!(value, V::Int(_) | V::Wide(_)),
-        "UInt" => matches!(value, V::UInt(_)),
-        "F32" => matches!(value, V::F32(_)),
-        "F64" => matches!(value, V::F64(_)),
-        // A flag is a fact the op's result may rely on: where it fails, the
-        // result is poison. Dropping one only makes the op more defined.
-        "Bool" | "Flag" => matches!(value, V::Bool(_)),
-        "Array" => matches!(value, V::Array(_)),
-        "Dict" => matches!(value, V::Dict(_)),
-        "Register" => matches!(value, V::Register(_)),
-        "Type" => matches!(value, V::Type(_)),
-        "Block" => matches!(value, V::Block(_)),
-        "Predicate" => matches!(value, V::Predicate(_)),
-        _ => false,
-    }
-}
-
-/// Check a builder's attributes before it allocates results or publishes an op.
-pub fn check_opdef_attributes(
-    context: &Context,
-    attributes: &[crate::attributes::NamedAttribute],
-    op_name: &str,
-    attr_specs: &[crate::AttrSchema],
-) -> Result<(), crate::Error> {
-    check_attribute_specs(op_name, attr_specs, |name| {
-        let symbol = context.sym(name);
-        let mut matching = attributes.iter().filter(|attr| Some(attr.name) == symbol);
-        let first = matching.next();
-        if matching.next().is_some() {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} has duplicate attribute '{name}'"
-            )));
-        }
-        Ok(first.map(|attr| attr.value.clone()))
-    })
-}
-
-fn check_attribute_specs(
-    op_name: &str,
-    attr_specs: &[crate::AttrSchema],
-    read: impl Fn(&str) -> Result<Option<crate::attributes::AttributeValue>, crate::Error>,
-) -> Result<(), crate::Error> {
-    for spec in attr_specs {
-        let (attr_name, attr_type) = (spec.name, spec.ty);
-        let optional = attr_type.strip_prefix('?');
-        let attr_type = optional.unwrap_or(attr_type);
-        let Some(value) = read(attr_name)? else {
-            if optional.is_some() {
-                continue;
-            }
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} missing required attribute '{attr_name}'"
-            )));
-        };
-
-        if !attr_type_matches(attr_type, &value) {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} attribute '{attr_name}' expected type '{attr_type}'"
-            )));
-        }
-
-        if let crate::attributes::AttributeValue::Predicate(predicate) = value
-            && !spec.vocabulary.is_empty()
-            && !spec.vocabulary.contains(&predicate)
-        {
-            let expected = spec
-                .vocabulary
-                .iter()
-                .map(|p| p.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} predicate '{}' is not in its vocabulary (expected {expected})",
-                predicate.name()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-/// What a generated builder accumulates beside its declared ports: the
-/// attributes. One field of one type, so every builder drops exactly one
-/// thing it did not declare.
-#[derive(Default)]
-pub struct NewOpParts {
-    pub attributes: Vec<crate::attributes::NamedAttribute>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InsertionPoint {
-    /// An operation with no enclosing block or region, such as a module.
     Root,
-    /// An operation in an unordered graph region.
     Region(crate::RegionId),
-    /// An operation immediately before the current position, or at the end
-    /// when `position` equals the block's length.
     Block {
         block: crate::BlockId,
         position: usize,
     },
 }
 
-/// An operation as it is described before the context stores it: the parts a
-/// builder assembles, handed to [`NewOp::insert`] in one go.
+/// An operation description handed to [`NewOp::insert`] to create a live op.
 pub struct NewOp {
-    pub(crate) declaration: tir_egglog::NativeIdentity,
-    pub(crate) operands: Vec<ValueId>,
+    pub(crate) declaration: NativeIdentity,
+    pub(crate) operands: Vec<ExprId>,
     pub(crate) results: Vec<ValueId>,
-    pub(crate) regions: Vec<RegionId>,
-    pub(crate) attributes: Vec<crate::attributes::NamedAttribute>,
+    pub(crate) meta: Vec<MetaEntry>,
 }
 
 impl NewOp {
-    /// Store this operation and its structural facts at the insertion point.
     pub fn insert(self, context: &Context, insertion: InsertionPoint) -> OpHandle {
-        let builder = context.builder();
-        let id = builder.add_operation(insertion, self);
-        let op = OpHandle {
+        let id = context.builder().add_operation(insertion, self);
+        OpHandle {
             context: context.clone(),
             id,
-        };
-        builder.normalize_op(&op);
-        op
+        }
     }
 
-    /// The op a builder assembled: its ports, and in `parts` the attributes.
     pub fn new<T: Operation>(
-        _context: Context,
-        operands: Vec<ValueId>,
+        operands: Vec<ExprId>,
         results: Vec<ValueId>,
-        regions: Vec<RegionId>,
-        parts: NewOpParts,
+        meta: Vec<MetaEntry>,
     ) -> Self {
-        crate::registry::check_registered_operation::<T>();
-        Self::from_declaration(
-            T::native_identity(),
+        Self {
+            declaration: T::native_identity(),
             operands,
             results,
-            regions,
-            parts.attributes,
-        )
+            meta,
+        }
     }
 
-    pub(crate) fn from_declaration(
-        declaration: tir_egglog::NativeIdentity,
-        operands: Vec<ValueId>,
+    /// Construct a [`NewOp`] from an unforgeable [`NativeIdentity`] obtained via
+    /// [`Operation::native_identity`].
+    pub fn from_declaration(
+        declaration: NativeIdentity,
+        operands: Vec<ExprId>,
         results: Vec<ValueId>,
-        regions: Vec<RegionId>,
-        attributes: Vec<crate::attributes::NamedAttribute>,
+        meta: Vec<MetaEntry>,
     ) -> Self {
         Self {
             declaration,
             operands,
             results,
-            regions,
-            attributes,
+            meta,
         }
-    }
-
-    /// Resolve a textual operation at a parser or encoding boundary.
-    pub fn new_dynamic(
-        identity: (&'static str, &'static str),
-        _context: Context,
-        operands: Vec<ValueId>,
-        results: Vec<ValueId>,
-        regions: Vec<RegionId>,
-        attributes: Vec<crate::attributes::NamedAttribute>,
-    ) -> Self {
-        let kind = crate::registry::resolve_native_operation(identity)
-            .unwrap_or_else(|| panic!("unregistered operation {}.{}", identity.0, identity.1));
-        Self::from_declaration(kind, operands, results, regions, attributes)
     }
 }
 
+/// Build a [`NewOp`] from an explicit declaration and
+/// [`OpDesc`](crate::ir_schema::OpDesc), placing each named expression into its
+/// positional operand slot (defaulting omitted slots to `Option(None)`).
+pub fn new_op_from_named_desc(
+    context: &Context,
+    declaration: NativeIdentity,
+    desc: &'static crate::ir_schema::OpDesc,
+    named: &[(&str, ExprId)],
+) -> NewOp {
+    let none = context.expr(ExprView::Option(None));
+    let mut operands = Vec::with_capacity(desc.operands.len());
+    for port in desc.operands {
+        if let Some((_, expr)) = named.iter().find(|(k, _)| *k == port.name) {
+            operands.push(*expr);
+        } else {
+            operands.push(none);
+        }
+    }
+    NewOp::from_declaration(declaration, operands, Vec::new(), Vec::new())
+}
+
+fn new_op_from_named_erased(
+    context: &Context,
+    declaration: NativeIdentity,
+    dialect: &'static str,
+    name: &'static str,
+    named: &[(&str, ExprId)],
+) -> NewOp {
+    let schema = crate::registry::schema_for_kind(declaration)
+        .unwrap_or_else(|| panic!("unregistered operation `{dialect}.{name}`"));
+    new_op_from_named_desc(context, declaration, schema.desc, named)
+}
+
+/// Build a [`NewOp`] for `T` from named operand expressions, placing each
+/// expression into its positional [`OpDesc::operands`](crate::ir_schema::OpDesc::operands)
+/// slot (defaulting omitted slots to `Option(None)`).
+pub fn new_op_from_named<T: Operation>(context: &Context, named: &[(&str, ExprId)]) -> NewOp {
+    new_op_from_named_erased(
+        context,
+        T::native_identity(),
+        T::dialect(),
+        T::name(),
+        named,
+    )
+}
+
+pub type ExprIds = smallvec::SmallVec<[ExprId; 4]>;
 pub type ValueIds = smallvec::SmallVec<[ValueId; 4]>;
 pub type RegionIds = smallvec::SmallVec<[RegionId; 2]>;
 
-/// A reference to an operation: the context that owns it, and its id.
-///
-/// Reads go to the context's storage as they are asked for, so a handle always
-/// answers with the operation as it stands now. Ids are never reused, so
-/// [`crate::IrView::has_operation`] answers whether the op is still live, and debug
-/// builds additionally panic on any read through a handle to an erased op.
+/// Handle to a live operation stored in a [`Context`].
 #[derive(Clone)]
 pub struct OpHandle {
     pub context: Context,
@@ -384,7 +378,7 @@ impl std::fmt::Debug for OpHandle {
 }
 
 impl OpHandle {
-    fn context(&self) -> crate::Context {
+    fn context(&self) -> Context {
         let context = self.context.clone();
         debug_assert!(
             context.view().has_operation(self.id),
@@ -394,6 +388,50 @@ impl OpHandle {
         context
     }
 
+    /// All typed expression operands in positional slot order.
+    pub fn expr_operands(&self) -> ExprIds {
+        self.context().view().op_expr_operands(self.id)
+    }
+
+    /// The decoded [`ExprView`] of operand slot `index`.
+    pub fn operand_view(&self, index: usize) -> Option<ExprView> {
+        let ctx = self.context();
+        let expr = *ctx.view().op_expr_operands(self.id).get(index)?;
+        Some(ctx.view().expr(expr))
+    }
+
+    /// Look up this operation's registered schema, if any.
+    pub fn schema(&self) -> Option<&'static crate::OpSchema> {
+        crate::registry::schema_for_kind(self.kind())
+    }
+
+    /// Positional index of the named operand port in this operation's schema.
+    pub fn port_index(&self, name: &str) -> Option<usize> {
+        self.schema()?
+            .desc
+            .operands
+            .iter()
+            .position(|port| port.name == name)
+    }
+
+    /// The [`ExprId`] at the named operand port, or `None` if absent.
+    pub fn port_expr(&self, name: &str) -> Option<ExprId> {
+        let index = self.port_index(name)?;
+        self.expr_operands().get(index).copied()
+    }
+
+    /// The decoded [`ExprView`] at the named operand port, or `None` if absent.
+    pub fn port_view(&self, name: &str) -> Option<ExprView> {
+        let expr = self.port_expr(name)?;
+        Some(self.context().view().expr(expr))
+    }
+
+    /// Look up a named operand port first, then fall back to metadata of the same name.
+    pub fn field_view(&self, name: &str) -> Option<ExprView> {
+        self.port_view(name).or_else(|| self.meta_view(name))
+    }
+
+    /// All SSA values read across this operation's typed operands.
     pub fn operands(&self) -> ValueIds {
         self.context().view().op_operands(self.id)
     }
@@ -402,44 +440,47 @@ impl OpHandle {
         self.context().view().op_results(self.id)
     }
 
-    /// The operands that are not memory states.
     pub fn value_operands(&self) -> ValueIds {
         self.context().view().values_among(&self.operands())
     }
 
-    /// The operands that are memory states: the chains this op observes.
     pub fn state_operands(&self) -> ValueIds {
         self.context().view().states_among(&self.operands())
     }
 
-    /// The results that are not memory states.
     pub fn value_results(&self) -> ValueIds {
         self.context().view().values_among(&self.results())
     }
 
-    /// The results that are memory states: the chains this op leaves behind.
     pub fn state_results(&self) -> ValueIds {
         self.context().view().states_among(&self.results())
     }
 
+    /// All nested regions carried inside this operation's typed operands.
     pub fn regions(&self) -> RegionIds {
         self.context().view().op_regions(self.id)
     }
 
-    pub fn attributes(&self) -> Vec<crate::attributes::NamedAttribute> {
-        self.context().view().op_attributes(self.id)
+    pub fn meta(&self) -> Vec<MetaEntry> {
+        self.context().view().op_meta(self.id)
     }
 
-    /// The value of the attribute called `name`, resolving the name through the
-    /// owning context's interner.
-    pub fn attr(&self, name: &str) -> Option<crate::attributes::AttributeValue> {
-        self.context().view().with_attr(self.id, name, Clone::clone)
+    pub fn meta_value(&self, name: &str) -> Option<ExprId> {
+        self.context().view().op_meta_value(self.id, name)
     }
 
-    /// [`OpHandle::attr`] for a name already interned, which is the form a
-    /// repeated lookup wants: the comparison is on `u32`s.
-    pub fn attr_sym(&self, name: tir_adt::Sym) -> Option<crate::attributes::AttributeValue> {
-        self.context().view().op_attr_sym(self.id, name)
+    pub fn meta_view(&self, name: &str) -> Option<ExprView> {
+        let ctx = self.context();
+        let id = ctx.view().op_meta_value(self.id, name)?;
+        Some(ctx.view().expr(id))
+    }
+
+    /// Type-backed identity of this live operation.
+    pub fn kind(&self) -> NativeIdentity {
+        self.context()
+            .view()
+            .operation_kind(self.id)
+            .expect("live operation")
     }
 
     /// Returns an opaque name for textual output, not operation identity.
@@ -458,22 +499,17 @@ impl OpHandle {
     }
 
     fn identity(&self) -> (&'static str, &'static str) {
-        let kind = self
-            .context()
-            .view()
-            .operation_kind(self.id)
-            .unwrap_or_else(|| std::panic::panic_any(self.id.number().to_string()));
+        let kind = self.kind();
         let schema = crate::registry::schema_for_kind(kind)
-            .unwrap_or_else(|| std::panic::panic_any(kind.as_str()));
-        (schema.dialect, schema.name)
+            .unwrap_or_else(|| panic!("unregistered operation `{}`", kind.as_str()));
+        schema.split_name()
     }
 
-    /// The block that holds this operation, or `None` if it is detached or the root.
-    pub fn parent_block(&self) -> Option<crate::BlockId> {
+    pub fn parent_block(&self) -> Option<BlockId> {
         self.context().view().parent_block(self.id)
     }
 
-    /// Returns whether this operation has type `T`.
+    /// Returns whether this operation has Rust type `T`.
     pub fn is<T: Operation>(&self) -> bool {
         self.context().view().operation_kind(self.id) == Some(T::native_identity())
     }
@@ -487,18 +523,16 @@ impl OpHandle {
     }
 
     pub fn as_dyn_op(self) -> Box<dyn Operation> {
-        let kind = self
-            .context()
-            .view()
-            .operation_kind(self.id)
-            .expect("live operation");
-        crate::registry::operation_factory(kind).expect("registered operation constructor")(self)
+        let kind = self.kind();
+        let schema = crate::registry::schema_for_kind(kind)
+            .unwrap_or_else(|| panic!("unregistered operation `{}`", kind.as_str()));
+        (schema.construct)(self)
     }
 
     pub fn as_interface<I: ?Sized + 'static>(self) -> Option<Box<I>> {
         let context = self.context();
-        let kind = context.view().operation_kind(self.id)?;
-        let converter = context.registry().find_op_interface::<I>(&kind)?;
+        let kind = self.kind();
+        let converter = context.registry().find_op_interface::<I>(kind)?;
         Some(converter(self))
     }
 
@@ -507,7 +541,7 @@ impl OpHandle {
         context
             .view()
             .operation_kind(self.id)
-            .is_some_and(|kind| context.registry().find_op_interface::<I>(&kind).is_some())
+            .is_some_and(|kind| context.registry().find_op_interface::<I>(kind).is_some())
     }
 }
 
@@ -518,142 +552,352 @@ impl Default for OpId {
 }
 
 impl OpId {
-    /// The def site of a value no operation defines: a block or region
-    /// argument. See [`crate::Value::defining_op`].
     pub const ARGUMENT: OpId = OpId(u32::MAX);
 }
 
-pub(crate) fn operand_fields(
-    instance: &OpHandle,
-    op_name: &str,
-    fields: &[crate::FieldSchema],
-) -> Result<Vec<usize>, crate::Error> {
-    let operands = instance.operands().len();
-    if !fields.iter().any(|field| field.variadic) {
-        if operands > fields.len() {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} expects at most {} operands, got {operands}",
-                fields.len(),
-            )));
-        }
-        if let Some(missing) = fields[operands..]
-            .iter()
-            .find(|field| !field.ty.starts_with('?'))
-        {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} missing required operand '{name}'",
-                name = missing.name
-            )));
-        }
-        return Ok((0..operands).collect());
-    }
-
-    // Variadic ops recover their operand grouping from operand_segment_sizes
-    // when present, or directly from unambiguous signatures and Successor rows.
-    let segment_sizes: Vec<usize> = match instance.attr("operand_segment_sizes") {
-        Some(crate::attributes::AttributeValue::Array(items)) => items
-            .iter()
-            .map(|v| match v {
-                crate::attributes::AttributeValue::UInt(n) => *n as usize,
-                crate::attributes::AttributeValue::Int(n) if *n >= 0 => *n as usize,
-                _ => 0usize,
-            })
-            .collect(),
-        _ => infer_operand_segments(instance, op_name, fields, operands)?,
+/// Print an operation in generic attribute-free TIR syntax:
+/// `%r0 = dialect.op(operand0, operand1) : !ty0 @{meta_k = meta_v}`.
+pub fn print_generic_op(op: &OpHandle, fmt: &mut IRFormatter<'_>) -> Result<(), std::fmt::Error> {
+    let ctx = &op.context;
+    let Some((kind, results, operands, meta)) = ctx.view().with_op(op.id, |rec| {
+        (
+            rec.kind,
+            rec.results.clone(),
+            rec.operands.clone(),
+            rec.meta.clone(),
+        )
+    }) else {
+        return Ok(());
     };
-
-    if segment_sizes.len() != fields.len() {
-        return Err(crate::Error::VerificationError(format!(
-            "{op_name} expects {} operand segments, got {}",
-            fields.len(),
-            segment_sizes.len()
-        )));
-    }
-
-    let total: usize = segment_sizes.iter().sum();
-    if total != operands {
-        return Err(crate::Error::VerificationError(format!(
-            "{op_name} operand segment sizes sum to {total}, but it has {operands} operands"
-        )));
-    }
-
-    let mut filled = Vec::with_capacity(operands);
-    for (idx, field) in fields.iter().enumerate() {
-        let optional = field.ty.starts_with('?');
-        let size = segment_sizes[idx];
-        if !field.variadic && size != 1 && !(optional && size == 0) {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} operand '{}' takes one value, got {size}",
-                field.name
-            )));
+    if !results.is_empty() {
+        for (i, &r) in results.iter().enumerate() {
+            if i > 0 {
+                fmt.write(", ")?;
+            }
+            write!(fmt, "%{}", r.number())?;
         }
-        filled.extend(std::iter::repeat_n(idx, size));
+        fmt.write(" = ")?;
     }
-    Ok(filled)
-}
-
-fn infer_operand_segments(
-    instance: &OpHandle,
-    op_name: &str,
-    fields: &[crate::FieldSchema],
-    operands: usize,
-) -> Result<Vec<usize>, crate::Error> {
-    let variadics = fields.iter().filter(|f| f.variadic).count();
-    let optionals = fields.iter().filter(|f| f.ty.starts_with('?')).count();
-    if variadics == 1 && optionals == 0 {
-        let fixed = fields.len() - 1;
-        if operands >= fixed {
-            return Ok(fields
-                .iter()
-                .map(|f| if f.variadic { operands - fixed } else { 1 })
-                .collect());
-        }
-    }
-    let edges = instance.context.view().op_successors(instance.id);
-    if !edges.is_empty() && fields.len() == edges.len() + 1 && !fields[0].variadic {
-        let mut sizes = Vec::with_capacity(fields.len());
-        sizes.push(1);
-        sizes.extend(edges.iter().map(|(_, slots)| slots.len()));
-        return Ok(sizes);
-    }
-    Err(crate::Error::VerificationError(format!(
-        "{op_name} missing operand_segment_sizes attribute"
-    )))
-}
-
-pub(crate) fn result_fields(
-    instance: &OpHandle,
-    op_name: &str,
-    fields: &[crate::FieldSchema],
-) -> Result<Vec<usize>, crate::Error> {
-    let results = instance.results().len();
-    let mut filled = Vec::with_capacity(results);
-    for (index, field) in fields.iter().enumerate() {
-        let required_after = fields[index + 1..]
-            .iter()
-            .filter(|field| !field.variadic && !field.ty.starts_with('?'))
-            .count();
-        let available = results.saturating_sub(filled.len() + required_after);
-        let count = if field.variadic {
-            available
-        } else if field.ty.starts_with('?') {
-            usize::from(available != 0)
+    let desc_name = crate::registry::schema_for_kind(kind)
+        .map(|s| s.desc.name)
+        .unwrap_or("<unknown.op>");
+    fmt.write(desc_name)?;
+    if !operands.is_empty() {
+        let restore_params = if kind == crate::builtin::TypeDefOp::native_identity() {
+            let names: Vec<String> = crate::builtin::TypeDefOp::from_op_instance(op.clone())
+                .params()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            if !names.is_empty() {
+                fmt.set_type_params(names);
+                true
+            } else {
+                false
+            }
         } else {
-            1
+            false
         };
-        if filled.len() + count > results {
-            return Err(crate::Error::VerificationError(format!(
-                "{op_name} missing required result '{}'",
-                field.name
-            )));
+        fmt.write("(")?;
+        for (i, &expr) in operands.iter().enumerate() {
+            if i > 0 {
+                fmt.write(", ")?;
+            }
+            ctx.view().with_expr(expr, |v| v.print(ctx, fmt))?;
         }
-        filled.extend(std::iter::repeat_n(index, count));
+        fmt.write(")")?;
+        if restore_params {
+            fmt.set_type_params(Vec::new());
+        }
     }
-    if filled.len() != results {
-        return Err(crate::Error::VerificationError(format!(
-            "{op_name} expects {} results, got {results}",
-            filled.len()
-        )));
+    if !results.is_empty() {
+        fmt.write(" : ")?;
+        if results.len() > 1 {
+            fmt.write("(")?;
+        }
+        for (i, &r) in results.iter().enumerate() {
+            if i > 0 {
+                fmt.write(", ")?;
+            }
+            let ty = ctx.view().get_value(r).ty();
+            ctx.registry().print_type(ty, fmt)?;
+        }
+        if results.len() > 1 {
+            fmt.write(")")?;
+        }
     }
-    Ok(filled)
+    let origin_sym = ctx.sym("origin");
+    let mut wrote_meta = false;
+    for entry in &meta {
+        if origin_sym == Some(entry.name) {
+            continue;
+        }
+        if !wrote_meta {
+            fmt.write(" @{")?;
+            wrote_meta = true;
+        } else {
+            fmt.write(", ")?;
+        }
+        fmt.write(ctx.resolve(entry.name))?;
+        fmt.write(" = ")?;
+        if !fmt.write_expr_alias(entry.value)? {
+            ctx.view().with_expr(entry.value, |v| v.print(ctx, fmt))?;
+        }
+    }
+    if wrote_meta {
+        fmt.write("}")?;
+    }
+    fmt.writeln("")?;
+    Ok(())
+}
+
+/// Generic builder for any operation declared in Graphlog (`OpDesc`).
+pub struct OpBuilder<T: Operation> {
+    context: Context,
+    operands: Vec<ExprId>,
+    result_types: Vec<crate::TypeId>,
+    meta: Vec<MetaEntry>,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: Operation> OpBuilder<T> {
+    pub fn new(context: &Context) -> Self {
+        Self {
+            context: context.clone(),
+            operands: Vec::new(),
+            result_types: Vec::new(),
+            meta: Vec::new(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub fn operand(mut self, expr: ExprId) -> Self {
+        self.operands.push(expr);
+        self
+    }
+
+    pub fn operands(mut self, exprs: impl IntoIterator<Item = ExprId>) -> Self {
+        self.operands.extend(exprs);
+        self
+    }
+
+    pub fn val(self, v: ValueId) -> Self {
+        let e = self.context.expr(ExprView::Val(v));
+        self.operand(e)
+    }
+
+    pub fn int(self, n: i64) -> Self {
+        let e = self.context.expr(ExprView::Int(n));
+        self.operand(e)
+    }
+
+    pub fn bits(self, b: tir_adt::APInt) -> Self {
+        let e = self.context.expr(ExprView::Bits(b));
+        self.operand(e)
+    }
+
+    pub fn bool(self, b: bool) -> Self {
+        let e = self.context.expr(ExprView::Bool(b));
+        self.operand(e)
+    }
+
+    pub fn str(self, s: &str) -> Self {
+        let sym = self.context.intern(s);
+        let e = self.context.expr(ExprView::String(sym));
+        self.operand(e)
+    }
+
+    pub fn ty(self, ty: crate::TypeId) -> Self {
+        let e = self.context.expr(ExprView::Type(ty));
+        self.operand(e)
+    }
+
+    pub fn block(self, block: BlockId) -> Self {
+        let e = self.context.expr(ExprView::Block(block));
+        self.operand(e)
+    }
+
+    pub fn region(self, region: RegionId) -> Self {
+        let e = self.context.expr(ExprView::Region(region));
+        self.operand(e)
+    }
+
+    pub fn option(self, opt: Option<ExprId>) -> Self {
+        let e = self.context.expr(ExprView::Option(opt));
+        self.operand(e)
+    }
+
+    pub fn list(self, items: impl IntoIterator<Item = ExprId>) -> Self {
+        let e = self
+            .context
+            .expr(ExprView::List(items.into_iter().collect()));
+        self.operand(e)
+    }
+
+    pub fn term(self, name: &str, args: impl IntoIterator<Item = ExprId>) -> Self {
+        let sym = self.context.intern(name);
+        let e = self.context.expr(ExprView::Term {
+            name: sym,
+            args: args.into_iter().collect(),
+        });
+        self.operand(e)
+    }
+
+    pub fn result_type(mut self, ty: crate::TypeId) -> Self {
+        self.result_types.push(ty);
+        self
+    }
+
+    pub fn result_types(mut self, tys: impl IntoIterator<Item = crate::TypeId>) -> Self {
+        self.result_types.extend(tys);
+        self
+    }
+
+    pub fn meta(mut self, name: &str, value: ExprId) -> Self {
+        let entry = self.context.meta(name, value);
+        self.meta.push(entry);
+        self
+    }
+
+    pub fn build(self, insertion: InsertionPoint) -> T {
+        let results: Vec<ValueId> = self
+            .result_types
+            .into_iter()
+            .map(|ty| self.context.builder().create_value(ty, None).id())
+            .collect();
+        let handle =
+            NewOp::new::<T>(self.operands, results, self.meta).insert(&self.context, insertion);
+        T::from_op_instance(handle)
+    }
+}
+
+/// Defines a typed Rust operation wrapper, builder alias, constructor function,
+/// and `OP_SCHEMAS` registration from a `const OpDesc` emitted by `Emit<Rust>`.
+#[macro_export]
+macro_rules! define_op {
+    (
+        $struct_name:ident,
+        $builder_name:ident,
+        $fn_name:ident,
+        $desc_const:ident,
+        $dialect:literal,
+        $op:literal,
+        $_full:literal
+    ) => {
+        #[derive(Clone, Debug)]
+        pub struct $struct_name(pub $crate::OpHandle);
+
+        pub type $builder_name = $crate::operation::OpBuilder<$struct_name>;
+
+        #[allow(dead_code)]
+        pub fn $fn_name(context: &$crate::Context) -> $builder_name {
+            $builder_name::new(context)
+        }
+
+        impl $struct_name {
+            #[allow(dead_code)]
+            pub const DESC: &'static $crate::ir_schema::OpDesc = &$desc_const;
+
+            #[doc(hidden)]
+            pub const SCHEMA: $crate::OpSchema = $crate::OpSchema {
+                declaration: <$struct_name as $crate::Operation>::native_identity,
+                desc: &$desc_const,
+                construct: <$struct_name as $crate::Operation>::from_op_instance_dyn,
+            };
+
+            #[allow(dead_code)]
+            pub fn builder(context: &$crate::Context) -> $builder_name {
+                $builder_name::new(context)
+            }
+
+            #[allow(dead_code)]
+            pub fn result(&self) -> $crate::ValueId {
+                self.0.results()[0]
+            }
+
+            #[allow(dead_code)]
+            pub fn operand_expr(&self, index: usize) -> $crate::ExprId {
+                self.0.expr_operands()[index]
+            }
+        }
+
+        impl $struct_name {
+            pub fn native_identity() -> $crate::NativeIdentity {
+                <Self as $crate::Operation>::native_identity()
+            }
+        }
+
+        impl $crate::Operation for $struct_name {
+            fn name() -> &'static str {
+                $op
+            }
+            fn dialect() -> &'static str {
+                $dialect
+            }
+            fn op_schema() -> Option<&'static $crate::OpSchema> {
+                Some(&Self::SCHEMA)
+            }
+            fn handle(&self) -> &$crate::OpHandle {
+                &self.0
+            }
+            fn from_op_instance(instance: $crate::OpHandle) -> Self {
+                Self(instance)
+            }
+            fn from_op_instance_dyn(instance: $crate::OpHandle) -> Box<dyn $crate::Operation> {
+                Box::new(Self(instance))
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+                self
+            }
+            fn print<'a, 'b: 'a>(
+                &'a self,
+                fmt: &'a mut $crate::IRFormatter<'b>,
+            ) -> Result<(), std::fmt::Error> {
+                $crate::operation::print_generic_op(&self.0, fmt)
+            }
+            fn parse<'src>(
+                parser: &mut $crate::parse::text::Parser<'src>,
+                context: &$crate::Context,
+            ) -> Result<Box<dyn $crate::Operation>, ($crate::parse::Span, $crate::Error)> {
+                $crate::parse::ir::parse_generic_op_erased(
+                    parser,
+                    context,
+                    <Self as $crate::Operation>::native_identity(),
+                    <Self as $crate::Operation>::from_op_instance_dyn,
+                )
+            }
+        }
+
+        const _: () = {
+            #[$crate::linkme::distributed_slice($crate::OP_SCHEMAS)]
+            #[linkme(crate = $crate::linkme)]
+            static SCHEMA: $crate::OpSchema = <$struct_name>::SCHEMA;
+        };
+    };
+}
+
+/// Implement `ImplementsOpInterface<dyn $iface>` for `$op` and register it globally.
+#[macro_export]
+macro_rules! register_op_interface {
+    ($op:ty, $($iface:path),+ $(,)?) => {
+        $(
+            impl $crate::ImplementsOpInterface<dyn $iface> for $op {
+                fn into_interface(self: Box<Self>) -> Box<dyn $iface> {
+                    self
+                }
+            }
+            const _: () = {
+                static CONVERTER: fn($crate::OpHandle) -> Box<dyn $iface> =
+                    $crate::registry::convert_interface::<$op, dyn $iface>;
+                #[$crate::linkme::distributed_slice($crate::registry::OP_INTERFACE_REGISTRATIONS)]
+                #[linkme(crate = $crate::linkme)]
+                static REG: $crate::registry::OpInterfaceRegistration =
+                    $crate::registry::OpInterfaceRegistration {
+                        declaration: <$op as $crate::Operation>::native_identity,
+                        interface_id: ::std::any::TypeId::of::<dyn $iface>,
+                        converter: &CONVERTER,
+                    };
+            };
+        )+
+    };
 }

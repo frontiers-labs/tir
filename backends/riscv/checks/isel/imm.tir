@@ -4,26 +4,30 @@
 // pattern binds the bare immediate symbol, not the behavior's sext wrapper),
 // and the dead constant op is swept.
 
-module {
-  %fn_addc = func.func @addc(%0: !i32) -> !i32 {
-    %1 = constant {value = 5} : !i32
-    %2 = addi %0, %1 : !i32
-    func.return %2
-  }
-  %fn_addc_lhs = func.func @addc_lhs(%0: !i32) -> !i32 {
-    %1 = constant {value = 5} : !i32
-    %2 = addi %1, %0 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_addc = func.func("addc", !i32, {
+    ^bb0(%0: !i32):
+    %1 = builtin.constant(5) : !i32
+    %2 = builtin.addi(%0, %1, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_addc_lhs = func.func("addc_lhs", !i32, {
+    ^bb0(%0: !i32):
+    %1 = builtin.constant(5) : !i32
+    %2 = builtin.addi(%1, %0, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @addc(%[[V0:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("addc",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i32):
 // CHECK-NOT: constant
-// CHECK: %[[V2:[0-9]+]] = riscv.addiw %[[V0]] {imm = 5} : !riscv.GPR
-// CHECK: func.return %[[V2]]
+// CHECK: %[[V2:[0-9]+]] = riscv.addiw(%[[V0]], 5) : !riscv.GPR
+// CHECK: func.return(some(%[[V2]]), [])
 
-// CHECK-LABEL: func.func @addc_lhs(%[[L0:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("addc_lhs",
+// CHECK-NEXT: ^bb0(%[[L0:[0-9]+]]: !i32):
 // CHECK-NOT: constant
-// CHECK: %[[L2:[0-9]+]] = riscv.addiw %[[L0]] {imm = 5} : !riscv.GPR
-// CHECK: func.return %[[L2]]
+// CHECK: %[[L2:[0-9]+]] = riscv.addiw(%[[L0]], 5) : !riscv.GPR
+// CHECK: func.return(some(%[[L2]]), [])

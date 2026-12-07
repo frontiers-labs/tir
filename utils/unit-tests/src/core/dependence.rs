@@ -4,11 +4,13 @@
 //! Machine instructions have no textual form, so these build the IR directly
 //! rather than through a `.tir` check.
 
-use tir::attributes::{AttributeRole, AttributeValue, ImplicitReg, RegisterAttr};
 use tir::backend::dependence::Dependences;
 use tir::backend::regalloc::{RegClassId, RegClassInfo};
-use tir::backend::{verify_machine_ir, RegAssignment, RegClassType, SymbolOp, CLOBBERS_ATTR};
-use tir::{BlockHandle, Context, OpId, Operation, ValueId};
+use tir::backend::{
+    phys_expr, verify_machine_ir, ImplicitReg, RegAssignment, RegClassType, RegRole, SymbolOp,
+    CLOBBERS_KEY,
+};
+use tir::{BlockHandle, Context, ExprView, InsertionPoint, OpId, Operation, ValueId};
 
 use super::fixtures::ops::{
     DefOp, DefOpBuilder, ReadFlagsOp, ReadFlagsOpBuilder, SetFlagsOp, SetFlagsOpBuilder,
@@ -17,22 +19,22 @@ use super::fixtures::{asm_symbol, instr_info, r, reg_class};
 
 /// The one-register flag file the test opcodes touch implicitly, standing for
 /// x86 `EFLAGS`.
-static F_CLASS: RegClassInfo = reg_class("F", "F", &[0], 1, 0, false);
+static F_CLASSES: [RegClassInfo; 1] = [reg_class("F", "F", &[0], 1, 0, false)];
 
 const fn f() -> RegClassId {
-    RegClassId::new(&F_CLASS)
+    RegClassId::new(&F_CLASSES[0])
 }
 
 static WRITES_FLAGS: [ImplicitReg; 1] = [ImplicitReg {
     class: f(),
     index: 0,
-    role: AttributeRole::Def,
+    role: RegRole::Def,
 }];
 
 static READS_FLAGS: [ImplicitReg; 1] = [ImplicitReg {
     class: f(),
     index: 0,
-    role: AttributeRole::Use,
+    role: RegRole::Use,
 }];
 
 instr_info!(DefOp, "def", &[]);
@@ -43,9 +45,8 @@ fn context() -> Context {
     let context = Context::with_default_dialects();
     {
         let mut registry = context.registry_mut();
-        DefOp::register_interfaces(&mut registry);
-        SetFlagsOp::register_interfaces(&mut registry);
-        ReadFlagsOp::register_interfaces(&mut registry);
+        registry.register_reg_classes(&super::fixtures::R_CLASSES);
+        registry.register_reg_classes(&F_CLASSES);
     }
     context
 }
@@ -56,25 +57,27 @@ fn result_of(context: &Context, op: OpId) -> ValueId {
 
 fn def_reg(context: &Context) -> (OpId, ValueId) {
     let op = DefOpBuilder::new(context)
-        .result_types(vec![RegClassType::new(context, r())])
-        .build()
+        .result_type(RegClassType::new(context, r()))
+        .build(InsertionPoint::Root)
         .id();
     (op, result_of(context, op))
 }
 
 fn flag_def(context: &Context, source: ValueId) -> OpId {
+    let rs = context.expr(ExprView::Val(source));
     SetFlagsOpBuilder::new(context)
-        .rs(source)
-        .result_types(vec![RegClassType::new(context, r())])
-        .build()
+        .option(Some(rs))
+        .result_type(RegClassType::new(context, r()))
+        .build(InsertionPoint::Root)
         .id()
 }
 
 fn flag_use(context: &Context, source: ValueId) -> OpId {
+    let rs = context.expr(ExprView::Val(source));
     ReadFlagsOpBuilder::new(context)
-        .rs(source)
-        .result_types(vec![RegClassType::new(context, r())])
-        .build()
+        .option(Some(rs))
+        .result_type(RegClassType::new(context, r()))
+        .build(InsertionPoint::Root)
         .id()
 }
 
@@ -206,20 +209,13 @@ fn an_assignment_makes_values_register_resources() {
 fn clobbers_are_edges() {
     let context = context();
     let (define, value) = def_reg(&context);
+    let rs = context.expr(ExprView::Val(value));
+    let clobber_list = context.expr(ExprView::List(Box::new([phys_expr(&context, (f(), 0))])));
     let barrier = SetFlagsOpBuilder::new(&context)
-        .rs(value)
-        .result_types(vec![RegClassType::new(&context, r())])
-        .attr(
-            CLOBBERS_ATTR,
-            AttributeValue::Array(
-                vec![AttributeValue::Register(RegisterAttr::Physical {
-                    class: f(),
-                    index: 0,
-                })]
-                .into(),
-            ),
-        )
-        .build()
+        .option(Some(rs))
+        .result_type(RegClassType::new(&context, r()))
+        .meta(CLOBBERS_KEY, clobber_list)
+        .build(InsertionPoint::Root)
         .id();
     let reader = flag_use(&context, value);
     let (_, block) = asm_symbol(&context, &[define, barrier, reader]);

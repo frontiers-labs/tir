@@ -3,14 +3,15 @@
 // CHECK: scf.loop
 // CHECK: ptr.load
 
-module {
-  %f = func.func @read_last(%slot: !ptr.p, %again: !i1) -> !ptr.p {
-    cfg.br ^head
+builtin.module({
+  %f = func.func("read_last", !ptr.p, {
+    ^bb0(%slot: !ptr.p, %again: !i1):
+    cfg.br(#cfg.target(^head, []))
   ^head:
-    %value = ptr.load %slot : !ptr.p
-    cfg.cond_br %again, ^head, ^exit
+    %value = ptr.load(%slot, false) : !ptr.p
+    cfg.cond_br(%again, #cfg.target(^head, []), #cfg.target(^exit, []))
   ^exit:
-    func.return %value
-  }
-  module_end
-}
+    func.return(some(%value), [])
+  }) : !fn<(!ptr.p, !i1) -> !ptr.p>
+  builtin.module_end
+})

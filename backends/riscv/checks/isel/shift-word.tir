@@ -3,23 +3,25 @@
 // An i32 shift by a register amount selects the register word shift (sllw);
 // a shift by a constant folds it and selects the immediate word shift (slliw).
 
-module {
-  %fn_reg = func.func @reg(%0: !i32, %1: !i32) -> !i32 {
-    %2 = shli %0, %1 : !i32
-    func.return %2
-  }
-  // CHECK: func.func @reg(
-  // CHECK: %[[V2:[0-9]+]] = riscv.sllw %[[V0:[0-9]+]], %[[V1:[0-9]+]] : !riscv.GPR
+builtin.module({
+  %fn_reg = func.func("reg", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.shli(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  // CHECK: func.func("reg",
+  // CHECK: %[[V2:[0-9]+]] = riscv.sllw(%[[V0:[0-9]+]], %[[V1:[0-9]+]]) : !riscv.GPR
   // CHECK: func.return
 
-  %fn_imm = func.func @imm(%0: !i32) -> !i32 {
-    %1 = constant {value = 3} : !i32
-    %2 = shli %0, %1 : !i32
-    func.return %2
-  }
-  // CHECK: func.func @imm(
+  %fn_imm = func.func("imm", !i32, {
+    ^bb0(%0: !i32):
+    %1 = builtin.constant(3) : !i32
+    %2 = builtin.shli(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  // CHECK: func.func("imm",
   // CHECK-NOT: constant
-  // CHECK: %{{[0-9]+}} = riscv.slliw %{{[0-9]+}} {imm = 3} : !riscv.GPR
+  // CHECK: %{{[0-9]+}} = riscv.slliw(%{{[0-9]+}}, 3) : !riscv.GPR
   // CHECK: func.return
-  module_end
-}
+  builtin.module_end
+})

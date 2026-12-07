@@ -1,20 +1,19 @@
+//! Uniform polymorphic type checking over TIR's attribute-free IR.
+//!
+//! Validates every live operation's typed `operands` and `results` against its
+//! [`OpDesc`] (unifying polymorphic `Nat`, `String`, `Type`, and `List<Type>`
+//! binders), validates typed term expressions against their term type schemas,
+//! validates operation interfaces (`Apply`, `Callable`,
+//! `CountedLoop`, `Theta`, `Gamma`), and validates typed key-value `MetaEntry`
+//! entries against declared [`MetaKeyDesc`] schemas.
+
+use std::collections::HashMap;
 use std::fmt;
 
-use crate::{Context, OpId};
-
-pub(crate) mod contract;
-
-type QueryResult<T> = Result<T, Box<dyn std::error::Error>>;
-
-#[allow(dead_code)]
-mod generated {
-    include!(concat!(
-        env!(stringify!(OUT_DIR)),
-        stringify!(/),
-        stringify!(signature_sites),
-        stringify!(.rs)
-    ));
-}
+use crate::expr::{ExprId, ExprView};
+use crate::ir_schema::{ExprTyDesc, InterfaceDesc, OpDesc, TypeArgDesc, TypeDesc};
+use crate::ty::TypeArg;
+use crate::{Context, OpId, TypeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OperandIndex(pub usize);
@@ -32,7 +31,7 @@ pub enum ObligationSite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeFailure {
     Signature,
-    Attributes(String),
+    Metadata(String),
     RegionEntry,
     Port(String),
     Contextual(String),
@@ -43,17 +42,17 @@ pub struct TypeDiagnostic {
     pub operation: OpId,
     pub site: ObligationSite,
     pub failure: TypeFailure,
-    pub expected: Option<crate::TypeId>,
-    pub actual: Option<crate::TypeId>,
+    pub expected: Option<TypeId>,
+    pub actual: Option<TypeId>,
     explanation: String,
 }
 
 impl TypeDiagnostic {
     pub fn detail(&self) -> &str {
         match &self.failure {
-            TypeFailure::Signature => stringify!(signature),
-            TypeFailure::Attributes(_) => stringify!(attributes),
-            TypeFailure::RegionEntry => stringify!(region entry),
+            TypeFailure::Signature => "signature",
+            TypeFailure::Metadata(_) => "metadata",
+            TypeFailure::RegionEntry => "region entry",
             TypeFailure::Port(_) => "signature",
             TypeFailure::Contextual(reason) => reason,
         }
@@ -73,7 +72,7 @@ impl fmt::Display for TypeCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::IllTyped { first, .. } => {
-                if let TypeFailure::Attributes(reason) = &first.failure {
+                if let TypeFailure::Metadata(reason) = &first.failure {
                     return f.write_str(reason);
                 }
                 f.write_str(first.detail())?;
@@ -96,138 +95,1147 @@ impl fmt::Display for TypeCheckError {
 
 impl std::error::Error for TypeCheckError {}
 
-pub(crate) fn bind(db: &mut tir_egglog::Database) -> Result<(), tir_egglog::Error> {
-    use crate::db::attribute_store::{
-        signature_attribute_matches, signature_segment_size, signature_segments_length,
-    };
-    generated::bind_signature_attribute_matches(db, signature_attribute_matches)?;
-    generated::bind_signature_required_attribute(db, |_, kind| Some(!kind.starts_with('?')))?;
-    generated::bind_signature_segments_length(db, signature_segments_length)?;
-    generated::bind_signature_segment_size(db, signature_segment_size)?;
+#[derive(Default)]
+struct Env {
+    nats: HashMap<u32, u64>,
+    strings: HashMap<u32, String>,
+    types: HashMap<u32, TypeId>,
+    type_lists: HashMap<u32, Vec<TypeId>>,
+}
+
+struct ExprCheckError {
+    failure: TypeFailure,
+    expected: Option<TypeId>,
+    actual: Option<TypeId>,
+    explanation: String,
+}
+
+impl ExprCheckError {
+    fn port(msg: impl Into<String>) -> Self {
+        Self {
+            failure: TypeFailure::Port(msg.into()),
+            expected: None,
+            actual: None,
+            explanation: String::new(),
+        }
+    }
+
+    fn contextual(
+        reason: impl Into<String>,
+        expected: Option<TypeId>,
+        actual: Option<TypeId>,
+        explanation: impl Into<String>,
+    ) -> Self {
+        Self {
+            failure: TypeFailure::Contextual(reason.into()),
+            expected,
+            actual,
+            explanation: explanation.into(),
+        }
+    }
+}
+
+/// Check every live operation in `context` against its declared [`OpDesc`],
+/// operation interfaces, typed term schemas, and [`crate::ir_schema::MetaKeyDesc`]s.
+pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
+    let mut diagnostics = Vec::new();
+    let op_ids = context.view().all_live_ops();
+
+    for op_id in op_ids {
+        check_operation(context, op_id, &mut diagnostics);
+    }
+
+    if let Some((first, rest)) = diagnostics.split_first() {
+        return Err(TypeCheckError::IllTyped {
+            first: first.clone(),
+            rest: rest.to_vec(),
+        });
+    }
     Ok(())
 }
 
-/// Check the signatures and contextual typing obligations in the current database.
-pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
-    let (signatures, contextual) = {
-        let mut db = context.database_mut();
-        let diagnostics = (|| -> QueryResult<_> {
-            let contracts = contract::Contracts::bind(&mut db)?;
-            let result = generated::check(&mut db, &contracts.inputs())?;
-            Ok((
-                result.signatures(&db)?.collect::<QueryResult<Vec<_>>>()?,
-                result.contextual(&db)?.collect::<QueryResult<Vec<_>>>()?,
-            ))
-        })();
-        db.collect_local_tables();
-        diagnostics.map_err(|error| TypeCheckError::Incomplete(error.to_string()))?
-    };
-    let mut invalid = Vec::with_capacity(signatures.len() + contextual.len());
-    for (id, side, slot, reason, expected, actual) in signatures {
-        let operation = OpId::from_number(id.raw());
-        let site = port_site(side, slot);
-        let failure = if side == -2 {
-            TypeFailure::Attributes(format!("invalid or missing attribute '{reason}'"))
-        } else {
-            TypeFailure::Port(reason)
-        };
-        invalid.push(diagnostic(
-            context, operation, site, failure, expected, actual,
-        ));
+fn check_interfaces(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDiagnostic>) {
+    let op = context.get_op(op_id);
+    if let Some(apply) = op.clone().as_interface::<dyn crate::Apply>() {
+        check_apply(context, op_id, &op, apply.as_ref(), diagnostics);
     }
-    for (id, reason, slot, expected, actual) in contextual {
-        let operation = OpId::from_number(id.raw());
-        let site = match reason.as_str() {
-            "call argument" | "call callee" | "branch argument" => port_site(0, slot),
-            "call result" | "bitcast width" | "function result" => port_site(1, slot),
-            _ => ObligationSite::Operation,
-        };
-        let failure = if reason == "entry" {
-            TypeFailure::RegionEntry
-        } else {
-            TypeFailure::Contextual(reason)
-        };
-        invalid.push(diagnostic(
-            context, operation, site, failure, expected, actual,
-        ));
+    if op.is::<crate::builtin::BitcastOp>() {
+        check_equal_width(context, op_id, &op, diagnostics);
     }
-    invalid.sort_by_key(|item| {
-        let span = context
-            .view()
-            .op_location(item.operation)
-            .map_or(u32::MAX, |span| span.0);
-        let site = match item.site {
-            ObligationSite::Operation => (0, 0),
-            ObligationSite::Operand(OperandIndex(index)) => (1, index),
-            ObligationSite::Result(ResultIndex(index)) => (2, index),
-        };
-        (span, item.operation.raw(), site, item.detail().to_owned())
-    });
-    let mut diagnostics = invalid.into_iter();
-    match diagnostics.next() {
-        Some(first) => Err(TypeCheckError::IllTyped {
-            first,
-            rest: diagnostics.collect(),
-        }),
-        None => Ok(()),
+    if let Some(callable) = op.clone().as_interface::<dyn crate::Callable>() {
+        check_callable(context, op_id, callable.as_ref(), diagnostics);
+    }
+    if let Some(counted) = op.clone().as_interface::<dyn crate::CountedLoop>() {
+        check_counted_loop(context, op_id, &op, counted.as_ref(), diagnostics);
+    } else if let Some(theta) = op.clone().as_interface::<dyn crate::Theta>() {
+        check_theta(context, op_id, &op, theta.as_ref(), diagnostics);
+    }
+    if let Some(gamma) = op.clone().as_interface::<dyn crate::Gamma>() {
+        check_gamma(context, op_id, &op, gamma.as_ref(), diagnostics);
     }
 }
 
-fn diagnostic(
+fn check_apply(
     context: &Context,
-    operation: OpId,
-    site: ObligationSite,
-    failure: TypeFailure,
-    expected: i64,
-    actual: i64,
-) -> TypeDiagnostic {
-    use std::fmt::Write;
-    let type_id = |raw| u32::try_from(raw).ok().map(crate::TypeId::from_number);
-    let expected = type_id(expected);
-    let actual = type_id(actual);
-    let spelling = |ty: crate::TypeId| {
-        if context.terms().has_type(ty) {
-            context.registry().type_to_string(ty)
+    op_id: OpId,
+    op: &crate::OpHandle,
+    apply: &dyn crate::Apply,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let view = context.view();
+    let expr_ops = op.expr_operands();
+    if expr_ops.is_empty() {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operand(OperandIndex(0)),
+            failure: TypeFailure::Signature,
+            expected: None,
+            actual: None,
+            explanation: " (missing callee)".into(),
+        });
+        return;
+    }
+    let callee_ty = view.get_value(apply.callee()).ty();
+    let Some(fn_ty) = crate::builtin::FnType::view(context, callee_ty) else {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operand(OperandIndex(0)),
+            failure: TypeFailure::Signature,
+            expected: None,
+            actual: Some(callee_ty),
+            explanation: " (callee is not a function type)".into(),
+        });
+        return;
+    };
+    let call_args: Vec<_> = expr_ops[1..]
+        .iter()
+        .filter_map(|&e| match view.expr(e) {
+            ExprView::Val(v)
+                if crate::builtin::StateType::view(view.get_value(v).ty()).is_none() =>
+            {
+                Some(v)
+            }
+            _ => None,
+        })
+        .collect();
+    let all_params = fn_ty.params();
+    let is_variadic = all_params
+        .last()
+        .is_some_and(|&ty| context.terms().is_variadic_tail(ty));
+    let fixed_params = if is_variadic {
+        &all_params[..all_params.len() - 1]
+    } else {
+        &all_params[..]
+    };
+    let arity_ok = if is_variadic {
+        call_args.len() >= fixed_params.len()
+    } else {
+        call_args.len() == fixed_params.len()
+    };
+    if !arity_ok {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::Signature,
+            expected: None,
+            actual: None,
+            explanation: format!(
+                " (call argument mismatch: expected {} arguments, got {})",
+                fixed_params.len(),
+                call_args.len()
+            ),
+        });
+    }
+    for (idx, (&arg, &expected)) in call_args.iter().zip(fixed_params.iter()).enumerate() {
+        let actual = view.get_value(arg).ty();
+        if actual != expected {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operand(OperandIndex(idx + 1)),
+                failure: TypeFailure::Signature,
+                expected: Some(expected),
+                actual: Some(actual),
+                explanation: " (call argument mismatch)".into(),
+            });
+        }
+    }
+    let val_res = op.value_results();
+    if let Some(&res) = val_res.first() {
+        let actual = view.get_value(res).ty();
+        let expected = fn_ty.ret();
+        if actual != expected {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Result(ResultIndex(0)),
+                failure: TypeFailure::Signature,
+                expected: Some(expected),
+                actual: Some(actual),
+                explanation: " (call result mismatch)".into(),
+            });
+        }
+    }
+}
+
+fn check_equal_width(
+    context: &Context,
+    op_id: OpId,
+    op: &crate::OpHandle,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    if let (Some(&src), Some(&dst)) = (op.value_operands().first(), op.value_results().first()) {
+        let view = context.view();
+        let src_ty = view.get_value(src).ty();
+        let dst_ty = view.get_value(dst).ty();
+        if let (Some(sw), Some(dw)) = (
+            scalar_bit_width(context, src_ty),
+            scalar_bit_width(context, dst_ty),
+        ) && sw != dw
+        {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Contextual("bitcast width".into()),
+                expected: Some(src_ty),
+                actual: Some(dst_ty),
+                explanation: String::new(),
+            });
+        }
+    }
+}
+
+fn check_callable(
+    context: &Context,
+    op_id: OpId,
+    callable: &dyn crate::Callable,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let Some(body_id) = callable.body() else {
+        return;
+    };
+    let ret_ty = callable.result();
+    let unit_ty = crate::builtin::UnitType::new(context);
+    let body = context.get_region(body_id);
+    let view = context.view();
+    if body.is_nodes() {
+        let value_yields: Vec<_> = body
+            .results()
+            .into_iter()
+            .filter(|&v| crate::builtin::StateType::view(view.get_value(v).ty()).is_none())
+            .collect();
+        let ok = if ret_ty == unit_ty {
+            value_yields.is_empty()
+                || (value_yields.len() == 1 && view.get_value(value_yields[0]).ty() == unit_ty)
         } else {
-            format!("unresolved type {}", ty.number())
+            value_yields.len() == 1 && view.get_value(value_yields[0]).ty() == ret_ty
+        };
+        if !ok {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Contextual("function yields".into()),
+                expected: Some(ret_ty),
+                actual: None,
+                explanation: String::new(),
+            });
+        }
+    } else {
+        for block in body.iter() {
+            for inner in block.iter() {
+                let inner_id = inner.id;
+                if let Some(ret_op) = inner.as_op::<crate::func::ReturnOp>() {
+                    let returned = ret_op.returned_value().map(|v| view.get_value(v).ty());
+                    let ok = match returned {
+                        None => ret_ty == unit_ty,
+                        Some(ty) => ty == ret_ty,
+                    };
+                    if !ok {
+                        diagnostics.push(TypeDiagnostic {
+                            operation: inner_id,
+                            site: ObligationSite::Operation,
+                            failure: TypeFailure::Contextual("function return".into()),
+                            expected: Some(ret_ty),
+                            actual: returned,
+                            explanation: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_theta(
+    context: &Context,
+    op_id: OpId,
+    op: &crate::OpHandle,
+    theta: &dyn crate::Theta,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    if op.regions().is_empty() {
+        return;
+    }
+    let view = context.view();
+    let inits = op.operands();
+    let body = context.get_region(theta.body());
+    let ports = body.ports();
+    if inits.len() != ports.len() {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::RegionEntry,
+            expected: None,
+            actual: None,
+            explanation: String::new(),
+        });
+    } else {
+        for (idx, (&init, port)) in inits.iter().zip(ports.iter()).enumerate() {
+            let init_ty = view.get_value(init).ty();
+            if init_ty != port.ty() {
+                diagnostics.push(TypeDiagnostic {
+                    operation: op_id,
+                    site: ObligationSite::Operand(OperandIndex(idx)),
+                    failure: TypeFailure::RegionEntry,
+                    expected: Some(port.ty()),
+                    actual: Some(init_ty),
+                    explanation: String::new(),
+                });
+            }
+        }
+    }
+    if !body.is_nodes() {
+        return;
+    }
+    let yields = body.results();
+    let op_res = op.results();
+    let expected_yields = 1 + ports.len() + op_res.len();
+    if yields.len() != expected_yields {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::Contextual("theta shape".into()),
+            expected: None,
+            actual: None,
+            explanation: format!(" (expected {expected_yields} yields, got {})", yields.len()),
+        });
+        return;
+    }
+    let i1_ty = crate::builtin::IntegerType::new(context, 1);
+    let pred_ty = view.get_value(yields[theta.predicate_slot()]).ty();
+    if pred_ty != i1_ty {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::Contextual("theta shape".into()),
+            expected: Some(i1_ty),
+            actual: Some(pred_ty),
+            explanation: String::new(),
+        });
+    }
+    let check_group = |expected_tys: &[TypeId],
+                       actual_vals: &[crate::ValueId],
+                       label: &str,
+                       diags: &mut Vec<TypeDiagnostic>| {
+        for (&exp, &val) in expected_tys.iter().zip(actual_vals.iter()) {
+            let act = view.get_value(val).ty();
+            if act != exp {
+                diags.push(TypeDiagnostic {
+                    operation: op_id,
+                    site: ObligationSite::Operation,
+                    failure: TypeFailure::Contextual(label.into()),
+                    expected: Some(exp),
+                    actual: Some(act),
+                    explanation: String::new(),
+                });
+            }
         }
     };
-    let mut explanation = String::new();
-    if let Some(expected) = expected {
-        let description = match &failure {
-            TypeFailure::Port(reason) if reason == "substitution" => "conflicts with",
-            TypeFailure::Contextual(reason) if reason == "bitcast width" => "expected the width of",
-            _ => "expected",
-        };
-        let _ = write!(explanation, ", {description} {}", spelling(expected));
-    } else if matches!(failure, TypeFailure::Port(_))
-        && let Some(identity) = context.view().operation_kind(operation)
-        && let Some(schema) = crate::OP_SCHEMAS
-            .iter()
-            .find(|schema| (schema.declaration)() == identity)
+    let (val_ports, state_ports): (Vec<TypeId>, Vec<TypeId>) = ports
+        .iter()
+        .map(crate::Value::ty)
+        .partition(|&ty| crate::builtin::StateType::view(ty).is_none());
+    let (val_res, state_res): (Vec<TypeId>, Vec<TypeId>) = op_res
+        .iter()
+        .map(|&r| view.get_value(r).ty())
+        .partition(|&ty| crate::builtin::StateType::view(ty).is_none());
+    let mut cursor = 1usize;
+    check_group(
+        &val_ports,
+        &yields[cursor..cursor + val_ports.len()],
+        "region feedback",
+        diagnostics,
+    );
+    cursor += val_ports.len();
+    check_group(
+        &val_res,
+        &yields[cursor..cursor + val_res.len()],
+        "region exit",
+        diagnostics,
+    );
+    cursor += val_res.len();
+    check_group(
+        &state_ports,
+        &yields[cursor..cursor + state_ports.len()],
+        "region feedback",
+        diagnostics,
+    );
+    cursor += state_ports.len();
+    check_group(
+        &state_res,
+        &yields[cursor..cursor + state_res.len()],
+        "region exit",
+        diagnostics,
+    );
+}
+
+fn check_counted_loop(
+    context: &Context,
+    op_id: OpId,
+    op: &crate::OpHandle,
+    counted: &dyn crate::CountedLoop,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let view = context.view();
+    let val_ops = op.operands();
+    if val_ops.len() < 3 {
+        return;
+    }
+    let lb_ty = view.get_value(counted.lower_bound()).ty();
+    let ub_ty = view.get_value(counted.upper_bound()).ty();
+    let step_ty = view.get_value(counted.step()).ty();
+    if lb_ty != ub_ty || lb_ty != step_ty {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::Contextual(
+                "counted loop bounds and step must share one counter type".into(),
+            ),
+            expected: Some(lb_ty),
+            actual: Some(ub_ty),
+            explanation: String::new(),
+        });
+    }
+    let inits = &val_ops[3..];
+    let Some(&body_id) = op.regions().first() else {
+        return;
+    };
+    let body = context.get_region(body_id);
+    let ports = body.ports();
+    let carried_ports = ports.len().saturating_sub(1);
+    if ports.len() != 1 + inits.len() {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::RegionEntry,
+            expected: None,
+            actual: None,
+            explanation: String::new(),
+        });
+    }
+    let (yields, arity_label, ty_label): (Vec<crate::ValueId>, String, String) = if body.is_nodes()
     {
-        let _ = write!(explanation, ", scheme {}", schema.scheme);
+        (
+            body.results(),
+            format!(
+                "{} carries {carried_ports} values but its body names",
+                op.schema().map_or("<op>", |s| s.desc.name)
+            ),
+            "counted loop carried value type mismatch".into(),
+        )
+    } else if let Some(entry) = body.iter().next()
+        && let Some(term) = entry
+            .iter()
+            .find(|inner| inner.has_interface::<dyn crate::Terminator>())
+    {
+        (
+            term.operands().into_vec(),
+            "ordered loop yield".into(),
+            "ordered loop yield".into(),
+        )
+    } else {
+        return;
+    };
+    let theta_yield_len = 1 + ports.len() + op.results().len();
+    if body.is_nodes() && yields.len() == theta_yield_len {
+        return;
     }
-    if let Some(actual) = actual {
-        let _ = write!(explanation, ", got {}", spelling(actual));
-    }
-    if let Some(span) = context.view().op_location(operation) {
-        let _ = write!(explanation, " at byte {}", span.0);
-    }
-    TypeDiagnostic {
-        operation,
-        site,
-        failure,
-        expected,
-        actual,
-        explanation,
+    if yields.len() != carried_ports {
+        let failure = if body.is_nodes() {
+            format!("{arity_label} {}", yields.len())
+        } else {
+            arity_label
+        };
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Operation,
+            failure: TypeFailure::Contextual(failure),
+            expected: None,
+            actual: None,
+            explanation: String::new(),
+        });
+    } else {
+        for (port, &y) in ports[1..].iter().zip(yields.iter()) {
+            let y_ty = view.get_value(y).ty();
+            if y_ty != port.ty() {
+                diagnostics.push(TypeDiagnostic {
+                    operation: op_id,
+                    site: ObligationSite::Operation,
+                    failure: TypeFailure::Contextual(ty_label.clone()),
+                    expected: Some(port.ty()),
+                    actual: Some(y_ty),
+                    explanation: String::new(),
+                });
+            }
+        }
     }
 }
 
-fn port_site(direction: i64, slot: i64) -> ObligationSite {
-    match (direction, usize::try_from(slot)) {
-        (0, Ok(index)) => ObligationSite::Operand(OperandIndex(index)),
-        (1, Ok(index)) => ObligationSite::Result(ResultIndex(index)),
-        _ => ObligationSite::Operation,
+fn check_gamma(
+    context: &Context,
+    op_id: OpId,
+    op: &crate::OpHandle,
+    gamma: &dyn crate::Gamma,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let view = context.view();
+    let op_res = op.results();
+    for arm_id in gamma.arms() {
+        let arm = context.get_region(arm_id);
+        if !arm.is_nodes() {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Contextual("region shape".into()),
+                expected: None,
+                actual: None,
+                explanation: String::new(),
+            });
+            continue;
+        }
+        let yields = arm.results();
+        if yields.len() != op_res.len() {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Contextual("gamma arm arity".into()),
+                expected: None,
+                actual: None,
+                explanation: format!(" (expected {}, got {})", op_res.len(), yields.len()),
+            });
+        } else {
+            for (&res, &y) in op_res.iter().zip(yields.iter()) {
+                let res_ty = view.get_value(res).ty();
+                let y_ty = view.get_value(y).ty();
+                if res_ty != y_ty {
+                    diagnostics.push(TypeDiagnostic {
+                        operation: op_id,
+                        site: ObligationSite::Operation,
+                        failure: TypeFailure::Contextual("region exit".into()),
+                        expected: Some(res_ty),
+                        actual: Some(y_ty),
+                        explanation: String::new(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn scalar_bit_width(context: &Context, ty: TypeId) -> Option<u64> {
+    if let Some(int) = crate::builtin::IntegerType::view(context, ty) {
+        return Some(int.width());
+    }
+    if let Some(fp) = crate::builtin::FloatType::view(context, ty) {
+        return Some(u64::from(1 + fp.exp_width() + fp.mant_width()));
+    }
+    None
+}
+
+fn inside_symbol_op(context: &Context, op_id: OpId) -> bool {
+    let view = context.view();
+    let Some(parent_reg) = view
+        .parent_block(op_id)
+        .and_then(|blk| view.parent_region(blk))
+        .or_else(|| view.parent_nodes_region(op_id))
+    else {
+        return false;
+    };
+    context
+        .get_region(parent_reg)
+        .parent_op()
+        .is_some_and(|owner| context.get_op(owner).is::<crate::backend::SymbolOp>())
+}
+
+fn check_machine_instruction(
+    context: &Context,
+    op_id: OpId,
+    full_name: &str,
+    mi: &dyn crate::backend::MachineInstruction,
+    desc: Option<&OpDesc>,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let view = context.view();
+    let operands = view.op_expr_operands(op_id);
+    let results = view.op_results(op_id);
+    let info = mi.info();
+    let def_only_count = info
+        .register_operands
+        .iter()
+        .filter(|(_, role)| matches!(role, crate::backend::RegRole::Def))
+        .count();
+    let def_ports = info
+        .register_operands
+        .iter()
+        .filter(|(_, role)| {
+            matches!(
+                role,
+                crate::backend::RegRole::Def | crate::backend::RegRole::ReadWrite
+            )
+        })
+        .count();
+
+    let non_state_results: Vec<(usize, crate::ValueId)> = results
+        .iter()
+        .enumerate()
+        .filter(|&(_, &r)| crate::builtin::StateType::view(view.get_value(r).ty()).is_none())
+        .map(|(i, &r)| (i, r))
+        .collect();
+    let has_variadic_res =
+        desc.is_some_and(|d| d.results.iter().any(|r| matches!(r, TypeDesc::Variadic(_))));
+    if !has_variadic_res && non_state_results.len() > def_ports {
+        diagnostics.push(TypeDiagnostic {
+            operation: op_id,
+            site: ObligationSite::Result(ResultIndex(def_ports)),
+            failure: TypeFailure::Port(format!(
+                "{full_name} declares {def_ports} def register ports, got {} results",
+                non_state_results.len()
+            )),
+            expected: None,
+            actual: None,
+            explanation: String::new(),
+        });
+    }
+    for (idx, res) in non_state_results {
+        let ty = view.get_value(res).ty();
+        if crate::backend::RegClassType::view(context, ty).is_none() {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Result(ResultIndex(idx)),
+                failure: TypeFailure::Signature,
+                expected: None,
+                actual: Some(ty),
+                explanation: " (machine instruction result must have a register class type)".into(),
+            });
+        }
+    }
+
+    if inside_symbol_op(context, op_id) {
+        for (idx, &e) in operands.iter().enumerate() {
+            if let ExprView::Val(v) = view.expr(e) {
+                let ty = view.get_value(v).ty();
+                if crate::builtin::StateType::view(ty).is_none()
+                    && crate::backend::RegClassType::view(context, ty).is_none()
+                {
+                    diagnostics.push(TypeDiagnostic {
+                        operation: op_id,
+                        site: ObligationSite::Operand(OperandIndex(idx)),
+                        failure: TypeFailure::Signature,
+                        expected: None,
+                        actual: Some(ty),
+                        explanation:
+                            " (machine instruction operand must have a register class type)".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(desc) = desc {
+        let non_state_ops = operands
+            .iter()
+            .filter(|&&e| {
+                !matches!(view.expr(e), ExprView::Val(v) if crate::builtin::StateType::view(view.get_value(v).ty()).is_some())
+            })
+            .count();
+        let expected_full = desc.operands.len();
+        let expected_ssa = expected_full.saturating_sub(def_only_count);
+        let is_term = context
+            .get_op(op_id)
+            .as_interface::<dyn crate::Terminator>()
+            .is_some();
+        let ok = non_state_ops == expected_full
+            || non_state_ops == expected_ssa
+            || (is_term
+                && (non_state_ops == expected_full + 1 || non_state_ops == expected_ssa + 1));
+        if !ok {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Port(format!(
+                    "{full_name} expects {expected_full} (or {expected_ssa} SSA) operands, got {non_state_ops}",
+                )),
+                expected: None,
+                actual: None,
+                explanation: String::new(),
+            });
+        }
+    }
+    check_op_metadata(context, op_id, full_name, diagnostics);
+}
+
+fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDiagnostic>) {
+    let view = context.view();
+    let Some(kind) = view.operation_kind(op_id) else {
+        return;
+    };
+    let schema = crate::registry::schema_for_kind(kind);
+    let label = schema.map_or("<op>", |s| s.desc.name);
+
+    // Machine instructions accept both SSA form (pure-Def register slots carried as SSA
+    // results, remaining slots + optional memory states as operands) and finalized physical
+    // form (all declared `OpDesc` operands with 0 SSA results).
+    if let Some(mi) = context
+        .get_op(op_id)
+        .as_interface::<dyn crate::backend::MachineInstruction>()
+    {
+        check_machine_instruction(
+            context,
+            op_id,
+            label,
+            mi.as_ref(),
+            schema.map(|s| s.desc),
+            diagnostics,
+        );
+        return;
+    }
+
+    let Some(schema) = schema else {
+        return;
+    };
+    let desc = schema.desc;
+    let full_name = desc.name;
+    let operands = view.op_expr_operands(op_id);
+    let results = view.op_results(op_id);
+    let mut env = Env::default();
+
+    let has_variadic_port = desc
+        .operands
+        .iter()
+        .any(|p| matches!(p.ty, ExprTyDesc::Ir(TypeDesc::Variadic(_))));
+    let trailing_state_port = desc.operands.last().is_some_and(|p| {
+        matches!(
+            p.ty,
+            ExprTyDesc::Ir(TypeDesc::Named("builtin.state", _))
+                | ExprTyDesc::List(ExprTyDesc::Ir(TypeDesc::Named("builtin.state", _)))
+        )
+    });
+    if !has_variadic_port {
+        let fixed_ports = if trailing_state_port {
+            &desc.operands[..desc.operands.len() - 1]
+        } else {
+            desc.operands
+        };
+        let arity_ok = if trailing_state_port {
+            operands.len() >= fixed_ports.len()
+        } else {
+            operands.len() == desc.operands.len()
+        };
+        if !arity_ok {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Port(format!(
+                    "{full_name} expects {} operands, got {}",
+                    desc.operands.len(),
+                    operands.len()
+                )),
+                expected: None,
+                actual: None,
+                explanation: String::new(),
+            });
+        } else {
+            for (idx, (port, &expr)) in fixed_ports.iter().zip(operands.iter()).enumerate() {
+                if let Err(err) = check_expr_ty(context, expr, &port.ty, &mut env) {
+                    diagnostics.push(TypeDiagnostic {
+                        operation: op_id,
+                        site: ObligationSite::Operand(OperandIndex(idx)),
+                        failure: err.failure,
+                        expected: err.expected,
+                        actual: err.actual,
+                        explanation: err.explanation,
+                    });
+                }
+            }
+            if trailing_state_port {
+                let state_ty = &desc.operands[desc.operands.len() - 1].ty;
+                for (offset, &expr) in operands[fixed_ports.len()..].iter().enumerate() {
+                    let idx = fixed_ports.len() + offset;
+                    let ok = match state_ty {
+                        ExprTyDesc::List(inner) => {
+                            check_expr_ty(context, expr, state_ty, &mut env).is_ok()
+                                || check_expr_ty(context, expr, inner, &mut env).is_ok()
+                        }
+                        other => check_expr_ty(context, expr, other, &mut env).is_ok(),
+                    };
+                    if !ok {
+                        diagnostics.push(TypeDiagnostic {
+                            operation: op_id,
+                            site: ObligationSite::Operand(OperandIndex(idx)),
+                            failure: TypeFailure::Port(format!(
+                                "expected state operand {state_ty:?}"
+                            )),
+                            expected: None,
+                            actual: None,
+                            explanation: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let has_variadic_res = desc
+        .results
+        .iter()
+        .any(|r| matches!(r, TypeDesc::Variadic(_)))
+        || desc.interfaces.contains(&InterfaceDesc::Apply);
+    let trailing_state_res = desc
+        .results
+        .last()
+        .is_some_and(|r| matches!(r, TypeDesc::Named("builtin.state", _)));
+    if !has_variadic_res {
+        let fixed_res = if trailing_state_res {
+            &desc.results[..desc.results.len() - 1]
+        } else {
+            desc.results
+        };
+        let arity_ok = if trailing_state_res {
+            results.len() >= fixed_res.len()
+        } else {
+            results.len() == desc.results.len()
+        };
+        if !arity_ok {
+            diagnostics.push(TypeDiagnostic {
+                operation: op_id,
+                site: ObligationSite::Operation,
+                failure: TypeFailure::Port(format!(
+                    "{full_name} expects {} results, got {}",
+                    desc.results.len(),
+                    results.len()
+                )),
+                expected: None,
+                actual: None,
+                explanation: String::new(),
+            });
+        } else {
+            for (idx, (expected_ty, &res_id)) in fixed_res.iter().zip(results.iter()).enumerate() {
+                let actual_ty = view.get_value(res_id).ty();
+                if let Err(msg) = unify_type(context, actual_ty, expected_ty, &mut env) {
+                    diagnostics.push(TypeDiagnostic {
+                        operation: op_id,
+                        site: ObligationSite::Result(ResultIndex(idx)),
+                        failure: TypeFailure::Port(msg),
+                        expected: None,
+                        actual: Some(actual_ty),
+                        explanation: String::new(),
+                    });
+                }
+            }
+            if trailing_state_res {
+                let state_ty = &desc.results[desc.results.len() - 1];
+                for (offset, &res_id) in results[fixed_res.len()..].iter().enumerate() {
+                    let idx = fixed_res.len() + offset;
+                    let actual_ty = view.get_value(res_id).ty();
+                    if let Err(msg) = unify_type(context, actual_ty, state_ty, &mut env) {
+                        diagnostics.push(TypeDiagnostic {
+                            operation: op_id,
+                            site: ObligationSite::Result(ResultIndex(idx)),
+                            failure: TypeFailure::Port(msg),
+                            expected: None,
+                            actual: Some(actual_ty),
+                            explanation: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Interface-driven checks across operand/result/region relationships.
+    check_interfaces(context, op_id, diagnostics);
+
+    // Validate typed metadata entries against registered MetaKey schemas.
+    check_op_metadata(context, op_id, full_name, diagnostics);
+}
+
+fn check_op_metadata(
+    context: &Context,
+    op_id: OpId,
+    full_name: &str,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let view = context.view();
+    for entry in view.op_meta(op_id) {
+        let key_name = context.resolve(entry.name);
+        if let Some(key_desc) = crate::registry::meta_key_for_name(&key_name) {
+            let mut meta_env = Env::default();
+            if let Err(err) = check_expr_ty(context, entry.value, &key_desc.ty, &mut meta_env) {
+                let msg = match err.failure {
+                    TypeFailure::Port(m) | TypeFailure::Contextual(m) => m,
+                    _ => "type mismatch".into(),
+                };
+                diagnostics.push(TypeDiagnostic {
+                    operation: op_id,
+                    site: ObligationSite::Operation,
+                    failure: TypeFailure::Metadata(format!(
+                        "{full_name} metadata '{key_name}': {msg}"
+                    )),
+                    expected: None,
+                    actual: None,
+                    explanation: String::new(),
+                });
+            }
+        }
+    }
+}
+
+fn check_expr_ty(
+    context: &Context,
+    expr: ExprId,
+    expected: &ExprTyDesc,
+    env: &mut Env,
+) -> Result<(), ExprCheckError> {
+    let view = context.view().expr(expr);
+    match (expected, view) {
+        (ExprTyDesc::Ir(ty_desc), ExprView::Val(vid)) => {
+            let actual = context.view().get_value(vid).ty();
+            unify_type(context, actual, ty_desc, env).map_err(ExprCheckError::port)
+        }
+        (ExprTyDesc::Int, ExprView::Int(_) | ExprView::Bits(_)) => Ok(()),
+        (ExprTyDesc::Bits, ExprView::Bits(_) | ExprView::Int(_)) => Ok(()),
+        (ExprTyDesc::Bool, ExprView::Bool(_)) => Ok(()),
+        (ExprTyDesc::String, ExprView::String(_)) => Ok(()),
+        (ExprTyDesc::Type, ExprView::Type(_)) => Ok(()),
+        (ExprTyDesc::Block, ExprView::Block(_)) => Ok(()),
+        (ExprTyDesc::Region, ExprView::Region(_)) => Ok(()),
+        (ExprTyDesc::Option(_), ExprView::Option(None)) => Ok(()),
+        (ExprTyDesc::Option(inner), ExprView::Option(Some(e))) => {
+            check_expr_ty(context, e, inner, env)
+        }
+        (ExprTyDesc::List(inner), ExprView::List(items)) => {
+            for item in items {
+                check_expr_ty(context, item, inner, env)?;
+            }
+            Ok(())
+        }
+        (ExprTyDesc::Term(expected_name), ExprView::Term { name, args }) => {
+            let actual_name = context.resolve(name);
+            if actual_name != *expected_name {
+                return Err(ExprCheckError::port(format!(
+                    "expected term #{expected_name}, got #{actual_name}"
+                )));
+            }
+            check_term_value(context, expected_name, &args)
+        }
+        (exp, act) => Err(ExprCheckError::port(format!(
+            "expected {exp:?}, got {act:?}"
+        ))),
+    }
+}
+
+// Validates a typed dialect term expression against its term type schema.
+fn check_term_value(
+    context: &Context,
+    term_ty: &str,
+    args: &[ExprId],
+) -> Result<(), ExprCheckError> {
+    let view = context.view();
+    match term_ty {
+        "builtin.int_pred" | "ptr.pred" | "fp.pred" => {
+            let allowed = if term_ty == "fp.pred" {
+                crate::builtin::Predicate::FLOAT
+            } else {
+                crate::builtin::Predicate::INTEGER
+            };
+            let valid = args.len() == 1
+                && match view.expr(args[0]) {
+                    ExprView::String(sym) => {
+                        let s = context.resolve(sym);
+                        crate::builtin::Predicate::parse(&s).is_some_and(|p| allowed.contains(&p))
+                    }
+                    _ => false,
+                };
+            if valid {
+                Ok(())
+            } else {
+                Err(ExprCheckError::contextual(
+                    format!("invalid predicate for #{term_ty}"),
+                    None,
+                    None,
+                    "",
+                ))
+            }
+        }
+        "cfg.target" => {
+            if args.len() != 2 {
+                return Err(ExprCheckError::contextual(
+                    "branch argument",
+                    None,
+                    None,
+                    " (malformed #cfg.target)",
+                ));
+            }
+            let (ExprView::Block(target_blk), ExprView::List(passed)) =
+                (view.expr(args[0]), view.expr(args[1]))
+            else {
+                return Err(ExprCheckError::contextual(
+                    "branch argument",
+                    None,
+                    None,
+                    " (malformed #cfg.target)",
+                ));
+            };
+            let block_args = context.get_block(target_blk).arguments();
+            if passed.len() != block_args.len() {
+                return Err(ExprCheckError::contextual(
+                    "branch argument",
+                    None,
+                    None,
+                    format!(" (expected {}, got {})", block_args.len(), passed.len()),
+                ));
+            }
+            for (arg_e, blk_arg) in passed.iter().zip(block_args.iter()) {
+                if let ExprView::Val(v) = view.expr(*arg_e) {
+                    let actual = view.get_value(v).ty();
+                    if actual != blk_arg.ty() {
+                        return Err(ExprCheckError::contextual(
+                            "branch argument",
+                            Some(blk_arg.ty()),
+                            Some(actual),
+                            "",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn unify_type(
+    context: &Context,
+    actual: TypeId,
+    expected: &TypeDesc,
+    env: &mut Env,
+) -> Result<(), String> {
+    match expected {
+        TypeDesc::Var(lvl) => {
+            if let Some(&bound) = env.types.get(lvl) {
+                if bound == actual {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "type mismatch: expected {}, got {}",
+                        context.terms().display(bound),
+                        context.terms().display(actual)
+                    ))
+                }
+            } else {
+                env.types.insert(*lvl, actual);
+                Ok(())
+            }
+        }
+        TypeDesc::Variadic(lvl) => {
+            env.type_lists.entry(*lvl).or_default().push(actual);
+            Ok(())
+        }
+        TypeDesc::Named(expected_name, expected_args) => {
+            let term = context.terms().term(actual);
+            let info = context.terms().ctor_info(term.ctor());
+            let actual_name = format!("{}.{}", info.dialect, info.name);
+            if actual_name != *expected_name {
+                return Err(format!("expected type {expected_name}, got {actual_name}"));
+            }
+            if expected_args.is_empty() {
+                return Ok(());
+            }
+            if term.args().len() != expected_args.len() {
+                return Err(format!(
+                    "type {expected_name} expects {} args, got {}",
+                    expected_args.len(),
+                    term.args().len()
+                ));
+            }
+            for (act_arg, exp_arg) in term.args().iter().zip(expected_args.iter()) {
+                unify_type_arg(context, act_arg, exp_arg, env)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn unify_type_arg(
+    context: &Context,
+    actual: &TypeArg,
+    expected: &TypeArgDesc,
+    env: &mut Env,
+) -> Result<(), String> {
+    match (expected, actual) {
+        (TypeArgDesc::Nat(raw), TypeArg::Nat(n)) => match TypeArgDesc::decode_nat(*raw) {
+            Ok(lit) if lit == *n => Ok(()),
+            Ok(lit) => Err(format!("expected width {lit}, got {n}")),
+            Err(lvl) => {
+                if let Some(&bound) = env.nats.get(&lvl) {
+                    if bound == *n {
+                        Ok(())
+                    } else {
+                        Err(format!("width mismatch: expected {bound}, got {n}"))
+                    }
+                } else {
+                    env.nats.insert(lvl, *n);
+                    Ok(())
+                }
+            }
+        },
+        (TypeArgDesc::Symbol(s), TypeArg::Sym(name)) => {
+            let actual_str = context.terms().name_text(*name);
+            if let Some(rest) = s.strip_prefix('$')
+                && let Ok(lvl) = rest.parse::<u32>()
+            {
+                if let Some(bound) = env.strings.get(&lvl) {
+                    if *bound == actual_str {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "symbol mismatch: expected {bound}, got {actual_str}"
+                        ))
+                    }
+                } else {
+                    env.strings.insert(lvl, actual_str);
+                    Ok(())
+                }
+            } else if actual_str == *s {
+                Ok(())
+            } else {
+                Err(format!("expected symbol {s}, got {actual_str}"))
+            }
+        }
+        (TypeArgDesc::Child(TypeDesc::Variadic(_)), TypeArg::List(_)) => Ok(()),
+        (TypeArgDesc::Child(t), TypeArg::Type(child)) => unify_type(context, *child, t, env),
+        (TypeArgDesc::List(exp_items), TypeArg::List(act_items)) => {
+            if exp_items.len() == 1
+                && matches!(exp_items[0], TypeArgDesc::Child(TypeDesc::Variadic(_)))
+            {
+                return Ok(());
+            }
+            if exp_items.len() != act_items.len() {
+                return Err("type argument list length mismatch".into());
+            }
+            for (a, e) in act_items.iter().zip(exp_items.iter()) {
+                unify_type_arg(context, a, e, env)?;
+            }
+            Ok(())
+        }
+        _ => Err("type argument kind mismatch".into()),
     }
 }

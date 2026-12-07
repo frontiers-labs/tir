@@ -2,11 +2,11 @@
 
 // A void function with no locals has no stack slots and just returns.
 
-// CHECK: %{{[0-9]+}} = func.func @nop() {
+// CHECK: %{{[0-9]+}} = func.func("nop",
 // CHECK-NEXT: ->
-// CHECK-NEXT: }
+// CHECK-NEXT: })
 // CHECK-NOT: ptr.alloca
 
-// CHECK: %{{[0-9]+}} = func.func @implicit() {
+// CHECK: %{{[0-9]+}} = func.func("implicit",
 // CHECK-NEXT: ->
-// CHECK-NEXT: }
+// CHECK-NEXT: })

@@ -26,7 +26,10 @@ fn build_block_from_scratch_wires_operands() {
     let b = unsafe { tir_block_arg(ctx, block, 1) };
 
     // Operand refs resolve by numeric value id, so the op wires to the args.
-    let addi = parse_op_text(ctx, &format!("%0 = addi %{a}, %{b} : !i32"));
+    let addi = parse_op_text(
+        ctx,
+        &format!("%0 = builtin.addi(%{a}, %{b}, none, none) : !i32"),
+    );
     assert_ne!(addi, TIR_INVALID_ID);
     assert!(unsafe { tir_block_append_op(ctx, block, addi) });
 
@@ -37,7 +40,7 @@ fn build_block_from_scratch_wires_operands() {
 
     // Chain a return on the addi result.
     let r = unsafe { tir_op_result(ctx, addi, 0) };
-    let ret = parse_op_text(ctx, &format!("func.return %{r}"));
+    let ret = parse_op_text(ctx, &format!("func.return(some(%{r}), [])"));
     assert!(unsafe { tir_block_append_op(ctx, block, ret) });
     assert_eq!(unsafe { tir_block_num_ops(ctx, block) }, 2);
 
@@ -45,13 +48,14 @@ fn build_block_from_scratch_wires_operands() {
 }
 
 const MODULE: &str = r#"
-module {
-  func.func @f(%0: !i32) -> !i32 {
-    %1 = addi %0, %0 : !i32
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("f", !i32, {
+  ^bb0(%0: !i32):
+    %1 = builtin.addi(%0, %0, none, none) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 "#;
 
 fn func_body_block(ctx: Ctx, module: u32) -> u32 {
@@ -71,12 +75,12 @@ fn insert_in_parsed_module() {
     let body = func_body_block(ctx, module);
     let before = unsafe { tir_block_num_ops(ctx, body) };
 
-    let constant = parse_op_text(ctx, "%0 = constant {value = 7} : !i32");
+    let constant = parse_op_text(ctx, "%0 = builtin.constant(7) : !i32");
     assert_ne!(constant, TIR_INVALID_ID);
     assert!(unsafe { tir_block_insert_op(ctx, body, 0, constant) });
     assert_eq!(unsafe { tir_block_num_ops(ctx, body) }, before + 1);
     assert_eq!(unsafe { tir_block_op(ctx, body, 0) }, constant);
-    assert!(render(ctx, module).contains("value = 7"));
+    assert!(render(ctx, module).contains("builtin.constant(7)"));
 
     unsafe { tir_context_destroy(ctx) };
 }

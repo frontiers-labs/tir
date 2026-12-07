@@ -1,24 +1,26 @@
 // RUN: tir opt --pass restructure-nodes --verify %s | filecheck %s
 
-module {
-  %f = func.func @inverted(%p: !i1) -> !i1 {
-    %false = constant {value = 0} : !i1
-    %true = constant {value = 1} : !i1
-    cfg.cond_br %p, ^yes, ^no
+builtin.module({
+  %f = func.func("inverted", !i1, {
+    ^bb0(%p: !i1):
+    %false = builtin.constant(0) : !i1
+    %true = builtin.constant(1) : !i1
+    cfg.cond_br(%p, #cfg.target(^yes, []), #cfg.target(^no, []))
   ^yes:
-    cfg.br ^join(%false : !i1)
+    cfg.br(#cfg.target(^join, [%false]))
   ^no:
-    cfg.br ^join(%true : !i1)
+    cfg.br(#cfg.target(^join, [%true]))
   ^join(%value: !i1):
-    func.return %value
-  }
-  module_end
-}
+    func.return(some(%value), [])
+  }) : !fn<(!i1) -> !i1>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @inverted(%[[P:[0-9]+]]: !i1)
+// CHECK-LABEL: func.func("inverted",
+// CHECK-NEXT: (%[[P:[0-9]+]]: !i1):
 // CHECK-NOT: scf.switch
-// CHECK: %[[NOT:[0-9]+]] = xori %[[P]], %{{[0-9]+}}
+// CHECK: %[[NOT:[0-9]+]] = builtin.xori(%[[P]], %{{[0-9]+}})
 // CHECK-NOT: scf.switch
 // CHECK: -> %[[NOT]]
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
+// CHECK-NEXT: })
+// CHECK-NEXT: builtin.module_end

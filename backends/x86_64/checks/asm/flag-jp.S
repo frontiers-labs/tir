@@ -5,5 +5,5 @@
 parity_jump:
     jp 16
 
-# IR: x86_64.jp {imm = 16}
+# IR: x86_64.jp(16)
 # ENC: [0x0F, 0x8A, 0x10, 0x00, 0x00, 0x00]

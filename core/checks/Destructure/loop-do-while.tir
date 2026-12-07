@@ -4,27 +4,28 @@
 // body sits in the header, and with nothing left for either cone the header's
 // own branch carries the value back or out.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %0 = constant {value = 2} : !i32
-    %1 = constant {value = 100} : !i32
-    %2 = scf.loop (%3 = %0) {
-      %4 = muli %3, %3 : !i32
-      %5 = cmpi %4, %1 {predicate = "slt"} : !i1
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %0 = builtin.constant(2) : !i32
+    %1 = builtin.constant(100) : !i32
+    %2 = scf.loop(%0, {
+      (%3: !i32):
+      %4 = builtin.muli(%3, %3) : !i32
+      %5 = builtin.cmpi(%4, %1, #builtin.int_pred("slt")) : !i1
       -> %5, %4, %4
-    }
-    func.return %2
-  }
-  module_end
-}
+    }) : !i32
+    func.return(some(%2), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @main() -> !i32 {
-// CHECK-DAG: %[[LIMIT:[0-9]+]] = constant {value = 100} : !i32
-// CHECK-DAG: %[[INIT:[0-9]+]] = constant {value = 2} : !i32
-// CHECK: cfg.br ^[[LOOP:bb[0-9]+]](%[[INIT]] : !i32)
+// CHECK: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-DAG: %[[LIMIT:[0-9]+]] = builtin.constant(100) : !i32
+// CHECK-DAG: %[[INIT:[0-9]+]] = builtin.constant(2) : !i32
+// CHECK: cfg.br(#cfg.target(^[[LOOP:bb[0-9]+]], [%[[INIT]]]))
 // CHECK-NEXT: ^[[LOOP]](%[[PORT:[0-9]+]]: !i32):
-// CHECK-NEXT: %[[SQ:[0-9]+]] = muli %[[PORT]], %[[PORT]] : !i32
-// CHECK-NEXT: %[[AGAIN:[0-9]+]] = cmpi %[[SQ]], %[[LIMIT]] {predicate = "slt"} : !i1
-// CHECK-NEXT: cfg.cond_br %[[AGAIN]], ^[[LOOP]](%[[SQ]] : !i32), ^[[EXIT:bb[0-9]+]](%[[SQ]] : !i32)
+// CHECK-NEXT: %[[SQ:[0-9]+]] = builtin.muli(%[[PORT]], %[[PORT]]) : !i32
+// CHECK-NEXT: %[[AGAIN:[0-9]+]] = builtin.cmpi(%[[SQ]], %[[LIMIT]], #builtin.int_pred("slt")) : !i1
+// CHECK-NEXT: cfg.cond_br(%[[AGAIN]], #cfg.target(^[[LOOP]], [%[[SQ]]]), #cfg.target(^[[EXIT:bb[0-9]+]], [%[[SQ]]]))
 // CHECK-NEXT: ^[[EXIT]](%[[RESULT:[0-9]+]]: !i32):
-// CHECK-NEXT: func.return %[[RESULT]]
+// CHECK-NEXT: func.return(some(%[[RESULT]]), [])

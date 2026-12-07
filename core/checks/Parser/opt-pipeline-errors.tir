@@ -5,9 +5,9 @@
 // A malformed pass pipeline spec is rejected with a message naming the
 // problem, not silently ignored.
 
-module {
-  module_end
-}
+builtin.module({
+  builtin.module_end
+})
 
 // UNKNOWN: unknown pass 'definitely-not-a-pass'
 // UNCLOSED: missing ')' in pass pipeline

@@ -1,4 +1,4 @@
-use tir::{Executable, OpId, Pass, PassError};
+use tir::{CompiledPass, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct InsertVsetvliPass;
@@ -12,7 +12,7 @@ impl Pass for InsertVsetvliPass {
     fn name(&self) -> &'static str {
         "riscv-insert-vsetvli"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::empty())
     }
 }

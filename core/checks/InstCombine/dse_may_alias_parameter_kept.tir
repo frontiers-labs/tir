@@ -5,18 +5,20 @@
 // are one chain: a write through one may be read back through the other and
 // nothing is dead.
 
-#layout_spec = #layout.spec<!i32 = {size = 32, abi = 32}, !i64 = {size = 64, abi = 64}, !ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!i32, [], 32, 32, none), #layout.entry(!i64, [], 64, 64, none), #layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>, %2: !i32) {
-    ptr.store %2, %0
-    ptr.store %2, %1
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>, %2: !i32):
+    ptr.store(%2, %0, false)
+    ptr.store(%2, %1, false)
+    func.return(none, [])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>, !i32) -> !unit>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[Q:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32)
-// CHECK-NEXT: ptr.store %[[V]], %[[P]]
-// CHECK-NEXT: ptr.store %[[V]], %[[Q]]
-// CHECK-NEXT: func.return
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[Q:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32):
+// CHECK-NEXT: ptr.store(%[[V]], %[[P]], false)
+// CHECK-NEXT: ptr.store(%[[V]], %[[Q]], false)
+// CHECK-NEXT: func.return(

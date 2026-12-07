@@ -36,11 +36,20 @@ exit:
   ret i32 %called
 }
 
-; CHECK: global private @seed align 4 bytes [7, 0, 0, 0]
-; CHECK: global private @name align 1 section ".rodata" bytes [116, 101, 115, 116, 0]
-; CHECK: global @state size 24 align 8
-; CHECK: func @step
+; CHECK: builtin.global("seed") : !ptr.p
+; CHECK-SAME: bytes = [7, 0, 0, 0]
+; CHECK-SAME: align = 4
+; CHECK-SAME: sym_visibility = "private"
+; CHECK: builtin.global("name") : !ptr.p
+; CHECK-SAME: bytes = [116, 101, 115, 116, 0]
+; CHECK-SAME: align = 1
+; CHECK-SAME: sym_visibility = "private"
+; CHECK-SAME: section = ".rodata"
+; CHECK: builtin.global("state") : !ptr.p
+; CHECK-SAME: size = 24
+; CHECK-SAME: align = 8
+; CHECK: func.func("step",
 ; CHECK: ptradd
-; CHECK: divui
-; CHECK: remui
+; CHECK: builtin.divui
+; CHECK: builtin.remui
 ; CHECK: call

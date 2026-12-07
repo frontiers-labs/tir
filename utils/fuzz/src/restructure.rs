@@ -4,14 +4,15 @@
 //! the original CFG and the restructured program are compiled and checked
 //! against the graph model. A backward edge is only taken while fuel remains.
 
-use tir::BlockHandle;
-
 use tir::builtin::ops as b;
-use tir::builtin::{IntegerType, ModuleOp};
-use tir::cfg::ops as cb;
+use tir::builtin::{IntegerType, ModuleOp, Predicate};
+use tir::cfg::{ops as cb, target_expr};
 use tir::func::ops as func_ops;
 use tir::func::FuncOp;
-use tir::{Context, IRFormatter, Operation, PassManager};
+use tir::{
+    BlockHandle, Context, ExprView, IRFormatter, InsertionPoint, Operation, PassManager,
+    RegionHandle,
+};
 
 /// How many backward edges a run may take.
 const FUEL: i64 = 16;
@@ -254,40 +255,69 @@ impl Program {
             })
             .collect::<Vec<BlockHandle>>();
 
-        let seed = b::addi(context, arguments[0], arguments[1], integer)
-            .at(entry.end())
-            .build()
+        let seed = b::addi(context)
+            .val(arguments[0])
+            .val(arguments[1])
+            .option(None)
+            .option(None)
+            .result_type(integer)
+            .build(entry.end())
             .result();
-        let fuel = b::constant(context, FUEL, integer)
-            .at(entry.end())
-            .build()
+        let fuel = b::constant(context)
+            .int(FUEL)
+            .result_type(integer)
+            .build(entry.end())
             .result();
-        let spent = b::constant(context, 1, integer)
-            .at(entry.end())
-            .build()
+        let spent = b::constant(context)
+            .int(1)
+            .result_type(integer)
+            .build(entry.end())
             .result();
-        let empty = b::constant(context, 0, integer)
-            .at(entry.end())
-            .build()
+        let empty = b::constant(context)
+            .int(0)
+            .result_type(integer)
+            .build(entry.end())
             .result();
-        cb::br(context, vec![seed, fuel], blocks[0].id())
-            .at(entry.end())
-            .build();
+        cb::br(context)
+            .operand(target_expr(context, blocks[0].id(), &[seed, fuel]))
+            .build(entry.end());
 
         for (index, specification) in self.blocks.iter().enumerate() {
             let block = &blocks[index];
             let argument = block.arguments()[0].id();
             let fuel = block.arguments()[1].id();
             let arithmetic = match specification.operation {
-                Arith::Add => b::addi(context, argument, seed, integer).build().id(),
-                Arith::Sub => b::subi(context, argument, seed, integer).build().id(),
-                Arith::Mul => b::muli(context, argument, seed, integer).build().id(),
+                Arith::Add => b::addi(context)
+                    .val(argument)
+                    .val(seed)
+                    .option(None)
+                    .option(None)
+                    .result_type(integer)
+                    .build(block.end())
+                    .id(),
+                Arith::Sub => b::subi(context)
+                    .val(argument)
+                    .val(seed)
+                    .option(None)
+                    .option(None)
+                    .result_type(integer)
+                    .build(block.end())
+                    .id(),
+                Arith::Mul => b::muli(context)
+                    .val(argument)
+                    .val(seed)
+                    .result_type(integer)
+                    .build(block.end())
+                    .id(),
             };
-            builder.insert(block.end(), arithmetic);
             let value = context.get_op(arithmetic).results()[0];
             let left = match specification.terminator {
                 Terminator::Return => {
-                    func_ops::r#return(context, value).at(block.end()).build();
+                    let val_expr = context.expr(ExprView::Val(value));
+                    func_ops::r#return(context)
+                        .option(Some(val_expr))
+                        .list([])
+                        .build(block.end());
                     continue;
                 }
                 Terminator::Branch(left, _) => left,
@@ -295,9 +325,13 @@ impl Program {
             let Terminator::Branch(_, right) = specification.terminator else {
                 unreachable!()
             };
-            let remaining = b::subi(context, fuel, spent, integer)
-                .at(block.end())
-                .build()
+            let remaining = b::subi(context)
+                .val(fuel)
+                .val(spent)
+                .option(None)
+                .option(None)
+                .result_type(integer)
+                .build(block.end())
                 .result();
             // A backward edge burns fuel; once it is out, only the forward edge
             // is taken, so the program halts however tangled the graph is.
@@ -306,29 +340,31 @@ impl Program {
                 false => (value, seed),
             };
             let condition = b::CmpIOpBuilder::new(context)
-                .lhs(condition)
-                .rhs(backward)
-                .predicate(tir::attributes::Predicate::Sgt)
+                .val(condition)
+                .val(backward)
+                .operand(Predicate::Sgt.to_expr(context, "builtin.int_pred"))
                 .result_type(boolean)
-                .at(block.end())
-                .build()
+                .build(block.end())
                 .result();
-            cb::cond_br(
-                context,
-                condition,
-                vec![value, remaining],
-                vec![argument, remaining],
-                blocks[left].id(),
-                blocks[right].id(),
-            )
-            .at(block.end())
-            .build();
+            cb::cond_br(context)
+                .val(condition)
+                .operand(target_expr(context, blocks[left].id(), &[value, remaining]))
+                .operand(target_expr(
+                    context,
+                    blocks[right].id(),
+                    &[argument, remaining],
+                ))
+                .build(block.end());
         }
 
-        let func = func_ops::lambda(context, "f", integer, &region).build();
-        let module = b::module(context, None).build();
-        builder.insert(module.body().end(), func.id());
-        b::module_end(context).at(module.body().end()).build();
+        let mod_region = RegionHandle::create(context);
+        let mod_entry = BlockHandle::create(context, vec![]);
+        mod_region.add_block(mod_entry.id());
+        let module = b::ModuleOpBuilder::new(context)
+            .region(mod_region.id())
+            .build(InsertionPoint::Root);
+        func_ops::lambda(context, "f", integer, &region).build(module.body().end());
+        b::module_end(context).build(module.body().end());
         module
     }
 }

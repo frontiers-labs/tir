@@ -8,11 +8,11 @@ double_shifts:
 	shld rcx, rdx, cl
 	shrd rcx, rdx, cl
 
-# CHECK:      asm.symbol {name = "double_shifts"}
-# CHECK-NEXT: x86_64.shld_imm {dst = rax, src = rbx, imm = 4}
-# CHECK-NEXT: x86_64.shrd_imm {dst = rax, src = rbx, imm = 4}
-# CHECK-NEXT: x86_64.shld_cl {dst = rcx, src = rdx}
-# CHECK-NEXT: x86_64.shrd_cl {dst = rcx, src = rdx}
+# CHECK:      asm.symbol("double_shifts", {
+# CHECK-NEXT: x86_64.shld_imm(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), 4)
+# CHECK-NEXT: x86_64.shrd_imm(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), 4)
+# CHECK-NEXT: x86_64.shld_cl(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.shrd_cl(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
 
 # ENC:      [0x48, 0x0F, 0xA4, 0xD8, 0x04]
 # ENC:      [0x48, 0x0F, 0xAC, 0xD8, 0x04]

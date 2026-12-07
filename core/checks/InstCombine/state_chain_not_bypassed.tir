@@ -6,35 +6,37 @@
 // consumed twice: a state operand is only ever rewired by a rewrite that erases
 // the consumers it bypasses.
 
-module {
-  %fn_p = func.func @p() {
+builtin.module({
+  %fn_p = func.func("p", !unit, {
     ->
-  }
-  %fn_f = func.func @f() {
-    %0 = constant {value = 0} : !i32
-    %1 = constant {value = 0} : !i32
-    %2 = cmpi %0, %1 {predicate = "ne"} : !i1
+  }) : !fn<() -> !unit>
+  %fn_f = func.func("f", !unit, {
+    %0 = builtin.constant(0) : !i32
+    %1 = builtin.constant(0) : !i32
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ne")) : !i1
     %3 = state.entry_state : !state<memory>
-    %4 = scf.switch %2 args(%3) (%5) {
+    %4 = scf.switch(%2, [], %3, [{
+      (%5: !state<memory>):
       -> %5
-    }
-    (%6) {
-      %7 = func.call %fn_p() state(%6)
+    }, {
+      (%6: !state<memory>):
+      %7 = func.call(%fn_p, [], %6) : !state<memory>
       -> %7
-    }
-    %8 = scf.switch %2 args(%4) (%9) {
+    }]) : !state<memory>
+    %8 = scf.switch(%2, [], %4, [{
+      (%9: !state<memory>):
       -> %9
-    }
-    (%10) {
-      %11 = func.call %fn_p() state(%10)
+    }, {
+      (%10: !state<memory>):
+      %11 = func.call(%fn_p, [], %10) : !state<memory>
       -> %11
-    }
+    }]) : !state<memory>
     -> %8
-  }
-  module_end
-}
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
 // CHECK: %[[FIRST:[0-9]+]] = scf.switch
-// CHECK: %[[SECOND:[0-9]+]] = scf.switch %{{[0-9]+}} args(%[[FIRST]])
+// CHECK: %[[SECOND:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], %[[FIRST]],
 // CHECK: -> %[[SECOND]]

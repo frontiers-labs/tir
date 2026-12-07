@@ -2,11 +2,11 @@
 
 // A data declaration owns its name outright, so no function may share it.
 
-module {
+builtin.module({
   func.declare @counter
-  %fn_counter = func.func @counter() -> !i32 {
-    %0 = constant {value = 0} : !i32
-    func.return %0
-  }
-  module_end
-}
+  %fn_counter = func.func("counter", !i32, {
+    %0 = builtin.constant(0) : !i32
+    func.return(some(%0), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

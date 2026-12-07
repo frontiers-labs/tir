@@ -31,10 +31,13 @@ fn global_and_function_cannot_share_a_name() {
     // A data symbol owns its name outright, so no overload may hide behind
     // it. C rejects this, so the conflict is built directly.
     let context = fcc_context();
-    let module = tir::builtin::ops::module(&context, None).build();
-    tir::builtin::ops::global_zero(&context, "x", 4, 4)
-        .at(module.body().end())
-        .build();
+    let mod_region = tir::RegionHandle::create(&context);
+    let mod_entry = tir::BlockHandle::create(&context, vec![]);
+    mod_region.add_block(mod_entry.id());
+    let module = tir::builtin::ModuleOpBuilder::new(&context)
+        .region(mod_region.id())
+        .build(tir::InsertionPoint::Root);
+    tir::builtin::ops::global_zero(&context, "x", 4, 4).build(module.body().end());
     let region = tir::RegionHandle::create(&context);
     region.add_block(tir::BlockHandle::create(&context, vec![]).id());
     let func = tir::func::ops::lambda(
@@ -43,14 +46,12 @@ fn global_and_function_cannot_share_a_name() {
         tir::builtin::UnitType::new(&context),
         &region,
     )
-    .at(module.body().end())
-    .build();
-    tir::func::ops::r#return(&context, tir::Operand::none())
-        .at(func.body().end())
-        .build();
-    tir::builtin::ops::module_end(&context)
-        .at(module.body().end())
-        .build();
+    .build(module.body().end());
+    tir::func::ops::r#return(&context)
+        .option(None)
+        .list([])
+        .build(func.body().end());
+    tir::builtin::ops::module_end(&context).build(module.body().end());
 
     tir::SymbolTable::build(&context, tir::Operation::id(&module))
         .verify(&context)
@@ -65,11 +66,11 @@ fn emits_struct_definition_and_type() {
     );
 
     assert!(
-        ir.contains("type.def !Pair = !struct<{tag: !i8, value: !i32}>"),
+        ir.contains(r#"type.def("Pair", none, none, some(!struct<{tag: !i8, value: !i32}>))"#),
         "{ir}"
     );
     assert!(
-        ir.contains("type.def !Boxed = !struct<{pair: !Pair}>"),
+        ir.contains(r#"type.def("Boxed", none, none, some(!struct<{pair: !Pair}>))"#),
         "{ir}"
     );
 }
@@ -118,11 +119,12 @@ int read(void) { return ext + init + zero + msg[0]; }"#,
         .register_dialect::<tir::backend::AsmDialect>();
     fcc::codegen::lower_data(&context, &module);
     let ir = print_ir(&module);
-    assert!(ir.contains("global external @ext"), "{ir}");
-    assert!(!ir.contains("global @init"), "{ir}");
-    assert!(!ir.contains("global @zero"), "{ir}");
-    assert!(!ir.contains("global @msg"), "{ir}");
-    assert!(!ir.contains("global @.L.str0"), "{ir}");
+    assert!(ir.contains(r#"builtin.global("ext")"#), "{ir}");
+    assert!(ir.contains("external = true"), "{ir}");
+    assert!(!ir.contains(r#"builtin.global("init")"#), "{ir}");
+    assert!(!ir.contains(r#"builtin.global("zero")"#), "{ir}");
+    assert!(!ir.contains(r#"builtin.global("msg")"#), "{ir}");
+    assert!(!ir.contains(r#"builtin.global(".L.str0")"#), "{ir}");
     assert!(ir.contains(".data"), "{ir}");
     assert!(ir.contains(".rodata"), "{ir}");
     assert!(ir.contains(".bss"), "{ir}");

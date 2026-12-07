@@ -1,0 +1,126 @@
+use std::{List, append};
+use core::*;
+
+pub let module = Operation {
+    name: "spirv.module",
+    operands: [
+        port("version", ExprTy::String),
+        port("addressing_model", ExprTy::String),
+        port("memory_model", ExprTy::String),
+        port("body", ExprTy::Region),
+    ],
+    results: [],
+    ..op
+};
+
+pub let module_end = Operation {
+    name: "spirv.module_end",
+    operands: [],
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};
+
+pub let op_Capability = Operation {
+    name: "spirv.Capability",
+    operands: [port("name", ExprTy::String)],
+    results: [],
+    ..op
+};
+
+pub let op_GlobalVariable<t: Type> = Operation {
+    name: "spirv.GlobalVariable",
+    operands: [
+        port("sym_name", ExprTy::String),
+        port("storage_class", ExprTy::String),
+        port("decorations", ExprTy::List(ExprTy::Term("spirv.decoration"))),
+    ],
+    results: [t],
+    ..op
+};
+
+pub let op_EntryPoint = Operation {
+    name: "spirv.EntryPoint",
+    operands: [
+        port("execution_model", ExprTy::String),
+        port("function", ExprTy::String),
+        port("interfaces", ExprTy::List(ExprTy::String)),
+    ],
+    results: [],
+    ..op
+};
+
+pub let op_ExecutionMode = Operation {
+    name: "spirv.ExecutionMode",
+    operands: [
+        port("function", ExprTy::String),
+        port("mode", ExprTy::String),
+        port("values", ExprTy::List(ExprTy::Int)),
+    ],
+    results: [],
+    ..op
+};
+
+pub let op_Constant<t: Type> = Operation {
+    name: "spirv.Constant",
+    operands: [port("value", ExprTy::Term("spirv.const"))],
+    results: [t],
+    ..op
+};
+
+pub let op_Load<p: Type, r: Type> = Operation {
+    name: "spirv.Load",
+    operands: [port("pointer", p)],
+    results: [r],
+    ..op
+};
+
+pub let op_Store<p: Type, v: Type> = Operation {
+    name: "spirv.Store",
+    operands: [port("pointer", p), port("value", v)],
+    results: [],
+    ..op
+};
+
+pub let op_ControlBarrier<a: Type, b: Type, c: Type> = Operation {
+    name: "spirv.ControlBarrier",
+    operands: [
+        port("execution_scope", a),
+        port("memory_scope", b),
+        port("memory_semantics", c),
+    ],
+    results: [],
+    ..op
+};
+
+pub let op_MemoryBarrier<a: Type, b: Type> = Operation {
+    name: "spirv.MemoryBarrier",
+    operands: [port("memory_scope", a), port("memory_semantics", b)],
+    results: [],
+    ..op
+};
+
+pub let op_CompositeExtract<c: Type, r: Type> = Operation {
+    name: "spirv.CompositeExtract",
+    operands: [
+        port("composite", c),
+        port("indices", ExprTy::List(ExprTy::Int)),
+    ],
+    results: [r],
+    ..op
+};
+
+pub let op_AccessChain<b: Type, idx: List<Type>, r: Type> = Operation {
+    name: "spirv.AccessChain",
+    operands: append([port("base", b)], ports("indices", idx)),
+    results: [r],
+    ..op
+};
+
+pub let op_Return<t: Type> = Operation {
+    name: "spirv.Return",
+    operands: [port("value", ExprTy::Option(t))],
+    results: [],
+    interfaces: [Interface::Terminator],
+    ..op
+};

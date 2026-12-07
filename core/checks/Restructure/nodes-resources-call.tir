@@ -16,7 +16,7 @@ module {
 }
 
 // CHECK:      %[[ENV0:[0-9]+]] = state.entry_state : !state<fp.env>
-// CHECK-NEXT: %{{[0-9]+}} = constant {value = 31} : !i5
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant {value = 31} : !i5
 // CHECK-NEXT: %[[ENV1:[0-9]+]] = fp.clear_flags %{{[0-9]+}} state(%[[ENV0]])
 // CHECK-NEXT: %[[MEM:[0-9]+]] = state.entry_state : !state<memory>
 // CHECK-NEXT: %[[MEM1:[0-9]+]], %[[ENV2:[0-9]+]] = func.call %{{[0-9]+}}() state(%[[MEM]], %[[ENV1]])

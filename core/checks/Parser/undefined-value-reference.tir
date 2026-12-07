@@ -2,12 +2,12 @@
 
 // Unresolved names are reported in reference order.
 
-module {
-  %f = func.func @unbound() -> !i32 {
-    %r = addi %zeta, %alpha : !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("unbound", !i32, {
+    %r = builtin.addi(%zeta, %alpha, none, none) : !i32
+    func.return(some(%r), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
 // CHECK: UnknownValueRef(\"zeta\")

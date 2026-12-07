@@ -8,11 +8,11 @@ high_halves:
 	movhps [rax + 64], xmm0
 	movhpd [rax + 64], xmm0
 
-# CHECK:      asm.symbol {name = "high_halves"}
-# CHECK-NEXT: x86_64.movhps_load_disp {dst = xmm0, base = rax, imm = 24}
-# CHECK-NEXT: x86_64.movhpd_load_disp {dst = xmm0, base = rax, imm = 24}
-# CHECK-NEXT: x86_64.movhps_store_disp {base = rax, src = xmm0, imm = 64}
-# CHECK-NEXT: x86_64.movhpd_store_disp {base = rax, src = xmm0, imm = 64}
+# CHECK:      asm.symbol("high_halves", {
+# CHECK-NEXT: x86_64.movhps_load_disp(#asm.phys_reg("x86_64", "XMM128", 0), #asm.phys_reg("x86_64", "GPR", 0), 24)
+# CHECK-NEXT: x86_64.movhpd_load_disp(#asm.phys_reg("x86_64", "XMM128", 0), #asm.phys_reg("x86_64", "GPR", 0), 24)
+# CHECK-NEXT: x86_64.movhps_store_disp(#asm.phys_reg("x86_64", "GPR", 0), 64, #asm.phys_reg("x86_64", "XMM128", 0))
+# CHECK-NEXT: x86_64.movhpd_store_disp(#asm.phys_reg("x86_64", "GPR", 0), 64, #asm.phys_reg("x86_64", "XMM128", 0))
 
 # ENC:      [0x0F, 0x16, 0x40, 0x18]
 # ENC:      [0x66, 0x0F, 0x16, 0x40, 0x18]

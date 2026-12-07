@@ -4,141 +4,157 @@
 // comparison becomes the `cmp` + `jcc` pair composed from EFLAGS semantics
 // (cmp defines cf/zf/sf/of, jcc guards on them), and the cmpi op is consumed.
 
-module {
-  %fn_slt_branch = func.func @slt_branch(%0: !i64, %1: !i64) -> !i64 {
-    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
-    cfg.cond_br %2, ^bb1, ^bb2
+builtin.module({
+  %fn_slt_branch = func.func("slt_branch", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%2, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %3 = constant {value = 1} : !i64
-    func.return %3
+    %3 = builtin.constant(1) : !i64
+    func.return(some(%3), [])
   ^bb2:
-    %4 = constant {value = 0} : !i64
-    func.return %4
-  }
-  // CHECK-LABEL: func.func @slt_branch(%[[A0:[0-9]+]]: !i64, %[[A1:[0-9]+]]: !i64) -> !i64
-  // CHECK: x86_64.cmp %[[A0]], %[[A1]]
-  // CHECK-NEXT: x86_64.jl {imm = ^bb1} ^bb2
+    %4 = builtin.constant(0) : !i64
+    func.return(some(%4), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  // CHECK-LABEL: func.func("slt_branch",
+// CHECK-NEXT: ^bb0(%[[A0:[0-9]+]]: !i64, %[[A1:[0-9]+]]: !i64):
+  // CHECK: x86_64.cmp(%[[A0]], %[[A1]])
+  // CHECK-NEXT: x86_64.jl(#cfg.target(^bb1, 
 
-  %fn_sle_branch = func.func @sle_branch(%0: !i64, %1: !i64) -> !i64 {
-    %2 = cmpi %0, %1 {predicate = "sle"} : !i1
-    cfg.cond_br %2, ^bb1, ^bb2
+  %fn_sle_branch = func.func("sle_branch", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("sle")) : !i1
+    cfg.cond_br(%2, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %3 = constant {value = 1} : !i64
-    func.return %3
+    %3 = builtin.constant(1) : !i64
+    func.return(some(%3), [])
   ^bb2:
-    %4 = constant {value = 0} : !i64
-    func.return %4
-  }
+    %4 = builtin.constant(0) : !i64
+    func.return(some(%4), [])
+  }) : !fn<(!i64, !i64) -> !i64>
   // a <= b canonicalizes to b >= a: cmp with swapped operands, then jge.
-  // CHECK-LABEL: func.func @sle_branch(%[[B0:[0-9]+]]: !i64, %[[B1:[0-9]+]]: !i64) -> !i64
-  // CHECK: x86_64.cmp %[[B1]], %[[B0]]
-  // CHECK-NEXT: x86_64.jge {imm = ^bb1}
+  // CHECK-LABEL: func.func("sle_branch",
+// CHECK-NEXT: ^bb0(%[[B0:[0-9]+]]: !i64, %[[B1:[0-9]+]]: !i64):
+  // CHECK: x86_64.cmp(%[[B1]], %[[B0]])
+  // CHECK-NEXT: x86_64.jge(#cfg.target(^bb1, 
 
-  %fn_ult_branch = func.func @ult_branch(%0: !i64, %1: !i64) -> !i64 {
-    %2 = cmpi %0, %1 {predicate = "ult"} : !i1
-    cfg.cond_br %2, ^bb1, ^bb2
+  %fn_ult_branch = func.func("ult_branch", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("ult")) : !i1
+    cfg.cond_br(%2, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %3 = constant {value = 1} : !i64
-    func.return %3
+    %3 = builtin.constant(1) : !i64
+    func.return(some(%3), [])
   ^bb2:
-    %4 = constant {value = 0} : !i64
-    func.return %4
-  }
+    %4 = builtin.constant(0) : !i64
+    func.return(some(%4), [])
+  }) : !fn<(!i64, !i64) -> !i64>
   // Unsigned below reads the carry flag: jb.
-  // CHECK-LABEL: func.func @ult_branch(
+  // CHECK-LABEL: func.func("ult_branch",
   // CHECK: x86_64.cmp
-  // CHECK-NEXT: x86_64.jb {imm = ^bb1}
+  // CHECK-NEXT: x86_64.jb(#cfg.target(^bb1, 
 
-  %fn_eq_branch = func.func @eq_branch(%0: !i64, %1: !i64) -> !i64 {
-    %2 = cmpi %0, %1 {predicate = "eq"} : !i1
-    cfg.cond_br %2, ^bb1, ^bb2
+  %fn_eq_branch = func.func("eq_branch", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("eq")) : !i1
+    cfg.cond_br(%2, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %3 = constant {value = 1} : !i64
-    func.return %3
+    %3 = builtin.constant(1) : !i64
+    func.return(some(%3), [])
   ^bb2:
-    %4 = constant {value = 0} : !i64
-    func.return %4
-  }
-  // CHECK-LABEL: func.func @eq_branch(
+    %4 = builtin.constant(0) : !i64
+    func.return(some(%4), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  // CHECK-LABEL: func.func("eq_branch",
   // CHECK: x86_64.cmp
-  // CHECK-NEXT: x86_64.je {imm = ^bb1}
+  // CHECK-NEXT: x86_64.je(#cfg.target(^bb1, 
 
-  %fn_fallback = func.func @fallback(%0: !i1) -> !i64 {
-    cfg.cond_br %0, ^bb1, ^bb2
+  %fn_fallback = func.func("fallback", !i64, {
+    ^bb0(%0: !i1):
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %1 = constant {value = 1} : !i64
-    func.return %1
+    %1 = builtin.constant(1) : !i64
+    func.return(some(%1), [])
   ^bb2:
-    %2 = constant {value = 0} : !i64
-    func.return %2
-  }
+    %2 = builtin.constant(0) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i1) -> !i64>
   // A bare i1 condition has no comparison to fuse, and a width-1 value only
   // defines the low bit of its register, so the branch must read that bit
   // alone: `test c, 1` + `jne`, never a whole-register compare.
-  // CHECK-LABEL: func.func @fallback(%[[C0:[0-9]+]]: !i1) -> !i64
-  // CHECK: x86_64.test_imm{{8|32}} %[[C0]] {imm = 1}
-  // CHECK-NEXT: x86_64.jne {imm = ^bb1} ^bb2
+  // CHECK-LABEL: func.func("fallback",
+// CHECK-NEXT: ^bb0(%[[C0:[0-9]+]]: !i1):
+  // CHECK: x86_64.test_imm{{8|32}}(%[[C0]], 1)
+  // CHECK-NEXT: x86_64.jne(#cfg.target(^bb1, 
 
-  %fn_constant_operand_branch = func.func @constant_operand_branch(%0: !i64) -> !i64 {
-    %1 = constant {value = 0} : !i32
-    %2 = extsi %1 : !i64
-    %3 = cmpi %0, %2 {predicate = "sge"} : !i1
-    cfg.cond_br %3, ^bb1, ^bb2
+  %fn_constant_operand_branch = func.func("constant_operand_branch", !i64, {
+    ^bb0(%0: !i64):
+    %1 = builtin.constant(0) : !i32
+    %2 = builtin.extsi(%1) : !i64
+    %3 = builtin.cmpi(%0, %2, #builtin.int_pred("sge")) : !i1
+    cfg.cond_br(%3, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    func.return %0
+    func.return(some(%0), [])
   ^bb2:
-    %4 = constant {value = 0} : !i64
-    %5 = subi %4, %0 : !i64
-    func.return %5
-  }
-  // CHECK-LABEL: func.func @constant_operand_branch(%[[D0:[0-9]+]]: !i64) -> !i64
-  // CHECK: %[[Z:[0-9]+]] = x86_64.mov_imm32 {imm = 0} : !x86_64.GPR32
-  // CHECK-NEXT: %[[S:[0-9]+]] = x86_64.movsxd %[[Z]] : !x86_64.GPR
-  // CHECK-NEXT: x86_64.cmp %[[D0]], %[[S]]
-  // CHECK-NEXT: x86_64.jge {imm = ^bb{{[0-9]+}}}
+    %4 = builtin.constant(0) : !i64
+    %5 = builtin.subi(%4, %0, none, none) : !i64
+    func.return(some(%5), [])
+  }) : !fn<(!i64) -> !i64>
+  // CHECK-LABEL: func.func("constant_operand_branch",
+// CHECK-NEXT: ^bb0(%[[D0:[0-9]+]]: !i64):
+  // CHECK: %[[Z:[0-9]+]] = x86_64.mov_imm32(0) : !x86_64.GPR32
+  // CHECK-NEXT: %[[S:[0-9]+]] = x86_64.movsxd(%[[Z]]) : !x86_64.GPR
+  // CHECK-NEXT: x86_64.cmp(%[[D0]], %[[S]])
+  // CHECK-NEXT: x86_64.jge(#cfg.target(^bb{{[0-9]+}}, []), #cfg.target(^bb{{[0-9]+}}, []))
 
-  %fn_uncond_jump = func.func @uncond_jump(%0: !i64) -> !i64 {
-    cfg.br ^bb1
+  %fn_uncond_jump = func.func("uncond_jump", !i64, {
+    ^bb0(%0: !i64):
+    cfg.br(#cfg.target(^bb1, []))
   ^bb1:
-    func.return %0
-  }
-  // CHECK-LABEL: func.func @uncond_jump(
+    func.return(some(%0), [])
+  }) : !fn<(!i64) -> !i64>
+  // CHECK-LABEL: func.func("uncond_jump",
   // CHECK-NOT: x86_64.ret
-  // CHECK: x86_64.jmp {imm = ^bb1}
+  // CHECK: x86_64.jmp(#cfg.target(^bb1, 
 
-  %fn_cmp_extui_width = func.func @cmp_extui_width(%0: !i64, %1: !i64) -> !i64 {
-    %2 = cmpi %0, %1 {predicate = "slt"} : !i1
-    %3 = extui %2 : !i64
-    func.return %3
-  }
-  // CHECK-LABEL: func.func @cmp_extui_width(
+  %fn_cmp_extui_width = func.func("cmp_extui_width", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.cmpi(%0, %1, #builtin.int_pred("slt")) : !i1
+    %3 = builtin.extui(%2) : !i64
+    func.return(some(%3), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  // CHECK-LABEL: func.func("cmp_extui_width",
   // CHECK-NOT: x86_64.movzxd
   // CHECK: x86_64.cmp
   // CHECK-NEXT: %[[B:[0-9]+]] = x86_64.setl : !x86_64.GPR8
-  // CHECK-NEXT: %[[M:[0-9]+]] = x86_64.and_imm8 %[[B]] {imm = 1} : !x86_64.GPR8
-  // CHECK-NEXT: %[[R:[0-9]+]] = x86_64.movzx8 %[[M]] : !x86_64.GPR
-  // CHECK-NEXT: func.return %[[R]]
+  // CHECK-NEXT: %[[M:[0-9]+]] = x86_64.and_imm8(%[[B]], 1) : !x86_64.GPR8
+  // CHECK-NEXT: %[[R:[0-9]+]] = x86_64.movzx8(%[[M]]) : !x86_64.GPR
+  // CHECK-NEXT: func.return(some(%[[R]]), [])
 
-  %fn_fp_olt = func.func @fp_cmp_f64_olt(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
-    func.return %2
-  }
-  // CHECK-LABEL: func.func @fp_cmp_f64_olt(%[[FA:[0-9]+]]: !f64, %[[FB:[0-9]+]]: !f64) -> !i1
-  // CHECK: x86_64.ucomisd %[[FB]], %[[FA]]
+  %fn_fp_olt = func.func("fp_cmp_f64_olt", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("olt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK-LABEL: func.func("fp_cmp_f64_olt",
+// CHECK-NEXT: ^bb0(%[[FA:[0-9]+]]: !f64, %[[FB:[0-9]+]]: !f64):
+  // CHECK: x86_64.ucomisd(%[[FB]], %[[FA]])
   // CHECK-NEXT: %[[FL:[0-9]+]] = x86_64.seta : !x86_64.GPR8
-  // CHECK-NEXT: func.return %[[FL]]
+  // CHECK-NEXT: func.return(some(%[[FL]]), [])
 
-  %fn_fp_oeq = func.func @fp_cmp_f64_oeq(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
-    func.return %2
-  }
-  // CHECK-LABEL: func.func @fp_cmp_f64_oeq(%[[EA:[0-9]+]]: !f64, %[[EB:[0-9]+]]: !f64) -> !i1
-  // CHECK: x86_64.ucomisd %[[EA]], %[[EB]]
+  %fn_fp_oeq = func.func("fp_cmp_f64_oeq", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("oeq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  // CHECK-LABEL: func.func("fp_cmp_f64_oeq",
+// CHECK-NEXT: ^bb0(%[[EA:[0-9]+]]: !f64, %[[EB:[0-9]+]]: !f64):
+  // CHECK: x86_64.ucomisd(%[[EA]], %[[EB]])
   // CHECK-NEXT: %[[E1:[0-9]+]] = x86_64.setae : !x86_64.GPR8
-  // CHECK-NEXT: x86_64.ucomisd %[[EB]], %[[EA]]
+  // CHECK-NEXT: x86_64.ucomisd(%[[EB]], %[[EA]])
   // CHECK-NEXT: %[[E2:[0-9]+]] = x86_64.setae : !x86_64.GPR8
-  // CHECK-NEXT: %[[EQ:[0-9]+]] = x86_64.and8 %[[E1]], %[[E2]] : !x86_64.GPR8
-  // CHECK-NEXT: func.return %[[EQ]]
+  // CHECK-NEXT: %[[EQ:[0-9]+]] = x86_64.and8(%[[E1]], %[[E2]]) : !x86_64.GPR8
+  // CHECK-NEXT: func.return(some(%[[EQ]]), [])
 
-  module_end
-}
+  builtin.module_end
+})

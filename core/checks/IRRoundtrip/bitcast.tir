@@ -1,39 +1,58 @@
 // RUN: tir opt %s | filecheck %s
 
-#dl = #layout.spec<!ptr.p = {size = !nat.max<32, 64>, abi = 64}>
+#dl = #layout.spec(#layout.entry(!ptr.p, [], !nat.max<32, 64>, 64, none))
 
-module {
-  %fn_to_double = func.func @to_double(%0: !i64) -> !f64 {
-    %1 = bitcast %0 : !f64
-    func.return %1
-  }
-  %fn_to_integer = func.func @to_integer(%0: !f64) -> !i64 {
-    %1 = bitcast %0 : !i64
-    func.return %1
-  }
-  %fn_index = func.func @index_identity(%0: !index) -> !index {
-    %1 = bitcast %0 : !index
-    func.return %1
-  }
-  module {layout.spec = #dl} {
-    %fn_to_index = func.func @to_index(%0: !i64) -> !index {
-      %1 = bitcast %0 : !index
-      func.return %1
-    }
-    module_end
-  }
-  module_end
-}
+builtin.module({
+  %fn_to_double = func.func("to_double", !f64, {
+    ^bb0(%0: !i64):
+    %1 = builtin.bitcast(%0) : !f64
+    func.return(some(%1), [])
+  }) : !fn<(!i64) -> !f64>
+  %fn_to_integer = func.func("to_integer", !i64, {
+    ^bb0(%0: !f64):
+    %1 = builtin.bitcast(%0) : !i64
+    func.return(some(%1), [])
+  }) : !fn<(!f64) -> !i64>
+  %fn_index = func.func("index_identity", !index, {
+    ^bb0(%0: !index):
+    %1 = builtin.bitcast(%0) : !index
+    func.return(some(%1), [])
+  }) : !fn<(!index) -> !index>
+  builtin.module({
+    %fn_to_index = func.func("to_index", !index, {
+      ^bb0(%0: !i64):
+      %1 = builtin.bitcast(%0) : !index
+      func.return(some(%1), [])
+    }) : !fn<(!i64) -> !index>
+    builtin.module_end
+  }) @{layout.spec = #dl}
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @to_double(%[[ARG:[0-9]+]]: !i64) -> !f64 {
-// CHECK-NEXT: %[[BITS:[0-9]+]] = bitcast %[[ARG]] : !f64
-// CHECK-NEXT: func.return %[[BITS]]
-// CHECK: %{{[0-9]+}} = func.func @to_integer(%{{[0-9]+}}: !f64) -> !i64 {
-// CHECK-NEXT: %{{[0-9]+}} = bitcast %{{[0-9]+}} : !i64
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK: %{{[0-9]+}} = func.func @index_identity(%[[ARG:[0-9]+]]: !index) -> !index {
-// CHECK-NEXT: %[[BITS:[0-9]+]] = bitcast %[[ARG]] : !index
-// CHECK-NEXT: func.return %[[BITS]]
-// CHECK: %{{[0-9]+}} = func.func @to_index(%[[ARG:[0-9]+]]: !i64) -> !index {
-// CHECK-NEXT: %[[BITS:[0-9]+]] = bitcast %[[ARG]] : !index
-// CHECK-NEXT: func.return %[[BITS]]
+// CHECK: #layout_spec = #layout.spec(#layout.entry(!ptr.p, [], !nat.max<32, 64>, 64, none))
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("to_double", !f64, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i64):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.bitcast(%{{[0-9]+}}) : !f64
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i64) -> !f64>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("to_integer", !i64, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !f64):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.bitcast(%{{[0-9]+}}) : !i64
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!f64) -> !i64>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("index_identity", !index, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !index):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.bitcast(%{{[0-9]+}}) : !index
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!index) -> !index>
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("to_index", !index, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i64):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.bitcast(%{{[0-9]+}}) : !index
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i64) -> !index>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: }) @{layout.spec = #layout_spec}
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

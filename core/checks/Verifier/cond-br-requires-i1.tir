@@ -2,13 +2,14 @@
 
 // A cfg.cond_br condition must be i1; an i32 condition fails verification.
 
-module {
-  %fn_select = func.func @select(%0: !i32) {
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_select = func.func("select", !unit, {
+    ^bb0(%0: !i32):
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    func.return
+    func.return(none, [])
   ^bb2:
-    func.return
-  }
-  module_end
-}
+    func.return(none, [])
+  }) : !fn<(!i32) -> !unit>
+  builtin.module_end
+})

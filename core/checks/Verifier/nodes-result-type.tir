@@ -2,12 +2,13 @@
 
 // An unordered body produces exactly what its function declares.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    %1 = addi %0, %0 : !i32
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    (%0: !i32):
+    %1 = builtin.addi(%0, %0, none, none) : !i32
     -> %1, %1
-  }
-  module_end
-}
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: function yields mismatch

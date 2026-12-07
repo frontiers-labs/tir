@@ -3,16 +3,18 @@
 // The intrinsics name whole ranges of unknown memory, so they are one object:
 // both writes sit on one chain and stay ordered as they are written.
 
-module {
-  %fn_c = func.func @c(%0: !ptr.p, %1: !ptr.p, %2: !i8, %3: !i64) {
-    ptr.memset %0, %2, %3
-    ptr.memcpy %1, %0, %3
-    func.return
-  }
-  module_end
-}
-// CHECK-LABEL: %{{[0-9]+}} = func.func @c(%[[DST:[0-9]+]]: !ptr.p, %[[SRC:[0-9]+]]: !ptr.p, %[[BYTE:[0-9]+]]: !i8, %[[LEN:[0-9]+]]: !i64)
+builtin.module({
+  %fn_c = func.func("c", !unit, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p, %2: !i8, %3: !i64):
+    ptr.memset(%0, %2, %3)
+    ptr.memcpy(%1, %0, %3)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !ptr.p, !i8, !i64) -> !unit>
+  builtin.module_end
+})
+// CHECK-LABEL: %{{[0-9]+}} = func.func("c",
+// CHECK-NEXT: (%[[DST:[0-9]+]]: !ptr.p, %[[SRC:[0-9]+]]: !ptr.p, %[[BYTE:[0-9]+]]: !i8, %[[LEN:[0-9]+]]: !i64):
 // CHECK-NEXT: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.memset %[[DST]], %[[BYTE]], %[[LEN]] state(%[[ENTRY]])
-// CHECK-NEXT: %[[S2:[0-9]+]] = ptr.memcpy %[[SRC]], %[[DST]], %[[LEN]] state(%[[S1]])
+// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.memset(%[[DST]], %[[BYTE]], %[[LEN]], %[[ENTRY]]) : !state<memory>
+// CHECK-NEXT: %[[S2:[0-9]+]] = ptr.memcpy(%[[SRC]], %[[DST]], %[[LEN]], %[[S1]]) : !state<memory>
 // CHECK-NEXT: -> %[[S2]]

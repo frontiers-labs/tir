@@ -1,108 +1,143 @@
-//! The target environment in scope at an operation: the hardware half of the
-//! target description — which chip the code runs on, rather than how its ABI
-//! lays data out (that is [`DataLayout`](crate::DataLayout)).
-//!
-//! An environment is a [`target_env`](TARGET_ENV) dict attribute, resolved
-//! through the enclosing scopes by [`scoped_dict`].
-//!
-//! ```text
-//! #target_env = {arch = "riscv64", cpu = "sifive-u74", features = ["m", "a", "c"]}
-//! ```
-//!
-//! `arch` names the target as `--march` spells it, and `features` its enabled
-//! ISA extensions. Entries outside that predefined set are carried through
-//! untouched, which is where a dialect puts its own chip facts (a GPU's shared
-//! memory size, a cache hierarchy).
+//! The target environment in scope at an operation, carried in typed
+//! `target.env` metadata (`ExprView::Term { name: "target.env", args }`).
 
-use crate::attributes::AttributeValue;
-use crate::{AttributeDict, Context, OpId, scoped_dict};
+use std::collections::BTreeMap;
 
-/// The attribute a target environment spec is carried in.
-pub const TARGET_ENV: &str = "target_env";
+use crate::expr::{ExprId, ExprView};
+use crate::{Context, OpId};
+
+/// The metadata key carrying a target environment spec.
+pub const TARGET_ENV: &str = "target.env";
 
 pub struct TargetEnv {
-    entries: AttributeDict,
+    context: Context,
+    entries: BTreeMap<String, ExprId>,
 }
 
 impl TargetEnv {
-    /// The environment in scope at `op`, or `None` when no enclosing scope
-    /// declares one.
+    /// The environment in scope at `op`, or `None` when no enclosing scope declares one.
     pub fn for_op(context: &Context, op: OpId) -> Option<Self> {
-        scoped_dict(context, op, TARGET_ENV).map(|entries| Self { entries })
+        let mut chain = Vec::new();
+        let mut cur = Some(op);
+        while let Some(id) = cur {
+            if let Some(expr) = context.view().op_meta_value(id, TARGET_ENV) {
+                chain.push(expr);
+            }
+            cur = context.view().parent_op(id);
+        }
+        if chain.is_empty() {
+            return None;
+        }
+        let mut entries = BTreeMap::new();
+        for expr in chain.into_iter().rev() {
+            merge_env_expr(context, expr, &mut entries);
+        }
+        Some(Self {
+            context: context.clone(),
+            entries,
+        })
     }
 
-    /// Scoped IR facts override the selected target's defaults key by key.
     pub fn for_op_with_default(
         context: &Context,
         op: OpId,
-        default: Option<&AttributeValue>,
+        default: Option<ExprId>,
     ) -> Option<Self> {
-        let Some(AttributeValue::Dict(default)) = default else {
+        let Some(default) = default else {
             return Self::for_op(context, op);
         };
-        let mut entries = (**default).clone();
-        if let Some(declared) = scoped_dict(context, op, TARGET_ENV) {
-            crate::scoped_attr::merge_into(&mut entries, declared);
+        let mut entries = BTreeMap::new();
+        merge_env_expr(context, default, &mut entries);
+        if let Some(scoped) = Self::for_op(context, op) {
+            entries.extend(scoped.entries);
         }
-        Some(Self { entries })
+        Some(Self {
+            context: context.clone(),
+            entries,
+        })
     }
 
-    /// An environment read from a spec that is not attached to the IR — a
-    /// target's own description of itself.
-    pub fn from_value(value: &AttributeValue) -> Option<Self> {
-        match value {
-            AttributeValue::Dict(entries) => Some(Self {
-                entries: (**entries).clone(),
-            }),
+    pub fn from_expr(context: &Context, value: ExprId) -> Option<Self> {
+        let mut entries = BTreeMap::new();
+        merge_env_expr(context, value, &mut entries);
+        (!entries.is_empty()).then(|| Self {
+            context: context.clone(),
+            entries,
+        })
+    }
+
+    pub fn arch(&self) -> Option<String> {
+        let id = *self.entries.get("arch")?;
+        match self.context.view().expr(id) {
+            ExprView::String(sym) => Some(self.context.resolve(sym)),
             _ => None,
         }
     }
 
-    /// The target architecture, spelled as `--march` accepts it.
-    pub fn arch(&self) -> Option<&str> {
-        string(self.entries.get("arch"))
+    pub fn cpu(&self) -> Option<String> {
+        let id = *self.entries.get("cpu")?;
+        match self.context.view().expr(id) {
+            ExprView::String(sym) => Some(self.context.resolve(sym)),
+            _ => None,
+        }
     }
 
-    pub fn cpu(&self) -> Option<&str> {
-        string(self.entries.get("cpu"))
-    }
-
-    /// Whether `name` is among the enabled ISA extensions.
     pub fn has_feature(&self, name: &str) -> bool {
-        let Some(AttributeValue::Array(features)) = self.entries.get("features") else {
+        let Some(&id) = self.entries.get("features") else {
             return false;
         };
-        features
-            .iter()
-            .any(|feature| string(Some(feature)) == Some(name))
+        let ExprView::List(items) = self.context.view().expr(id) else {
+            return false;
+        };
+        items.iter().any(|&item| {
+            matches!(
+                self.context.view().expr(item),
+                ExprView::String(sym) if self.context.resolve(sym) == name
+            )
+        })
     }
 
-    /// A spec entry outside the predefined set, for chip facts a dialect
-    /// defines itself.
-    pub fn get(&self, key: &str) -> Option<&AttributeValue> {
-        self.entries.get(key)
+    pub fn get(&self, key: &str) -> Option<ExprId> {
+        self.entries.get(key).copied()
     }
 }
 
-/// Builds a [`TARGET_ENV`] spec, the form a target describes itself in.
-/// `features` names the enabled extensions as `--mattr` spells them.
-pub fn target_env_spec(arch: &str, features: &[String]) -> AttributeValue {
-    let features = features
+/// Builds a `target.env` expression term (`#target.env(#entry("arch", ...), #entry("features", [...]))`).
+pub fn target_env_spec(context: &Context, arch: &str, features: &[String]) -> ExprId {
+    let arch_k = context.expr(ExprView::String(context.intern("arch")));
+    let arch_v = context.expr(ExprView::String(context.intern(arch)));
+    let arch_entry = context.expr(ExprView::Term {
+        name: context.intern("target.entry"),
+        args: Box::new([arch_k, arch_v]),
+    });
+
+    let feat_items: Box<[ExprId]> = features
         .iter()
-        .map(|feature| AttributeValue::Str(feature.clone().into()))
+        .map(|f| context.expr(ExprView::String(context.intern(f))))
         .collect();
-    AttributeValue::Dict(Box::new(
-        [
-            ("arch".to_string(), AttributeValue::from(arch)),
-            ("features".to_string(), AttributeValue::Array(features)),
-        ]
-        .into(),
-    ))
+    let feat_k = context.expr(ExprView::String(context.intern("features")));
+    let feat_v = context.expr(ExprView::List(feat_items));
+    let feat_entry = context.expr(ExprView::Term {
+        name: context.intern("target.entry"),
+        args: Box::new([feat_k, feat_v]),
+    });
+
+    context.expr(ExprView::Term {
+        name: context.intern(TARGET_ENV),
+        args: Box::new([arch_entry, feat_entry]),
+    })
 }
 
-fn string(value: Option<&AttributeValue>) -> Option<&str> {
-    match value? {
-        AttributeValue::Str(value) => Some(value),
-        _ => None,
+fn merge_env_expr(context: &Context, expr: ExprId, out: &mut BTreeMap<String, ExprId>) {
+    let ExprView::Term { args, .. } = context.view().expr(expr) else {
+        return;
+    };
+    for &arg in &args {
+        if let ExprView::Term { args: pair, .. } = context.view().expr(arg)
+            && pair.len() == 2
+            && let ExprView::String(key_sym) = context.view().expr(pair[0])
+        {
+            out.insert(context.resolve(key_sym), pair[1]);
+        }
     }
 }

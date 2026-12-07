@@ -2,18 +2,20 @@
 
 // RV32 pointer arithmetic uses 32-bit offsets and differences.
 
-module {
-  %fn_ptr_arith = func.func @ptr_arith(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>, %2: !i32) -> !i32 {
-    %3 = ptr.ptradd %0, %2 : !ptr.p<!i32>
-    %4 = ptr.ptrdiff %3, %1 : !i32
-    func.return %4
-  }
-  module_end
-}
+builtin.module({
+  %fn_ptr_arith = func.func("ptr_arith", !i32, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>, %2: !i32):
+    %3 = ptr.ptradd(%0, %2) : !ptr.p<!i32>
+    %4 = ptr.ptrdiff(%3, %1) : !i32
+    func.return(some(%4), [])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @ptr_arith(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[Q:[0-9]+]]: !ptr.p<!i32>, %[[OFF:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("ptr_arith",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[Q:[0-9]+]]: !ptr.p<!i32>, %[[OFF:[0-9]+]]: !i32):
 // CHECK-NOT: ptr.ptradd
 // CHECK-NOT: ptr.ptrdiff
-// CHECK: %[[P2:[0-9]+]] = riscv.add %[[P]], %[[OFF]] : !riscv.GPR
-// CHECK: %[[DIFF:[0-9]+]] = riscv.sub %[[P2]], %[[Q]] : !riscv.GPR
-// CHECK: func.return %[[DIFF]]
+// CHECK: %[[P2:[0-9]+]] = riscv.add(%[[P]], %[[OFF]]) : !riscv.GPR
+// CHECK: %[[DIFF:[0-9]+]] = riscv.sub(%[[P2]], %[[Q]]) : !riscv.GPR
+// CHECK: func.return(some(%[[DIFF]]), [])

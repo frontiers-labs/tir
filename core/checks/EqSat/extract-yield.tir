@@ -1,16 +1,18 @@
 // RUN: tir opt --pass func.func(eqsat) --verify %s | filecheck %s
 
-module {
-  func.func @factor(%left: !i32, %right: !i32, %scale: !i32) -> !i32 {
-    %l = muli %left, %scale : !i32
-    %r = muli %right, %scale : !i32
-    %sum = addi %l, %r : !i32
+builtin.module({
+  func.func("factor", !i32, {
+    (%left: !i32, %right: !i32, %scale: !i32):
+    %l = builtin.muli(%left, %scale) : !i32
+    %r = builtin.muli(%right, %scale) : !i32
+    %sum = builtin.addi(%l, %r, none, none) : !i32
     -> %sum
-  }
-  module_end
-}
+  }) : !fn<(!i32, !i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @factor(%[[LEFT:[0-9]+]]: !i32, %[[RIGHT:[0-9]+]]: !i32, %[[SCALE:[0-9]+]]: !i32)
-// CHECK: %[[SUM:[0-9]+]] = addi %[[LEFT]], %[[RIGHT]] : !i32
-// CHECK: %[[PRODUCT:[0-9]+]] = muli %[[SUM]], %[[SCALE]] : !i32
+// CHECK-LABEL: func.func("factor",
+// CHECK-NEXT: (%[[LEFT:[0-9]+]]: !i32, %[[RIGHT:[0-9]+]]: !i32, %[[SCALE:[0-9]+]]: !i32):
+// CHECK: %[[SUM:[0-9]+]] = builtin.addi(%[[LEFT]], %[[RIGHT]], {{none|some\(true\)}}, {{none|some\(true\)}}) : !i32
+// CHECK: %[[PRODUCT:[0-9]+]] = builtin.muli(%[[SCALE]], %[[SUM]]) : !i32
 // CHECK: -> %[[PRODUCT]]

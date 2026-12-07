@@ -10,7 +10,7 @@ pub use generated::*;
 pub use ops::*;
 pub use types::*;
 
-use tir::helpers::dialect;
+use tir::dialect;
 
 dialect! {
     SpirvDialect {

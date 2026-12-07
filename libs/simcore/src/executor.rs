@@ -1005,21 +1005,43 @@ impl Executor {
         regs
     }
 
+    fn format_operand_value(context: &Context, view: &tir::ExprView) -> String {
+        if let Some((class, idx)) = tir::backend::decode_phys_view(context, view) {
+            return format!("{}[{idx}]", class.name());
+        }
+        let mut value_buf = String::new();
+        let mut formatter = tir::IRFormatter::new(&mut value_buf);
+        if view.print(context, &mut formatter).is_ok() {
+            value_buf
+        } else {
+            "<print-error>".to_string()
+        }
+    }
+
     fn format_instruction_line(
         context: &Context,
         op: &tir::OpHandle,
         machine_inst: &dyn MachineInstruction,
     ) -> String {
         let mut pieces = Vec::new();
-        for attr in op.attributes() {
-            let name = context.resolve(attr.name);
-            let mut value_buf = String::new();
-            let mut formatter = tir::IRFormatter::new(&mut value_buf);
-            if attr.value.print(&mut formatter, context).is_ok() {
-                pieces.push(format!("{name}={value_buf}"));
-            } else {
-                pieces.push(format!("{name}=<print-error>"));
+        if let Some(schema) = op.schema() {
+            for (idx, port) in schema.desc.operands.iter().enumerate() {
+                if let Some(view) = op.operand_view(idx) {
+                    pieces.push(format!(
+                        "{}={}",
+                        port.name,
+                        Self::format_operand_value(context, &view)
+                    ));
+                }
             }
+        }
+        for entry in op.meta() {
+            let name = context.resolve(entry.name);
+            let view = context.view().expr(entry.value);
+            pieces.push(format!(
+                "{name}={}",
+                Self::format_operand_value(context, &view)
+            ));
         }
         if pieces.is_empty() {
             machine_inst.mnemonic().to_string()

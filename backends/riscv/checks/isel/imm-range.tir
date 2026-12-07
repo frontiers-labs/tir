@@ -4,26 +4,30 @@
 // the boundary constants fold into `addi`, while `imm-too-big.tir` shows a
 // constant outside the range is refused instead of silently truncating.
 
-module {
-  %fn_upper = func.func @upper(%0: !i64) -> !i64 {
-    %1 = constant {value = 2047} : !i64
-    %2 = addi %0, %1 : !i64
-    func.return %2
-  }
+builtin.module({
+  %fn_upper = func.func("upper", !i64, {
+    ^bb0(%0: !i64):
+    %1 = builtin.constant(2047) : !i64
+    %2 = builtin.addi(%0, %1, none, none) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i64) -> !i64>
 
-  %fn_lower = func.func @lower(%0: !i64) -> !i64 {
-    %3 = constant {value = -2048} : !i64
-    %4 = addi %0, %3 : !i64
-    func.return %4
-  }
-  module_end
-}
+  %fn_lower = func.func("lower", !i64, {
+    ^bb0(%0: !i64):
+    %3 = builtin.constant(-2048) : !i64
+    %4 = builtin.addi(%0, %3, none, none) : !i64
+    func.return(some(%4), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @upper(%[[V0:[0-9]+]]: !i64) -> !i64
+// CHECK-LABEL: func.func("upper",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i64):
 // CHECK-NOT: constant
-// CHECK: %[[V2:[0-9]+]] = riscv.addi %[[V0]] {imm = 2047} : !riscv.GPR
-// CHECK: func.return %[[V2]]
-// CHECK-LABEL: func.func @lower(%[[V1:[0-9]+]]: !i64) -> !i64
+// CHECK: %[[V2:[0-9]+]] = riscv.addi(%[[V0]], 2047) : !riscv.GPR
+// CHECK: func.return(some(%[[V2]]), [])
+// CHECK-LABEL: func.func("lower",
+// CHECK-NEXT: ^bb0(%[[V1:[0-9]+]]: !i64):
 // CHECK-NOT: constant
-// CHECK: %[[V4:[0-9]+]] = riscv.addi %[[V1]] {imm = -2048} : !riscv.GPR
-// CHECK: func.return %[[V4]]
+// CHECK: %[[V4:[0-9]+]] = riscv.addi(%[[V1]], -2048) : !riscv.GPR
+// CHECK: func.return(some(%[[V4]]), [])

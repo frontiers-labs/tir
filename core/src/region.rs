@@ -145,7 +145,15 @@ pub(crate) fn topological_order(
     region: RegionId,
 ) -> Result<Vec<OpId>, crate::Error> {
     let reads = SiblingReads::of_region(context, region);
-    topological_order_picking(context, region, &reads, |ready| ready.pop_first())
+    let ops = context.get_region(region).op_ids();
+    let rank: std::collections::HashMap<OpId, usize> =
+        ops.iter().enumerate().map(|(idx, &op)| (op, idx)).collect();
+    topological_order_picking(context, region, &reads, |ready| {
+        let pick = *ready
+            .iter()
+            .min_by_key(|op| (rank.get(op).copied().unwrap_or(usize::MAX), **op))?;
+        ready.take(&pick)
+    })
 }
 
 pub(crate) fn shuffled_topological_order(

@@ -407,7 +407,7 @@ tir::impl_target_machine! {
     pointer_bits: |config: &TargetConfig| config.xlen,
     abis: riscv_abis,
     sources: MODEL_CHECK_SOURCES,
-    isel: |root| isel_generated::run(isel_generated::OperationId::from_raw(root.number())),
+    isel: &isel_generated::ISEL_TABLE,
 
     fn counter_registers(&self) -> Vec<(&'static str, u16, tir::backend::PerfCounter)> {
         use tir::backend::PerfCounter;

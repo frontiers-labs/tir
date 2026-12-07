@@ -1,36 +1,37 @@
 // RUN: tir opt --pass restructure-nodes,instcombine-nodes --verify %s | filecheck %s
 
-module {
-  %24 = func.func @f(%0: !i64, %1: !i64) -> !i64 {
-    %10 = addi %0, %1 : !i64
-    %11 = constant {value = 16} : !i64
-    %12 = constant {value = 1} : !i64
-    %13 = constant {value = 0} : !i64
-    cfg.br ^bb1(%10, %11 : !i64, !i64)
+builtin.module({
+  %24 = func.func("f", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %10 = builtin.addi(%0, %1, none, none) : !i64
+    %11 = builtin.constant(16) : !i64
+    %12 = builtin.constant(1) : !i64
+    %13 = builtin.constant(0) : !i64
+    cfg.br(#cfg.target(^bb1, [%10, %11]))
     ^bb1(%2: !i64, %3: !i64):
-    %14 = addi %2, %10 : !i64
-    %15 = subi %3, %12 : !i64
-    %16 = cmpi %14, %10 {predicate = "sgt"} : !i1
-    cfg.cond_br %16, ^bb2(%14, %15 : !i64, !i64), ^bb2(%2, %15 : !i64, !i64)
+    %14 = builtin.addi(%2, %10, none, none) : !i64
+    %15 = builtin.subi(%3, %12, none, none) : !i64
+    %16 = builtin.cmpi(%14, %10, #builtin.int_pred("sgt")) : !i1
+    cfg.cond_br(%16, #cfg.target(^bb2, [%14, %15]), #cfg.target(^bb2, [%2, %15]))
     ^bb2(%4: !i64, %5: !i64):
-    %17 = addi %4, %10 : !i64
-    %18 = subi %5, %12 : !i64
-    %19 = cmpi %18, %13 {predicate = "sgt"} : !i1
-    cfg.cond_br %19, ^bb1(%17, %18 : !i64, !i64), ^bb4(%4, %18 : !i64, !i64)
+    %17 = builtin.addi(%4, %10, none, none) : !i64
+    %18 = builtin.subi(%5, %12, none, none) : !i64
+    %19 = builtin.cmpi(%18, %13, #builtin.int_pred("sgt")) : !i1
+    cfg.cond_br(%19, #cfg.target(^bb1, [%17, %18]), #cfg.target(^bb4, [%4, %18]))
     ^bb3(%6: !i64, %7: !i64):
-    %20 = subi %6, %10 : !i64
-    %21 = subi %7, %12 : !i64
-    %22 = cmpi %21, %13 {predicate = "sgt"} : !i1
-    cfg.cond_br %22, ^bb3(%20, %21 : !i64, !i64), ^bb4(%6, %21 : !i64, !i64)
+    %20 = builtin.subi(%6, %10, none, none) : !i64
+    %21 = builtin.subi(%7, %12, none, none) : !i64
+    %22 = builtin.cmpi(%21, %13, #builtin.int_pred("sgt")) : !i1
+    cfg.cond_br(%22, #cfg.target(^bb3, [%20, %21]), #cfg.target(^bb4, [%6, %21]))
     ^bb4(%8: !i64, %9: !i64):
-    %23 = addi %8, %10 : !i64
-    func.return %23
-  }
-  module_end
-}
+    %23 = builtin.addi(%8, %10, none, none) : !i64
+    func.return(some(%23), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f
-// CHECK: %[[BASE:[0-9]+]] = addi
-// CHECK: %{{[0-9]+}}, %{{[0-9]+}}, %[[EXIT:[0-9]+]] = scf.loop
-// CHECK: %[[SUM:[0-9]+]] = addi %[[EXIT]], %[[BASE]]
+// CHECK-LABEL: func.func("f",
+// CHECK: %[[BASE:[0-9]+]] = builtin.addi
+// CHECK: %{{[0-9]+}}, %{{[0-9]+}}, %[[EXIT:[0-9]+]], %{{[0-9]+}} = scf.loop
+// CHECK: %[[SUM:[0-9]+]] = builtin.addi(%[[EXIT]], %[[BASE]], {{none|some\(true\)}}, {{none|some\(true\)}})
 // CHECK-NEXT: -> %[[SUM]]

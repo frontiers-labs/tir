@@ -3,21 +3,23 @@
 // A refine in a gate's arm holds where the gate runs that arm: the default
 // arm runs where %small is true, so the value its port reads is below 10.
 
-module {
-  %fn_f = func.func @f(%x: !i64) -> !i64 {
-    %ten = constant {value = 10} : !i64
-    %small = cmpi %x, %ten {predicate = "ult"} : !i1
-    %r = scf.switch %small args(%x) (%big) {
+builtin.module({
+  %fn_f = func.func("f", !i64, {
+    ^bb0(%x: !i64):
+    %ten = builtin.constant(10) : !i64
+    %small = builtin.cmpi(%x, %ten, #builtin.int_pred("ult")) : !i1
+    %r = scf.switch(%small, [], %x, [{
+      (%big: !i64):
       -> %big
-    }
-    (%v) {
-      %c = cmpi %v, %ten {predicate = "ult"} : !i1
-      %s = refine %v, %c : !i64
+    }, {
+      (%v: !i64):
+      %c = builtin.cmpi(%v, %ten, #builtin.int_pred("ult")) : !i1
+      %s = builtin.refine(%v, %c) : !i64
       -> %s
-    }
-    func.return %r
-  }
-  module_end
-}
+    }]) : !i64
+    func.return(some(%r), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK: refine %{{[0-9]+}}, %{{[0-9]+}} : !i64
+// CHECK: builtin.refine(%{{[0-9]+}}, %{{[0-9]+}}) : !i64

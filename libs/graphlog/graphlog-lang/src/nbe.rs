@@ -160,6 +160,37 @@ pub fn vapp(
 ) -> Result<Rc<Value>, Error> {
     match f.as_ref() {
         Value::Lam(_, clos) => apply_closure(g, interner, clos, a),
+        Value::Neutral(Neutral::App(inner, arg1))
+            if matches!(
+                inner.as_ref(),
+                Neutral::App(head, _)
+                    if matches!(head.as_ref(), Neutral::Global(sym) if interner.resolve(*sym) == "std::target::rust::pascal_path")
+            ) =>
+        {
+            if let Neutral::App(_, arg0) = inner.as_ref()
+                && let (
+                    Value::Lit(Lit::Str(prefix)),
+                    Value::Lit(Lit::Str(dotted)),
+                    Value::Lit(Lit::Str(suffix)),
+                ) = (arg0.as_ref(), arg1.as_ref(), a.as_ref())
+            {
+                let (mod_seg, type_seg) = dotted.split_once('.').unwrap_or(("builtin", dotted));
+                let mut pascal = String::new();
+                for part in type_seg.split(['_', '.']) {
+                    let mut chars = part.chars();
+                    if let Some(first) = chars.next() {
+                        pascal.push(first.to_ascii_uppercase());
+                        pascal.extend(chars);
+                    }
+                }
+                let full = format!("{prefix}::{mod_seg}::{pascal}{suffix}");
+                return Ok(Rc::new(Value::Lit(Lit::Str(full.into()))));
+            }
+            Ok(Rc::new(Value::Neutral(Neutral::App(
+                Box::new(Neutral::App(inner.clone(), arg1.clone())),
+                a,
+            ))))
+        }
         Value::Neutral(n) => Ok(Rc::new(Value::Neutral(Neutral::App(
             Box::new(n.clone()),
             a,

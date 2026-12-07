@@ -3,18 +3,20 @@
 // A callee that arrived through a pointer names no λ. Devirtualisation is a
 // later instance of this specializer, under a guard, and not this one.
 
-module {
-  %fn_add = func.func @add(%a: !i32) -> !i32 {
-    %s = addi %a, %a : !i32
-    func.return %s
-  }
-  %fn_main = func.func @main(%p: !ptr.p, %x: !i32) -> !i32 {
-    %f = ptr_to_fn %p : !fn<(!i32) -> !i32>
-    %r = func.call %f(%x : !i32) -> !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %fn_add = func.func("add", !i32, {
+    ^bb0(%a: !i32):
+    %s = builtin.addi(%a, %a, none, none) : !i32
+    func.return(some(%s), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%p: !ptr.p, %x: !i32):
+    %f = builtin.ptr_to_fn(%p) : !fn<(!i32) -> !i32>
+    %r = func.call(%f, %x, []) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!ptr.p, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %[[F:[0-9]+]] = ptr_to_fn
-// CHECK: func.call %[[F]](
+// CHECK: %[[F:[0-9]+]] = builtin.ptr_to_fn
+// CHECK: func.call(%[[F]],

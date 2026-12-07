@@ -13,7 +13,6 @@ doctest = false
 
 [dependencies]
 tir.workspace = true
-tir-egglog.workspace = true
 
 [build-dependencies]
 tmdl = { workspace = true, features = ["rust-cli"] }

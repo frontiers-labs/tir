@@ -4,9 +4,10 @@
 
 // Only a pointer can be free of aliases.
 
-module {
-  %fn_f = func.func @f(%0: !i32) noalias [0] {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !i32):
+    func.return(none, [])
+  }) : !fn<(!i32) -> !unit> @{noalias = [0]}
+  builtin.module_end
+})

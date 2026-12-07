@@ -1,17 +1,19 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_fill = func.func @fill(%0: !ptr.p, %1: !i8, %2: !i64) {
-    ptr.memset %0, %1, %2
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_fill = func.func("fill", !unit, {
+    ^bb0(%0: !ptr.p, %1: !i8, %2: !i64):
+    ptr.memset(%0, %1, %2)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !i8, !i64) -> !unit>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @fill(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i8, %{{[0-9]+}}: !i64) {
-// CHECK-NEXT: ptr.memset %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}
-// CHECK-NEXT: func.return
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("fill", !unit, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i8, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: ptr.memset(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}})
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !i8, !i64) -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

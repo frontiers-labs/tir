@@ -50,17 +50,15 @@ instruction Add for [TestIsa] : Binary {
         .add_input(arithmetic.to_str().unwrap())
         .split_input(arithmetic.to_str().unwrap())
         .build()
-        .compile_with_rust_writer(|source, package| {
-            Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
-        })
+        .compile()
         .unwrap();
 
     let root = fs::read_to_string(&output).unwrap();
     let child = fs::read_to_string(dir.join("arithmetic.rs")).unwrap();
     assert!(root.contains("mod arithmetic"));
     assert!(root.contains("include!(\"arithmetic.rs\")"));
-    assert!(!root.contains("pub struct AddOp"));
-    assert!(child.contains("pub struct AddOp"));
+    assert!(!root.contains("AddOp"));
+    assert!(child.contains("AddOp"));
 
     fs::remove_dir_all(dir).unwrap();
 }

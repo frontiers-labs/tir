@@ -3,13 +3,14 @@
 // A callee this module only declares has no body to splice, so it is not an
 // edge of the graph at all.
 
-module {
-  %fn_ext = func.declare @ext(!i32) -> !i32
-  %fn_main = func.func @main(%x: !i32) -> !i32 {
-    %r = func.call %fn_ext(%x : !i32) -> !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %fn_ext = func.declare("ext") : !fn<(!i32) -> !i32>
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%x: !i32):
+    %r = func.call(%fn_ext, %x, []) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.call %{{[0-9]+}}(
+// CHECK: func.call(%{{[0-9]+}},

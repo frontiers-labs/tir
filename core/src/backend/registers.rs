@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tir::attributes::{AttributeRole, AttributeValue, RegisterAttr};
+use tir::expr::{ExprId, ExprView};
 use tir::ty::{Ctor, Kind, Param, TypeArg, TypeCtor, TypeSpelling};
 use tir::{Context, Error, OpHandle, TypeId, ValueId, parse::Span};
 use tir_symbolic::term::{no_carrier, valid};
@@ -11,10 +11,89 @@ use crate::backend::{InstrInfo, MachineInstruction};
 /// A physical register's architectural view and encoding index.
 pub type PhysReg = (RegClassId, u16);
 
-/// The array of physical registers an operation destroys, such as caller-saved registers.
-pub const CLOBBERS_ATTR: &str = stringify!(clobbers);
-/// The array of additional physical registers an operation reads.
-pub const USES_ATTR: &str = stringify!(uses);
+/// How an instruction operand or implicit register accesses a physical register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegRole {
+    None,
+    Use,
+    Def,
+    ReadWrite,
+    Clobber,
+}
+
+/// A fixed architectural register touched by an instruction without appearing in its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImplicitReg {
+    pub class: RegClassId,
+    pub index: u16,
+    pub role: RegRole,
+}
+
+/// Term constructor names for backend physical registers and register allocation metadata.
+pub const PHYS_REG_TERM: &str = "asm.phys_reg";
+pub const REG_ASSIGN_TERM: &str = "asm.reg_assign";
+pub const SLOT_PIN_TERM: &str = "asm.slot_pin";
+pub const SPILL_SLOT_TERM: &str = "asm.spill_slot";
+
+/// Metadata keys carried on machine operations and functions.
+pub const CLOBBERS_KEY: &str = "clobbers";
+pub const USES_KEY: &str = "uses";
+pub const ASSIGNMENT_KEY: &str = "assignment";
+pub const SPILL_SLOTS_KEY: &str = "spill_slots";
+pub const PINS_KEY: &str = "pins";
+
+/// Encode a physical register as an open dialect term `asm.phys_reg(dialect, class, index)`.
+pub fn phys_expr(context: &Context, (class, index): PhysReg) -> ExprId {
+    let dialect = context.intern(class.dialect());
+    let name = context.intern(class.name());
+    let d_expr = context.expr(ExprView::String(dialect));
+    let n_expr = context.expr(ExprView::String(name));
+    let i_expr = context.expr(ExprView::Int(i64::from(index)));
+    let ctor = context.intern(PHYS_REG_TERM);
+    context.expr(ExprView::Term {
+        name: ctor,
+        args: Box::new([d_expr, n_expr, i_expr]),
+    })
+}
+
+/// Decode a `Term("asm.phys_reg", [String(dialect), String(class), Int(index)])` expression.
+pub fn decode_phys_expr(context: &Context, expr: ExprId) -> Option<PhysReg> {
+    let view = context.view().expr(expr);
+    decode_phys_view(context, &view)
+}
+
+/// Decode a decoded [`ExprView`] representing `asm.phys_reg`.
+pub fn decode_phys_view(context: &Context, view: &ExprView) -> Option<PhysReg> {
+    let ExprView::Term { name, args } = view else {
+        return None;
+    };
+    if context.resolve(*name) != PHYS_REG_TERM || args.len() != 3 {
+        return None;
+    }
+    let v = context.view();
+    let ExprView::String(dialect_sym) = v.expr(args[0]) else {
+        return None;
+    };
+    let ExprView::String(class_sym) = v.expr(args[1]) else {
+        return None;
+    };
+    let ExprView::Int(index) = v.expr(args[2]) else {
+        return None;
+    };
+    let index = u16::try_from(index).ok()?;
+    let dialect_name = context.terms().name(&context.resolve(dialect_sym));
+    let class_name = context.terms().name(&context.resolve(class_sym));
+    let class = context
+        .registry()
+        .find_reg_class(dialect_name, class_name)?;
+    Some((class, index))
+}
+
+/// Read a physical register from a named operand port (or metadata fallback) of `op`.
+pub fn register_operand(op: &OpHandle, name: &str) -> Option<PhysReg> {
+    let view = op.field_view(name)?;
+    decode_phys_view(&op.context, &view)
+}
 
 /// Ordered SSA and physical register accesses of one operation.
 #[derive(Clone, Debug, Default)]
@@ -41,31 +120,28 @@ fn op_regs_with_info(op: &OpHandle, info: Option<&InstrInfo>) -> OpRegs {
         phys_defs: Vec::new(),
         phys_uses: Vec::new(),
     };
-    for &(name, role) in info.into_iter().flat_map(|info| info.register_attrs) {
-        if let Some(register) = register_attr(op, name) {
-            if matches!(role, AttributeRole::Def | AttributeRole::ReadWrite) {
+    for &(name, role) in info.into_iter().flat_map(|info| info.register_operands) {
+        if let Some(register) = register_operand(op, name) {
+            if matches!(role, RegRole::Def | RegRole::ReadWrite) {
                 regs.phys_defs.push(register);
             }
-            if matches!(role, AttributeRole::Use | AttributeRole::ReadWrite) {
+            if matches!(role, RegRole::Use | RegRole::ReadWrite) {
                 regs.phys_uses.push(register);
             }
         }
     }
-    let physical = |attr: &str, into: &mut Vec<PhysReg>| {
-        op.context.view().with_attr(op.id, attr, |registers| {
-            let AttributeValue::Array(registers) = registers else {
-                return;
-            };
-            for register in registers.iter() {
-                if let AttributeValue::Register(RegisterAttr::Physical { class, index }) = register
-                {
-                    into.push((*class, *index));
-                }
+    let physical = |key: &str, into: &mut Vec<PhysReg>| {
+        let Some(ExprView::List(items)) = op.field_view(key) else {
+            return;
+        };
+        for &item in items.iter() {
+            if let Some(reg) = decode_phys_expr(&op.context, item) {
+                into.push(reg);
             }
-        });
+        }
     };
-    physical(CLOBBERS_ATTR, &mut regs.phys_defs);
-    physical(USES_ATTR, &mut regs.phys_uses);
+    physical(CLOBBERS_KEY, &mut regs.phys_defs);
+    physical(USES_KEY, &mut regs.phys_uses);
     regs
 }
 
@@ -79,10 +155,10 @@ pub fn execution_regs(op: &OpHandle) -> OpRegs {
     for implicit in implicit_regs {
         let register = (implicit.class, implicit.index);
         match implicit.role {
-            AttributeRole::None => {}
-            AttributeRole::Def | AttributeRole::Clobber => regs.phys_defs.push(register),
-            AttributeRole::Use => regs.phys_uses.push(register),
-            AttributeRole::ReadWrite => {
+            RegRole::None => {}
+            RegRole::Def | RegRole::Clobber => regs.phys_defs.push(register),
+            RegRole::Use => regs.phys_uses.push(register),
+            RegRole::ReadWrite => {
                 regs.phys_uses.push(register);
                 regs.phys_defs.push(register);
             }
@@ -109,12 +185,7 @@ static REG: Ctor = Ctor::new(TypeCtor {
     carrier: no_carrier,
 });
 
-/// The type of a virtual register: its register class, the term
-/// `backend.reg<target, class>` written `!<dialect>.<class>` (`!x86_64.GPR`).
-///
-/// Every value a machine instruction reads or writes carries one, so a value's
-/// class is a type read rather than a search for an attribute naming it. Targets
-/// register one parse key per class through [`reg_class_type_parser`].
+/// The type of a virtual register: `backend.reg<target, class>` written `!<dialect>.<class>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegClassType(RegClassId);
 
@@ -126,13 +197,10 @@ impl RegClassType {
             TypeArg::Sym(terms.name(class.dialect())),
             TypeArg::Sym(terms.name(class.name())),
         ];
-        // A term holds the class's names; its register table is reachable
-        // only through the context's registry.
         context.registry_mut().note_reg_class(class);
         terms.intern(REG.id(terms), args).expect("a register class")
     }
 
-    /// The class `ty` is, when it was made through [`RegClassType::new`].
     pub fn view(context: &Context, ty: TypeId) -> Option<Self> {
         let terms = context.terms();
         if !REG.is(terms, ty) {
@@ -142,15 +210,16 @@ impl RegClassType {
             Some(TypeArg::Sym(name)) => Some(name),
             _ => None,
         };
-        context.registry().reg_class(name(0)?, name(1)?).map(Self)
+        context
+            .registry()
+            .find_reg_class(name(0)?, name(1)?)
+            .map(Self)
     }
 
     pub fn class(&self) -> RegClassId {
         self.0
     }
 
-    /// Prints `target.class`; a target parses its classes through
-    /// [`reg_class_type_parser`], so the spelling lists no keys.
     pub fn spelling(terms: &crate::ty::Terms) -> TypeSpelling {
         TypeSpelling {
             ctor: REG.id(terms),
@@ -173,9 +242,6 @@ impl RegClassType {
     }
 }
 
-/// The [`tir::TypeParser`] a target registers under each of its register class
-/// names, resolving the mnemonic against the target's own class table so two
-/// targets declaring a `GPR` stay distinct.
 pub fn reg_class_type_parser(
     classes: &'static [crate::backend::regalloc::RegClassInfo],
     dialect: &'static str,
@@ -198,8 +264,6 @@ pub fn reg_class_type_parser(
     }
 }
 
-/// The register class `value` holds, or `None` if it is not a register — or no
-/// longer exists, which printing a stale reference must survive.
 pub fn value_class(context: &Context, value: ValueId) -> Option<RegClassId> {
     let view = context.view();
     view.has_value(value)
@@ -207,7 +271,6 @@ pub fn value_class(context: &Context, value: ValueId) -> Option<RegClassId> {
         .flatten()
 }
 
-/// The register class `ty` denotes, or `None` if it is not a register class type.
 pub fn type_class(context: &Context, ty: TypeId) -> Option<RegClassId> {
     if crate::builtin::StateType::view(ty).is_some() {
         return None;
@@ -215,96 +278,78 @@ pub fn type_class(context: &Context, ty: TypeId) -> Option<RegClassId> {
     RegClassType::view(context, ty).map(|reg| reg.class())
 }
 
-/// Read an assembly operand attribute without constructing a register IR entity.
-pub fn register_attr(op: &OpHandle, name: &str) -> Option<PhysReg> {
-    match op.attr(name)? {
-        AttributeValue::Register(RegisterAttr::Physical { class, index }) => Some((class, index)),
-        _ => None,
-    }
-}
-
-/// The register a function's values were allocated, written onto its
-/// `asm.symbol` by register allocation and read by assembly printing and
-/// encoding. Partial before allocation — precoloring pins entries — and total
-/// over the function's register-typed values after it.
+/// The register each SSA value was allocated to, stored in `assignment` metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegAssignment(HashMap<ValueId, PhysReg>);
 
-/// The attribute the total assignment is carried in, written by register
-/// allocation onto the function's `asm.symbol` or `func.func`.
-pub const ASSIGNMENT_ATTR: &str = "assignment";
-
-/// The stack slots assigned to spilled values, written by register allocation
-/// onto the enclosing `asm.symbol` or `func.func` as `[[%v, slot], ...]`.
-pub const SPILL_SLOTS_ATTR: &str = "spill_slots";
-
-/// Parse `spill_slots` from `op`, validating that each entry is `[%v, slot]`
-/// with a nonnegative slot index.
+/// Parse `spill_slots` metadata from `op`, validating each `asm.spill_slot(%v, slot)` entry.
 pub fn spill_slots_of(op: &OpHandle) -> Result<Vec<(ValueId, i64)>, Error> {
-    let Some(attr) = op.attr(SPILL_SLOTS_ATTR) else {
+    let Some(view) = op.meta_view(SPILL_SLOTS_KEY) else {
         return Ok(Vec::new());
     };
-    let AttributeValue::Array(entries) = attr else {
+    let ExprView::List(entries) = view else {
         return Err(Error::VerificationError(format!(
-            "{} has malformed '{SPILL_SLOTS_ATTR}' attribute",
+            "{} has malformed '{SPILL_SLOTS_KEY}' metadata",
             op.name().as_str()
         )));
     };
+    let ctx = &op.context;
+    let ir = ctx.view();
     let mut out = Vec::with_capacity(entries.len());
-    for entry in entries.iter() {
-        let AttributeValue::Array(pair) = entry else {
+    for &entry in entries.iter() {
+        let ExprView::Term { name, args } = ir.expr(entry) else {
             return Err(Error::VerificationError(format!(
-                "{} has malformed entry in '{SPILL_SLOTS_ATTR}'",
+                "{} has malformed entry in '{SPILL_SLOTS_KEY}'",
                 op.name().as_str()
             )));
         };
-        if pair.len() != 2 {
+        if ctx.resolve(name) != SPILL_SLOT_TERM || args.len() != 2 {
             return Err(Error::VerificationError(format!(
-                "{} has malformed pair in '{SPILL_SLOTS_ATTR}'",
+                "{} has malformed term in '{SPILL_SLOTS_KEY}'",
                 op.name().as_str()
             )));
         }
-        let AttributeValue::Value(value) = pair[0] else {
+        let ExprView::Val(value) = ir.expr(args[0]) else {
             return Err(Error::VerificationError(format!(
-                "{} has non-value key in '{SPILL_SLOTS_ATTR}'",
+                "{} has non-value key in '{SPILL_SLOTS_KEY}'",
                 op.name().as_str()
             )));
         };
-        let slot = match pair[1] {
-            AttributeValue::Int(slot) if slot >= 0 => slot,
-            AttributeValue::UInt(slot) => i64::try_from(slot).map_err(|_| {
-                Error::VerificationError(format!(
-                    "%{} has out-of-range spill slot in '{SPILL_SLOTS_ATTR}'",
-                    value.number()
-                ))
-            })?,
-            _ => {
-                return Err(Error::VerificationError(format!(
-                    "%{} has negative or non-integer spill slot in '{SPILL_SLOTS_ATTR}'",
-                    value.number()
-                )));
-            }
+        let ExprView::Int(slot) = ir.expr(args[1]) else {
+            return Err(Error::VerificationError(format!(
+                "%{} has non-integer spill slot in '{SPILL_SLOTS_KEY}'",
+                value.number()
+            )));
         };
+        if slot < 0 {
+            return Err(Error::VerificationError(format!(
+                "%{} has negative spill slot in '{SPILL_SLOTS_KEY}'",
+                value.number()
+            )));
+        }
         out.push((value, slot));
     }
     Ok(out)
 }
 
-/// The attribute an instruction carries its pre-coloring constraints in: the
-/// physical register each named register slot must hold. A pin belongs to the
-/// slot, not to the value in it — a rewrite that renames the value leaves the
-/// instruction's requirement where it was.
-pub const PINS_ATTR: &str = "pins";
-
-/// The register the slot named `name` of `op` is pinned to.
+/// The physical register the slot named `name` of `op` is pinned to in `pins` metadata.
 pub fn slot_pin(op: &OpHandle, name: &str) -> Option<PhysReg> {
-    let AttributeValue::Dict(pins) = op.attr(PINS_ATTR)? else {
+    let ExprView::List(pins) = op.meta_view(PINS_KEY)? else {
         return None;
     };
-    match pins.get(name)? {
-        AttributeValue::Register(RegisterAttr::Physical { class, index }) => Some((*class, *index)),
-        _ => None,
+    let ctx = &op.context;
+    let ir = ctx.view();
+    for &entry in pins.iter() {
+        if let ExprView::Term { name: ctor, args } = ir.expr(entry)
+            && ctx.resolve(ctor) == SLOT_PIN_TERM
+            && args.len() == 2
+            && let ExprView::String(slot_sym) = ir.expr(args[0])
+            && ctx.resolve(slot_sym) == name
+        {
+            return decode_phys_expr(ctx, args[1]);
+        }
     }
+    None
 }
 
 impl RegAssignment {
@@ -324,44 +369,50 @@ impl RegAssignment {
         self.0.iter().map(|(value, register)| (*value, *register))
     }
 
-    /// The map `op` carries under `attr` ([`ASSIGNMENT_ATTR`]), empty when it
-    /// carries none.
-    pub fn of_op(op: &OpHandle, attr: &str) -> Self {
-        let Some(AttributeValue::Array(entries)) = op.attr(attr) else {
+    /// Read the assignment map carried in `key` metadata (`ASSIGNMENT_KEY`).
+    pub fn of_op(op: &OpHandle, key: &str) -> Self {
+        let Some(ExprView::List(entries)) = op.meta_view(key) else {
             return Self::default();
         };
+        let ctx = &op.context;
+        let ir = ctx.view();
         Self(
             entries
                 .iter()
-                .filter_map(|entry| match entry {
-                    AttributeValue::Register(RegisterAttr::Assigned {
-                        value,
-                        class,
-                        index,
-                    }) => Some((*value, (*class, *index))),
-                    _ => None,
+                .filter_map(|&entry| {
+                    let ExprView::Term { name, args } = ir.expr(entry) else {
+                        return None;
+                    };
+                    if ctx.resolve(name) != REG_ASSIGN_TERM || args.len() != 2 {
+                        return None;
+                    }
+                    let ExprView::Val(value) = ir.expr(args[0]) else {
+                        return None;
+                    };
+                    let reg = decode_phys_expr(ctx, args[1])?;
+                    Some((value, reg))
                 })
                 .collect(),
         )
     }
 
-    /// The attribute form, ordered by value so emission is deterministic.
-    pub fn to_attribute(&self) -> AttributeValue {
+    /// Encode this assignment deterministically as a typed metadata list expression.
+    pub fn to_expr(&self, context: &Context) -> ExprId {
         let mut entries: Vec<(ValueId, PhysReg)> = self.iter().collect();
         entries.sort_by_key(|(value, _)| value.number());
-        AttributeValue::Array(
-            entries
-                .into_iter()
-                .map(|(value, (class, index))| {
-                    AttributeValue::Register(RegisterAttr::Assigned {
-                        value,
-                        class,
-                        index,
-                    })
+        let ctor = context.intern(REG_ASSIGN_TERM);
+        let items: Box<[ExprId]> = entries
+            .into_iter()
+            .map(|(value, reg)| {
+                let v = context.expr(ExprView::Val(value));
+                let r = phys_expr(context, reg);
+                context.expr(ExprView::Term {
+                    name: ctor,
+                    args: Box::new([v, r]),
                 })
-                .collect::<Vec<_>>()
-                .into(),
-        )
+            })
+            .collect();
+        context.expr(ExprView::List(items))
     }
 }
 
@@ -369,12 +420,4 @@ impl FromIterator<(ValueId, PhysReg)> for RegAssignment {
     fn from_iter<I: IntoIterator<Item = (ValueId, PhysReg)>>(iter: I) -> Self {
         Self(iter.into_iter().collect())
     }
-}
-
-/// A physical register as the attribute a machine op's slot names it with.
-pub fn phys_attr(register: PhysReg) -> AttributeValue {
-    AttributeValue::Register(RegisterAttr::Physical {
-        class: register.0,
-        index: register.1,
-    })
 }

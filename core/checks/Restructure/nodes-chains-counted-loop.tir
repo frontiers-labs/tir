@@ -4,30 +4,36 @@
 // port per chain, and the two accesses inside the body share no edge: the
 // store observes the port its own chain enters on and the load the other's.
 
-module {
-  %fn_f = func.func @f(%n: !i32) -> !i32 {
-    %a = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %b = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    ptr.store %zero, %b
-    %i_end, %fin = scf.ordered_for %i = %zero to %n step %one (%iv = %zero) {
-      ptr.store %iv, %a
-      %v = ptr.load %b : !i32
-      %next = addi %iv, %one : !i32
-      scf.yield %next
-    }
-    %r = ptr.load %a : !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%n: !i32):
+    %a = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %b = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    ptr.store(%zero, %b, false)
+    %i_end, %fin = scf.ordered_for(%zero, %n, %one, %zero, {
+      (%i: !i32, %iv: !i32):
+      ptr.store(%iv, %a, false)
+      %v = ptr.load(%b, false) : !i32
+      %next = builtin.addi(%iv, %one, none, none) : !i32
+      scf.yield(%next)
+    }) : (!i32, !i32)
+    %r = ptr.load(%a, false) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @f(%[[N:[0-9]+]]: !i32) -> !i32 {
-// CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[EA:[0-9]+]], %[[EB:[0-9]+]] = state.split state(%[[ENTRY]])
-// CHECK-NEXT: %[[SB:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[B:[0-9]+]] state(%[[EB]])
-// CHECK: scf.for %{{[0-9]+}} = %{{[0-9]+}} to %[[N]] step %{{[0-9]+}} (%{{[0-9]+}} = %{{[0-9]+}}, %[[PA:[0-9]+]] = %[[EA]], %[[PB:[0-9]+]] = %[[SB]]) {
-// CHECK-NEXT: %[[SA:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[A:[0-9]+]] state(%[[PA]])
-// CHECK-NEXT: %{{[0-9]+}}, %[[RB:[0-9]+]] = ptr.load %[[B]] state(%[[PB]]) : !i32
-// CHECK: -> %{{[0-9]+}}, %[[SA]], %[[RB]]
+// CHECK: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: (%[[N:[0-9]+]]: !i32):
+// CHECK-NEXT: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
+// CHECK-NEXT: %[[EA:[0-9]+]], %[[EB:[0-9]+]] = state.split(%[[ENTRY]])
+// CHECK-NEXT: %[[A:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK-NEXT: %[[B:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK: %[[SB:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[B]], false, %[[EA]]) : !state<memory>
+// CHECK: scf.for(%{{[0-9]+}}, %[[N]], %{{[0-9]+}}, %{{[0-9]+}}, %[[SB]], %[[EB]], {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32, %[[PB:[0-9]+]]: !state<memory>, %[[PA:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[SA:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[A]], false, %[[PA]]) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %[[RB:[0-9]+]] = ptr.load(%[[B]], false, %[[PB]]) : (!i32, !state<memory>)
+// CHECK: -> %{{[0-9]+}}, %[[RB]], %[[SA]]

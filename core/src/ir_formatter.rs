@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::attributes::AttributeValue;
+use crate::expr::ExprId;
 use crate::utils::Rng;
 use crate::{BlockId, ValueId};
 
@@ -10,9 +10,9 @@ pub struct IRFormatter<'a> {
     padding: usize,
     new_line: bool,
     region_block_numbers: Vec<HashMap<BlockId, u32>>,
-    /// Attribute values printed as `#name` because the file defines an alias for
+    /// Expression values printed as `#name` because the file defines an alias for
     /// them; see [`print_ir`](crate::print_ir).
-    attribute_aliases: Vec<(String, AttributeValue)>,
+    expr_aliases: Vec<(String, ExprId)>,
     /// Set, an unordered region prints one random linearization of its
     /// dependence graph instead of the canonical one; see
     /// [`IRFormatter::shuffle_nodes`].
@@ -27,7 +27,7 @@ impl<'a> IRFormatter<'a> {
             padding: 0,
             new_line: true,
             region_block_numbers: vec![],
-            attribute_aliases: vec![],
+            expr_aliases: vec![],
             shuffle: None,
             type_params: vec![],
         }
@@ -59,15 +59,27 @@ impl<'a> IRFormatter<'a> {
         self.type_params.get(index as usize).map(String::as_str)
     }
 
-    pub fn set_attribute_aliases(&mut self, aliases: Vec<(String, AttributeValue)>) {
-        self.attribute_aliases = aliases;
+    pub fn set_expr_aliases(&mut self, aliases: Vec<(String, ExprId)>) {
+        self.expr_aliases = aliases;
     }
 
-    pub(crate) fn attribute_alias(&self, value: &AttributeValue) -> Option<&str> {
-        self.attribute_aliases
+    pub(crate) fn write_expr_alias(&mut self, value: ExprId) -> Result<bool, std::fmt::Error> {
+        let Some(index) = self
+            .expr_aliases
             .iter()
-            .find(|(_, aliased)| aliased == value)
-            .map(|(name, _)| name.as_str())
+            .position(|(_, aliased)| *aliased == value)
+        else {
+            return Ok(false);
+        };
+        if self.new_line {
+            for _ in 0..self.padding {
+                self.w.write_str("  ")?;
+            }
+        }
+        self.new_line = false;
+        self.w.write_char('#')?;
+        self.w.write_str(&self.expr_aliases[index].0)?;
+        Ok(true)
     }
 
     pub fn push_region_block_numbers(&mut self, numbers: HashMap<BlockId, u32>) {
@@ -121,5 +133,16 @@ impl<'a> IRFormatter<'a> {
 
         self.new_line = s.as_ref().ends_with("\n");
         self.w.write_str(s.as_ref())
+    }
+
+    pub fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), std::fmt::Error> {
+        if self.new_line {
+            for _ in 0..self.padding {
+                self.w.write_str("  ")?;
+            }
+        }
+
+        self.new_line = false;
+        self.w.write_fmt(args)
     }
 }

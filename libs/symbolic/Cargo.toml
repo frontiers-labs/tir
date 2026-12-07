@@ -8,13 +8,10 @@ bench = false
 doctest = false
 
 [dependencies]
+graphlog-core.workspace = true
 tir-adt.workspace = true
-tir-egglog.workspace = true
 smallvec = "1.15.2"
 chumsky.workspace = true
-
-[build-dependencies]
-tir-cdsl.workspace = true
 
 [[bin]]
 bench = false

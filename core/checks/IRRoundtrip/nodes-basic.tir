@@ -3,15 +3,20 @@
 // A function body written as an unordered region: no blocks, no terminator, and
 // a trailing `->` line naming the values the region produces.
 
-module {
-  %fn_twice = func.func @twice(%0: !i32) -> !i32 {
-    %1 = addi %0, %0 : !i32
+builtin.module({
+  %fn_twice = func.func("twice", !i32, {
+    (%0: !i32):
+    %1 = builtin.addi(%0, %0, none, none) : !i32
     -> %1
-  }
-  module_end
-}
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @twice(%[[A:[0-9]+]]: !i32) -> !i32 {
-// CHECK-NEXT: %[[Y:[0-9]+]] = addi %[[A]], %[[A]] : !i32
-// CHECK-NEXT: -> %[[Y]]
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("twice", !i32, {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, none, none) : !i32
+// CHECK-NEXT: -> %{{[0-9]+}}
+// CHECK-NEXT: }) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

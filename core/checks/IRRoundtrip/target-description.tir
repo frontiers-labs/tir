@@ -3,19 +3,25 @@
 // yields the same file.
 // RUN: tir opt %s | tir opt | filecheck %s
 
-#dl = #layout.spec<endianness = "little", stack_align = 128, !i32 = {size = 32, abi = 32}, !ptr.p = {size = 64, abi = 64}>
-#env = {arch = "riscv64", cpu = "generic", features = ["m", "c"]}
+#dl = #layout.spec(#layout.opt("endianness", "little"), #layout.opt("stack_align", 128), #layout.entry(!i32, [], 32, 32, none), #layout.entry(!ptr.p, [], 64, 64, none))
+#env = #target.env(#target.entry("arch", "riscv64"), #target.entry("cpu", "generic"), #target.entry("features", ["m", "c"]))
 
-module {layout.spec = #dl, target_env = #env} {
-  %fn_f = func.func @f() -> !i32 {
-    %0 = constant {value = 1} : !i32
-    func.return %0
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    %0 = builtin.constant(1) : !i32
+    func.return(some(%0), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+}) @{layout.spec = #dl, target.env = #env}
 
 // The target the environment names fills in what the declared layout leaves out.
-// CHECK: #layout_spec = #layout.spec<endianness = "little", stack_align = 128, cache_line = 64, !i1 = {size = 8, abi = 8}, !i8 = {size = 8, abi = 8}, !i16 = {size = 16, abi = 16}, !i32 = {size = 32, abi = 32}, !i64 = {size = 64, abi = 64}, !f32 = {size = 32, abi = 32}, !f64 = {size = 64, abi = 64}, !ptr.p = {size = 64, abi = 64}>
-// CHECK: #target_env = {arch = "riscv64", cpu = "generic", features = ["m", "c"]}
-// CHECK: module {layout.spec = #layout_spec, target_env = #target_env} {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @f() -> !i32 {
+
+// CHECK: #layout_spec = #layout.spec(#layout.opt("endianness", "little"), #layout.opt("stack_align", 128), #layout.opt("cache_line", 64), #layout.entry(!i1, [], 8, 8, none), #layout.entry(!i8, [], 8, 8, none), #layout.entry(!i16, [], 16, 16, none), #layout.entry(!i32, [], 32, 32, none), #layout.entry(!i64, [], 64, 64, none), #layout.entry(!f32, [], 32, 32, none), #layout.entry(!f64, [], 64, 64, none), #layout.entry(!ptr.p, [], 64, 64, none))
+// CHECK-NEXT: #target_env = #target.env(#target.entry("arch", "riscv64"), #target.entry("cpu", "generic"), #target.entry("features", ["m", "c"]))
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(1) : !i32
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: }) @{layout.spec = #layout_spec, target.env = #target_env}

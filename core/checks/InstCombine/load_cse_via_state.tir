@@ -5,17 +5,18 @@
 // read: both loads read one state at one address and are one term. Their
 // difference is therefore zero, and the second load is dead.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p<!i32>) -> !i32 {
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !ptr.p<!i32>):
     %1 = state.entry_state : !state<memory>
-    %2, %3 = ptr.load %0 state(%1) : !i32
-    %4 = ptr.load %0 state(%3) : !i32
-    %5 = subi %2, %4 : !i32
-    func.return %5
-  }
-  module_end
-}
+    %2, %3 = ptr.load(%0, false, %1) : (!i32, !state<memory>)
+    %4 = ptr.load(%0, false, %3) : !i32
+    %5 = builtin.subi(%2, %4, none, none) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!ptr.p<!i32>) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
-// CHECK-NOT: subi
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NOT: builtin.subi
 // CHECK: ->

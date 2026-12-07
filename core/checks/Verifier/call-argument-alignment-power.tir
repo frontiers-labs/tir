@@ -2,11 +2,12 @@
 // XFAIL: *
 // RUN: not tir opt --verify %s
 
-module {
-  %fn_consume = func.declare @consume(!i64) -> !unit
-  %fn_bad = func.func @bad(%0: !i64) {
-    func.call %fn_consume(%0 : !i64) argument_alignments [3]
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_consume = func.declare("consume") : !fn<(!i64) -> !unit>
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !i64):
+    func.call(%fn_consume, %0, []) @{argument_alignments = [3]}
+    func.return(none, [])
+  }) : !fn<(!i64) -> !unit>
+  builtin.module_end
+})

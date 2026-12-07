@@ -1,7 +1,246 @@
 #[allow(dead_code, unused_imports)]
-#[macro_use]
 pub(crate) mod generated {
-    include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
+    include!(concat!(env!("OUT_DIR"), "/builtin_ops.rs"));
+
+    pub type AddIOp = AddiOp;
+    pub type AddIOpBuilder = AddiOpBuilder;
+    pub type SubIOp = SubiOp;
+    pub type SubIOpBuilder = SubiOpBuilder;
+    pub type MulIOp = MuliOp;
+    pub type MulIOpBuilder = MuliOpBuilder;
+    pub type DivSIOp = DivsiOp;
+    pub type DivSIOpBuilder = DivsiOpBuilder;
+    pub type DivUIOp = DivuiOp;
+    pub type DivUIOpBuilder = DivuiOpBuilder;
+    pub type RemSIOp = RemsiOp;
+    pub type RemSIOpBuilder = RemsiOpBuilder;
+    pub type RemUIOp = RemuiOp;
+    pub type RemUIOpBuilder = RemuiOpBuilder;
+    pub type AndIOp = AndiOp;
+    pub type AndIOpBuilder = AndiOpBuilder;
+    pub type OrIOp = OriOp;
+    pub type OrIOpBuilder = OriOpBuilder;
+    pub type XOrIOp = XoriOp;
+    pub type XOrIOpBuilder = XoriOpBuilder;
+    pub type ShlIOp = ShliOp;
+    pub type ShlIOpBuilder = ShliOpBuilder;
+    pub type ShrUIOp = ShruiOp;
+    pub type ShrUIOpBuilder = ShruiOpBuilder;
+    pub type ShrSIOp = ShrsiOp;
+    pub type ShrSIOpBuilder = ShrsiOpBuilder;
+    pub type CmpIOp = CmpiOp;
+    pub type CmpIOpBuilder = CmpiOpBuilder;
+    pub type ExtSIOp = ExtsiOp;
+    pub type ExtSIOpBuilder = ExtsiOpBuilder;
+    pub type ExtUIOp = ExtuiOp;
+    pub type ExtUIOpBuilder = ExtuiOpBuilder;
+    pub type TruncIOp = TrunciOp;
+    pub type TruncIOpBuilder = TrunciOpBuilder;
+
+    impl ModuleOp {
+        pub fn body(&self) -> crate::BlockHandle {
+            let region = self.0.regions()[0];
+            let entry = self.0.context.get_region(region).entry_block();
+            self.0.context.get_block(entry)
+        }
+    }
+
+    impl crate::Terminator for ModuleEndOp {}
+    crate::register_op_interface!(ModuleEndOp, crate::Terminator);
+
+    impl crate::Pure for FnToPtrOp {}
+    impl crate::Speculatable for FnToPtrOp {}
+    crate::register_op_interface!(FnToPtrOp, crate::Pure, crate::Speculatable);
+
+    impl crate::Pure for PtrToFnOp {}
+    impl crate::Speculatable for PtrToFnOp {}
+    crate::register_op_interface!(PtrToFnOp, crate::Pure, crate::Speculatable);
+
+    impl crate::Speculatable for FreezeOp {}
+    crate::register_op_interface!(FreezeOp, crate::Speculatable);
+
+    impl crate::Congruent for RefineOp {}
+    crate::register_op_interface!(RefineOp, crate::Congruent);
+
+    impl crate::Speculatable for ConstantOp {}
+    crate::register_op_interface!(ConstantOp, crate::ConstantLike, crate::Speculatable);
+
+    impl crate::Additive for AddiOp {}
+    impl crate::Commutative for AddiOp {}
+    impl crate::SameOperandAndResultType for AddiOp {}
+    impl crate::IntegerArithmetic for AddiOp {}
+    impl crate::Speculatable for AddiOp {}
+    crate::register_op_interface!(
+        AddiOp,
+        crate::Additive,
+        crate::Commutative,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::Subtractive for SubiOp {}
+    impl crate::SameOperandAndResultType for SubiOp {}
+    impl crate::IntegerArithmetic for SubiOp {}
+    impl crate::Speculatable for SubiOp {}
+    crate::register_op_interface!(
+        SubiOp,
+        crate::Subtractive,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::Commutative for MuliOp {}
+    impl crate::SameOperandAndResultType for MuliOp {}
+    impl crate::IntegerArithmetic for MuliOp {}
+    impl crate::Speculatable for MuliOp {}
+    impl crate::OpCost for MuliOp {
+        fn cost(&self) -> u32 {
+            4
+        }
+    }
+    crate::register_op_interface!(
+        MuliOp,
+        crate::Commutative,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable,
+        crate::OpCost
+    );
+
+    impl crate::SameOperandAndResultType for DivsiOp {}
+    impl crate::IntegerArithmetic for DivsiOp {}
+    impl crate::OpCost for DivsiOp {
+        fn cost(&self) -> u32 {
+            16
+        }
+    }
+    crate::register_op_interface!(
+        DivsiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::OpCost
+    );
+
+    impl crate::SameOperandAndResultType for DivuiOp {}
+    impl crate::IntegerArithmetic for DivuiOp {}
+    impl crate::OpCost for DivuiOp {
+        fn cost(&self) -> u32 {
+            16
+        }
+    }
+    crate::register_op_interface!(
+        DivuiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::OpCost
+    );
+
+    impl crate::SameOperandAndResultType for RemsiOp {}
+    impl crate::IntegerArithmetic for RemsiOp {}
+    impl crate::OpCost for RemsiOp {
+        fn cost(&self) -> u32 {
+            16
+        }
+    }
+    crate::register_op_interface!(
+        RemsiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::OpCost
+    );
+
+    impl crate::SameOperandAndResultType for RemuiOp {}
+    impl crate::IntegerArithmetic for RemuiOp {}
+    impl crate::OpCost for RemuiOp {
+        fn cost(&self) -> u32 {
+            16
+        }
+    }
+    crate::register_op_interface!(
+        RemuiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::OpCost
+    );
+
+    impl crate::Commutative for AndiOp {}
+    impl crate::SameOperandAndResultType for AndiOp {}
+    impl crate::IntegerArithmetic for AndiOp {}
+    impl crate::Speculatable for AndiOp {}
+    crate::register_op_interface!(
+        AndiOp,
+        crate::Commutative,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::Commutative for OriOp {}
+    impl crate::SameOperandAndResultType for OriOp {}
+    impl crate::IntegerArithmetic for OriOp {}
+    impl crate::Speculatable for OriOp {}
+    crate::register_op_interface!(
+        OriOp,
+        crate::Commutative,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::Commutative for XoriOp {}
+    impl crate::SameOperandAndResultType for XoriOp {}
+    impl crate::IntegerArithmetic for XoriOp {}
+    impl crate::Speculatable for XoriOp {}
+    crate::register_op_interface!(
+        XoriOp,
+        crate::Commutative,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::SameOperandAndResultType for ShliOp {}
+    impl crate::IntegerArithmetic for ShliOp {}
+    impl crate::Speculatable for ShliOp {}
+    crate::register_op_interface!(
+        ShliOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::SameOperandAndResultType for ShruiOp {}
+    impl crate::IntegerArithmetic for ShruiOp {}
+    impl crate::Speculatable for ShruiOp {}
+    crate::register_op_interface!(
+        ShruiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::SameOperandAndResultType for ShrsiOp {}
+    impl crate::IntegerArithmetic for ShrsiOp {}
+    impl crate::Speculatable for ShrsiOp {}
+    crate::register_op_interface!(
+        ShrsiOp,
+        crate::SameOperandAndResultType,
+        crate::IntegerArithmetic,
+        crate::Speculatable
+    );
+
+    impl crate::Speculatable for ExtsiOp {}
+    crate::register_op_interface!(ExtsiOp, crate::Speculatable);
+    impl crate::Speculatable for ExtuiOp {}
+    crate::register_op_interface!(ExtuiOp, crate::Speculatable);
+    impl crate::Speculatable for TrunciOp {}
+    crate::register_op_interface!(TrunciOp, crate::Speculatable);
+    impl crate::Speculatable for BitcastOp {}
+    crate::register_op_interface!(BitcastOp, crate::Speculatable);
+    impl crate::Speculatable for CmpiOp {}
+    crate::register_op_interface!(CmpiOp, crate::Speculatable);
 }
 
 mod arith;
@@ -10,7 +249,7 @@ mod global;
 mod state;
 mod tuple;
 mod type_def;
-mod ub;
+pub mod ub;
 
 use tir_symbolic::term::{ctor, no_carrier, valid};
 
@@ -19,12 +258,17 @@ use crate::{Context, Error, TypeId, dialect};
 
 use crate as tir;
 
+pub use crate::interfaces::{
+    Additive, Commutative, Congruent, ConstantLike, IntegerArithmetic, OpCost,
+    Pure as PureInterface, SameOperandAndResultType, Speculatable, Subtractive, Symbol, Terminator,
+    Visibility,
+};
 pub use arith::*;
 pub use fn_type::*;
 pub use generated::{
-    Additive, Commutative, Congruent, ConstantLike, IntegerArithmetic, ModuleEndOp,
-    ModuleEndOpBuilder, ModuleOp, ModuleOpBuilder, OpCost, PureInterface, SameOperandAndResultType,
-    Speculatable, Subtractive, Symbol, Terminator, Visibility, module, module_end,
+    AddiOp, AndiOp, CmpiOp, DivsiOp, DivuiOp, ExtsiOp, ExtuiOp, ModuleEndOp, ModuleEndOpBuilder,
+    ModuleOp, ModuleOpBuilder, MuliOp, OriOp, RemsiOp, RemuiOp, ShliOp, ShrsiOp, ShruiOp, SubiOp,
+    TrunciOp, XoriOp, module, module_end,
 };
 pub use global::*;
 pub use state::*;

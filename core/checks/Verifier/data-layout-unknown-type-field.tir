@@ -4,5 +4,5 @@
 // rejected rather than silently ignored.
 
 module {layout.spec = #layout.spec<!i32 = {size = 32, alignment = 32}>} {
-  module_end
+  builtin.module_end
 }

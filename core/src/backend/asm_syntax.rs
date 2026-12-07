@@ -21,11 +21,11 @@ pub enum AsmSyntaxPart {
     },
 }
 
-/// The assembly syntax of one instruction: its dialect op name (the key the ASM
-/// printer and op registry use), the emitted mnemonic, and its ordered parts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The assembly syntax of one instruction: its typed op identity, the emitted
+/// mnemonic, and its ordered parts.
+#[derive(Debug, Clone, Copy)]
 pub struct InstrSyntax {
-    pub op_name: &'static str,
+    pub kind: fn() -> crate::NativeIdentity,
     pub mnemonic: &'static str,
     pub parts: &'static [AsmSyntaxPart],
 }

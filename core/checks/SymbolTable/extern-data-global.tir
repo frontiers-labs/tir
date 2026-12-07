@@ -3,13 +3,14 @@
 // A δ declaration is the symbol a reference to an object defined elsewhere
 // resolves to.
 
-module {
-  %counter = global external @counter
-  %fn_counter_address = func.func @counter_address() -> !ptr.p {
-    func.return %counter
-  }
-  module_end
-}
+builtin.module({
+  %counter = builtin.global("counter") : !ptr.p @{external = true}
+  %fn_counter_address = func.func("counter_address", !ptr.p, {
+    func.return(some(%counter), [])
+  }) : !fn<() -> !ptr.p>
+  builtin.module_end
+})
 
-// CHECK: %[[G:[0-9]+]] = global external @counter
-// CHECK: func.return %[[G]]
+// CHECK: %[[G:[0-9]+]] = builtin.global("counter") : !ptr.p
+// CHECK-SAME: external = true
+// CHECK: func.return(some(%[[G]]), [])

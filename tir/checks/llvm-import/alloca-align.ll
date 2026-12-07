@@ -6,4 +6,4 @@ entry:
   ret void
 }
 
-; CHECK: ptr.alloca {size = 31, align = 16}
+; CHECK: ptr.alloca(31, 16)

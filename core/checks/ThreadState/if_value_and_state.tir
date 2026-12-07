@@ -3,28 +3,30 @@
 // A gate that already merges a value keeps it: the chain becomes one more port
 // beside it, so the arms yield their value first and the state they leave second.
 
-module {
-  %fn_h = func.func @h(%0: !i1, %1: !i32) -> !i32 {
-    %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %1, %2
-    cfg.cond_br %0, ^then, ^else
+builtin.module({
+  %fn_h = func.func("h", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
+    %2 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%1, %2, false)
+    cfg.cond_br(%0, #cfg.target(^then, []), #cfg.target(^else, []))
   ^then:
-    %3 = ptr.load %2 : !i32
-    cfg.br ^join(%3 : !i32)
+    %3 = ptr.load(%2, false) : !i32
+    cfg.br(#cfg.target(^join, [%3]))
   ^else:
-    cfg.br ^join(%1 : !i32)
+    cfg.br(#cfg.target(^join, [%1]))
   ^join(%4: !i32):
-    func.return %4
-  }
-  module_end
-}
+    func.return(some(%4), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @h
-// CHECK: %[[VALUE:[0-9]+]], %[[STATE:[0-9]+]] = scf.switch %{{[0-9]+}} args(%{{[0-9]+}}) (%[[E:[0-9]+]]) {
+// CHECK-LABEL: %{{[0-9]+}} = func.func("h",
+// CHECK: %[[VALUE:[0-9]+]], %[[STATE:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], %{{[0-9]+}}, [{
+// CHECK-NEXT: (%[[E:[0-9]+]]: !state<memory>):
 // CHECK-NEXT: -> %{{[0-9]+}}, %[[E]]
-// CHECK-NEXT: }
-// CHECK-NEXT: (%[[T:[0-9]+]]) {
-// CHECK-NEXT: %[[READ:[0-9]+]], %[[T1:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[T]]) : !i32
+// CHECK-NEXT: }, {
+// CHECK-NEXT: (%[[T:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[READ:[0-9]+]], %[[T1:[0-9]+]] = ptr.load(%{{[0-9]+}}, false, %[[T]]) : (!i32, !state<memory>)
 // CHECK-NEXT: -> %[[READ]], %[[T1]]
-// CHECK-NEXT: }
+// CHECK-NEXT: }]) : (!i32, !state<memory>)
 // CHECK-NEXT: -> %[[VALUE]], %[[STATE]]

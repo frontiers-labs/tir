@@ -8,16 +8,40 @@ use crate::{BlockHandle, Context, TypeId, ValueId, dialect};
 
 #[allow(dead_code, unused_imports)]
 mod generated {
-    include!(concat!(env!("OUT_DIR"), "/fp.rs"));
+    include!(concat!(env!("OUT_DIR"), "/fp_ops.rs"));
+
+    pub type FromSIOp = FromSiOp;
+    pub type FromSIOpBuilder = FromSiOpBuilder;
+    pub type FromUIOp = FromUiOp;
+    pub type FromUIOpBuilder = FromUiOpBuilder;
+    pub type ToSIOp = ToSiOp;
+    pub type ToSIOpBuilder = ToSiOpBuilder;
+    pub type ToUIOp = ToUiOp;
+    pub type ToUIOpBuilder = ToUiOpBuilder;
 }
 
 pub use generated::{
-    AddOp, AddOpBuilder, CaptureOp, CaptureOpBuilder, CmpOp, CmpOpBuilder, Contraction, ConvertOp,
-    ConvertOpBuilder, DivOp, DivOpBuilder, FromSIOp, FromSIOpBuilder, FromUIOp, FromUIOpBuilder,
-    MaterializeOp, MaterializeOpBuilder, MulOp, MulOpBuilder, Rounding, SubOp, SubOpBuilder,
-    ToSIOp, ToSIOpBuilder, ToUIOp, ToUIOpBuilder, add, capture, cmp, convert, div, from_si,
-    from_ui, materialize, mul, sub, to_si, to_ui,
+    AddOp, AddOpBuilder, CaptureOp, CaptureOpBuilder, CmpOp, CmpOpBuilder, ConvertOp,
+    ConvertOpBuilder, DivOp, DivOpBuilder, FromSIOp, FromSIOpBuilder, FromSiOp, FromUIOp,
+    FromUIOpBuilder, FromUiOp, MaterializeOp, MaterializeOpBuilder, MulOp, MulOpBuilder, SubOp,
+    SubOpBuilder, ToSIOp, ToSIOpBuilder, ToSiOp, ToUIOp, ToUIOpBuilder, ToUiOp, add, capture, cmp,
+    convert, div, from_si, from_ui, materialize, mul, sub, to_si, to_ui,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rounding {
+    NearestEven,
+    NearestAway,
+    TowardZero,
+    TowardPositive,
+    TowardNegative,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Contraction {
+    Separate,
+    Permitted,
+}
 
 dialect! {
     FpDialect {
@@ -47,7 +71,6 @@ static COMPUTATION: Ctor = Ctor::new(TypeCtor {
 pub struct ComputationType;
 
 impl ComputationType {
-    /// Intern a computation type for an IEEE binary16, binary32 or binary64 storage type.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         context: &Context,
@@ -74,7 +97,7 @@ impl ComputationType {
 }
 
 impl Rounding {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::NearestEven => "nearest_even",
             Self::NearestAway => "nearest_away",
@@ -86,7 +109,7 @@ impl Rounding {
 }
 
 impl Contraction {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Separate => "separate",
             Self::Permitted => "permitted",
@@ -156,7 +179,6 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
-    /// Append a single-instruction expression using nearest-even rounding and separate operations.
     pub fn materialize(
         self,
         context: &Context,
@@ -171,35 +193,46 @@ impl BinaryOp {
             Rounding::NearestEven,
             Contraction::Separate,
         );
-        let lhs = capture(context, lhs, computation)
-            .at(block.end())
-            .build()
+        let lhs = capture(context)
+            .val(lhs)
+            .result_type(computation)
+            .build(block.end())
             .result();
-        let rhs = capture(context, rhs, computation)
-            .at(block.end())
-            .build()
+        let rhs = capture(context)
+            .val(rhs)
+            .result_type(computation)
+            .build(block.end())
             .result();
         let result = match self {
-            Self::Add => add(context, lhs, rhs, computation)
-                .at(block.end())
-                .build()
+            Self::Add => add(context)
+                .val(lhs)
+                .val(rhs)
+                .result_type(computation)
+                .build(block.end())
                 .result(),
-            Self::Sub => sub(context, lhs, rhs, computation)
-                .at(block.end())
-                .build()
+            Self::Sub => sub(context)
+                .val(lhs)
+                .val(rhs)
+                .result_type(computation)
+                .build(block.end())
                 .result(),
-            Self::Mul => mul(context, lhs, rhs, computation)
-                .at(block.end())
-                .build()
+            Self::Mul => mul(context)
+                .val(lhs)
+                .val(rhs)
+                .result_type(computation)
+                .build(block.end())
                 .result(),
-            Self::Div => div(context, lhs, rhs, computation)
-                .at(block.end())
-                .build()
+            Self::Div => div(context)
+                .val(lhs)
+                .val(rhs)
+                .result_type(computation)
+                .build(block.end())
                 .result(),
         };
-        materialize(context, result, storage)
-            .at(block.end())
-            .build()
+        materialize(context)
+            .val(result)
+            .result_type(storage)
+            .build(block.end())
             .result()
     }
 }

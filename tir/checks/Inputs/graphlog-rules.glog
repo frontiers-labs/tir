@@ -1,0 +1,16 @@
+use std::{Nat, Pass, saturate};
+
+pub enum Rewrite {
+    InferCond(cond: Prop, fact: Prop),
+}
+
+pub let marker(x: Nat): Prop;
+pub let derived(x: Nat): Prop;
+
+pub let propagate = |x: Nat| {
+    Rewrite::InferCond(marker(x), derived(x))
+};
+
+pub fn run() -> Pass<()> {
+    saturate([propagate])
+}

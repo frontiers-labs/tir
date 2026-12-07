@@ -3,29 +3,30 @@
 // Selection preserves the loop-header parameter through the merge and back
 // edge while selecting the latch computation and loop condition normally.
 
-module {
-  %fn_count = func.func @count(%limit: !i64) -> !i64 {
-    %zero = constant {value = 0} : !i64
-    cfg.br ^bb1(%zero : !i64)
+builtin.module({
+  %fn_count = func.func("count", !i64, {
+    ^bb0(%limit: !i64):
+    %zero = builtin.constant(0) : !i64
+    cfg.br(#cfg.target(^bb1, [%zero]))
   ^bb1(%iv: !i64):
-    %keep_going = cmpi %iv, %limit {predicate = "slt"} : !i1
-    cfg.cond_br %keep_going, ^bb2, ^bb3
+    %keep_going = builtin.cmpi(%iv, %limit, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%keep_going, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %one = constant {value = 1} : !i64
-    %next = addi %iv, %one : !i64
-    cfg.br ^bb1(%next : !i64)
+    %one = builtin.constant(1) : !i64
+    %next = builtin.addi(%iv, %one, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%next]))
   ^bb3:
-    func.return %iv
-  }
-  module_end
-}
+    func.return(some(%iv), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @count(
-// CHECK:       riscv.jal %{{[0-9]+}} {{.*}}imm = ^[[HDR:bb[0-9]+]]}
+// CHECK-LABEL: func.func("count",
+// CHECK:       riscv.jal(#asm.phys_reg("riscv", "GPR", 0), #cfg.target(^[[HDR:bb[0-9]+]], [%{{[0-9]+}}]))
 // CHECK:       ^[[HDR]](%[[IV:[0-9]+]]: !i64):
-// CHECK:       riscv.blt %[[IV]], %{{[0-9]+}} {imm = ^[[BODY:bb[0-9]+]]}
+// CHECK:       riscv.blt(%[[IV]], %{{[0-9]+}}, #cfg.target(^[[BODY:bb[0-9]+]], []), #cfg.target(^bb{{[0-9]+}}, []))
 // CHECK:       ^[[BODY]]:
-// CHECK:       %[[NEXT:[0-9]+]] = riscv.addi %[[IV]] {imm = 1} : !riscv.GPR
+// CHECK:       %[[NEXT:[0-9]+]] = riscv.addi(%[[IV]], 1) : !riscv.GPR
 // The latch value returns directly to the header without a repeated test.
-// CHECK-NEXT:  riscv.jal %[[NEXT]] {{.*}}imm = ^[[HDR]]}
+// CHECK-NEXT:  riscv.jal(#asm.phys_reg("riscv", "GPR", 0), #cfg.target(^[[HDR]], [%[[NEXT]]]))
 // CHECK-NOT:   riscv.blt

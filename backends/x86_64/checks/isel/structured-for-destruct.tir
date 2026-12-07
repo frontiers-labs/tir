@@ -4,38 +4,39 @@
 // counter and carried value as parameters. The body advances both values into a
 // merge, whose repeated condition chooses the back edge or continuation.
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_count = func.func @count(%lb: !i64, %ub: !i64, %st: !i64, %init: !i64) -> !i64 {
-    %c = constant {value = 5} : !i64
-    cfg.br ^bb1(%lb, %init : !i64, !i64)
+builtin.module({
+  %fn_count = func.func("count", !i64, {
+    ^bb0(%lb: !i64, %ub: !i64, %st: !i64, %init: !i64):
+    %c = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^bb1, [%lb, %init]))
   ^bb1(%i: !i64, %acc: !i64):
-    %cond = cmpi %i, %ub {predicate = "slt"} : !i1
-    cfg.cond_br %cond, ^bb2, ^bb3
+    %cond = builtin.cmpi(%i, %ub, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%cond, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %n = addi %acc, %c : !i64
-    %ni = addi %i, %st : !i64
-    cfg.br ^bb1(%ni, %n : !i64, !i64)
+    %n = builtin.addi(%acc, %c, none, none) : !i64
+    %ni = builtin.addi(%i, %st, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%ni, %n]))
   ^bb3:
-    func.return %acc
-  }
-  module_end
-}
+    func.return(some(%acc), [])
+  }) : !fn<(!i64, !i64, !i64, !i64) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
 // CHECK-NOT: scf.
 // The entry edge carries the lower bound and the initial accumulator.
-// CHECK: x86_64.jmp %[[LB:[0-9]+]], %{{[0-9]+}} {{.*}}imm = ^[[HEAD:bb[0-9]+]]}
+// CHECK: x86_64.jmp(#cfg.target(^[[HEAD:bb[0-9]+]], [%[[LB:[0-9]+]], %{{[0-9]+}}]))
 // CHECK: ^[[HEAD]](%[[IV:[0-9]+]]: !i64, %[[ACC:[0-9]+]]: !i64):
 // The counter test fuses into the header's branch.
-// CHECK-NEXT: x86_64.cmp %[[IV]], %[[UB:[0-9]+]]
-// CHECK-NEXT: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
+// CHECK-NEXT: x86_64.cmp(%[[IV]], %[[UB:[0-9]+]])
+// CHECK-NEXT: x86_64.jl(#cfg.target(^[[BODY:bb[0-9]+]], []), #cfg.target(^[[EXIT:bb[0-9]+]], []))
 // The body advances both ports. The constant folds into the accumulator's
 // instruction.
 // CHECK: ^[[BODY]]:
-// CHECK-NEXT: %[[NACC:[0-9]+]] = x86_64.lea_base_disp %[[ACC]] {imm = 5} : !x86_64.GPR
-// CHECK-NEXT: %[[NEXT:[0-9]+]] = x86_64.add %[[IV]], %{{[0-9]+}} : !x86_64.GPR
-// CHECK-NEXT: x86_64.jmp %[[NEXT]], %[[NACC]] {{.*}}imm = ^[[HEAD]]}
+// CHECK-NEXT: %[[NACC:[0-9]+]] = x86_64.lea_base_disp(%[[ACC]], 5) : !x86_64.GPR
+// CHECK-NEXT: %[[NEXT:[0-9]+]] = x86_64.add(%[[IV]], %{{[0-9]+}}) : !x86_64.GPR
+// CHECK-NEXT: x86_64.jmp(#cfg.target(^[[HEAD]], [%[[NEXT]], %[[NACC]]]))
 // CHECK: ^[[EXIT]]:
-// CHECK-NEXT: func.return %[[ACC]]
+// CHECK-NEXT: func.return(some(%[[ACC]]), [])
 // CHECK-NOT: scf.

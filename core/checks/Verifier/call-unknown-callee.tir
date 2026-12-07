@@ -3,10 +3,11 @@
 // A call names its callee by value, so a name nothing defines is a parse error
 // rather than a failed symbol lookup.
 
-module {
-  %fn_caller = func.func @caller(%0: !i32) -> !i32 {
-    %1 = func.call %fn_missing(%0 : !i32) -> !i32
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %fn_caller = func.func("caller", !i32, {
+    ^bb0(%0: !i32):
+    %1 = func.call(%fn_missing, %0, []) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})

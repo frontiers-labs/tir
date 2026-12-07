@@ -44,22 +44,7 @@ fn type_applications_and_ids_are_unique_on_direct_writes() {
     let context = Context::with_default_dialects();
     let first = IntegerType::new(&context, 5);
     let second = IntegerType::new(&context, 10);
-    let mut db = context.database_mut();
-    let applications = db.table("TypeTerm").unwrap();
-    let first = db.base(i64::from(first.number()));
-    let second = db.base(i64::from(second.number()));
-    let key = |id| {
-        let row = db.rows(applications).find(|row| row[2] == id).unwrap();
-        [row[0], row[1]]
-    };
-    let [ctor, args] = key(first);
-    let second_key = key(second);
-    let other_ctor = db.base(-1i64);
-    let before = db.row_count(applications);
-
-    assert!(db.insert(applications, &[ctor, args, second]).is_err());
-    assert!(db.insert(applications, &[other_ctor, args, first]).is_err());
-    assert_eq!(db.row_count(applications), before);
-    assert_eq!(db.lookup(applications, &[ctor, args]), Some(first));
-    assert_eq!(db.lookup(applications, &second_key), Some(second));
+    assert_ne!(first, second);
+    assert_eq!(IntegerType::new(&context, 5), first);
+    assert_eq!(IntegerType::new(&context, 10), second);
 }

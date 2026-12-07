@@ -18,8 +18,8 @@ _start:
     sahf
     cmovnp r8, r9
 
-# IR: x86_64.cmovnp {dst = rbx, src = rdx}
-# IR: x86_64.cmovnp {dst = r8, src = r9}
+# IR: x86_64.cmovnp(#asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 2))
+# IR: x86_64.cmovnp(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 9))
 # ENC: [0x48, 0x0F, 0x4B, 0xDA]
 # ENC: [0x4D, 0x0F, 0x4B, 0xC1]
 # EXEC: final registers:

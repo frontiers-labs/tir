@@ -1,15 +1,21 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-module {
-  %fn_consume = func.declare @consume(!i64, !tuple<!i64, !i64>) -> !i64
-  %fn_forward = func.func @forward(%0: !i64, %1: !tuple<!i64, !i64>) -> !i64 argument_alignments [1, 16] {
-    %2 = func.call %fn_consume(%0, %1 : !i64, !tuple<!i64, !i64>) -> !i64 argument_alignments [1, 16]
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_consume = func.declare("consume") : !fn<(!i64, !tuple<!i64, !i64>) -> !i64>
+  %fn_forward = func.func("forward", !i64, {
+    ^bb0(%0: !i64, %1: !tuple<!i64, !i64>):
+    %2 = func.call(%fn_consume, %0, %1, []) : !i64 @{argument_alignments = [1, 16]}
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !tuple<!i64, !i64>) -> !i64> @{argument_alignments = [1, 16]}
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @forward(
-// CHECK-SAME: ) -> !i64 argument_alignments [1, 16] {
-// CHECK: func.call %{{[0-9]+}}(
-// CHECK-SAME: ) -> !i64 argument_alignments [1, 16]
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("consume") : !fn<(!i64, !tuple<!i64, !i64>) -> !i64>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("forward", !i64, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i64, %{{[0-9]+}}: !tuple<!i64, !i64>):
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, []) : !i64 @{argument_alignments = [1, 16]}
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i64, !tuple<!i64, !i64>) -> !i64> @{argument_alignments = [1, 16]}
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

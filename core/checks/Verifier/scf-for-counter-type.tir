@@ -5,15 +5,17 @@
 // A counted loop counts through an index or an integer; its scheme bounds the
 // counter's binder by those shapes.
 
-module {
-  %fn_bad = func.func @bad(%0: !f32, %1: !f32, %2: !f32) -> !i32 {
-    %i1_end = scf.ordered_for %i1 = %0 to %1 step %2 {
+builtin.module({
+  %fn_bad = func.func("bad", !i32, {
+    ^bb0(%0: !f32, %1: !f32, %2: !f32):
+    %i1_end = scf.ordered_for(%0, %1, %2, {
+      (%i1: !f32):
       scf.yield
-    }
-    %3 = constant {value = 0} : !i32
-    func.return %3
-  }
-  module_end
-}
+    }) : !f32
+    %3 = builtin.constant(0) : !i32
+    func.return(some(%3), [])
+  }) : !fn<(!f32, !f32, !f32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: ordered_for at byte {{[0-9]+}}: operand 1 is !f32, expected C; C is one of !index | !builtin.i<_>

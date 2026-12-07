@@ -68,6 +68,13 @@ pub enum RawGuard {
         /// Required verdict (`Sat`, `Unsat`, or `Valid`).
         expect: SmtExpect,
     },
+    /// Stratified negation: succeeds when no live row exists in `ctor` matching `keys`.
+    NotExists {
+        /// Relation partition.
+        ctor: CtorId,
+        /// Key terms.
+        keys: Vec<RawTerm>,
+    },
 }
 
 /// RHS action inside a relational rule.
@@ -209,6 +216,51 @@ pub enum RawSchedule {
         /// Destination sample bank relation.
         sample_ctor: CtorId,
     },
+    /// Cooper-Harvey-Kennedy dominator tree (`std::graph::dom_tree`).
+    ComputeDomTree {
+        /// Target table.
+        table: TableId,
+        /// Binary edge relation `(u, v)`.
+        edge_ctor: CtorId,
+        /// Schedule register carrying entry root node.
+        root_reg: u32,
+        /// Optional output `(node, idom)`.
+        idom_ctor: Option<CtorId>,
+        /// Optional output `(node, frontier)`.
+        df_ctor: Option<CtorId>,
+        /// Optional output `(node, tin, tout)`.
+        euler_ctor: Option<CtorId>,
+    },
+    /// Tarjan SCC decomposition (`std::graph::scc`).
+    ComputeScc {
+        /// Target table.
+        table: TableId,
+        /// Binary edge relation `(u, v)`.
+        edge_ctor: CtorId,
+        /// Optional output `(node, scc_id)`.
+        scc_ctor: Option<CtorId>,
+        /// Optional output `(node)` for cyclic nodes.
+        cyclic_ctor: Option<CtorId>,
+    },
+    /// SIMD bitvector dataflow (`std::graph::dataflow`).
+    BitsetDataflow {
+        /// Target table.
+        table: TableId,
+        /// Binary edge relation `(u, v)`.
+        edge_ctor: CtorId,
+        /// Binary generator relation `(node, fact)`.
+        gen_ctor: CtorId,
+        /// Optional binary kill relation `(node, fact)`.
+        kill_ctor: Option<CtorId>,
+        /// Propagation direction.
+        direction: graphlog_core::DataflowDirection,
+        /// Meet operator.
+        meet: graphlog_core::DataflowMeet,
+        /// Optional `IN` output relation.
+        out_in_ctor: Option<CtorId>,
+        /// Optional `OUT` output relation.
+        out_out_ctor: Option<CtorId>,
+    },
     /// 1D interval-overlap and point-containment sweep (`std::graph::interval_overlap`).
     IntervalOverlap {
         /// Target table.
@@ -252,6 +304,8 @@ pub struct LoweredProgram {
     pub ints: Vec<i64>,
     /// Constant UTF-8 string pool.
     pub strings: Vec<String>,
+    /// Runtime-bound opaque host constant values indexed by [`ConstVal::ExternSlot`].
+    pub extern_consts: Vec<Rc<Value>>,
     /// Table schemas (currently 1 unified e-graph table `TableId(0)`).
     pub tables: Vec<TableDecl>,
     /// Unoptimized rulesets.
@@ -270,6 +324,8 @@ struct LowerCtx<'a> {
     int_map: HashMap<i64, u32>,
     strings: Vec<String>,
     str_map: HashMap<String, u32>,
+    extern_consts: Vec<Rc<Value>>,
+    extern_const_map: HashMap<String, u32>,
     ctors: Vec<CtorDecl>,
     ctor_by_name: HashMap<String, CtorId>,
     // Maps Graphlog `let addi` symbol -> (CtorId, Option<ExternId>, op_name)
@@ -278,6 +334,8 @@ struct LowerCtx<'a> {
     rel_by_sym: HashMap<Sym, CtorId>,
     // Maps enum variant `(enum_sym, ctor_sym)` -> CtorId
     enum_ctor_map: HashMap<(Sym, Sym), CtorId>,
+    // Maps tuple projection index `idx` -> `tuple::proj_{idx}` CtorId
+    proj_ctor_map: HashMap<u32, CtorId>,
     externs: Vec<ExternDecl>,
     constant_ctor: Option<CtorId>,
     rulesets: Vec<RawRuleset>,
@@ -303,11 +361,14 @@ impl<'a> LowerCtx<'a> {
             int_map: HashMap::new(),
             strings: Vec::new(),
             str_map: HashMap::new(),
+            extern_consts: Vec::new(),
+            extern_const_map: HashMap::new(),
             ctors: Vec::new(),
             ctor_by_name: HashMap::new(),
             op_by_sym: HashMap::new(),
             rel_by_sym: HashMap::new(),
             enum_ctor_map: HashMap::new(),
+            proj_ctor_map: HashMap::new(),
             externs: Vec::new(),
             constant_ctor: None,
             rulesets: Vec::new(),
@@ -337,6 +398,47 @@ impl<'a> LowerCtx<'a> {
         ConstVal::StrPool(id)
     }
 
+    fn intern_extern_const(&mut self, val: Rc<Value>) -> ConstVal {
+        let mut key = String::new();
+        encode_value_key(&self.sig.interner, &val, &mut key);
+        if let Some(&slot) = self.extern_const_map.get(&key) {
+            return ConstVal::ExternSlot(slot);
+        }
+        let slot = self.extern_consts.len() as u32;
+        self.extern_consts.push(val);
+        self.extern_const_map.insert(key, slot);
+        ConstVal::ExternSlot(slot)
+    }
+
+    fn is_unit_enum(&self, sym: Sym) -> bool {
+        self.sig.inds.get(&sym).is_some_and(|ind| {
+            !ind.ictors.is_empty() && ind.ictors.iter().all(|c| c.cparams.is_empty())
+        })
+    }
+
+    fn unit_enum_index(&self, enum_sym: Sym, ctor_sym: Sym) -> Option<u32> {
+        let ind = self.sig.inds.get(&enum_sym)?;
+        if ind.ictors.is_empty() || !ind.ictors.iter().all(|c| c.cparams.is_empty()) {
+            return None;
+        }
+        ind.ictors
+            .iter()
+            .position(|c| c.cname == ctor_sym)
+            .map(|i| i as u32)
+    }
+
+    fn has_emit_rust(&self, sym: Sym) -> bool {
+        self.sig.impls.iter().any(|imp| {
+            let tname = self.sig.interner.resolve(imp.trait_name);
+            let is_emit = tname == "Emit" || tname.ends_with("::Emit");
+            let is_rust = imp.trait_args.first().is_some_and(|arg| {
+                matches!(arg, Term::Ind(s, _) if self.sig.interner.resolve(*s) == "std::target::Rust")
+            });
+            let matches_target = matches!(&imp.target, Term::Ind(s, _) if *s == sym);
+            is_emit && is_rust && matches_target
+        })
+    }
+
     fn add_ctor(&mut self, decl: CtorDecl) -> CtorId {
         if let Some(&existing) = self.ctor_by_name.get(&decl.name) {
             return existing;
@@ -348,7 +450,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn collect_schema(&mut self) {
-        let op_rec_sym = self.sig.interner.lookup("Operation");
+        let op_rec_sym = self.sig.sym_operation;
         for d in &self.sig.decl_order {
             match d {
                 Decl::Def(sym, _, _) => {
@@ -401,7 +503,10 @@ impl<'a> LowerCtx<'a> {
         while let Term::Pi(param_sym, dom, cod) = cur {
             let is_ty_param = match dom.as_ref() {
                 Term::Sort(_) => true,
-                Term::Ind(s, _) if matches!(self.sig.interner.resolve(*s), "Type" | "std::Nat") => {
+                Term::Ind(s, _)
+                    if Some(*s) == self.sig.sym_type
+                        || self.sig.interner.resolve(*s) == "std::Nat" =>
+                {
                     term_mentions_var(cod, *param_sym)
                 }
                 _ => false,
@@ -643,6 +748,14 @@ impl<'a> LowerCtx<'a> {
                 "std::String" => Type::String,
                 "std::Bits" => Type::Bits,
                 "std::smt::Model" => Type::Model,
+                _ if self.sig.opaque_types.contains_key(s)
+                    || self.is_unit_enum(*s)
+                    || (self.sig.records.contains_key(s)
+                        && !self.sig.hash_cons.contains_key(s)
+                        && self.has_emit_rust(*s)) =>
+                {
+                    Type::Nat
+                }
                 _ => Type::Node,
             },
             _ => Type::Node,
@@ -679,6 +792,24 @@ impl<'a> LowerCtx<'a> {
             cost: 1,
         });
         self.enum_ctor_map.insert((enum_sym, ctor_sym), id);
+        id
+    }
+
+    fn ensure_proj_ctor(&mut self, idx: u32) -> CtorId {
+        if let Some(&id) = self.proj_ctor_map.get(&idx) {
+            return id;
+        }
+        let id = self.add_ctor(CtorDecl {
+            name: format!("tuple::proj_{idx}"),
+            key_types: vec![Type::Node],
+            key_variance: vec![Variance::Covariant],
+            commutative: None,
+            out_type: Some(Type::Node),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 0,
+        });
+        self.proj_ctor_map.insert(idx, id);
         id
     }
 
@@ -726,6 +857,7 @@ impl<'a> LowerCtx<'a> {
         Ok(LoweredProgram {
             ints: self.ints.clone(),
             strings: self.strings.clone(),
+            extern_consts: self.extern_consts.clone(),
             tables: vec![table],
             rulesets: self.rulesets.clone(),
             n_args,
@@ -871,6 +1003,62 @@ impl<'a> LowerCtx<'a> {
                         });
                         Ok(())
                     }
+                    "std::graph::dom_tree" if args.len() >= 5 => {
+                        let n = args.len();
+                        let edge_ctor = self.resolve_rel_arg(args[n - 5], "dom_tree edges")?;
+                        let root_reg = match args[n - 4] {
+                            Term::Var(v) => arg_regs.get(v).copied().unwrap_or(0),
+                            _ => 0,
+                        };
+                        let idom_ctor = self.resolve_opt_rel_arg(args[n - 3], "dom_tree idom")?;
+                        let df_ctor = self.resolve_opt_rel_arg(args[n - 2], "dom_tree df")?;
+                        let euler_ctor = self.resolve_opt_rel_arg(args[n - 1], "dom_tree euler")?;
+                        out.push(RawSchedule::ComputeDomTree {
+                            table: TableId(0),
+                            edge_ctor,
+                            root_reg,
+                            idom_ctor,
+                            df_ctor,
+                            euler_ctor,
+                        });
+                        Ok(())
+                    }
+                    "std::graph::scc" if args.len() >= 3 => {
+                        let n = args.len();
+                        let edge_ctor = self.resolve_rel_arg(args[n - 3], "scc edges")?;
+                        let scc_ctor = self.resolve_opt_rel_arg(args[n - 2], "scc scc_out")?;
+                        let cyclic_ctor = self.resolve_opt_rel_arg(args[n - 1], "scc cyclic")?;
+                        out.push(RawSchedule::ComputeScc {
+                            table: TableId(0),
+                            edge_ctor,
+                            scc_ctor,
+                            cyclic_ctor,
+                        });
+                        Ok(())
+                    }
+                    "std::graph::dataflow" if args.len() >= 7 => {
+                        let n = args.len();
+                        let edge_ctor = self.resolve_rel_arg(args[n - 7], "dataflow edges")?;
+                        let gen_ctor = self.resolve_rel_arg(args[n - 6], "dataflow gen")?;
+                        let kill_ctor = self.resolve_opt_rel_arg(args[n - 5], "dataflow kill")?;
+                        let direction = self.resolve_dataflow_dir(args[n - 4])?;
+                        let meet = self.resolve_dataflow_meet(args[n - 3])?;
+                        let out_in_ctor =
+                            self.resolve_opt_rel_arg(args[n - 2], "dataflow out_in")?;
+                        let out_out_ctor =
+                            self.resolve_opt_rel_arg(args[n - 1], "dataflow out_out")?;
+                        out.push(RawSchedule::BitsetDataflow {
+                            table: TableId(0),
+                            edge_ctor,
+                            gen_ctor,
+                            kill_ctor,
+                            direction,
+                            meet,
+                            out_in_ctor,
+                            out_out_ctor,
+                        });
+                        Ok(())
+                    }
                     "std::graph::interval_overlap" if args.len() >= 5 => {
                         let n = args.len();
                         let interval_ctor =
@@ -969,6 +1157,28 @@ impl<'a> LowerCtx<'a> {
             return Err(Error(
                 "stratification violation: `std::smt::is_sat` on e-class-keyed symbols cannot run in a ruleset that unions e-classes; split into a separate schedule phase".into(),
             ));
+        }
+        // Stratification check for negated relations: a ruleset must not insert into a
+        // relation it negatively guards with `!rel(...)`.
+        let mut inserted_ctors = std::collections::HashSet::new();
+        for r in &rules {
+            for a in &r.actions {
+                if let RawAction::Insert { ctor, .. } = a {
+                    inserted_ctors.insert(*ctor);
+                }
+            }
+        }
+        for r in &rules {
+            for g in &r.guards {
+                if let RawGuard::NotExists { ctor, .. } = g
+                    && inserted_ctors.contains(ctor)
+                {
+                    let cname = &self.ctors[ctor.0 as usize].name;
+                    return Err(Error(format!(
+                        "stratification violation: negated relation `!{cname}` cannot be populated in the same `saturate` phase"
+                    )));
+                }
+            }
         }
         let idx = self.rulesets.len();
         self.rulesets.push(RawRuleset {
@@ -1250,6 +1460,38 @@ impl<'a> LowerCtx<'a> {
                 self.lower_prop_lhs(&args[0], env, next_var, atoms, guards, pre_actions)?;
                 self.lower_prop_lhs(&args[1], env, next_var, atoms, guards, pre_actions)
             }
+            Term::Prim(crate::core::PrimOp::Not, args) if args.len() == 1 => {
+                let (head, rel_args) = peel_app(&args[0]);
+                let Term::Global(hsym) = head else {
+                    return Err(Error(
+                        "negation `!` in Prop guard requires a relation application".into(),
+                    ));
+                };
+                if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
+                    let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &rel_args[rel_args.len().saturating_sub(arity)..];
+                    let mut keys = Vec::with_capacity(val_args.len());
+                    for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                        keys.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
+                    }
+                    guards.push(RawGuard::NotExists {
+                        ctor: rel_ctor,
+                        keys,
+                    });
+                    return Ok(());
+                }
+                let hname = self.sig.interner.resolve(*hsym);
+                Err(Error(format!(
+                    "unknown relation `{hname}` in negated guard"
+                )))
+            }
+            Term::Prim(crate::core::PrimOp::Neq, args) if args.len() == 2 => {
+                let va = self.flatten_lhs(&args[0], env, next_var, atoms)?;
+                let vb = self.flatten_lhs(&args[1], env, next_var, atoms)?;
+                guards.push(RawGuard::Neq(va, vb));
+                Ok(())
+            }
             Term::Eq(a, b) => {
                 let va = self.flatten_lhs(a, env, next_var, atoms)?;
                 let vb = self.flatten_lhs(b, env, next_var, atoms)?;
@@ -1384,7 +1626,17 @@ impl<'a> LowerCtx<'a> {
             Term::Lit(Lit::Bool(b)) => Ok(RawTerm::Const(ConstVal::Raw(u32::from(*b)))),
             Term::Lit(Lit::Str(s)) => Ok(RawTerm::Const(self.intern_str(s))),
             Term::Lit(Lit::Unit) => Ok(RawTerm::Const(ConstVal::Raw(0))),
-            Term::TupleProj(inner, _idx) => self.flatten_lhs(inner, env, next_var, atoms),
+            Term::TupleProj(inner, idx) => {
+                let inner_t = self.flatten_lhs(inner, env, next_var, atoms)?;
+                let ctor = self.ensure_proj_ctor(*idx);
+                let out_v = *next_var;
+                *next_var += 1;
+                atoms.push(RawAtom {
+                    ctor,
+                    cols: vec![inner_t, RawTerm::Var(out_v)],
+                });
+                Ok(RawTerm::Var(out_v))
+            }
             Term::Ctor(esym, csym, args) => {
                 let ename = self.sig.interner.resolve(*esym);
                 let cname = self.sig.interner.resolve(*csym);
@@ -1395,6 +1647,11 @@ impl<'a> LowerCtx<'a> {
                         "Unknown" => Ok(RawTerm::Const(ConstVal::Raw(2))),
                         _ => Err(Error(format!("unknown SatResult ctor `{cname}`"))),
                     };
+                }
+                if args.is_empty()
+                    && let Some(idx) = self.unit_enum_index(*esym, *csym)
+                {
+                    return Ok(RawTerm::Const(ConstVal::Raw(idx)));
                 }
                 if ename == "std::Option" {
                     return match cname {
@@ -1501,7 +1758,20 @@ impl<'a> LowerCtx<'a> {
             Term::Lit(Lit::Bool(b)) => Ok(RawTerm::Const(ConstVal::Raw(u32::from(*b)))),
             Term::Lit(Lit::Str(s)) => Ok(RawTerm::Const(self.intern_str(s))),
             Term::Lit(Lit::Unit) => Ok(RawTerm::Const(ConstVal::Raw(0))),
-            Term::TupleProj(inner, _) => self.flatten_rhs(inner, env, next_var, actions),
+            Term::TupleProj(inner, idx) => {
+                let inner_t = self.flatten_rhs(inner, env, next_var, actions)?;
+                let ctor = self.ensure_proj_ctor(*idx);
+                let out_v = *next_var;
+                *next_var += 1;
+                actions.push(RawAction::Insert {
+                    ctor,
+                    keys: vec![inner_t],
+                    out: None,
+                    payload: Vec::new(),
+                    bind_out: Some(out_v),
+                });
+                Ok(RawTerm::Var(out_v))
+            }
             Term::Ctor(esym, csym, args) => {
                 let ename = self.sig.interner.resolve(*esym);
                 let cname = self.sig.interner.resolve(*csym);
@@ -1512,6 +1782,11 @@ impl<'a> LowerCtx<'a> {
                         "Unknown" => Ok(RawTerm::Const(ConstVal::Raw(2))),
                         _ => Err(Error(format!("unknown SatResult ctor `{cname}`"))),
                     };
+                }
+                if args.is_empty()
+                    && let Some(idx) = self.unit_enum_index(*esym, *csym)
+                {
+                    return Ok(RawTerm::Const(ConstVal::Raw(idx)));
                 }
                 if ename == "std::Option" {
                     return match cname {
@@ -1609,6 +1884,50 @@ impl<'a> LowerCtx<'a> {
             };
         }
         Ok(Some(self.resolve_rel_arg(term, label)?))
+    }
+
+    fn resolve_enum_arg<T: Copy>(
+        &self,
+        term: &Term,
+        enum_path: &str,
+        variants: &[(&str, T)],
+        expect: &str,
+    ) -> Result<T, Error> {
+        if let Term::Ctor(esym, csym, _) = term
+            && self.sig.interner.resolve(*esym) == enum_path
+        {
+            let name = self.sig.interner.resolve(*csym);
+            return variants
+                .iter()
+                .find(|&&(k, _)| k == name)
+                .map(|&(_, v)| v)
+                .ok_or_else(|| Error(format!("unknown variant `{name}` for `{enum_path}`")));
+        }
+        Err(Error(expect.to_owned()))
+    }
+
+    fn resolve_dataflow_dir(&self, term: &Term) -> Result<graphlog_core::DataflowDirection, Error> {
+        self.resolve_enum_arg(
+            term,
+            "std::graph::Direction",
+            &[
+                ("Forward", graphlog_core::DataflowDirection::Forward),
+                ("Backward", graphlog_core::DataflowDirection::Backward),
+            ],
+            "dataflow direction must be `Direction::Forward` or `Direction::Backward`",
+        )
+    }
+
+    fn resolve_dataflow_meet(&self, term: &Term) -> Result<graphlog_core::DataflowMeet, Error> {
+        self.resolve_enum_arg(
+            term,
+            "std::graph::Meet",
+            &[
+                ("Union", graphlog_core::DataflowMeet::Union),
+                ("Intersect", graphlog_core::DataflowMeet::Intersect),
+            ],
+            "dataflow meet must be `Meet::Union` or `Meet::Intersect`",
+        )
     }
 
     fn resolve_point_match(&self, term: &Term) -> Result<PointMatch, Error> {
@@ -1746,6 +2065,53 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn nat_lit_const(term: &Term, expected: Type) -> Option<RawTerm> {
+        if expected == Type::Nat
+            && let Term::Lit(Lit::Int(n)) = term
+        {
+            Some(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)))
+        } else {
+            None
+        }
+    }
+
+    fn eval_closed_const(&mut self, term: &Term, expected: Type) -> Option<RawTerm> {
+        if let Some(c) = Self::nat_lit_const(term, expected) {
+            return Some(c);
+        }
+        if !matches!(
+            term,
+            Term::App(_, _) | Term::Global(_) | Term::Proj(_, _) | Term::Rec { .. }
+        ) {
+            return None;
+        }
+        if !matches!(expected, Type::Nat | Type::Int | Type::Bool | Type::String) {
+            return None;
+        }
+        let val = crate::nbe::eval(&self.sig.values, &self.sig.interner, &None, term).ok()?;
+        match (val.as_ref(), expected) {
+            (crate::core::Value::Lit(Lit::Int(n)), Type::Nat) => {
+                Some(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)))
+            }
+            (crate::core::Value::Lit(Lit::Int(n)), Type::Int) => {
+                Some(RawTerm::Const(self.intern_int(*n)))
+            }
+            (crate::core::Value::Lit(Lit::Bool(b)), Type::Bool) => {
+                Some(RawTerm::Const(ConstVal::Raw(u32::from(*b))))
+            }
+            (crate::core::Value::Lit(Lit::Str(s)), Type::String) => {
+                Some(RawTerm::Const(self.intern_str(s)))
+            }
+            (crate::core::Value::Ctor(esym, csym, args), Type::Nat) if args.is_empty() => self
+                .unit_enum_index(*esym, *csym)
+                .map(|idx| RawTerm::Const(ConstVal::Raw(idx))),
+            (crate::core::Value::Rec(rsym, _), Type::Nat) if self.has_emit_rust(*rsym) => {
+                Some(RawTerm::Const(self.intern_extern_const(val)))
+            }
+            _ => None,
+        }
+    }
+
     fn flatten_lhs_typed(
         &mut self,
         term: &Term,
@@ -1754,12 +2120,10 @@ impl<'a> LowerCtx<'a> {
         next_var: &mut u32,
         atoms: &mut Vec<RawAtom>,
     ) -> Result<RawTerm, Error> {
-        if expected == Type::Nat
-            && let Term::Lit(Lit::Int(n)) = term
-        {
-            return Ok(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)));
+        match self.eval_closed_const(term, expected) {
+            Some(c) => Ok(c),
+            None => self.flatten_lhs(term, env, next_var, atoms),
         }
-        self.flatten_lhs(term, env, next_var, atoms)
     }
 
     fn flatten_rhs_typed(
@@ -1770,12 +2134,10 @@ impl<'a> LowerCtx<'a> {
         next_var: &mut u32,
         actions: &mut Vec<RawAction>,
     ) -> Result<RawTerm, Error> {
-        if expected == Type::Nat
-            && let Term::Lit(Lit::Int(n)) = term
-        {
-            return Ok(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)));
+        match self.eval_closed_const(term, expected) {
+            Some(c) => Ok(c),
+            None => self.flatten_rhs(term, env, next_var, actions),
         }
-        self.flatten_rhs(term, env, next_var, actions)
     }
 
     fn ensure_sem_ctor(&mut self, kind: SmtOpKind, sym_tag_ty: Option<Type>) -> CtorId {
@@ -1907,53 +2269,57 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+const SEM_OPS: &[(&str, SmtOpKind)] = &[
+    ("bool_const", SmtOpKind::BoolConst),
+    ("bv_const", SmtOpKind::BvConst),
+    ("sym", SmtOpKind::Sym),
+    ("not", SmtOpKind::Not),
+    ("and", SmtOpKind::And),
+    ("or", SmtOpKind::Or),
+    ("xor", SmtOpKind::Xor),
+    ("implies", SmtOpKind::Implies),
+    ("eq", SmtOpKind::Eq),
+    ("ne", SmtOpKind::Ne),
+    ("ite", SmtOpKind::Ite),
+    ("bv_add", SmtOpKind::BvAdd),
+    ("bv_sub", SmtOpKind::BvSub),
+    ("bv_neg", SmtOpKind::BvNeg),
+    ("bv_mul", SmtOpKind::BvMul),
+    ("bv_udiv", SmtOpKind::BvUDiv),
+    ("bv_urem", SmtOpKind::BvURem),
+    ("bv_sdiv", SmtOpKind::BvSDiv),
+    ("bv_srem", SmtOpKind::BvSRem),
+    ("bv_shl", SmtOpKind::BvShl),
+    ("bv_lshr", SmtOpKind::BvLShr),
+    ("bv_ashr", SmtOpKind::BvAShr),
+    ("bv_ult", SmtOpKind::BvULt),
+    ("bv_ule", SmtOpKind::BvULe),
+    ("bv_ugt", SmtOpKind::BvUGt),
+    ("bv_uge", SmtOpKind::BvUGe),
+    ("bv_slt", SmtOpKind::BvSLt),
+    ("bv_sle", SmtOpKind::BvSLe),
+    ("bv_sgt", SmtOpKind::BvSGt),
+    ("bv_sge", SmtOpKind::BvSGe),
+    ("bv_extract", SmtOpKind::BvExtract),
+    ("bv_concat", SmtOpKind::BvConcat),
+    ("bv_zext", SmtOpKind::BvZExt),
+    ("bv_sext", SmtOpKind::BvSExt),
+    ("bv_uadd_no_ovf", SmtOpKind::BvUAddNoOvf),
+    ("bv_sadd_no_ovf", SmtOpKind::BvSAddNoOvf),
+    ("bv_usub_no_ovf", SmtOpKind::BvUSubNoOvf),
+    ("bv_ssub_no_ovf", SmtOpKind::BvSSubNoOvf),
+    ("poison", SmtOpKind::Poison),
+    ("freeze", SmtOpKind::Freeze),
+    ("is_defined", SmtOpKind::IsDefined),
+    ("select", SmtOpKind::Select),
+    ("store", SmtOpKind::Store),
+];
+
 fn sem_op_of_name(name: &str) -> Option<SmtOpKind> {
-    match name {
-        "std::sem::bool_const" => Some(SmtOpKind::BoolConst),
-        "std::sem::bv_const" => Some(SmtOpKind::BvConst),
-        "std::sem::sym" => Some(SmtOpKind::Sym),
-        "std::sem::not" => Some(SmtOpKind::Not),
-        "std::sem::and" => Some(SmtOpKind::And),
-        "std::sem::or" => Some(SmtOpKind::Or),
-        "std::sem::xor" => Some(SmtOpKind::Xor),
-        "std::sem::implies" => Some(SmtOpKind::Implies),
-        "std::sem::eq" => Some(SmtOpKind::Eq),
-        "std::sem::ne" => Some(SmtOpKind::Ne),
-        "std::sem::ite" => Some(SmtOpKind::Ite),
-        "std::sem::bv_add" => Some(SmtOpKind::BvAdd),
-        "std::sem::bv_sub" => Some(SmtOpKind::BvSub),
-        "std::sem::bv_neg" => Some(SmtOpKind::BvNeg),
-        "std::sem::bv_mul" => Some(SmtOpKind::BvMul),
-        "std::sem::bv_udiv" => Some(SmtOpKind::BvUDiv),
-        "std::sem::bv_urem" => Some(SmtOpKind::BvURem),
-        "std::sem::bv_sdiv" => Some(SmtOpKind::BvSDiv),
-        "std::sem::bv_srem" => Some(SmtOpKind::BvSRem),
-        "std::sem::bv_shl" => Some(SmtOpKind::BvShl),
-        "std::sem::bv_lshr" => Some(SmtOpKind::BvLShr),
-        "std::sem::bv_ashr" => Some(SmtOpKind::BvAShr),
-        "std::sem::bv_ult" => Some(SmtOpKind::BvULt),
-        "std::sem::bv_ule" => Some(SmtOpKind::BvULe),
-        "std::sem::bv_ugt" => Some(SmtOpKind::BvUGt),
-        "std::sem::bv_uge" => Some(SmtOpKind::BvUGe),
-        "std::sem::bv_slt" => Some(SmtOpKind::BvSLt),
-        "std::sem::bv_sle" => Some(SmtOpKind::BvSLe),
-        "std::sem::bv_sgt" => Some(SmtOpKind::BvSGt),
-        "std::sem::bv_sge" => Some(SmtOpKind::BvSGe),
-        "std::sem::bv_extract" => Some(SmtOpKind::BvExtract),
-        "std::sem::bv_concat" => Some(SmtOpKind::BvConcat),
-        "std::sem::bv_zext" => Some(SmtOpKind::BvZExt),
-        "std::sem::bv_sext" => Some(SmtOpKind::BvSExt),
-        "std::sem::bv_uadd_no_ovf" => Some(SmtOpKind::BvUAddNoOvf),
-        "std::sem::bv_sadd_no_ovf" => Some(SmtOpKind::BvSAddNoOvf),
-        "std::sem::bv_usub_no_ovf" => Some(SmtOpKind::BvUSubNoOvf),
-        "std::sem::bv_ssub_no_ovf" => Some(SmtOpKind::BvSSubNoOvf),
-        "std::sem::poison" => Some(SmtOpKind::Poison),
-        "std::sem::freeze" => Some(SmtOpKind::Freeze),
-        "std::sem::is_defined" => Some(SmtOpKind::IsDefined),
-        "std::sem::select" => Some(SmtOpKind::Select),
-        "std::sem::store" => Some(SmtOpKind::Store),
-        _ => None,
-    }
+    let suffix = name.strip_prefix("std::sem::")?;
+    SEM_OPS
+        .iter()
+        .find_map(|&(k, op)| (k == suffix).then_some(op))
 }
 
 fn term_mentions_var(t: &Term, sym: Sym) -> bool {
@@ -2001,6 +2367,50 @@ fn collect_term_list<'a>(
                 t = &args[args.len() - 1];
             }
             _ => break,
+        }
+    }
+}
+
+fn encode_value_key(interner: &crate::core::Interner, val: &Value, out: &mut String) {
+    use std::fmt::Write;
+    match val {
+        Value::Lit(Lit::Int(n)) => {
+            let _ = write!(out, "I({n})");
+        }
+        Value::Lit(Lit::Bool(b)) => {
+            let _ = write!(out, "B({b})");
+        }
+        Value::Lit(Lit::Str(s)) => {
+            let _ = write!(out, "S({s:?})");
+        }
+        Value::Lit(Lit::Unit) => out.push('U'),
+        Value::Ctor(e, c, args) => {
+            let _ = write!(out, "C({}::{}(", interner.resolve(*e), interner.resolve(*c));
+            for a in args {
+                encode_value_key(interner, a, out);
+                out.push(',');
+            }
+            out.push_str("))");
+        }
+        Value::Rec(r, fields) => {
+            let _ = write!(out, "R({}{{", interner.resolve(*r));
+            for (k, v) in fields {
+                let _ = write!(out, "{}:", interner.resolve(*k));
+                encode_value_key(interner, v, out);
+                out.push(',');
+            }
+            out.push_str("}})");
+        }
+        Value::Tuple(es) => {
+            out.push_str("T(");
+            for e in es {
+                encode_value_key(interner, e, out);
+                out.push(',');
+            }
+            out.push(')');
+        }
+        other => {
+            let _ = write!(out, "O({other:?})");
         }
     }
 }

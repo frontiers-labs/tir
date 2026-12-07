@@ -75,8 +75,7 @@ pub fn instantiate(program: &Program, externs: &ExternRegistry) -> Result<Databa
     Ok(db.build())
 }
 
-/// Executes `program.schedule` on `db` with `args` loaded into schedule registers `0..args.len()`.
-pub fn execute(db: &mut Database, program: &Program, args: &[u32]) -> Result<VmResult, Error> {
+fn init_vm_result(program: &Program, args: &[u32]) -> Result<VmResult, Error> {
     program.validate()?;
     if args.len() != program.n_args as usize {
         return Err(Error::InvalidBytecode(format!(
@@ -87,11 +86,16 @@ pub fn execute(db: &mut Database, program: &Program, args: &[u32]) -> Result<VmR
     }
     let mut regs = vec![0u32; program.n_schedule_regs as usize];
     regs[..args.len()].copy_from_slice(args);
-    let mut result = VmResult {
+    Ok(VmResult {
         regs,
         extracted: Vec::new(),
         reports: Vec::new(),
-    };
+    })
+}
+
+/// Executes `program.schedule` on `db` with `args` loaded into schedule registers `0..args.len()`.
+pub fn execute(db: &mut Database, program: &Program, args: &[u32]) -> Result<VmResult, Error> {
+    let mut result = init_vm_result(program, args)?;
     exec_schedule_list(db, program, &program.schedule, &[], &mut result)?;
     Ok(result)
 }
@@ -102,21 +106,7 @@ pub fn execute_on_table(
     program: &Program,
     args: &[u32],
 ) -> Result<VmResult, Error> {
-    program.validate()?;
-    if args.len() != program.n_args as usize {
-        return Err(Error::InvalidBytecode(format!(
-            "program expected {} args, got {}",
-            program.n_args,
-            args.len()
-        )));
-    }
-    let mut regs = vec![0u32; program.n_schedule_regs as usize];
-    regs[..args.len()].copy_from_slice(args);
-    let mut result = VmResult {
-        regs,
-        extracted: Vec::new(),
-        reports: Vec::new(),
-    };
+    let mut result = init_vm_result(program, args)?;
     exec_schedule_list_single(table, program, &program.schedule, &[], &mut result)?;
     Ok(result)
 }
@@ -325,8 +315,12 @@ fn exec_schedule_op(
         ScheduleOp::Extract { table, root } => {
             let tbl = db.table_mut(*table)?;
             let r = eval_term_mut(tbl, program, root, &result.regs)?;
-            let term = egraph::extract(tbl, r)?;
-            result.extracted.push(term);
+            if let Some(term) = egraph::extract_many_bounded(tbl, &[r], 16_384)?
+                .pop()
+                .flatten()
+            {
+                result.extracted.push(term);
+            }
         }
         ScheduleOp::Seq(body) => exec_schedule_list(db, program, body, smt_assumptions, result)?,
         ScheduleOp::ComputeDomTree { table, .. }
@@ -457,8 +451,12 @@ fn exec_schedule_list_single(
             ScheduleOp::Extract { table: tid, root } => {
                 check_single_table(*tid)?;
                 let r = eval_term_mut(table, program, root, &result.regs)?;
-                let term = egraph::extract(table, r)?;
-                result.extracted.push(term);
+                if let Some(term) = egraph::extract_many_bounded(table, &[r], 16_384)?
+                    .pop()
+                    .flatten()
+                {
+                    result.extracted.push(term);
+                }
             }
             ScheduleOp::Seq(body) => {
                 exec_schedule_list_single(table, program, body, smt_assumptions, result)?
@@ -725,6 +723,7 @@ struct ConstCache {
     node_lists_len: usize,
     ints: Vec<Option<u32>>,
     strings: Vec<Option<u32>>,
+    extern_slots: Vec<u32>,
     scalar_none: Option<u32>,
     node_none: Option<u32>,
     empty_node_list: Option<u32>,
@@ -743,8 +742,13 @@ impl ConstCache {
             && self.scalar_opts_len == sol
             && self.node_opts_len == nol
             && self.node_lists_len == nll
+            && self.extern_slots == program.extern_slots
         {
             return;
+        }
+        if !self.initialized || self.extern_slots != program.extern_slots {
+            self.extern_slots.clear();
+            self.extern_slots.extend_from_slice(&program.extern_slots);
         }
         if !self.initialized || self.ints_len != il {
             self.ints.clear();
@@ -788,6 +792,7 @@ fn eval_const_readonly(table: &Table, consts: &ConstCache, cv: ConstVal) -> Opti
         ConstVal::ScalarOptionSome(v) => table.lookup_scalar_option(Some(v)),
         ConstVal::NodeOptionNone => consts.node_none,
         ConstVal::EmptyNodeList => consts.empty_node_list,
+        ConstVal::ExternSlot(idx) => Some(consts.extern_slots[idx as usize]),
     }
 }
 
@@ -801,6 +806,7 @@ fn eval_const_mut(table: &mut Table, program: &Program, cv: ConstVal) -> u32 {
         ConstVal::ScalarOptionSome(v) => table.intern_scalar_option(Some(v)),
         ConstVal::NodeOptionNone => table.intern_node_option(None),
         ConstVal::EmptyNodeList => table.intern_node_list(Vec::new()),
+        ConstVal::ExternSlot(idx) => program.extern_slots[idx as usize],
     }
 }
 
@@ -2601,6 +2607,22 @@ fn exec_guard(
                 }
             }
         }
+        VmGuard::NotExists { ctor, keys } => {
+            for i in 0..n {
+                scratch.extern_scratch.clear();
+                let mut ok = true;
+                for k in keys {
+                    let Some(v) = input.eval_term_row(table, &scratch.consts, k, i) else {
+                        ok = false;
+                        break;
+                    };
+                    scratch.extern_scratch.push(v);
+                }
+                if !ok || table_ops::lookup(table, *ctor, &scratch.extern_scratch)?.is_none() {
+                    scratch.sel.push(i as u32);
+                }
+            }
+        }
     }
 
     if passthrough || scratch.sel.len() == n {
@@ -3003,6 +3025,16 @@ fn eval_action_guard_single(
             )?;
             Ok(expect.matches(out.verdict))
         }
+        VmGuard::NotExists { ctor, keys } => {
+            eval_terms_mut_into(
+                table,
+                program,
+                keys,
+                &scratch.commit_regs,
+                &mut scratch.commit_keys,
+            )?;
+            Ok(table_ops::lookup(table, *ctor, &scratch.commit_keys)?.is_none())
+        }
     }
 }
 
@@ -3347,6 +3379,19 @@ fn filter_batch_action_guard(
             )?;
             for (i, out) in outcomes.into_iter().enumerate() {
                 if expect.matches(out.verdict) {
+                    scratch.sel.push(i as u32);
+                }
+            }
+        }
+        VmGuard::NotExists { ctor, keys } => {
+            for i in 0..n {
+                scratch.commit_keys.clear();
+                for k in keys {
+                    scratch
+                        .commit_keys
+                        .push(eval_term_batch_row_mut(table, program, k, batch, i)?);
+                }
+                if table_ops::lookup(table, *ctor, &scratch.commit_keys)?.is_none() {
                     scratch.sel.push(i as u32);
                 }
             }

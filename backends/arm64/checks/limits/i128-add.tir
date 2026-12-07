@@ -5,10 +5,11 @@
 // i128 is wider than the target integer register and is rejected before
 // selection instead of being truncated to a single 64-bit add.
 
-module {
-  %fn_f = func.func @f(%0: !i128, %1: !i128) -> !i128 {
-    %2 = addi %0, %1 : !i128
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i128, {
+    ^bb0(%0: !i128, %1: !i128):
+    %2 = builtin.addi(%0, %1, none, none) : !i128
+    func.return(some(%2), [])
+  }) : !fn<(!i128, !i128) -> !i128>
+  builtin.module_end
+})

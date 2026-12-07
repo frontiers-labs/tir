@@ -5,26 +5,27 @@
 // program never made: with no iteration the read after the loop is the
 // program's own uninitialized read, with one it is not. The slot stays memory.
 
-module {
-  %fn_f = func.func @f(%n: !i32) -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    cfg.br ^body(%zero : !i32)
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%n: !i32):
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    cfg.br(#cfg.target(^body, [%zero]))
   ^body(%i: !i32):
-    ptr.store %i, %p
-    %next = addi %i, %one : !i32
-    %more = cmpi %next, %n {predicate = "slt"} : !i1
-    cfg.cond_br %more, ^body(%next : !i32), ^exit
+    ptr.store(%i, %p, false)
+    %next = builtin.addi(%i, %one, none, none) : !i32
+    %more = builtin.cmpi(%next, %n, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%more, #cfg.target(^body, [%next]), #cfg.target(^exit, []))
   ^exit:
-    %r = ptr.load %p : !i32
-    func.return %r
-  }
-  module_end
-}
+    %r = ptr.load(%p, false) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.func @f
+// CHECK: func.func("f",
 // CHECK: %[[P:[0-9]+]] = ptr.alloca
 // CHECK: scf.loop
-// CHECK: ptr.store %{{[0-9]+}}, %[[P]]
-// CHECK: ptr.load %[[P]]
+// CHECK: ptr.store(%{{[0-9]+}}, %[[P]], false,
+// CHECK: ptr.load(%[[P]], false,

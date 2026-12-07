@@ -3,21 +3,22 @@
 // The branch on a literal never enters ^bb2, but nothing here rewrites that
 // branch, so ^bb2 stays — and so must ^bb3, which ^bb2 still names.
 
-module {
-  %fn_f = func.func @f(%a: !i32) -> !i32 {
-    %0 = constant {value = 1} : !i1
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%a: !i32):
+    %0 = builtin.constant(1) : !i1
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    func.return %a
+    func.return(some(%a), [])
   ^bb2:
-    cfg.br ^bb3
+    cfg.br(#cfg.target(^bb3, []))
   ^bb3:
-    func.return %a
-  }
-  module_end
-}
+    func.return(some(%a), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: ^bb2:
-// CHECK-NEXT: cfg.br ^bb3
+// CHECK-NEXT: cfg.br(#cfg.target(^bb3, []))
 // CHECK-NEXT: ^bb3:
-// CHECK-NEXT: func.return
+// CHECK-NEXT: func.return(

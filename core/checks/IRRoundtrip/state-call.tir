@@ -1,22 +1,31 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_foo = func.declare @foo(!i32) -> !i32
-  %fn_log = func.declare @log() -> !unit
-  %fn_caller = func.func @caller(%0: !ptr.p, %1: !i32) -> !i32 {
+builtin.module({
+  %fn_foo = func.declare("foo") : !fn<(!i32) -> !i32>
+  %fn_log = func.declare("log") : !fn<() -> !unit>
+  %fn_caller = func.func("caller", !i32, {
+    ^bb0(%0: !ptr.p, %1: !i32):
     %2 = state.entry_state : !state<memory>
-    %3, %4 = func.call %fn_foo(%1 : !i32) -> !i32 state(%2)
-    %5 = func.call %fn_log() state(%4)
-    %8 = ptr_to_fn %0 : !fn<(!i32) -> !i32>
-    %6, %7 = func.call %8(%3 : !i32) -> !i32 state(%5)
-    func.return %6 state(%7)
-  }
-  module_end
-}
+    %3, %4 = func.call(%fn_foo, %1, [%2]) : (!i32, !state<memory>)
+    %5 = func.call(%fn_log, [%4]) : !unit
+    %8 = builtin.ptr_to_fn(%0) : !fn<(!i32) -> !i32>
+    %6, %7 = func.call(%8, %3, [%5]) : (!i32, !state<memory>)
+    func.return(some(%6), [%7])
+  }) : !fn<(!ptr.p, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %[[S0:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %{{[0-9]+}}, %[[S1:[0-9]+]] = func.call %{{[0-9]+}}(%{{[0-9]+}} : !i32) -> !i32 state(%[[S0]])
-// CHECK-NEXT: %[[S2:[0-9]+]] = func.call %{{[0-9]+}}() state(%[[S1]])
-// CHECK-NEXT: %{{[0-9]+}} = ptr_to_fn %{{[0-9]+}} : !fn<(!i32) -> !i32>
-// CHECK-NEXT: %{{[0-9]+}}, %[[S3:[0-9]+]] = func.call %{{[0-9]+}}(%{{[0-9]+}} : !i32) -> !i32 state(%[[S2]])
-// CHECK-NEXT: func.return %{{[0-9]+}} state(%[[S3]])
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("foo") : !fn<(!i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("log") : !fn<() -> !unit>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("caller", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = state.entry_state : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, [%{{[0-9]+}}]) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, [%{{[0-9]+}}]) : !unit
+// CHECK-NEXT: %{{[0-9]+}} = builtin.ptr_to_fn(%{{[0-9]+}}) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, [%{{[0-9]+}}]) : (!i32, !state<memory>)
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [%{{[0-9]+}}])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

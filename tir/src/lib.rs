@@ -10,7 +10,7 @@ use tir_x86_64 as _;
 
 mod common;
 
-pub mod egglog;
+pub mod graphlog;
 pub mod llvm_import;
 pub mod mc;
 pub mod model_check;
@@ -24,7 +24,7 @@ pub fn tools_main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Egglog(args) => egglog::run(args),
+        Command::Graphlog(args) => graphlog::run(args),
         Command::Mc(args) => mc::run(args),
         Command::ModelCheck(args) => model_check::run(args),
         Command::Opt(args) => opt::run(args),
@@ -39,8 +39,9 @@ pub fn tools_main() -> Result<(), Box<dyn Error>> {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Run CDSL rules on IR, or open a CDSL REPL
-    Egglog(egglog::ToolArgs),
+    /// Run Graphlog rules on IR, or open a Graphlog REPL
+    #[command(alias = "egglog")]
+    Graphlog(graphlog::ToolArgs),
     /// Compile machine code
     Mc(mc::ToolArgs),
     /// Model-check a hardware implementation against TMDL semantics

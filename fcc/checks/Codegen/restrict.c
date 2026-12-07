@@ -14,7 +14,8 @@ void unqualified(int *y, const int *x)
     y[0] = x[0];
 }
 
-// CHECK: func.func @qualified({{.*}}) noalias [0, 1] {
-// CHECK: func.func @unqualified(
+// CHECK: func.func("qualified",
+// CHECK-NEXT: ({{.*}}):
+// CHECK: func.func("unqualified",
 // CHECK-NOT: noalias
 // CHECK-SAME: {

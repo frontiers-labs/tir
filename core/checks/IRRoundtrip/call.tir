@@ -3,32 +3,34 @@
 // Direct and indirect calls are one op: they differ only in where the callee
 // value came from.
 
-module {
-  %fn_foo = func.declare @foo(!i32) -> !i32
-  %fn_log = func.declare @log() -> !unit
-  %fn_caller = func.func @caller(%0: !ptr.p, %1: !i32) -> !i32 {
-    %2 = func.call %fn_foo(%1 : !i32) -> !i32
-    func.call %fn_log()
-    %3 = ptr_to_fn %0 : !fn<(!i32) -> !i32>
-    %4 = func.call %3(%2 : !i32) -> !i32
-    %5 = ptr_to_fn %0 : !fn<(!ptr.p, !i32) -> !i32>
-    %6 = func.call %5(%0, %2 : !ptr.p, !i32) -> !i32 result_address argument_alignments [1, 2]
-    func.return %4
-  }
-  module_end
-}
+builtin.module({
+  %fn_foo = func.declare("foo") : !fn<(!i32) -> !i32>
+  %fn_log = func.declare("log") : !fn<() -> !unit>
+  %fn_caller = func.func("caller", !i32, {
+    ^bb0(%0: !ptr.p, %1: !i32):
+    %2 = func.call(%fn_foo, %1, []) : !i32
+    func.call(%fn_log, [])
+    %3 = builtin.ptr_to_fn(%0) : !fn<(!i32) -> !i32>
+    %4 = func.call(%3, %2, []) : !i32
+    %5 = builtin.ptr_to_fn(%0) : !fn<(!ptr.p, !i32) -> !i32>
+    %6 = func.call(%5, %0, %2, []) : !i32 @{result_address = true, argument_alignments = [1, 2]}
+    func.return(some(%4), [])
+  }) : !fn<(!ptr.p, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.declare @foo(!i32) -> !i32
-// CHECK-NEXT: %{{[0-9]+}} = func.declare @log() -> !unit
-// CHECK-NEXT: %{{[0-9]+}} = func.func @caller(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i32) -> !i32 {
-// CHECK-NEXT: %{{[0-9]+}} = func.call %{{[0-9]+}}(%{{[0-9]+}} : !i32) -> !i32
-// CHECK-NEXT: func.call %{{[0-9]+}}()
-// CHECK-NEXT: %{{[0-9]+}} = ptr_to_fn %{{[0-9]+}} : !fn<(!i32) -> !i32>
-// CHECK-NEXT: %{{[0-9]+}} = func.call %{{[0-9]+}}(%{{[0-9]+}} : !i32) -> !i32
-// CHECK-NEXT: %{{[0-9]+}} = ptr_to_fn %{{[0-9]+}} : !fn<(!ptr.p, !i32) -> !i32>
-// CHECK-NEXT: %{{[0-9]+}} = func.call %{{[0-9]+}}(%{{[0-9]+}}, %{{[0-9]+}} : !ptr.p, !i32) -> !i32 result_address argument_alignments [1, 2]
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("foo") : !fn<(!i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("log") : !fn<() -> !unit>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("caller", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, []) : !i32
+// CHECK-NEXT: func.call(%{{[0-9]+}}, [])
+// CHECK-NEXT: %{{[0-9]+}} = builtin.ptr_to_fn(%{{[0-9]+}}) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, []) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.ptr_to_fn(%{{[0-9]+}}) : !fn<(!ptr.p, !i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, []) : !i32 @{result_address = true, argument_alignments = [1, 2]}
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

@@ -1,81 +1,83 @@
 // RUN: tir opt --pass func.func(memopt,dce) --verify %s | filecheck %s
 
-#layout_spec = #layout.spec<!i32 = {size = 32, abi = 32}, !ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!i32, [], 32, 32, none), #layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  func.func @private() -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %q = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %a = constant {value = 3} : !i32
-    %b = constant {value = 7} : !i32
-    ptr.store %a, %p
-    ptr.store %b, %q
-    %read = ptr.load %p : !i32
-    func.return %read
-  }
-  func.func @overlap(%p: !ptr.p<!i32>, %other: !ptr.p<!i32>) -> !i32 {
-    %a = constant {value = 3} : !i32
-    %b = constant {value = 7} : !i32
-    ptr.store %a, %p
-    ptr.store %b, %other
-    %read = ptr.load %p : !i32
-    func.return %read
-  }
-  func.func @volatile_window(%p: !ptr.p<!i32>, %x: !i32) -> !i32 {
-    ptr.store %x, %p
-    %read = ptr.load %p {volatile = true} : !i32
-    %out = ptr.load %p : !i32
-    func.return %out
-  }
-  func.func @derived_escape() -> !ptr.p<!i32> {
-    %p = ptr.alloca {size = 8, align = 8} : !ptr.p<!i32>
-    %offset = constant {value = 4} : !i64
-    %q = ptr.ptradd %p, %offset : !ptr.p<!i32>
-    %v = constant {value = 7} : !i32
-    ptr.store %v, %q
-    func.return %q
-  }
-  func.func @derived_overrun() {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %offset = constant {value = 4} : !i64
-    %q = ptr.ptradd %p, %offset : !ptr.p<!i32>
-    %v = constant {value = 7} : !i32
-    ptr.store %v, %q
-    func.return
-  }
-  func.func @derived_misaligned() {
-    %p = ptr.alloca {size = 8, align = 8} : !ptr.p<!i32>
-    %offset = constant {value = 2} : !i64
-    %q = ptr.ptradd %p, %offset : !ptr.p<!i32>
-    %v = constant {value = 7} : !i32
-    ptr.store %v, %q
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  func.func("private", !i32, {
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %q = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %a = builtin.constant(3) : !i32
+    %b = builtin.constant(7) : !i32
+    ptr.store(%a, %p, false)
+    ptr.store(%b, %q, false)
+    %read = ptr.load(%p, false) : !i32
+    func.return(some(%read), [])
+  }) : !fn<() -> !i32>
+  func.func("overlap", !i32, {
+    ^bb0(%p: !ptr.p<!i32>, %other: !ptr.p<!i32>):
+    %a = builtin.constant(3) : !i32
+    %b = builtin.constant(7) : !i32
+    ptr.store(%a, %p, false)
+    ptr.store(%b, %other, false)
+    %read = ptr.load(%p, false) : !i32
+    func.return(some(%read), [])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>) -> !i32>
+  func.func("volatile_window", !i32, {
+    ^bb0(%p: !ptr.p<!i32>, %x: !i32):
+    ptr.store(%x, %p, false)
+    %read = ptr.load(%p, true) : !i32
+    %out = ptr.load(%p, false) : !i32
+    func.return(some(%out), [])
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !i32>
+  func.func("derived_escape", !ptr.p<!i32>, {
+    %p = ptr.alloca(8, 8) : !ptr.p<!i32>
+    %offset = builtin.constant(4) : !i64
+    %q = ptr.ptradd(%p, %offset) : !ptr.p<!i32>
+    %v = builtin.constant(7) : !i32
+    ptr.store(%v, %q, false)
+    func.return(some(%q), [])
+  }) : !fn<() -> !ptr.p<!i32>>
+  func.func("derived_overrun", !unit, {
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %offset = builtin.constant(4) : !i64
+    %q = ptr.ptradd(%p, %offset) : !ptr.p<!i32>
+    %v = builtin.constant(7) : !i32
+    ptr.store(%v, %q, false)
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  func.func("derived_misaligned", !unit, {
+    %p = ptr.alloca(8, 8) : !ptr.p<!i32>
+    %offset = builtin.constant(2) : !i64
+    %q = ptr.ptradd(%p, %offset) : !ptr.p<!i32>
+    %v = builtin.constant(7) : !i32
+    ptr.store(%v, %q, false)
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK-LABEL: func.func @private
+// CHECK-LABEL: func.func("private",
 // CHECK-NOT: ptr.
-// CHECK: %[[THREE:[0-9]+]] = constant {value = 3} : !i32
-// CHECK-NEXT: func.return %[[THREE]]
-// CHECK-LABEL: func.func @overlap
+// CHECK: %[[THREE:[0-9]+]] = builtin.constant(3) : !i32
+// CHECK-NEXT: func.return(some(%[[THREE]]), [])
+// CHECK-LABEL: func.func("overlap",
 // CHECK: ptr.store
 // CHECK: ptr.store
 // CHECK: %[[LOADED:[0-9]+]] = ptr.load
-// CHECK-NEXT: func.return %[[LOADED]]
-// CHECK-LABEL: func.func @volatile_window
-// CHECK: ptr.load {{.*}} {volatile = true}
+// CHECK-NEXT: func.return(some(%[[LOADED]]), [])
+// CHECK-LABEL: func.func("volatile_window",
+// CHECK: ptr.load({{.*}}, true)
 // CHECK-NEXT: %[[AFTER:[0-9]+]] = ptr.load
-// CHECK-NEXT: func.return %[[AFTER]]
-// CHECK-LABEL: func.func @derived_escape
+// CHECK-NEXT: func.return(some(%[[AFTER]]), [])
+// CHECK-LABEL: func.func("derived_escape",
 // CHECK: %[[ESCAPED:[0-9]+]] = ptr.ptradd
-// CHECK: ptr.store %{{[0-9]+}}, %[[ESCAPED]]
-// CHECK-NEXT: func.return %[[ESCAPED]]
-// CHECK-LABEL: func.func @derived_overrun
+// CHECK: ptr.store(%{{[0-9]+}}, %[[ESCAPED]], false)
+// CHECK-NEXT: func.return(some(%[[ESCAPED]]), [])
+// CHECK-LABEL: func.func("derived_overrun",
 // CHECK: %[[OOB:[0-9]+]] = ptr.ptradd
-// CHECK: ptr.store %{{[0-9]+}}, %[[OOB]]
-// CHECK-NEXT: func.return
-// CHECK-LABEL: func.func @derived_misaligned
+// CHECK: ptr.store(%{{[0-9]+}}, %[[OOB]], false)
+// CHECK-NEXT: func.return(
+// CHECK-LABEL: func.func("derived_misaligned",
 // CHECK: %[[UNALIGNED:[0-9]+]] = ptr.ptradd
-// CHECK: ptr.store %{{[0-9]+}}, %[[UNALIGNED]]
-// CHECK-NEXT: func.return
+// CHECK: ptr.store(%{{[0-9]+}}, %[[UNALIGNED]], false)
+// CHECK-NEXT: func.return(

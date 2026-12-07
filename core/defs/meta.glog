@@ -1,0 +1,17 @@
+use std::List;
+
+pub let layout_spec = meta_key("layout.spec", ExprTy::Term("layout.spec"));
+pub let target_env = meta_key("target.env", ExprTy::Term("target.env"));
+pub let origin = meta_key("origin", ExprTy::Int);
+pub let assignment = meta_key("assignment", ExprTy::List(ExprTy::Term("asm.reg_assign")));
+pub let spill_slots = meta_key("spill_slots", ExprTy::List(ExprTy::Term("asm.spill_slot")));
+pub let pins = meta_key("pins", ExprTy::List(ExprTy::Term("asm.slot_pin")));
+pub let clobbers = meta_key("clobbers", ExprTy::List(ExprTy::Term("asm.phys_reg")));
+pub let uses = meta_key("uses", ExprTy::List(ExprTy::Term("asm.phys_reg")));
+pub let abi_incoming = meta_key("abi_incoming", ExprTy::List(ExprTy::Term("asm.reg_assign")));
+pub let abi_arg_exts = meta_key("abi_argument_extensions", ExprTy::List(ExprTy::Int));
+pub let abi_vector_count = meta_key("abi_vector_count", ExprTy::Int);
+pub let return_extend_signed = meta_key("return_extend_signed", ExprTy::Bool);
+pub let local_frame_size = meta_key("native_local_frame_size", ExprTy::Int);
+pub let spill_base = meta_key("native_spill_base", ExprTy::Int);
+pub let defined_args = meta_key("defined_args", ExprTy::List(ExprTy::Int));

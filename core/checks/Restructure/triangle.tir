@@ -3,25 +3,25 @@
 // One arm jumping straight to the join: the empty arm yields the value that
 // already reached the branch.
 
-module {
-  %fn_maybe_double = func.func @maybe_double(%0: !i1, %1: !i32) -> !i32 {
-    cfg.cond_br %0, ^bb1, ^bb2(%1 : !i32)
+builtin.module({
+  %fn_maybe_double = func.func("maybe_double", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, [%1]))
   ^bb1:
-    %2 = addi %1, %1 : !i32
-    cfg.br ^bb2(%2 : !i32)
+    %2 = builtin.addi(%1, %1, none, none) : !i32
+    cfg.br(#cfg.target(^bb2, [%2]))
   ^bb2(%3: !i32):
-    func.return %3
-  }
-  module_end
-}
+    func.return(some(%3), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @maybe_double
+// CHECK-LABEL: %{{[0-9]+}} = func.func("maybe_double",
 // CHECK-NOT: br
-// CHECK: %[[R:[0-9]+]] = scf.switch %[[C:[0-9]+]] {
+// CHECK: %[[R:[0-9]+]] = scf.switch(%[[C:[0-9]+]], [], [{
 // CHECK-NEXT: -> %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: {
-// CHECK-NEXT: %[[T:[0-9]+]] = addi
+// CHECK-NEXT: }, {
+// CHECK-NEXT: %[[T:[0-9]+]] = builtin.addi
 // CHECK-NEXT: -> %[[T]]
-// CHECK-NEXT: }
+// CHECK-NEXT: }]) : !i32
 // CHECK-NEXT: -> %[[R]]

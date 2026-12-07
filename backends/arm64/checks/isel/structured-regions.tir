@@ -4,36 +4,39 @@
 // own e-graph, so a constant defined outside is the same class inside and folds
 // into the region's instruction as an immediate.
 
-module {
-  %fn_choose = func.func @choose(%0: !i1, %1: !i64) -> !i64 {
-    %c = constant {value = 7} : !i64
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_choose = func.func("choose", !i64, {
+    ^bb0(%0: !i1, %1: !i64):
+    %c = builtin.constant(7) : !i64
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %a = addi %1, %c : !i64
-    cfg.br ^bb3(%a : !i64)
+    %a = builtin.addi(%1, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%a]))
   ^bb2:
-    %b = subi %1, %c : !i64
-    cfg.br ^bb3(%b : !i64)
+    %b = builtin.subi(%1, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%b]))
   ^bb3(%r: !i64):
-    func.return %r
-  }
+    func.return(some(%r), [])
+  }) : !fn<(!i1, !i64) -> !i64>
 
-  %fn_accumulate = func.func @accumulate(%0: !i1, %1: !i64) -> !i64 {
-    %c = constant {value = 5} : !i64
-    cfg.br ^bb1(%1 : !i64)
+  %fn_accumulate = func.func("accumulate", !i64, {
+    ^bb0(%0: !i1, %1: !i64):
+    %c = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^bb1, [%1]))
   ^bb1(%acc: !i64):
-    cfg.cond_br %0, ^bb2, ^bb3
+    cfg.cond_br(%0, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %n = addi %acc, %c : !i64
-    cfg.br ^bb1(%n : !i64)
+    %n = builtin.addi(%acc, %c, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%n]))
   ^bb3:
-    func.return %acc
-  }
-  module_end
-}
+    func.return(some(%acc), [])
+  }) : !fn<(!i1, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @choose(%{{[0-9]+}}: !i1, %[[V1:[0-9]+]]: !i64) -> !i64
-// CHECK: arm64.add_imm %[[V1]] {imm = 7} : !arm64.GPRsp
-// CHECK: arm64.sub_imm %[[V1]] {imm = 7} : !arm64.GPRsp
-// CHECK-LABEL: func.func @accumulate(
-// CHECK: arm64.add_imm %{{[0-9]+}} {imm = 5} : !arm64.GPRsp
+// CHECK-LABEL: func.func("choose",
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i1, %[[V1:[0-9]+]]: !i64):
+// CHECK: arm64.add_imm(%[[V1]], 7) : !arm64.GPRsp
+// CHECK: arm64.sub_imm(%[[V1]], 7) : !arm64.GPRsp
+// CHECK-LABEL: func.func("accumulate",
+// CHECK: arm64.add_imm(%{{[0-9]+}}, 5) : !arm64.GPRsp

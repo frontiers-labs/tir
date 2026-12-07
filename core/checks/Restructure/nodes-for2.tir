@@ -7,46 +7,53 @@
 // joins the other. With n = 0 the body never runs and the slot keeps its first
 // store.
 
-module {
-  %fn_sum = func.func @sum(%0: !i32) -> !i32 {
-    %i = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %t = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    ptr.store %zero, %t
-    ptr.store %zero, %i
-    %lb = ptr.load %i : !i32
-    %i1_end, %fin = scf.ordered_for %i1 = %lb to %0 step %one (%iv = %lb) {
-      ptr.store %iv, %i
-      %a = ptr.load %t : !i32
-      %c = ptr.load %i : !i32
-      %s = addi %a, %c : !i32
-      ptr.store %s, %t
-      %next = addi %iv, %one : !i32
-      scf.yield %next
-    }
-    ptr.store %fin, %i
-    %r = ptr.load %t : !i32
-    %k = ptr.load %i : !i32
-    %out = addi %r, %k : !i32
-    func.return %out
-  }
-  module_end
-}
+builtin.module({
+  %fn_sum = func.func("sum", !i32, {
+    ^bb0(%0: !i32):
+    %i = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %t = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    ptr.store(%zero, %t, false)
+    ptr.store(%zero, %i, false)
+    %lb = ptr.load(%i, false) : !i32
+    %i1_end, %fin = scf.ordered_for(%lb, %0, %one, %lb, {
+      (%i1: !i32, %iv: !i32):
+      ptr.store(%iv, %i, false)
+      %a = ptr.load(%t, false) : !i32
+      %c = ptr.load(%i, false) : !i32
+      %s = builtin.addi(%a, %c, none, none) : !i32
+      ptr.store(%s, %t, false)
+      %next = builtin.addi(%iv, %one, none, none) : !i32
+      scf.yield(%next)
+    }) : (!i32, !i32)
+    ptr.store(%fin, %i, false)
+    %r = ptr.load(%t, false) : !i32
+    %k = ptr.load(%i, false) : !i32
+    %out = builtin.addi(%r, %k, none, none) : !i32
+    func.return(some(%out), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @sum(%[[N:[0-9]+]]: !i32) -> !i32 {
-// CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[EI:[0-9]+]], %[[ET:[0-9]+]] = state.split state(%[[ENTRY]])
-// CHECK-NEXT: %[[TS:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[T:[0-9]+]] state(%[[ET]])
-// CHECK-NEXT: %[[IS:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[I:[0-9]+]] state(%[[EI]])
-// CHECK-NEXT: %[[LB:[0-9]+]], %[[LBS:[0-9]+]] = ptr.load %[[I]] state(%[[IS]]) : !i32
-// CHECK-NEXT: %{{[0-9]+}}, %[[FIN:[0-9]+]], %[[MI:[0-9]+]], %[[MT:[0-9]+]] = scf.for %[[C:[0-9]+]] = %[[LB]] to %[[N]] step %[[ONE:[0-9]+]] (%[[IV:[0-9]+]] = %[[LB]], %[[DI:[0-9]+]] = %[[LBS]], %[[DT:[0-9]+]] = %[[TS]]) {
-// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.store %[[IV]], %[[I]] state(%[[DI]])
-// CHECK-NEXT: %{{[0-9]+}}, %[[R1:[0-9]+]] = ptr.load %[[T]] state(%[[DT]]) : !i32
-// CHECK-NEXT: %{{[0-9]+}}, %[[R2:[0-9]+]] = ptr.load %[[I]] state(%[[S1]]) : !i32
-// CHECK: %[[S2:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[T]] state(%[[R1]])
-// CHECK-NEXT: %[[NEXT:[0-9]+]] = addi %[[IV]], %[[ONE]] : !i32
-// CHECK-NEXT: -> %[[NEXT]], %[[R2]], %[[S2]]
-// CHECK-NEXT: }
-// CHECK-NEXT: %{{[0-9]+}} = ptr.store %[[FIN]], %[[I]] state(%[[MI]])
-// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load %[[T]] state(%[[MT]]) : !i32
+// CHECK: %{{[0-9]+}} = func.func("sum", !i32, {
+// CHECK-NEXT: (%[[N:[0-9]+]]: !i32):
+// CHECK-NEXT: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
+// CHECK-NEXT: %[[ET:[0-9]+]], %[[EI:[0-9]+]] = state.split(%[[ENTRY]])
+// CHECK-NEXT: %[[I:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK-NEXT: %[[T:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK: %[[ONE:[0-9]+]] = builtin.constant(1) : !i32
+// CHECK-NEXT: %[[ST:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[T]], false, %[[ET]]) : !state<memory>
+// CHECK-NEXT: %[[SI:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[I]], false, %[[EI]]) : !state<memory>
+// CHECK-NEXT: %[[INIT:[0-9]+]], %[[RI:[0-9]+]] = ptr.load(%[[I]], false, %[[SI]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}}, %[[FIN:[0-9]+]], %[[MT:[0-9]+]], %[[MI:[0-9]+]] = scf.for(%[[INIT]], %[[N]], %[[ONE]], %[[INIT]], %[[ST]], %[[RI]], {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32, %[[IV:[0-9]+]]: !i32, %[[DT:[0-9]+]]: !state<memory>, %[[DI:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.store(%[[IV]], %[[I]], false, %[[DI]]) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %[[R1:[0-9]+]] = ptr.load(%[[T]], false, %[[DT]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}}, %[[R2:[0-9]+]] = ptr.load(%[[I]], false, %[[S1]]) : (!i32, !state<memory>)
+// CHECK: %[[S2:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[T]], false, %[[R1]]) : !state<memory>
+// CHECK-NEXT: %[[NEXT:[0-9]+]] = builtin.addi(%[[IV]], %[[ONE]], none, none) : !i32
+// CHECK-NEXT: -> %[[NEXT]], %[[S2]], %[[R2]]
+// CHECK-NEXT: }) : (!i32, !i32, !state<memory>, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}} = ptr.store(%[[FIN]], %[[I]], false, %[[MI]]) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load(%[[T]], false, %[[MT]]) : (!i32, !state<memory>)

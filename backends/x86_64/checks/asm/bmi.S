@@ -19,20 +19,20 @@ bmi_ops:
 	tzcnt rax, rbx
 	tzcnt eax, ebx
 
-# CHECK:      asm.symbol {name = "bmi_ops"}
-# CHECK-NEXT: x86_64.andn {dst = rax, src1 = rbx, src2 = rcx}
-# CHECK-NEXT: x86_64.andn {dst = r8, src1 = r9, src2 = r10}
-# CHECK-NEXT: x86_64.andn32 {dst = eax, src1 = ebx, src2 = ecx}
-# CHECK-NEXT: x86_64.bextr {dst = rax, src = rbx, ctl = rcx}
-# CHECK-NEXT: x86_64.bextr32 {dst = eax, src = ebx, ctl = ecx}
-# CHECK-NEXT: x86_64.blsi {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.blsi32 {dst = eax, src = ebx}
-# CHECK-NEXT: x86_64.blsmsk {dst = rcx, src = rdx}
-# CHECK-NEXT: x86_64.blsmsk32 {dst = ecx, src = edx}
-# CHECK-NEXT: x86_64.blsr {dst = rdx, src = rsi}
-# CHECK-NEXT: x86_64.blsr32 {dst = edx, src = esi}
-# CHECK-NEXT: x86_64.tzcnt {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.tzcnt32 {dst = eax, src = ebx}
+# CHECK:      asm.symbol("bmi_ops", {
+# CHECK-NEXT: x86_64.andn(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.andn(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 9), #asm.phys_reg("x86_64", "GPR", 10))
+# CHECK-NEXT: x86_64.andn32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.bextr(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.bextr32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.blsi(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.blsi32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
+# CHECK-NEXT: x86_64.blsmsk(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.blsmsk32(#asm.phys_reg("x86_64", "GPR32", 1), #asm.phys_reg("x86_64", "GPR32", 2))
+# CHECK-NEXT: x86_64.blsr(#asm.phys_reg("x86_64", "GPR", 2), #asm.phys_reg("x86_64", "GPR", 6))
+# CHECK-NEXT: x86_64.blsr32(#asm.phys_reg("x86_64", "GPR32", 2), #asm.phys_reg("x86_64", "GPR32", 6))
+# CHECK-NEXT: x86_64.tzcnt(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.tzcnt32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
 
 # ENC:      [0xC4, 0xE2, 0xE0, 0xF2, 0xC1]
 # ENC:      [0xC4, 0x42, 0xB0, 0xF2, 0xC2]

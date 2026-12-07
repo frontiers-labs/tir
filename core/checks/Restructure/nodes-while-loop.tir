@@ -5,41 +5,44 @@
 // counter and memory chain cross the iteration as ports; its original
 // comparison decides repetition. With n = 0 the store never runs.
 
-module {
-  %fn_sum = func.func @sum(%0: !i32) -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    ptr.store %zero, %p
-    cfg.br ^head(%zero : !i32)
+builtin.module({
+  %fn_sum = func.func("sum", !i32, {
+    ^bb0(%0: !i32):
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    ptr.store(%zero, %p, false)
+    cfg.br(#cfg.target(^head, [%zero]))
   ^head(%i: !i32):
-    %more = cmpi %i, %0 {predicate = "slt"} : !i1
-    cfg.cond_br %more, ^body, ^exit
+    %more = builtin.cmpi(%i, %0, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%more, #cfg.target(^body, []), #cfg.target(^exit, []))
   ^body:
-    %acc = ptr.load %p : !i32
-    %next = addi %acc, %i : !i32
-    ptr.store %next, %p
-    %i1 = addi %i, %one : !i32
-    cfg.br ^head(%i1 : !i32)
+    %acc = ptr.load(%p, false) : !i32
+    %next = builtin.addi(%acc, %i, none, none) : !i32
+    ptr.store(%next, %p, false)
+    %i1 = builtin.addi(%i, %one, none, none) : !i32
+    cfg.br(#cfg.target(^head, [%i1]))
   ^exit:
-    %r = ptr.load %p : !i32
-    func.return %r
-  }
-  module_end
-}
+    %r = ptr.load(%p, false) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @sum
-// CHECK: %[[I:[0-9]+]], %[[M:[0-9]+]] = scf.loop (%[[IP:[0-9]+]] = %{{[0-9]+}}, %[[D:[0-9]+]] = %{{[0-9]+}}) {
-// CHECK-NEXT: %[[MORE:[0-9]+]] = cmpi %[[IP]], %{{[0-9]+}} {predicate = "slt"} : !i1
-// CHECK-NEXT: %[[NI:[0-9]+]], %[[ND:[0-9]+]] = scf.switch %[[MORE]] args(%[[D]]) (%[[E:[0-9]+]]) {
-// CHECK-NEXT: -> %[[IP]], %[[E]]
-// CHECK-NEXT: }
-// CHECK-NEXT: (%[[B:[0-9]+]]) {
-// CHECK-NEXT: %{{[0-9]+}}, %[[R:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[B]]) : !i32
-// CHECK: %[[S:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[R]])
+// CHECK: %{{[0-9]+}} = func.func("sum",
+// CHECK: %[[I:[0-9]+]], %[[M:[0-9]+]] = scf.loop(%{{[0-9]+}}, %{{[0-9]+}}, {
+// CHECK-NEXT: (%[[IP:[0-9]+]]: !i32, %[[D:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[MORE:[0-9]+]] = builtin.cmpi(%[[IP]], %{{[0-9]+}}, #builtin.int_pred("slt")) : !i1
+// CHECK-NEXT: %[[NI:[0-9]+]], %[[ND:[0-9]+]] = scf.switch(%[[MORE]], [], %[[D]], [{
+// CHECK-NEXT: (%[[E:[0-9]+]]: !state<memory>):
+// CHECK: -> %[[IP]], %[[E]]
+// CHECK-NEXT: }, {
+// CHECK-NEXT: (%[[B:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %{{[0-9]+}}, %[[R:[0-9]+]] = ptr.load(%{{[0-9]+}}, false, %[[B]]) : (!i32, !state<memory>)
+// CHECK: %[[S:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[R]]) : !state<memory>
 // CHECK: -> %{{[0-9]+}}, %[[S]]
-// CHECK-NEXT: }
+// CHECK-NEXT: }]) : (!i32, !state<memory>)
 // CHECK-NEXT: -> %[[MORE]], %[[NI]], %[[NI]], %[[ND]], %[[ND]]
-// CHECK-NEXT: }
-// CHECK-NEXT: %[[V:[0-9]+]], %[[VD:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[M]]) : !i32
+// CHECK-NEXT: }) : (!i32, !state<memory>)
+// CHECK-NEXT: %[[V:[0-9]+]], %[[VD:[0-9]+]] = ptr.load(%{{[0-9]+}}, false, %[[M]]) : (!i32, !state<memory>)
 // CHECK-NEXT: -> %[[V]], %[[VD]]

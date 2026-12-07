@@ -3,14 +3,15 @@
 // ptr.alloca lowers to a frame slot address, so stack load/store code reaches
 // object emission.
 
-module {
-  %fn_f = func.func @f(%0:!i32) -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %0, %p
-    %v = ptr.load %p : !i32
-    func.return %v
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%0, %p, false)
+    %v = ptr.load(%p, false) : !i32
+    func.return(some(%v), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: f:

@@ -1,15 +1,19 @@
 // RUN: tir opt --verify %s | tir opt --verify - | filecheck %s
 
-module {
-  %f = func.func @constant() -> !f64 {
-    %bits = constant {value = 9221120237041090561} : !i64
-    %value = bitcast %bits : !f64
-    func.return %value
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("constant", !f64, {
+    %bits = builtin.constant(9221120237041090561) : !i64
+    %value = builtin.bitcast(%bits) : !f64
+    func.return(some(%value), [])
+  }) : !fn<() -> !f64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @constant() -> !f64
-// CHECK-NEXT: %[[BITS:[0-9]+]] = constant {value = 9221120237041090561} : !i64
-// CHECK-NEXT: %[[VALUE:[0-9]+]] = bitcast %[[BITS]] : !f64
-// CHECK-NEXT: func.return %[[VALUE]]
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("constant", !f64, {
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(9221120237041090561) : !i64
+// CHECK-NEXT: %{{[0-9]+}} = builtin.bitcast(%{{[0-9]+}}) : !f64
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !f64>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

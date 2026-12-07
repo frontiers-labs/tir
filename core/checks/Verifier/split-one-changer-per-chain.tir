@@ -4,18 +4,19 @@
 // what a split is for. The two stores name two chains, so neither describes a
 // future for the other's memory, and the join merges what each left.
 
-module {
-  %fn_f = func.func @f(%a: !ptr.p<!i32>, %b: !ptr.p<!i32>, %v: !i32) {
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%a: !ptr.p<!i32>, %b: !ptr.p<!i32>, %v: !i32):
     %s0 = state.entry_state : !state<memory>
-    %s1, %s2 = state.split state(%s0)
-    %s3 = ptr.store %v, %a state(%s1)
-    %s4 = ptr.store %v, %b state(%s2)
-    %s5 = state.join state(%s3, %s4)
-    func.return state(%s5)
-  }
-  module_end
-}
+    %s1, %s2 = state.split(%s0) : (!state<memory>, !state<memory>)
+    %s3 = ptr.store(%v, %a, false, %s1) : !state<memory>
+    %s4 = ptr.store(%v, %b, false, %s2) : !state<memory>
+    %s5 = state.join([%s3, %s4]) : !state<memory>
+    func.return(none, [%s5])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>, !i32) -> !unit>
+  builtin.module_end
+})
 
 // CHECK: %[[A:[0-9]+]], %[[B:[0-9]+]] = state.split
-// CHECK: ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[A]])
-// CHECK: ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[B]])
+// CHECK: ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[A]]) : !state<memory>
+// CHECK: ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[B]]) : !state<memory>

@@ -5,9 +5,9 @@ define i1 @below_or_unordered(double %value) {
   ret i1 %result
 }
 
-; CHECK-LABEL: func.func @below_or_unordered
-; CHECK: %[[BITS:[0-9]+]] = constant {value = 4652007308572753920} : !i64
-; CHECK-NEXT: bitcast %[[BITS]] : !f64
-; CHECK: fp.cmp {{.*}} {predicate = "oge"}
-; CHECK: xori
-; CHECK: func.return
+; CHECK-LABEL: func.func("below_or_unordered",
+; CHECK: %[[BITS:[0-9]+]] = builtin.constant(4652007308572753920) : !i64
+; CHECK-NEXT: builtin.bitcast(%[[BITS]]) : !f64
+; CHECK: fp.cmp({{.*}}, #fp.pred("oge"))
+; CHECK: builtin.xori
+; CHECK: func.return(

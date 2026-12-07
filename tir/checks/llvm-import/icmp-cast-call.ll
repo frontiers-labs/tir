@@ -9,9 +9,9 @@ define i32 @f(i32 %a, i32 %b) {
   ret i32 %r
 }
 
-; CHECK: %{{[0-9]+}} = func.func @f
+; CHECK: %{{[0-9]+}} = func.func("f",
 ; CHECK: cmpi
-; CHECK: extui
-; CHECK: func.call %[[G:[0-9]+]](
-; CHECK: func.return
-; CHECK: %[[G]] = func.declare @g(!i32) -> !i32
+; CHECK: builtin.extui
+; CHECK: func.call(%[[G:[0-9]+]],
+; CHECK: func.return(
+; CHECK: %[[G]] = func.declare("g") : !fn<(!i32) -> !i32>

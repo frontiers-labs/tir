@@ -2,11 +2,12 @@
 
 // Undefined successors are reported in reference order.
 
-module {
-  %fn_jump = func.func @jump(%0: !i1) -> !i32 {
-    cfg.cond_br %0, ^gone, ^also_gone
-  }
-  module_end
-}
+builtin.module({
+  %fn_jump = func.func("jump", !i32, {
+    ^bb0(%0: !i1):
+    cfg.cond_br(%0, #cfg.target(^gone, []), #cfg.target(^also_gone, []))
+  }) : !fn<(!i1) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: block ^gone is referenced but never defined

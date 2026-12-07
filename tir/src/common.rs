@@ -83,8 +83,8 @@ pub fn parse_module(
             let module = tir_llvm::import_str(
                 context,
                 &input,
-                target.data_layout(context).as_ref(),
-                target.target_env().as_ref(),
+                target.data_layout(context),
+                target.target_env(context),
             )
             .map_err(|e| format!("llvm import failed: {e}"))?;
             Ok((module, true))
@@ -111,7 +111,7 @@ pub fn parse_declared_tir(context: &Context, input: &str) -> Result<ModuleOp, Bo
         let Some(arch) = env.and_then(|env| env.arch()) else {
             return Ok(None);
         };
-        let target = tir::backend::select_target(arch, None, None)?;
+        let target = tir::backend::select_target(&arch, None, None)?;
         Ok(target.data_layout(context))
     })
     .map_err(|(span, err)| format!("failed to parse input at byte {}: {err:?}", span.0).into())

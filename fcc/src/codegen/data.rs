@@ -1,27 +1,33 @@
 //! Emits global data sections from frontend definitions.
 
+use tir::backend::{
+    DataRelocOpBuilder, LiteralOpBuilder, SectionEndOpBuilder, SectionOpBuilder,
+    SymbolEndOpBuilder, SymbolOpBuilder,
+};
 use tir::builtin::ModuleOp;
 use tir::builtin::ops as b;
-use tir::{Context, InsertionPoint};
+use tir::{BlockHandle, Context, ExprView, InsertionPoint, RegionHandle};
 
-#[allow(dead_code)]
-mod data_rules {
-    include!(concat!(env!("OUT_DIR"), "/data_program.rs"));
+fn str_expr(context: &Context, s: &str) -> tir::ExprId {
+    let sym = context.intern(s);
+    context.expr(ExprView::String(sym))
+}
+
+fn empty_region(context: &Context) -> tir::RegionId {
+    let region = RegionHandle::create(context);
+    let block = BlockHandle::create(context, vec![]);
+    region.add_block(block.id());
+    region.id()
 }
 
 /// Lower frontend data definitions immediately ahead of the machine backend.
 /// String uses become addresses into `.rodata`; scalar globals become symbols
 /// in `.data`.
 pub fn lower_data(context: &Context, module: &ModuleOp) {
-    use tir::attributes::AttributeValue;
-    use tir::backend::{
-        LiteralOpBuilder, SectionEndOpBuilder, SectionOpBuilder, SymbolEndOpBuilder,
-        SymbolOpBuilder,
-    };
-
     let mut globals = Vec::new();
     let mut read_only = Vec::new();
     let mut zero_globals = Vec::new();
+    let mut to_erase = Vec::new();
 
     let module_body = module.body();
     for op_id in module_body.op_ids() {
@@ -32,6 +38,7 @@ pub fn lower_data(context: &Context, module: &ModuleOp) {
         if global.is_external() {
             continue;
         }
+        to_erase.push(op_id);
         let align = global
             .align()
             .expect("a global definition carries an alignment");
@@ -63,99 +70,79 @@ pub fn lower_data(context: &Context, module: &ModuleOp) {
         }
     }
 
-    if !globals.is_empty() || !read_only.is_empty() || !zero_globals.is_empty() {
-        let mut db = context.database_mut();
-        let mut program =
-            data_rules::Program::load_local(&mut db, &[]).expect("load data lowering");
-        program
-            .insert_lower_module_body((data_rules::BlockId::from_raw(module_body.id().number()),))
-            .expect("seed module body");
-        program
-            .erase_defined_globals()
-            .expect("erase defined globals");
-        program.rebuild().expect("rebuild after global erase");
+    for op_id in to_erase {
+        context.builder().erase_operation(op_id);
     }
 
     emit_data_section(context, &module_body, ".data", globals);
     emit_data_section(context, &module_body, ".rodata", read_only);
 
     if !zero_globals.is_empty() {
+        let sec_region = empty_region(context);
         let section = SectionOpBuilder::new(context)
-            .attr("name", AttributeValue::Str(".bss".to_string().into()))
-            .at(InsertionPoint::Block {
+            .str(".bss")
+            .region(sec_region)
+            .build(InsertionPoint::Block {
                 block: module_body.id(),
                 position: module_body.len().saturating_sub(1),
-            })
-            .build();
+            });
         for (name, size, align, binding) in zero_globals {
+            let sym_region = empty_region(context);
             let symbol = SymbolOpBuilder::new(context)
-                .attr("name", AttributeValue::Str(name.into()))
-                .attr("binding", AttributeValue::Str(binding.to_string().into()))
-                .attr("kind", AttributeValue::Str("object".to_string().into()))
-                .attr("align", AttributeValue::UInt(align))
-                .at(section.body().end())
-                .build();
+                .str(&name)
+                .region(sym_region)
+                .meta("binding", str_expr(context, binding))
+                .meta("kind", str_expr(context, "object"))
+                .meta("align", context.expr(ExprView::Int(align as i64)))
+                .build(section.body().end());
             LiteralOpBuilder::new(context)
-                .kind("space")
-                .attr("value", AttributeValue::Int(size as i64))
-                .at(symbol.body().end())
-                .build();
-            SymbolEndOpBuilder::new(context)
-                .at(symbol.body().end())
-                .build();
+                .str("space")
+                .int(size as i64)
+                .build(symbol.body().end());
+            SymbolEndOpBuilder::new(context).build(symbol.body().end());
         }
-        SectionEndOpBuilder::new(context)
-            .at(section.body().end())
-            .build();
+        SectionEndOpBuilder::new(context).build(section.body().end());
     }
 }
 
 fn emit_data_section(
     context: &Context,
-    module_body: &tir::BlockHandle,
+    module_body: &BlockHandle,
     name: &str,
     definitions: Vec<DataSymbol>,
 ) {
-    use tir::attributes::AttributeValue;
-    use tir::backend::{
-        DataRelocOpBuilder, LiteralOpBuilder, SectionEndOpBuilder, SectionOpBuilder,
-        SymbolEndOpBuilder, SymbolOpBuilder,
-    };
-
     if definitions.is_empty() {
         return;
     }
     let byte = |value: u8, insertion| {
         LiteralOpBuilder::new(context)
-            .kind("byte")
-            .attr("value", AttributeValue::Int(i64::from(value)))
-            .at(insertion)
-            .build()
+            .str("byte")
+            .int(i64::from(value))
+            .build(insertion)
     };
+    let sec_region = empty_region(context);
     let section = SectionOpBuilder::new(context)
-        .attr("name", AttributeValue::Str(name.to_string().into()))
-        .at(InsertionPoint::Block {
+        .str(name)
+        .region(sec_region)
+        .build(InsertionPoint::Block {
             block: module_body.id(),
             position: module_body.len().saturating_sub(1),
-        })
-        .build();
+        });
     for (name, bytes, mut relocations, align, binding) in definitions {
+        let sym_region = empty_region(context);
         let symbol = SymbolOpBuilder::new(context)
-            .attr("name", AttributeValue::Str(name.into()))
-            .attr("binding", AttributeValue::Str(binding.to_string().into()))
-            .attr("kind", AttributeValue::Str("object".to_string().into()))
-            .attr("align", AttributeValue::UInt(align))
-            .at(section.body().end())
-            .build();
+            .str(&name)
+            .region(sym_region)
+            .meta("binding", str_expr(context, binding))
+            .meta("kind", str_expr(context, "object"))
+            .meta("align", context.expr(ExprView::Int(align as i64)))
+            .build(section.body().end());
         if let (true, Some(text)) = (relocations.is_empty(), c_string(&bytes)) {
             LiteralOpBuilder::new(context)
-                .kind("asciz")
-                .attr("value", AttributeValue::Str(text.into()))
-                .at(symbol.body().end())
-                .build();
-            SymbolEndOpBuilder::new(context)
-                .at(symbol.body().end())
-                .build();
+                .str("asciz")
+                .str(&text)
+                .build(symbol.body().end());
+            SymbolEndOpBuilder::new(context).build(symbol.body().end());
             continue;
         }
         relocations.sort_by_key(|relocation| relocation.0);
@@ -165,23 +152,18 @@ fn emit_data_section(
                 byte(value, symbol.body().end());
             }
             DataRelocOpBuilder::new(context)
-                .symbol(target)
-                .width(width)
-                .addend(addend)
-                .at(symbol.body().end())
-                .build();
+                .str(&target)
+                .int(width as i64)
+                .int(addend)
+                .build(symbol.body().end());
             cursor = (offset + width) as usize;
         }
         for &value in &bytes[cursor..] {
             byte(value, symbol.body().end());
         }
-        SymbolEndOpBuilder::new(context)
-            .at(symbol.body().end())
-            .build();
+        SymbolEndOpBuilder::new(context).build(symbol.body().end());
     }
-    SectionEndOpBuilder::new(context)
-        .at(section.body().end())
-        .build();
+    SectionEndOpBuilder::new(context).build(section.body().end());
 }
 
 fn c_string(bytes: &[u8]) -> Option<String> {

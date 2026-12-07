@@ -178,7 +178,7 @@ mod isa {
         pointer_bits: |_| 64,
         abis: x86_64_abis,
         sources: super::MODEL_CHECK_SOURCES,
-        isel: |root| isel_generated::run(isel_generated::OperationId::from_raw(root.number())),
+        isel: &isel_generated::ISEL_TABLE,
 
         fn unaligned_scalar_bytes(&self) -> &'static [u32] {
             &[1, 2, 4, 8]
@@ -200,10 +200,8 @@ mod isa {
             Some(<RetOp as tir::Operation>::native_identity())
         }
 
-        fn native_call(&self) -> Option<tir::backend::target::NativeCall> {
-            use tir::Operation;
-            use tir::attributes::AttributeValue::Int;
-            use tir::backend::phys_attr;
+        fn native_call(&self, context: &tir::Context) -> Option<tir::backend::target::NativeCall> {
+            use tir::backend::phys_expr;
             use tir::backend::target::{
                 AbiInstruction, IndirectCallInstruction, NativeCall, SymbolInstruction, VectorCountInstruction,
             };
@@ -212,7 +210,10 @@ mod isa {
             let adjustment = i64::from(abi.stack.align - abi.stack.slot_size);
             let stack_adjust = |kind| AbiInstruction {
                 kind,
-                operands: vec![("dst", phys_attr(abi.sp)), ("imm", Int(adjustment))],
+                operands: vec![
+                    ("dst", phys_expr(context, abi.sp)),
+                    ("imm", context.expr(tir::ExprView::Int(adjustment))),
+                ],
             };
             let integer_result = abi
                 .rets
@@ -239,7 +240,10 @@ mod isa {
                 vector_count: Some(VectorCountInstruction {
                     instruction: AbiInstruction {
                         kind: MovImm32Op::native_identity(),
-                        operands: vec![("dst", phys_attr((RegClass::GPR32.id(), integer_result.1)))],
+                        operands: vec![(
+                            "dst",
+                            phys_expr(context, (RegClass::GPR32.id(), integer_result.1)),
+                        )],
                     },
                     count_operand: "imm",
                 }),
@@ -248,7 +252,6 @@ mod isa {
         }
 
         fn native_branches(&self) -> Option<tir::backend::target::NativeBranches> {
-            use tir::Operation;
             use tir::backend::target::{NativeBranches, SymbolInstruction};
             Some(NativeBranches {
                 jump: SymbolInstruction { kind: JmpOp::native_identity(), symbol_operand: "imm" },
@@ -257,7 +260,6 @@ mod isa {
         }
 
         fn stack_address(&self) -> Option<tir::backend::target::StackAddress> {
-            use tir::Operation;
             Some(tir::backend::target::StackAddress {
                 kind: LeaBaseDispOp::native_identity(),
                 store: MovStoreDispOp::native_identity(),
@@ -273,7 +275,6 @@ mod isa {
             class: tir::backend::regalloc::RegClassId,
             signed: bool,
         ) -> Option<(tir::backend::target::RegisterCopy, tir::backend::PhysReg)> {
-            use tir::Operation;
             let kind = match (class, signed) {
                 (class, false) if class == RegClass::GPR8.id() => Movzx8To32Op::native_identity(),
                 (class, true) if class == RegClass::GPR8.id() => Movsx8To32Op::native_identity(),
@@ -292,7 +293,6 @@ mod isa {
         }
 
         fn parallel_copy_stack(&self) -> Option<tir::backend::target::ParallelCopyStack> {
-            use tir::Operation;
             use tir::backend::target::{ParallelCopyStack, StackCopyAccess};
 
             let access = |class, save, restore| StackCopyAccess {
@@ -325,7 +325,6 @@ mod isa {
             &self,
             class: tir::backend::regalloc::RegClassId,
         ) -> Option<tir::backend::target::RegisterCopy> {
-            use tir::Operation;
             let kind = if class == RegClass::GPR8.id() {
                 Mov8Op::native_identity()
             } else if class == RegClass::GPR16.id() {

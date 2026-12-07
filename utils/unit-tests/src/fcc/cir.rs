@@ -26,30 +26,33 @@ fn roundtrip(module: &str) -> String {
 
 #[test]
 fn variadic_call_checks_only_the_fixed_prefix() {
-    for (case, params, args, verifies) in [
+    for (case, params, fn_params, args, verifies) in [
         (
             "an extra argument",
             "%0: !ptr.p, %1: !i32",
-            "%0, %1 : !ptr.p, !i32",
+            "!ptr.p, !i32",
+            "%0, %1",
             true,
         ),
-        ("an empty tail", "%0: !ptr.p", "%0 : !ptr.p", true),
+        ("an empty tail", "%0: !ptr.p", "!ptr.p", "%0", true),
         (
             "a mismatched fixed prefix",
             "%0: !i64, %1: !i32",
-            "%0, %1 : !i64, !i32",
+            "!i64, !i32",
+            "%0, %1",
             false,
         ),
     ] {
         let result = verify(&format!(
-            r#"module {{
-  %fn_printf = func.declare @printf(!ptr.p, !cir.varargs) -> !i32
-  %fn_caller = func.func @caller({params}) -> !i32 {{
-    %r = func.call %fn_printf({args}) -> !i32
-    func.return %r
-  }}
-  module_end
-}}"#
+            r#"builtin.module({{
+  %fn_printf = func.declare("printf") : !fn<(!ptr.p, !cir.varargs) -> !i32>
+  %fn_caller = func.func("caller", !i32, {{
+  ^bb0({params}):
+    %r = func.call(%fn_printf, {args}) : !i32
+    func.return(some(%r), [])
+  }}) : !fn<({fn_params}) -> !i32>
+  builtin.module_end
+}})"#
         ));
         assert_eq!(result.is_ok(), verifies, "{case}: {result:?}");
     }
@@ -58,65 +61,64 @@ fn variadic_call_checks_only_the_fixed_prefix() {
 #[test]
 fn loop_syntax_round_trips() {
     let printed = roundtrip(
-        r#"module {
-  %fn_loops = func.func @loops(%0: !i1) -> !i32 {
-    %1 = ptr.alloca {size = 4, align = 4} : !ptr.p
-    cir.for cond {
-      %2 = ptr.load %1 : !i32
-      %3 = constant {value = 3} : !i32
-      %4 = cmpi %2, %3 {predicate = "slt"} : !i1
-      cir.condition %4
-    } step {
-      %5 = ptr.load %1 : !i32
-      %6 = constant {value = 1} : !i32
-      %7 = addi %5, %6 : !i32
-      ptr.store %7, %1
+        r#"builtin.module({
+  %fn_loops = func.func("loops", !i32, {
+  ^bb0(%0: !i1):
+    %1, %m0 = ptr.alloca(4, 4) : (!ptr.p, !state<memory>)
+    cir.for({
+      %2, %m1 = ptr.load(%1, false, %m0) : (!i32, !state<memory>)
+      %3 = builtin.constant(3) : !i32
+      %4 = builtin.cmpi(%2, %3, #builtin.int_pred("slt")) : !i1
+      cir.condition(%4)
+    }, {
+      %5, %m2 = ptr.load(%1, false, %m0) : (!i32, !state<memory>)
+      %6 = builtin.constant(1) : !i32
+      %7 = builtin.addi(%5, %6, none, none) : !i32
+      %m3 = ptr.store(%7, %1, false, %m2) : !state<memory>
       cir.yield
-    } body {
+    }, {
       cir.yield
-    }
-    cir.while cond {
-      cir.condition %0
-    } body {
+    })
+    cir.while({
+      cir.condition(%0)
+    }, {
       cir.break
-    }
-    cir.do body {
+    })
+    cir.do({
       cir.continue
-    } cond {
-      cir.condition %0
-    }
-    %8 = ptr.load %1 : !i32
-    func.return %8
-  }
-  module_end
-}"#,
+    }, {
+      cir.condition(%0)
+    })
+    %8, %m4 = ptr.load(%1, false, %m0) : (!i32, !state<memory>)
+    func.return(some(%8), [%m4])
+  }) : !fn<(!i1) -> !i32>
+  builtin.module_end
+})"#,
     );
-    assert!(printed.contains("cir.for cond {"), "{printed}");
-    assert!(printed.contains(" step {"), "{printed}");
-    assert!(printed.contains(" body {"), "{printed}");
-    assert!(printed.contains("cir.while cond {"), "{printed}");
-    assert!(printed.contains("cir.do body {"), "{printed}");
-    assert!(printed.contains(" cond {"), "{printed}");
+    assert!(printed.contains("cir.for("), "{printed}");
+    assert!(printed.contains("cir.while("), "{printed}");
+    assert!(printed.contains("cir.do("), "{printed}");
 }
 
 #[test]
 fn loop_regions_admit_multiple_blocks() {
     roundtrip(
-        r#"module {
-  %fn_spin = func.func @spin(%0: !i1) {
-    cir.while cond {
-      cfg.cond_br %0, ^bb1, ^bb2
-      ^bb1:
-      cfg.br ^bb2
-      ^bb2:
-      cir.condition %0
-    } body {
+        r#"builtin.module({
+  %fn_spin = func.func("spin", !unit, {
+  ^bb0(%0: !i1):
+    cir.while({
+      cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
+    ^bb1:
+      cfg.br(#cfg.target(^bb2, []))
+    ^bb2:
+      cir.condition(%0)
+    }, {
       cir.yield
-    }
-    func.return
-  }
-  module_end
-}"#,
+    })
+    func.return(none, [])
+  }) : !fn<(!i1) -> !unit>
+  builtin.module_end
+})"#,
     );
 }
 
@@ -150,36 +152,33 @@ fn loop_regions_reject_a_misplaced_terminator() {
     }
 }
 
-const LABELED_LOOPS: &str = r#"module {
-  %fn_main = func.func @main() {
-    cir.while {label = "outer"} cond {
-      %0 = constant {value = 1} : !i1
-      cir.condition %0
-    } body {
-      cir.for cond {
-        %1 = constant {value = 1} : !i1
-        cir.condition %1
-      } step {
+const LABELED_LOOPS: &str = r#"builtin.module({
+  %fn_main = func.func("main", !unit, {
+    cir.while({
+      %0 = builtin.constant(1) : !i1
+      cir.condition(%0)
+    }, {
+      cir.for({
+        %1 = builtin.constant(1) : !i1
+        cir.condition(%1)
+      }, {
         cir.yield
-      } body {
+      }, {
         cir.break
-      }
-      cir.continue {label = "outer"}
-    }
-    func.return
-  }
-  module_end
-}"#;
+      })
+      cir.continue @{label = "outer"}
+    }) @{label = "outer"}
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})"#;
 
 #[test]
 fn a_loop_label_round_trips() {
     let printed = roundtrip(LABELED_LOOPS);
+    assert!(printed.contains(r#"@{label = "outer"}"#), "{printed}");
     assert!(
-        printed.contains("cir.while {label = \"outer\"} cond {"),
-        "{printed}"
-    );
-    assert!(
-        printed.contains("cir.continue {label = \"outer\"}"),
+        printed.contains(r#"cir.continue @{label = "outer"}"#),
         "{printed}"
     );
 }

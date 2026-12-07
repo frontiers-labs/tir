@@ -5,12 +5,13 @@
 // CHECK: .section .bss
 // CHECK: scratch:
 
-module {
-  %counter = global @counter align 4 bytes [42, 0, 0, 0]
-  %scratch = global private @scratch size 8 align 8 section ".bss"
-  %fn_read = func.func @read() -> !i32 {
-    %0 = ptr.load %counter : !i32
-    func.return %0
-  }
-  module_end
-}
+builtin.module({
+  %counter = builtin.global("counter") : !ptr.p @{bytes = [42, 0, 0, 0], align = 4}
+  %scratch = builtin.global("scratch") : !ptr.p @{size = 8, align = 8, sym_visibility = "private", section = ".bss"}
+  %fn_read = func.func("read", !i32, {
+    ^bb0:
+    %0 = ptr.load(%counter, false) : !i32
+    func.return(some(%0), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

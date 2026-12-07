@@ -14,6 +14,8 @@ void call(void)
     takes_ptrdiff(100);
 }
 
-// CHECK-LABEL: func.func @call
-// CHECK: func.call {{.*}}!i64
-// CHECK: func.call {{.*}}!i64
+// CHECK: %[[S:[0-9]+]] = func.declare("takes_size") : !fn<(!i64) -> !unit>
+// CHECK: %[[P:[0-9]+]] = func.declare("takes_ptrdiff") : !fn<(!i64) -> !unit>
+// CHECK-LABEL: func.func("call",
+// CHECK: func.call(%[[S]],
+// CHECK: func.call(%[[P]],

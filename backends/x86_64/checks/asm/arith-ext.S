@@ -21,22 +21,22 @@ arith_ext:
 	movabs rax, 81985529216486895
 	movabs r9, 2
 
-# CHECK:      asm.symbol {name = "arith_ext"}
-# CHECK-NEXT: x86_64.neg {dst = rax}
-# CHECK-NEXT: x86_64.not {dst = rcx}
-# CHECK-NEXT: x86_64.sub_imm {dst = rax, imm = 42}
-# CHECK-NEXT: x86_64.cmp_imm {dst = rbx, imm = 7}
-# CHECK-NEXT: x86_64.test_imm {dst = rdx, imm = 5}
-# CHECK-NEXT: x86_64.imul_wide {dst = rbx}
-# CHECK-NEXT: x86_64.shl_cl {dst = rax}
-# CHECK-NEXT: x86_64.shr_cl {dst = r8}
-# CHECK-NEXT: x86_64.sar_cl {dst = rdx}
-# CHECK-NEXT: x86_64.rol {dst = rax, imm = 3}
-# CHECK-NEXT: x86_64.ror {dst = rbx, imm = 2}
-# CHECK-NEXT: x86_64.movzx8 {dst = rax, src = bl}
-# CHECK-NEXT: x86_64.movzx16 {dst = rcx, src = dx}
-# CHECK-NEXT: x86_64.movsx8 {dst = rax, src = bl}
-# CHECK-NEXT: x86_64.movsx16 {dst = rcx, src = dx}
-# CHECK-NEXT: x86_64.movsxd {dst = rax, src = ebx}
-# CHECK-NEXT: x86_64.movabs {dst = rax, imm = 81985529216486895}
-# CHECK-NEXT: x86_64.movabs {dst = r9, imm = 2}
+# CHECK:      asm.symbol("arith_ext", {
+# CHECK-NEXT: x86_64.neg(#asm.phys_reg("x86_64", "GPR", 0))
+# CHECK-NEXT: x86_64.not(#asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.sub_imm(#asm.phys_reg("x86_64", "GPR", 0), 42)
+# CHECK-NEXT: x86_64.cmp_imm(#asm.phys_reg("x86_64", "GPR", 3), 7)
+# CHECK-NEXT: x86_64.test_imm(#asm.phys_reg("x86_64", "GPR", 2), 5)
+# CHECK-NEXT: x86_64.imul_wide(#asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.shl_cl(#asm.phys_reg("x86_64", "GPR", 0))
+# CHECK-NEXT: x86_64.shr_cl(#asm.phys_reg("x86_64", "GPR", 8))
+# CHECK-NEXT: x86_64.sar_cl(#asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.rol(#asm.phys_reg("x86_64", "GPR", 0), 3)
+# CHECK-NEXT: x86_64.ror(#asm.phys_reg("x86_64", "GPR", 3), 2)
+# CHECK-NEXT: x86_64.movzx8(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR8", 3))
+# CHECK-NEXT: x86_64.movzx16(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR16", 2))
+# CHECK-NEXT: x86_64.movsx8(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR8", 3))
+# CHECK-NEXT: x86_64.movsx16(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR16", 2))
+# CHECK-NEXT: x86_64.movsxd(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR32", 3))
+# CHECK-NEXT: x86_64.movabs(#asm.phys_reg("x86_64", "GPR", 0), 81985529216486895)
+# CHECK-NEXT: x86_64.movabs(#asm.phys_reg("x86_64", "GPR", 9), 2)

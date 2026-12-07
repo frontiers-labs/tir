@@ -1,13 +1,14 @@
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
-module {
-  %fn_shl = func.func @shl(%value: !i32) -> !i32 {
-    %count = constant {value = 2} : !i32
-    %result = shli %value, %count : !i32
-    func.return %result
-  }
-  module_end
-}
+builtin.module({
+  %fn_shl = func.func("shl", !i32, {
+    ^bb0(%value: !i32):
+    %count = builtin.constant(2) : !i32
+    %result = builtin.shli(%value, %count) : !i32
+    func.return(some(%result), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: x86_64.shl32 {{.*}}imm = 2
+// CHECK: x86_64.shl32(%{{[0-9]+}}, 2)
 // CHECK-NOT: x86_64.shl_cl

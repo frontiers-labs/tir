@@ -1,23 +1,31 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-module {
-  %fn_make_large = func.declare @make_large(!ptr.p, !i64) -> !unit
-  %fn_make_large_impl = func.func @make_large_impl(%0: !ptr.p, %1: !i64) result_address {
-    ptr.store %1, %0
-    func.return
-  }
-  %fn_caller = func.func @caller(%0: !ptr.p, %1: !i64) {
-    func.call %fn_make_large(%0, %1 : !ptr.p, !i64) result_address
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_make_large = func.declare("make_large") : !fn<(!ptr.p, !i64) -> !unit>
+  %fn_make_large_impl = func.func("make_large_impl", !unit, {
+    ^bb0(%0: !ptr.p, %1: !i64):
+    ptr.store(%1, %0, false)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !i64) -> !unit> @{result_address = true}
+  %fn_caller = func.func("caller", !unit, {
+    ^bb0(%0: !ptr.p, %1: !i64):
+    func.call(%fn_make_large, %0, %1, []) @{result_address = true}
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !i64) -> !unit>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.declare @make_large(!ptr.p, !i64) -> !unit
-// CHECK: %{{[0-9]+}} = func.func @make_large_impl(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64) result_address {
-// CHECK-NEXT: ptr.store
-// CHECK-NEXT: func.return
-// CHECK-NEXT: }
-// CHECK: %{{[0-9]+}} = func.func @caller(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64) {
-// CHECK-NEXT: func.call %{{[0-9]+}}(%{{[0-9]+}}, %{{[0-9]+}} : !ptr.p, !i64) result_address
-// CHECK-NEXT: func.return
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.declare("make_large") : !fn<(!ptr.p, !i64) -> !unit>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("make_large_impl", !unit, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false)
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !i64) -> !unit> @{result_address = true}
+// CHECK-NEXT: %{{[0-9]+}} = func.func("caller", !unit, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64):
+// CHECK-NEXT: func.call(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, []) @{result_address = true}
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !i64) -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

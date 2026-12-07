@@ -131,6 +131,7 @@ impl Spellings {
         keys.get(prefix).copied()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_variadic_tail(&self, ty: TypeId) -> bool {
         self.terms.is_variadic_tail(ty)
     }
@@ -211,6 +212,13 @@ fn parse_generic_arg(
     context: &Context,
 ) -> Result<TypeArg, (Span, Error)> {
     use crate::parse::common::Cursor;
+    if parser.parse_token("$") {
+        let index = parser
+            .parse_number()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
+        return Ok(TypeArg::Var(index));
+    }
     if let Some(arg) = parser.parse_type_arg(context)? {
         return Ok(arg);
     }

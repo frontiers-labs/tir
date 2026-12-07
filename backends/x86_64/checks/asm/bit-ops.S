@@ -8,11 +8,11 @@ bit_tests:
 	btr rcx, rdx
 	btc rcx, rdx
 
-# CHECK:      asm.symbol {name = "bit_tests"}
-# CHECK-NEXT: x86_64.bt {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.bts {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.btr {dst = rcx, src = rdx}
-# CHECK-NEXT: x86_64.btc {dst = rcx, src = rdx}
+# CHECK:      asm.symbol("bit_tests", {
+# CHECK-NEXT: x86_64.bt(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.bts(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.btr(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.btc(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
 
 # ENC:      [0x48, 0x0F, 0xA3, 0xD8]
 # ENC:      [0x48, 0x0F, 0xAB, 0xD8]

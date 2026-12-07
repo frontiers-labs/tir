@@ -22,8 +22,15 @@ pub fn typed_for(source: &str, march: &str) -> fcc::sema::TypedAst {
     let context = fcc_context();
     let target = fcc::sema::TargetProfile::for_target(&context, march, machine.as_ref()).unwrap();
     let layout = target.layout_spec(&context, machine.as_ref()).unwrap();
-    fcc::sema::analyze_with_target(&context, ast, options, target, layout, machine.target_env())
-        .expect("sema")
+    fcc::sema::analyze_with_target(
+        &context,
+        ast,
+        options,
+        target,
+        layout,
+        machine.target_env(&context),
+    )
+    .expect("sema")
 }
 
 pub fn fcc_context() -> tir::Context {

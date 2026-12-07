@@ -136,6 +136,8 @@ pub enum ConstVal {
     NodeOptionNone,
     /// Empty `List<Node>` (`[]`).
     EmptyNodeList,
+    /// Index into [`Program::extern_slots`] (runtime-bound opaque host value).
+    ExternSlot(u32),
 }
 
 /// Operand term evaluated inside VM query guards, lookups, actions, and schedules.
@@ -182,6 +184,13 @@ pub enum VmGuard {
         assumptions: Vec<VmTerm>,
         /// Required verdict (`Sat`, `Unsat`, or `Valid`).
         expect: SmtExpect,
+    },
+    /// Succeeds when no live row exists in `ctor` matching `keys` (stratified negation).
+    NotExists {
+        /// Relation or constructor partition to probe.
+        ctor: CtorId,
+        /// Key terms matching `ctor`'s `key_types`.
+        keys: Vec<VmTerm>,
     },
 }
 
@@ -629,6 +638,8 @@ pub struct Program {
     pub ints: Vec<i64>,
     /// Interned UTF-8 string constant pool referenced by [`ConstVal::StrPool`].
     pub strings: Vec<String>,
+    /// Runtime-bound opaque host values referenced by [`ConstVal::ExternSlot`].
+    pub extern_slots: Vec<u32>,
     /// Declared e-graph table schemas indexed by [`TableId`].
     pub tables: Vec<TableDecl>,
     /// Optimized ruleset plans indexed by [`RulesetId`].
@@ -656,6 +667,7 @@ impl Program {
         for s in &self.strings {
             w.str(s);
         }
+        w.u32(self.extern_slots.len() as u32);
         w.u32(self.tables.len() as u32);
         for t in &self.tables {
             encode_table(&mut w, t);
@@ -697,6 +709,8 @@ impl Program {
         for _ in 0..n_strings {
             strings.push(r.str()?);
         }
+        let n_extern_slots = r.u32()? as usize;
+        let extern_slots = vec![0u32; n_extern_slots];
         let n_tables = r.u32()? as usize;
         let mut tables = Vec::with_capacity(n_tables);
         for _ in 0..n_tables {
@@ -724,6 +738,7 @@ impl Program {
         let prog = Self {
             ints,
             strings,
+            extern_slots,
             tables,
             rulesets,
             n_schedule_regs,
@@ -732,6 +747,19 @@ impl Program {
         };
         prog.validate()?;
         Ok(prog)
+    }
+
+    /// Binds runtime host values to [`Self::extern_slots`].
+    pub fn bind_extern_slots(&mut self, slots: &[u32]) -> Result<(), Error> {
+        if slots.len() != self.extern_slots.len() {
+            return Err(Error::InvalidBytecode(format!(
+                "expected {} extern slots, got {}",
+                self.extern_slots.len(),
+                slots.len()
+            )));
+        }
+        self.extern_slots.copy_from_slice(slots);
+        Ok(())
     }
 
     /// Validates all internal table, constructor, extern, ruleset, pool, and node indices.
@@ -950,6 +978,9 @@ impl Program {
             ConstVal::StrPool(i) if (i as usize) >= self.strings.len() => Err(
                 Error::InvalidBytecode("string pool index out of bounds".into()),
             ),
+            ConstVal::ExternSlot(i) if (i as usize) >= self.extern_slots.len() => Err(
+                Error::InvalidBytecode("extern slot index out of bounds".into()),
+            ),
             _ => Ok(()),
         }
     }
@@ -996,6 +1027,21 @@ impl Program {
                 self.validate_term(query, n_regs)?;
                 for a in assumptions {
                     self.validate_term(a, n_regs)?;
+                }
+                Ok(())
+            }
+            VmGuard::NotExists { ctor, keys } => {
+                let cd = td
+                    .ctors
+                    .get(ctor.0 as usize)
+                    .ok_or_else(|| Error::InvalidBytecode("NotExists ctor out of bounds".into()))?;
+                if keys.len() != cd.key_types.len() {
+                    return Err(Error::InvalidBytecode(
+                        "NotExists key arity mismatch".into(),
+                    ));
+                }
+                for k in keys {
+                    self.validate_term(k, n_regs)?;
                 }
                 Ok(())
             }
@@ -1688,6 +1734,10 @@ fn encode_const(w: &mut Writer, cv: ConstVal) {
         }
         ConstVal::NodeOptionNone => w.u8(5),
         ConstVal::EmptyNodeList => w.u8(6),
+        ConstVal::ExternSlot(i) => {
+            w.u8(7);
+            w.u32(i);
+        }
     }
 }
 
@@ -1700,6 +1750,7 @@ fn decode_const(r: &mut Reader<'_>) -> Result<ConstVal, Error> {
         4 => Ok(ConstVal::ScalarOptionSome(r.u32()?)),
         5 => Ok(ConstVal::NodeOptionNone),
         6 => Ok(ConstVal::EmptyNodeList),
+        7 => Ok(ConstVal::ExternSlot(r.u32()?)),
         t => Err(Error::InvalidBytecode(format!("invalid ConstVal tag {t}"))),
     }
 }
@@ -1808,6 +1859,14 @@ fn encode_guard(w: &mut Writer, g: &VmGuard) {
             }
             w.u8(*expect as u8);
         }
+        VmGuard::NotExists { ctor, keys } => {
+            w.u8(5);
+            w.u32(ctor.0);
+            w.u32(keys.len() as u32);
+            for k in keys {
+                encode_term(w, k);
+            }
+        }
     }
 }
 
@@ -1843,6 +1902,15 @@ fn decode_guard(r: &mut Reader<'_>) -> Result<VmGuard, Error> {
                 assumptions,
                 expect,
             })
+        }
+        5 => {
+            let ctor = CtorId(r.u32()?);
+            let n = r.u32()? as usize;
+            let mut keys = Vec::with_capacity(n);
+            for _ in 0..n {
+                keys.push(decode_term(r)?);
+            }
+            Ok(VmGuard::NotExists { ctor, keys })
         }
         t => Err(Error::InvalidBytecode(format!("invalid VmGuard tag {t}"))),
     }

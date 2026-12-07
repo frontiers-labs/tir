@@ -1,17 +1,19 @@
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
-module {
-  %fn_roundtrip = func.func @roundtrip(%0: !f64) -> !f64 {
-    %1 = ptr.alloca {size = 8, align = 8} : !ptr.p<!f64>
-    ptr.store %0, %1
-    %2 = ptr.load %1 : !f64
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_roundtrip = func.func("roundtrip", !f64, {
+    ^bb0(%0: !f64):
+    %1 = ptr.alloca(8, 8) : !ptr.p<!f64>
+    ptr.store(%0, %1, false)
+    %2 = ptr.load(%1, false) : !f64
+    func.return(some(%2), [])
+  }) : !fn<(!f64) -> !f64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @roundtrip(%[[V0:[0-9]+]]: !f64) -> !f64
+// CHECK-LABEL: func.func("roundtrip",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !f64):
 // CHECK: %[[V1:[0-9]+]] = ptr.alloca
-// CHECK: arm64.store_float_double %[[V0]], %[[V1]] {imm = 0}
-// CHECK: %[[V2:[0-9]+]] = arm64.load_float_double %[[V1]] {imm = 0} : !arm64.FPR64
-// CHECK: func.return %[[V2]]
+// CHECK: arm64.store_float_double(%[[V0]], %[[V1]], 0)
+// CHECK: %[[V2:[0-9]+]] = arm64.load_float_double(%[[V1]], 0) : !arm64.FPR64
+// CHECK: func.return(some(%[[V2]]), [])

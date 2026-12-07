@@ -4,18 +4,20 @@
 // control-flow graph from its entry, and a block it never reaches is not part of
 // the structure it builds: the block and everything it held go.
 
-module {
-  %fn_f = func.func @f(%a: !i32) -> !i32 {
-    cfg.br ^bb2
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%a: !i32):
+    cfg.br(#cfg.target(^bb2, []))
   ^bb1:
-    %0 = constant {value = 3} : !i32
-    func.return %0
+    %0 = builtin.constant(3) : !i32
+    func.return(some(%0), [])
   ^bb2:
-    func.return %a
-  }
-  module_end
-}
+    func.return(some(%a), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%[[A:[0-9]+]]: !i32)
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: (%[[A:[0-9]+]]: !i32):
 // CHECK-NOT: constant
 // CHECK-NEXT: -> %[[A]]

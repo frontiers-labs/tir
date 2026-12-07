@@ -3,17 +3,18 @@
 // The call publishes a state of its own, so the load no longer reads the one the
 // store left and cannot take its value.
 
-module {
-  %fn_g = func.declare @g() -> !unit
-  %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !i32) -> !i32 {
+builtin.module({
+  %fn_g = func.declare("g") : !fn<() -> !unit>
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !i32):
     %2 = state.entry_state : !state<memory>
-    %3 = ptr.store %1, %0 state(%2)
-    %4 = func.call %fn_g() state(%3)
-    %5 = ptr.load %0 state(%4) : !i32
-    func.return %5
-  }
-  module_end
-}
+    %3 = ptr.store(%1, %0, false, %2) : !state<memory>
+    %4 = func.call(%fn_g, [], %3) : !state<memory>
+    %5 = ptr.load(%0, false, %4) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
 // CHECK: ptr.load

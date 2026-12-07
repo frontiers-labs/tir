@@ -4,9 +4,10 @@
 
 // A noalias entry names an argument by index; there is no argument 1 here.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p) noalias [1] {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !ptr.p):
+    func.return(none, [])
+  }) : !fn<(!ptr.p) -> !unit> @{noalias = [1]}
+  builtin.module_end
+})

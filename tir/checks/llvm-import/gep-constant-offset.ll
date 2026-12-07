@@ -1,40 +1,42 @@
 ; RUN: tir llvm-import %s | tir opt --verify | filecheck %s
 
-; CHECK: module {
-; CHECK-NEXT: %{{[0-9]+}} = func.func @constant_gep() -> !i32 {
-; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca {size = 16, align = 4} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = constant {value = 8} : !i64
-; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd %{{[0-9]+}}, %{{[0-9]+}} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = ptr.load %{{[0-9]+}} : !i32
-; CHECK-NEXT: func.return %{{[0-9]+}}
-; CHECK-NEXT: }
-; CHECK: func.func @signed_narrow_gep() -> !i32 {
-; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca {size = 16, align = 4} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = constant {value = -4} : !i64
-; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd %{{[0-9]+}}, %{{[0-9]+}} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = ptr.load %{{[0-9]+}} : !i32
-; CHECK-NEXT: func.return %{{[0-9]+}}
-; CHECK-NEXT: }
-; CHECK: func.func @wrapped_gep() -> !i32 {
-; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca {size = 4, align = 4} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = ptr.load %{{[0-9]+}} : !i32
-; CHECK-NEXT: func.return %{{[0-9]+}}
-; CHECK-NEXT: }
-; CHECK: func.func @unit_scale_gep(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64) -> !ptr.p {
-; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd %{{[0-9]+}}, %{{[0-9]+}} : !ptr.p
-; CHECK-NEXT: func.return %{{[0-9]+}}
-; CHECK-NEXT: }
-; CHECK: func.func @mixed_gep(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64) -> !i32 {
-; CHECK-NEXT: %{{[0-9]+}} = constant {value = 8} : !i64
-; CHECK-NEXT: %{{[0-9]+}} = muli %{{[0-9]+}}, %{{[0-9]+}} : !i64
-; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd %{{[0-9]+}}, %{{[0-9]+}} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = constant {value = 4} : !i64
-; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd %{{[0-9]+}}, %{{[0-9]+}} : !ptr.p
-; CHECK-NEXT: %{{[0-9]+}} = ptr.load %{{[0-9]+}} : !i32
-; CHECK-NEXT: func.return %{{[0-9]+}}
-; CHECK-NEXT: }
-; CHECK: module_end
-; CHECK-NEXT: }
+; CHECK: builtin.module({
+; CHECK-NEXT: %{{[0-9]+}} = func.func("constant_gep", !i32, {
+; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca(16, 4) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = builtin.constant(8) : !i64
+; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd(%{{[0-9]+}}, %{{[0-9]+}}) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false) : !i32
+; CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+; CHECK-NEXT: })
+; CHECK: func.func("signed_narrow_gep", !i32, {
+; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca(16, 4) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = builtin.constant(-4) : !i64
+; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd(%{{[0-9]+}}, %{{[0-9]+}}) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false) : !i32
+; CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+; CHECK-NEXT: })
+; CHECK: func.func("wrapped_gep", !i32, {
+; CHECK-NEXT: %{{[0-9]+}} = ptr.alloca(4, 4) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false) : !i32
+; CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+; CHECK-NEXT: })
+; CHECK: func.func("unit_scale_gep", !ptr.p, {
+; CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64):
+; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd(%{{[0-9]+}}, %{{[0-9]+}}) : !ptr.p
+; CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+; CHECK-NEXT: })
+; CHECK: func.func("mixed_gep", !i32, {
+; CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !i64):
+; CHECK-NEXT: %{{[0-9]+}} = builtin.constant(8) : !i64
+; CHECK-NEXT: %{{[0-9]+}} = builtin.muli(%{{[0-9]+}}, %{{[0-9]+}}) : !i64
+; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd(%{{[0-9]+}}, %{{[0-9]+}}) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = builtin.constant(4) : !i64
+; CHECK-NEXT: %{{[0-9]+}} = ptr.ptradd(%{{[0-9]+}}, %{{[0-9]+}}) : !ptr.p
+; CHECK-NEXT: %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false) : !i32
+; CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+; CHECK-NEXT: })
+; CHECK: builtin.module_end
+; CHECK-NEXT: })
 
 target datalayout = "e-p:64:64"
 

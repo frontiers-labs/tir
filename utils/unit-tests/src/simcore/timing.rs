@@ -11,9 +11,8 @@ use super::support::{riscv_program, run_sim};
 
 #[test]
 fn control_flow_derived_from_pc_writes() {
-    use tir::attributes::{AttributeValue, RegisterAttr};
-    use tir::backend::ControlFlow;
-    use tir::Operation;
+    use tir::backend::{phys_expr, ControlFlow};
+    use tir::{InsertionPoint, Operation};
 
     let context = tir::Context::with_default_dialects();
     context.registry_mut().register_dialect::<AsmDialect>();
@@ -22,13 +21,7 @@ fn control_flow_derived_from_pc_writes() {
         .registry_mut()
         .register_dialect::<tir_arm64::Arm64Dialect>();
 
-    let gpr = |index: u16| {
-        AttributeValue::Register(RegisterAttr::Physical {
-            class: tir_riscv::RegClass::GPR.id(),
-            index,
-        })
-    };
-    let imm = AttributeValue::Int(0);
+    let gpr = |index: u16| phys_expr(&context, (tir_riscv::RegClass::GPR.id(), index));
     let cf = |op: &dyn Operation| {
         context
             .get_op(op.id())
@@ -38,55 +31,47 @@ fn control_flow_derived_from_pc_writes() {
     };
 
     let beq = tir_riscv::BranchEqOpBuilder::new(&context)
-        .attr("rs1", gpr(1))
-        .attr("rs2", gpr(2))
-        .attr("imm", imm.clone())
-        .try_build()
-        .unwrap();
+        .operand(gpr(1))
+        .operand(gpr(2))
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&beq), ControlFlow::Conditional);
     // jal writes PC unconditionally (and the link register).
     let jal = tir_riscv::JumpAndLinkOpBuilder::new(&context)
-        .attr("rd", gpr(1))
-        .attr("imm", imm.clone())
-        .try_build()
-        .unwrap();
+        .operand(gpr(1))
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&jal), ControlFlow::Unconditional);
     let jalr = tir_riscv::JumpAndLinkRegOpBuilder::new(&context)
-        .attr("rd", gpr(1))
-        .attr("rs1", gpr(2))
-        .attr("imm", imm.clone())
-        .try_build()
-        .unwrap();
+        .operand(gpr(1))
+        .operand(gpr(2))
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&jalr), ControlFlow::Unconditional);
     let add = tir_riscv::AddOpBuilder::new(&context)
-        .attr("rd", gpr(1))
-        .attr("rs1", gpr(2))
-        .attr("rs2", gpr(3))
-        .try_build()
-        .unwrap();
+        .operand(gpr(1))
+        .operand(gpr(2))
+        .operand(gpr(3))
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&add), ControlFlow::None);
     // auipc reads PC but never writes it.
     let auipc = tir_riscv::AddUpperImmToPCOpBuilder::new(&context)
-        .attr("rd", gpr(1))
-        .attr("imm", imm.clone())
-        .try_build()
-        .unwrap();
+        .operand(gpr(1))
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&auipc), ControlFlow::None);
 
     let b_eq = tir_arm64::BranchEqOpBuilder::new(&context)
-        .attr("imm", imm.clone())
-        .try_build()
-        .unwrap();
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&b_eq), ControlFlow::Conditional);
     let ret = tir_arm64::ReturnOpBuilder::new(&context)
-        .attr("rn", gpr(30))
-        .try_build()
-        .unwrap();
+        .operand(gpr(30))
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&ret), ControlFlow::Unconditional);
     let bl = tir_arm64::BranchLinkOpBuilder::new(&context)
-        .attr("imm", imm)
-        .try_build()
-        .unwrap();
+        .int(0)
+        .build(InsertionPoint::Root);
     assert_eq!(cf(&bl), ControlFlow::Unconditional);
 }
 

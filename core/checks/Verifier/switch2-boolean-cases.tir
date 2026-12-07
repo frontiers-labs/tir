@@ -5,18 +5,19 @@
 // A one-bit predicate has two values, and its gate indexes its arms by them;
 // naming them as cases would give the same gate a second spelling.
 
-module {
-  %fn_main = func.func @main(%0: !i1, %1: !i32) -> !i32 {
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
     %2 = scf.switch %0 case 1 {
       -> %1
     }
     default {
-      %3 = addi %1, %1 : !i32
+      %3 = builtin.addi(%1, %1, none, none) : !i32
       -> %3
     }
-    func.return %2
-  }
-  module_end
-}
+    func.return(some(%2), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: failed typechecking: gamma cases

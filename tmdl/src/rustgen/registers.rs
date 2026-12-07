@@ -253,6 +253,11 @@ pub(super) fn emit_register_info(
         static REG_CLASSES: [tir::backend::regalloc::RegClassInfo; #class_count] =
             [#(#class_entries),*];
 
+        #[tir::linkme::distributed_slice(tir::backend::regalloc::REG_CLASS_TABLES)]
+        #[linkme(crate = tir::linkme)]
+        static REGISTERED_REG_CLASSES: &'static [tir::backend::regalloc::RegClassInfo] =
+            &REG_CLASSES;
+
         /// The register classes of this target. Each variant's `id()` and
         /// `register_info().classes` name the same `REG_CLASSES` entry, so a class's
         /// identity is a stable pointer.

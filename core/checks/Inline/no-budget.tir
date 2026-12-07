@@ -4,17 +4,19 @@
 // one call site is a move rather than a copy and the policy takes it at any
 // budget: that rule is pinned in called-once.tir.
 
-module {
-  %fn_add = func.func @add(%a: !i32, %b: !i32) -> !i32 {
-    %s = addi %a, %b : !i32
-    func.return %s
-  }
-  %fn_main = func.func @main(%x: !i32, %y: !i32) -> !i32 {
-    %r = func.call %fn_add(%x, %y : !i32, !i32) -> !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %fn_add = func.func("add", !i32, {
+    ^bb0(%a: !i32, %b: !i32):
+    %s = builtin.addi(%a, %b, none, none) : !i32
+    func.return(some(%s), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%x: !i32, %y: !i32):
+    %r = func.call(%fn_add, %x, %y, []) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @main
+// CHECK-LABEL: func.func("main",
 // CHECK: func.call

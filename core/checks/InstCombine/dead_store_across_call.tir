@@ -3,18 +3,20 @@
 // The call observes the state the first store published, so the second store
 // does not overwrite it unobserved.
 
-module {
-  %fn_g = func.declare @g() -> !unit
-  %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !i32, %2: !i32) {
+builtin.module({
+  %fn_g = func.declare("g") : !fn<() -> !unit>
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !i32, %2: !i32):
     %3 = state.entry_state : !state<memory>
-    %4 = ptr.store %1, %0 state(%3)
-    %5 = func.call %fn_g() state(%4)
-    %6 = ptr.store %2, %0 state(%5)
-    func.return state(%6)
-  }
-  module_end
-}
+    %4 = ptr.store(%1, %0, false, %3) : !state<memory>
+    %5 = func.call(%fn_g, [], %4) : !state<memory>
+    %6 = ptr.store(%2, %0, false, %5) : !state<memory>
+    func.return(none, [%6])
+  }) : !fn<(!ptr.p<!i32>, !i32, !i32) -> !unit>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%{{[0-9]+}}: !ptr.p<!i32>, %[[A:[0-9]+]]: !i32, %[[B:[0-9]+]]: !i32)
-// CHECK: ptr.store %[[A]],
-// CHECK: ptr.store %[[B]],
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: (%{{[0-9]+}}: !ptr.p<!i32>, %[[A:[0-9]+]]: !i32, %[[B:[0-9]+]]: !i32):
+// CHECK: ptr.store(%[[A]],
+// CHECK: ptr.store(%[[B]],

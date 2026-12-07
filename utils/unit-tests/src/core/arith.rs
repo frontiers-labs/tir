@@ -2,7 +2,7 @@
 
 use tir::{
     builtin::{ops, IntegerType},
-    Context, Operation,
+    Context, InsertionPoint, Operation,
 };
 
 #[test]
@@ -14,7 +14,11 @@ fn op_cost_read_through_interface() {
     let a = context.builder().create_value(i32_ty, None);
     let b = context.builder().create_value(i32_ty, None);
 
-    let mul = ops::muli(&context, a.id(), b.id(), i32_ty).build();
+    let mul = ops::muli(&context)
+        .val(a.id())
+        .val(b.id())
+        .result_type(i32_ty)
+        .build(InsertionPoint::Root);
     let cost = context
         .get_op(mul.id())
         .as_interface::<dyn OpCost>()
@@ -22,31 +26,36 @@ fn op_cost_read_through_interface() {
     assert_eq!(cost.cost(), 4);
 
     // An op that does not opt in has no OpCost interface; callers default to 1.
-    let add = ops::addi(&context, a.id(), b.id(), i32_ty).build();
+    let add = ops::addi(&context)
+        .val(a.id())
+        .val(b.id())
+        .option(None)
+        .option(None)
+        .result_type(i32_ty)
+        .build(InsertionPoint::Root);
     assert!(context
         .get_op(add.id())
         .as_interface::<dyn OpCost>()
         .is_none());
 }
 
-/// A compare's predicate is a typed attribute: the text parser hands the
-/// attribute list a string, and the op's schema decides what it means.
+/// A compare's predicate is a typed `builtin.pred` term expression.
 mod predicate {
     use tir::{
-        attributes::{AttributeValue, Predicate},
-        builtin::ModuleOp,
+        builtin::{ModuleOp, Predicate},
         check_types,
         parse::ir::parse_ir,
-        Context, Operation,
+        Context, ExprView, Operation,
     };
 
     fn module(body: &str) -> String {
         format!(
-            "#layout_spec = #layout.spec<!ptr.p = {{size = 64, abi = 64}}>\n\
-             module {{layout.spec = #layout_spec}} {{\n\
-             %fn = func.func @f(%0: !i32, %1: !f32, %2: !ptr.p) -> !i1 {{\n\
+            "module({{\n\
+             %fn = func.func(\"f\", !i1, {{\n\
+             ^entry(%0: !i32, %1: !f32, %2: !ptr.p):\n\
              {body}\n\
-             func.return %3\n}}\nmodule_end\n}}"
+             func.return(some(%3), [])\n}}) : !fn<(!i32, !f32, !ptr.p) -> !i1>\n\
+             module_end()\n}})"
         )
     }
 
@@ -75,34 +84,41 @@ mod predicate {
     #[test]
     fn a_parsed_predicate_is_typed() {
         let context = Context::with_default_dialects();
-        let module =
-            parse(&context, r#"%3 = cmpi %0, %0 {predicate = "slt"} : !i1"#).expect("it parses");
+        let module = parse(
+            &context,
+            r#"%3 = cmpi(%0, %0, #builtin.int_pred("slt")) : !i1"#,
+        )
+        .expect("it parses");
+        let op = compare(&context, &module);
+        let Some(ExprView::Term { name, args }) = op.operand_view(2) else {
+            panic!("expected builtin.int_pred term");
+        };
+        assert_eq!(context.resolve(name), "builtin.int_pred");
+        let ExprView::String(sym) = context.view().expr(args[0]) else {
+            panic!("expected predicate string");
+        };
         assert_eq!(
-            compare(&context, &module).attr("predicate"),
-            Some(AttributeValue::Predicate(Predicate::Slt))
+            Predicate::parse(&context.resolve(sym)),
+            Some(Predicate::Slt)
         );
     }
 
     #[test]
     fn a_predicate_outside_the_vocabulary_fails_verification() {
-        let error = verify(r#"%3 = cmpi %0, %0 {predicate = "olt"} : !i1"#)
+        let error = verify(r#"%3 = cmpi(%0, %0, #builtin.int_pred("olt")) : !i1"#)
             .expect_err("olt is a float comparison");
         assert!(error.contains("predicate"), "{error}");
     }
 
     #[test]
-    fn an_unknown_predicate_fails_to_parse() {
+    fn an_unknown_predicate_fails_verification() {
         for op in [
-            r#"%3 = cmpi %0, %0 {predicate = "bogus"} : !i1"#,
-            r#"%3 = fp.cmp %1, %1 {predicate = "bogus", semantics = {kind = "comparison", behavior = "quiet", exceptions = "ignore", subnormals = "gradual"}} : !i1"#,
-            r#"%3 = ptr.cmp %2, %2 {predicate = "bogus"} : !i1"#,
+            r#"%3 = cmpi(%0, %0, #builtin.int_pred("bogus")) : !i1"#,
+            r#"%3 = fp.cmp(%1, %1, #fp.pred("bogus")) : !i1"#,
+            r#"%3 = ptr.cmp(%2, %2, #ptr.pred("bogus")) : !i1"#,
         ] {
-            let context = Context::with_default_dialects();
-            let Err(error) = parse(&context, op) else {
-                panic!("bogus is no comparison");
-            };
-            assert!(error.contains("bogus"), "{error}");
-            assert!(error.contains("cmp"), "{error}");
+            let error = verify(op).expect_err("bogus is no comparison");
+            assert!(error.contains("predicate"), "{error}");
         }
     }
 }

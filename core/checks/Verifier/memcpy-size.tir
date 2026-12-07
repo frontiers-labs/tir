@@ -1,9 +1,10 @@
 // RUN: not tir opt --verify %s
 
-module {
-  %fn_bad = func.func @bad(%0: !ptr.p, %1: !ptr.p, %2: !i32) {
-    ptr.memcpy %0, %1, %2
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p, %2: !i32):
+    ptr.memcpy(%0, %1, %2)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !ptr.p, !i32) -> !unit>
+  builtin.module_end
+})

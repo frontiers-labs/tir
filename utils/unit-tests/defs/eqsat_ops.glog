@@ -1,0 +1,26 @@
+use std::{Option, bits};
+use core::*;
+
+pub let keep_left = Operation {
+    name: "test.keep_left",
+    operands: [port("lhs", Integer<8>), port("rhs", Integer<8>)],
+    results: [Integer<8>],
+    exec: Option::Some(|lhs, _rhs| lhs),
+    ..op
+};
+
+pub let deferred_add = Operation {
+    name: "test.deferred_add",
+    operands: [port("lhs", Integer<8>), port("rhs", Integer<8>)],
+    results: [Integer<8>],
+    exec: Option::Some(|lhs, rhs| bits::add_wrapping(lhs, rhs)),
+    ..op
+};
+
+pub let deferred_xor = Operation {
+    name: "test.deferred_xor",
+    operands: [port("lhs", Integer<8>), port("rhs", Integer<8>)],
+    results: [Integer<8>],
+    exec: Option::Some(|lhs, rhs| bits::xor(lhs, rhs)),
+    ..op
+};

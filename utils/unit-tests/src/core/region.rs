@@ -2,19 +2,30 @@
 
 use tir::Context;
 
-use super::fixtures;
-
 fn quad() -> Context {
-    let (context, _module) = fixtures::parse(
-        r#"module {
-  %fn_quad = func.func @quad(%0: !i32) -> !i32 {
-    %1 = addi %0, %0 : !i32
-    %2 = addi %1, %1 : !i32
-    -> %2
-  }
-  module_end
+    let context = Context::with_default_dialects();
+    let i32_ty = tir::builtin::IntegerType::new(&context, 32);
+    let mod_region = tir::RegionHandle::create(&context);
+    let mod_entry = tir::BlockHandle::create(&context, vec![]);
+    mod_region.add_block(mod_entry.id());
+    tir::builtin::ModuleOpBuilder::new(&context)
+        .region(mod_region.id())
+        .build(tir::InsertionPoint::Root);
+
+    let arg = context.builder().create_value(i32_ty, None);
+    let mut parser = tir::parse::text::Parser::new(
+        r#"{
+  %1 = builtin.addi(%0, %0, none, none) : !i32
+  %2 = builtin.addi(%1, %1, none, none) : !i32
+  -> %2
 }"#,
     );
+    parser.define_value("0", arg.id());
+    let body = parser
+        .parse_region_with_entry_args(&context, vec![arg])
+        .expect("parse unordered body");
+    tir::func::lambda(&context, "quad", i32_ty, &body).build(mod_entry.end());
+    tir::builtin::ModuleEndOpBuilder::new(&context).build(mod_entry.end());
     context
 }
 

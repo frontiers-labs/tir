@@ -5,17 +5,18 @@
 // (result type is part of the hash-cons key), so neither is eliminated. Merging them
 // would substitute a wrong-typed value.
 
-module {
-  %fn_typed = func.func @typed(%x: !i32) -> !i16 {
-    %0 = trunci %x : !i16
-    %1 = trunci %x : !i8
-    %2 = extsi %1 : !i16
-    %3 = addi %0, %2 : !i16
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_typed = func.func("typed", !i16, {
+    ^bb0(%x: !i32):
+    %0 = builtin.trunci(%x) : !i16
+    %1 = builtin.trunci(%x) : !i8
+    %2 = builtin.extsi(%1) : !i16
+    %3 = builtin.addi(%0, %2, none, none) : !i16
+    func.return(some(%3), [])
+  }) : !fn<(!i32) -> !i16>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @typed
-// CHECK: trunci %{{[0-9]+}} : !i16
-// CHECK: trunci %{{[0-9]+}} : !i8
+// CHECK-LABEL: %{{[0-9]+}} = func.func("typed",
+// CHECK: builtin.trunci(%{{[0-9]+}}) : !i16
+// CHECK: builtin.trunci(%{{[0-9]+}}) : !i8

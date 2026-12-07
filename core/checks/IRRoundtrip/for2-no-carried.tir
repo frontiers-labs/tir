@@ -3,18 +3,28 @@
 // A loop carrying nothing but its counter produces only the counter's final
 // value, and its body names nothing.
 
-module {
-  %fn_main = func.func @main(%0: !i32, %1: !i32) -> !i32 {
-    %2 = constant {value = 1} : !i32
-    %3 = scf.for %4 = %0 to %1 step %2 {
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.constant(1) : !i32
+    %3 = scf.for(%0, %1, %2, {
+      (%4: !i32):
       ->
-    }
-    func.return %3
-  }
-  module_end
-}
+    }) : !i32
+    func.return(some(%3), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %[[R:[0-9]+]] = scf.for %{{[0-9]+}} = %{{[0-9]+}} to %{{[0-9]+}} step %{{[0-9]+}} {
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(1) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = scf.for(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32):
 // CHECK-NEXT: ->
-// CHECK-NEXT: }
-// CHECK-NEXT: func.return %[[R]]
+// CHECK-NEXT: }) : !i32
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

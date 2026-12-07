@@ -49,11 +49,11 @@ pub struct Signature {
     sym_str: Sym,
     sym_nat: Sym,
     sym_wild: Sym,
-    sym_type: Option<Sym>,
+    pub(crate) sym_type: Option<Sym>,
     sym_operand: Option<Sym>,
     sym_expr_ty: Option<Sym>,
     sym_ir: Sym,
-    sym_operation: Option<Sym>,
+    pub(crate) sym_operation: Option<Sym>,
     sym_op_node: Option<Sym>,
     sym_rewrite: Option<Sym>,
     sym_pass: Option<Sym>,
@@ -272,9 +272,12 @@ pub fn check_program(interner: Interner, decls: Vec<Decl>) -> Result<Signature, 
 }
 
 fn register_header(sig: &mut Signature, d: &Decl) {
+    fn short(name: &str) -> &str {
+        name.rsplit("::").next().unwrap_or(name)
+    }
     match d {
         Decl::Record(r) => {
-            match sig.interner.resolve(r.name) {
+            match short(sig.interner.resolve(r.name)) {
                 "Type" => sig.sym_type = Some(r.name),
                 "Operation" => sig.sym_operation = Some(r.name),
                 "OpNode" => sig.sym_op_node = Some(r.name),
@@ -283,7 +286,7 @@ fn register_header(sig: &mut Signature, d: &Decl) {
             sig.records.insert(r.name, Rc::new(r.clone()));
         }
         Decl::Ind(i) => {
-            match sig.interner.resolve(i.iname) {
+            match short(sig.interner.resolve(i.iname)) {
                 "Operand" => sig.sym_operand = Some(i.iname),
                 "ExprTy" => sig.sym_expr_ty = Some(i.iname),
                 "Rewrite" => sig.sym_rewrite = Some(i.iname),
@@ -301,7 +304,7 @@ fn register_header(sig: &mut Signature, d: &Decl) {
             sig.opaque_types.insert(*name, (params.clone(), *sort));
         }
         Decl::Trait(tr) => {
-            if sig.interner.resolve(tr.name) == "HashCons" {
+            if short(sig.interner.resolve(tr.name)) == "HashCons" {
                 sig.sym_hash_cons = Some(tr.name);
             }
             sig.traits.insert(tr.name, Rc::new(tr.clone()));
@@ -1705,11 +1708,17 @@ fn infer_or_desugar_prim(
         arg_tys.push(infer(sig, ctx, a)?);
     }
 
-    // `Prop && Prop` stays a propositional guard conjunction.
+    // `Prop && Prop`, `!Prop`, and `a != b` (when combined with Prop) stay propositional.
     if op == PrimOp::And
         && arg_tys.len() == 2
+        && (matches!(arg_tys[0].as_ref(), Value::Sort(Sort::Prop))
+            || matches!(arg_tys[1].as_ref(), Value::Sort(Sort::Prop)))
+    {
+        return Ok(Rc::new(Value::Sort(Sort::Prop)));
+    }
+    if op == PrimOp::Not
+        && arg_tys.len() == 1
         && matches!(arg_tys[0].as_ref(), Value::Sort(Sort::Prop))
-        && matches!(arg_tys[1].as_ref(), Value::Sort(Sort::Prop))
     {
         return Ok(Rc::new(Value::Sort(Sort::Prop)));
     }

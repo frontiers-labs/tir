@@ -37,7 +37,9 @@ instruction Sub for [TextIsa] : Binary {
     behavior { todo(); }
 }
 
-// CHECK: macro_rules! __cdsl_test_AddOp
-// CHECK: operands : & [tir::FieldSchema { name : "d"
-// CHECK: tir::FieldSchema { name : "a"
-// CHECK: macro_rules! __cdsl_test_SubOp
+// CHECK: ::tir::define_op!(AddOp
+// CHECK: PortDesc::new(
+// CHECK: "d"
+// CHECK: PortDesc::new(
+// CHECK: "a"
+// CHECK: ::tir::define_op!(SubOp

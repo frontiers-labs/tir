@@ -1,24 +1,28 @@
 // RUN: tir mc --march=rv64im --stage=isel %s | filecheck %s
 
-module {
-  %fn_rem32 = func.func @rem32(%0: !i32, %1: !i32) -> !i32 {
-    %2 = remsi %0, %1 : !i32
-    func.return %2
-  }
-  %fn_rem64 = func.func @rem64(%0: !i64, %1: !i64) -> !i64 {
-    %2 = remsi %0, %1 : !i64
-    func.return %2
-  }
-  %fn_remu32 = func.func @remu32(%0: !i32, %1: !i32) -> !i32 {
-    %2 = remui %0, %1 : !i32
-    func.return %2
-  }
-  %fn_remu64 = func.func @remu64(%0: !i64, %1: !i64) -> !i64 {
-    %2 = remui %0, %1 : !i64
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_rem32 = func.func("rem32", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.remsi(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  %fn_rem64 = func.func("rem64", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.remsi(%0, %1) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  %fn_remu32 = func.func("remu32", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.remui(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  %fn_remu64 = func.func("remu64", !i64, {
+    ^bb0(%0: !i64, %1: !i64):
+    %2 = builtin.remui(%0, %1) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  builtin.module_end
+})
 
 // CHECK: riscv.remw
 // CHECK: riscv.rem

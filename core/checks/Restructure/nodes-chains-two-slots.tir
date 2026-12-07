@@ -5,29 +5,31 @@
 // write to it and no edge runs between the two pairs. The exit hands the
 // caller the chains merged.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %a = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %b = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %one = constant {value = 1} : !i32
-    %two = constant {value = 2} : !i32
-    ptr.store %one, %a
-    ptr.store %two, %b
-    %x = ptr.load %a : !i32
-    %y = ptr.load %b : !i32
-    %sum = addi %x, %y : !i32
-    func.return %sum
-  }
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %a = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %b = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %one = builtin.constant(1) : !i32
+    %two = builtin.constant(2) : !i32
+    ptr.store(%one, %a, false)
+    ptr.store(%two, %b, false)
+    %x = ptr.load(%a, false) : !i32
+    %y = ptr.load(%b, false) : !i32
+    %sum = builtin.addi(%x, %y, none, none) : !i32
+    func.return(some(%sum), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @main() -> !i32 {
-// CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[EA:[0-9]+]], %[[EB:[0-9]+]] = state.split state(%[[ENTRY]])
-// CHECK-NEXT: %[[SA:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[A:[0-9]+]] state(%[[EA]])
-// CHECK-NEXT: %[[SB:[0-9]+]] = ptr.store %{{[0-9]+}}, %[[B:[0-9]+]] state(%[[EB]])
-// CHECK-NEXT: %[[X:[0-9]+]], %[[RA:[0-9]+]] = ptr.load %[[A]] state(%[[SA]]) : !i32
-// CHECK-NEXT: %[[Y:[0-9]+]], %[[RB:[0-9]+]] = ptr.load %[[B]] state(%[[SB]]) : !i32
-// CHECK-NEXT: %[[SUM:[0-9]+]] = addi %[[X]], %[[Y]] : !i32
-// CHECK-NEXT: %[[OUT:[0-9]+]] = state.join state(%[[RA]], %[[RB]])
+// CHECK: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
+// CHECK-NEXT: %[[EA:[0-9]+]], %[[EB:[0-9]+]] = state.split(%[[ENTRY]])
+// CHECK-NEXT: %[[A:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK-NEXT: %[[B:[0-9]+]] = ptr.alloca(4, 4) : !ptr.p<!i32>
+// CHECK: %[[SA:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[A]], false, %[[EA]]) : !state<memory>
+// CHECK-NEXT: %[[SB:[0-9]+]] = ptr.store(%{{[0-9]+}}, %[[B]], false, %[[EB]]) : !state<memory>
+// CHECK-NEXT: %[[X:[0-9]+]], %[[RA:[0-9]+]] = ptr.load(%[[A]], false, %[[SA]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %[[Y:[0-9]+]], %[[RB:[0-9]+]] = ptr.load(%[[B]], false, %[[SB]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %[[SUM:[0-9]+]] = builtin.addi(%[[X]], %[[Y]], none, none) : !i32
+// CHECK-NEXT: %[[OUT:[0-9]+]] = state.join([%[[RA]], %[[RB]]]) : !state<memory>
 // CHECK-NEXT: -> %[[SUM]], %[[OUT]]

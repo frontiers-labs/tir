@@ -6,9 +6,9 @@ lane_shuffles:
 	shufps xmm0, xmm1, 0x1b
 	shufpd xmm0, xmm1, 0x1
 
-# CHECK:      asm.symbol {name = "lane_shuffles"}
-# CHECK-NEXT: x86_64.shufps {dst = xmm0, src = xmm1, imm = 27}
-# CHECK-NEXT: x86_64.shufpd {dst = xmm0, src = xmm1, imm = 1}
+# CHECK:      asm.symbol("lane_shuffles", {
+# CHECK-NEXT: x86_64.shufps(#asm.phys_reg("x86_64", "XMM128", 0), #asm.phys_reg("x86_64", "XMM128", 1), 27)
+# CHECK-NEXT: x86_64.shufpd(#asm.phys_reg("x86_64", "XMM128", 0), #asm.phys_reg("x86_64", "XMM128", 1), 1)
 
 # ENC:      [0x0F, 0xC6, 0xC1, 0x1B]
 # ENC:      [0x66, 0x0F, 0xC6, 0xC1, 0x01]

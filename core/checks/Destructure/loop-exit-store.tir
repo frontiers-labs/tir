@@ -4,39 +4,41 @@
 // on the way out: three iterations count to 3, and the marker written on exit
 // is written exactly when the loop stops.
 
-module {
-  %fn_count = func.func @count() -> !i32 {
-    %0 = constant {value = 0} : !i32
-    %1 = constant {value = 1} : !i32
-    %2 = constant {value = 3} : !i32
-    %3, %4 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %5 = ptr.store %0, %3 state(%4)
-    %6, %7 = scf.loop (%8 = %0, %9 = %5) {
-      %10 = cmpi %8, %2 {predicate = "slt"} : !i1
-      %11 = addi %8, %1 : !i32
-      %12, %15 = ptr.load %3 state(%9) : !i32
-      %13 = addi %12, %1 : !i32
-      %14 = ptr.store %13, %3 state(%15)
+builtin.module({
+  %fn_count = func.func("count", !i32, {
+    %0 = builtin.constant(0) : !i32
+    %1 = builtin.constant(1) : !i32
+    %2 = builtin.constant(3) : !i32
+    %3, %4 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %5 = ptr.store(%0, %3, false, %4) : !state<memory>
+    %6, %7 = scf.loop(%0, %5, {
+      (%8: !i32, %9: !state<memory>):
+      %10 = builtin.cmpi(%8, %2, #builtin.int_pred("slt")) : !i1
+      %11 = builtin.addi(%8, %1, none, none) : !i32
+      %12, %15 = ptr.load(%3, false, %9) : (!i32, !state<memory>)
+      %13 = builtin.addi(%12, %1, none, none) : !i32
+      %14 = ptr.store(%13, %3, false, %15) : !state<memory>
       -> %10, %11, %8, %14, %9
-    }
-    %16 = ptr.load %3 state(%7) : !i32
-    func.return %16
-  }
-  %fn_marker = func.func @marker() -> !i32 {
-    %0 = constant {value = 0} : !i32
-    %1 = constant {value = 1} : !i32
-    %2 = constant {value = 3} : !i32
-    %3 = constant {value = 42} : !i32
-    %4, %5 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %6 = ptr.store %0, %4 state(%5)
-    %7, %8 = scf.loop (%9 = %0, %10 = %6) {
-      %11 = cmpi %9, %2 {predicate = "slt"} : !i1
-      %12 = addi %9, %1 : !i32
-      %13 = ptr.store %3, %4 state(%10)
+    }) : (!i32, !state<memory>)
+    %16 = ptr.load(%3, false, %7) : !i32
+    func.return(some(%16), [])
+  }) : !fn<() -> !i32>
+  %fn_marker = func.func("marker", !i32, {
+    %0 = builtin.constant(0) : !i32
+    %1 = builtin.constant(1) : !i32
+    %2 = builtin.constant(3) : !i32
+    %3 = builtin.constant(42) : !i32
+    %4, %5 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %6 = ptr.store(%0, %4, false, %5) : !state<memory>
+    %7, %8 = scf.loop(%0, %6, {
+      (%9: !i32, %10: !state<memory>):
+      %11 = builtin.cmpi(%9, %2, #builtin.int_pred("slt")) : !i1
+      %12 = builtin.addi(%9, %1, none, none) : !i32
+      %13 = ptr.store(%3, %4, false, %10) : !state<memory>
       -> %11, %12, %9, %10, %13
-    }
-    %14 = ptr.load %4 state(%8) : !i32
-    func.return %14
-  }
-  module_end
-}
+    }) : (!i32, !state<memory>)
+    %14 = ptr.load(%4, false, %8) : !i32
+    func.return(some(%14), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

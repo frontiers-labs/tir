@@ -2,11 +2,11 @@
 
 // An alias defined up front stands in for an attribute value.
 
-#dl = #layout.spec<endianness = "little">
+#dl = #layout.spec(#layout.opt("endianness", "little"))
 
-module {layout.spec = #dl} {
-  module_end
-}
+builtin.module({
+  builtin.module_end
+}) @{layout.spec = #dl}
 
-// CHECK: #layout_spec = #layout.spec<endianness = "little">
-// CHECK: module {layout.spec = #layout_spec} {
+// CHECK: #layout_spec = #layout.spec(#layout.opt("endianness", "little")
+// CHECK: }) @{layout.spec = #layout_spec}

@@ -15,8 +15,8 @@ doctest = false
 interp = []
 
 [dependencies]
+graphlog-core.workspace = true
 tir-macros.workspace = true
-tir-egglog.workspace = true
 tir-symbolic.workspace = true
 tir-adt.workspace = true
 linkme.workspace = true
@@ -24,7 +24,7 @@ logos.workspace = true
 smallvec = "1.15.2"
 
 [build-dependencies]
-tir-cdsl.workspace = true
+graphlog-lang.workspace = true
 
 [dev-dependencies]
 tir-bench.workspace = true

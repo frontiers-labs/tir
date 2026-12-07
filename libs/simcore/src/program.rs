@@ -8,10 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use tir::attributes::AttributeValue;
 use tir::backend::{MachineInstruction, SectionOp, SymbolOp};
 use tir::builtin::ModuleOp;
-use tir::{BlockId, Context, OpId, Operation};
+use tir::{BlockId, Context, ExprView, OpId, Operation};
 
 use crate::error::Error;
 
@@ -68,8 +67,8 @@ impl ProgramImage {
                     continue;
                 };
 
-                let symbol_name = match symbol.attr("name") {
-                    Some(AttributeValue::Str(name)) => name.to_string(),
+                let symbol_name = match symbol.handle().operand_view(0) {
+                    Some(ExprView::String(name)) => context.resolve(name),
                     _ => return Err(Error::MissingSymbolName),
                 };
                 symbols.insert(symbol_name, cur_pc);

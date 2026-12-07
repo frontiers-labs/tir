@@ -1,3 +1,4 @@
+pub use crate::backend as asm;
 pub mod builtin;
 pub mod cfg;
 pub mod fp;
@@ -6,4 +7,5 @@ pub mod layout;
 pub mod ptr;
 pub mod scf;
 pub mod state;
+pub use builtin::ub;
 pub mod vector;

@@ -4,16 +4,17 @@
 // so it is no store term and a one-byte store to its address does not overwrite
 // it.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p, %1: !i8, %2: !i64) {
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    ^bb0(%0: !ptr.p, %1: !i8, %2: !i64):
     %3 = state.entry_state : !state<memory>
-    %4 = ptr.memset %0, %1, %2 state(%3)
-    %5 = ptr.store %1, %0 state(%4)
-    func.return state(%5)
-  }
-  module_end
-}
+    %4 = ptr.memset(%0, %1, %2, %3) : !state<memory>
+    %5 = ptr.store(%1, %0, false, %4) : !state<memory>
+    func.return(none, [%5])
+  }) : !fn<(!ptr.p, !i8, !i64) -> !unit>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
 // CHECK: ptr.memset
 // CHECK: ptr.store

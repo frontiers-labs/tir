@@ -238,6 +238,7 @@ struct InstrEmitCtx<'a> {
     op_name: &'a str,
     ops: &'a [(String, Type)],
     mnemonic_name: &'a str,
+    #[allow(dead_code)]
     builder_ident: &'a proc_macro2::Ident,
     ops_map: &'a HashMap<String, Type>,
     operand_constraints: &'a HashMap<String, OperandConstraint>,
@@ -278,6 +279,7 @@ fn instruction_values(tables: &TargetTables, ctx: &InstrEmitCtx<'_>) -> Vec<(Str
     values
 }
 
+#[allow(dead_code)]
 fn imm_brand_name(rust_name: &proc_macro2::Ident, field: &str) -> String {
     let suffix: String = field
         .split('_')
@@ -293,97 +295,113 @@ fn imm_brand_name(rust_name: &proc_macro2::Ident, field: &str) -> String {
     format!("{rust_name}{suffix}")
 }
 
-fn operation_cdsl(
+fn emit_op_desc_and_define(
     rust_name: &proc_macro2::Ident,
     dialect: &str,
     ctx: &InstrEmitCtx<'_>,
     values: &[(String, bool)],
-    fixup_operands: &BTreeSet<String>,
     terminator: bool,
-    text_only: bool,
-) -> String {
-    let mut op_ports: Vec<String> = values
-        .iter()
-        .filter(|(_, def)| !def)
-        .map(|(name, _)| format!("{name}: Option<BackendReg>"))
-        .collect();
-    op_ports.push("state: ..State".to_owned());
-    let has_defs = values.iter().any(|(_, def)| *def);
-    let mut res_ports = Vec::new();
-    if has_defs {
-        res_ports.push("results: ..BackendReg".to_owned());
-    }
-    res_ports.push("out_state: ..State".to_owned());
-
-    let mut attrs = Vec::new();
-    let mut assembly_attrs = Vec::new();
-    let mut immediates = Vec::new();
-    for (name, ty) in ctx.ops {
-        match ty {
-            Type::Struct(_) => {
-                assembly_attrs.push(format!("{name}: Register"));
-            }
-            Type::Integer | Type::Bits(_) => {
-                let bits = match ty {
-                    Type::Bits(width) => *width,
-                    _ => 0,
-                };
-                let constraint = ctx
-                    .operand_constraints
-                    .get(name)
-                    .copied()
-                    .unwrap_or_default();
-                let allow_fixups = fixup_operands.contains(name);
-                let align = constraint.align;
-                let nonzero = constraint.nonzero;
-                let attr_kind = if allow_fixups || text_only {
-                    "Any"
-                } else {
-                    "Int"
-                };
-                attrs.push(format!("{name}: {attr_kind}"));
-                assembly_attrs.push(format!("{name}: Any"));
-                let imm_ty = imm_brand_name(rust_name, name);
-                immediates.push(format!(
-                    "ImmSpec::Imm({name:?}, {imm_ty:?}, {bits}, {align}, {nonzero}, {allow_fixups}, {text_only})"
-                ));
-            }
-            Type::String => {
-                attrs.push(format!("{name}: String"));
-                assembly_attrs.push(format!("{name}: String"));
-            }
-            _ => {}
-        }
-    }
-    let name = ctx.op_name;
-    let rname = rust_name.to_string();
-    let mut body = format!(
-        "pub let op_{rname} = op {{\n    dialect: {dialect:?},\n    name: {name:?},\n    rust_name: {rname:?},\n    signature: ({}) -> ({}),\n",
-        op_ports.join(", "),
-        res_ports.join(", "),
+) -> (proc_macro2::TokenStream, String) {
+    let op_name = ctx.op_name;
+    let full_name = format!("{dialect}.{op_name}");
+    let builder_name = format_ident!("{rust_name}Builder");
+    let clean_name = op_name.replace(['.', '-'], "_");
+    let fn_ident = syn::parse_str::<proc_macro2::Ident>(&clean_name)
+        .unwrap_or_else(|_| format_ident!("op_{clean_name}"));
+    let desc_const = format_ident!(
+        "OP_{}_{}",
+        dialect.to_uppercase(),
+        rust_name.to_string().to_uppercase()
     );
-    if !attrs.is_empty() {
-        body.push_str(&format!("    attributes: {{ {} }},\n", attrs.join(", ")));
+
+    let mut port_tokens = Vec::new();
+    let mut glog_ports = Vec::new();
+    for (name, ty) in ctx.ops {
+        let (rust_ty, glog_ty) = match ty {
+            Type::Struct(_) => (
+                quote! { ::tir::ir_schema::ExprTyDesc::Term("asm.phys_reg") },
+                "ExprTy::Term(\"asm.phys_reg\")",
+            ),
+            Type::Integer | Type::Bits(_) => {
+                (quote! { ::tir::ir_schema::ExprTyDesc::Int }, "ExprTy::Int")
+            }
+            Type::String => (
+                quote! { ::tir::ir_schema::ExprTyDesc::String },
+                "ExprTy::String",
+            ),
+            _ => (quote! { ::tir::ir_schema::ExprTyDesc::Int }, "ExprTy::Int"),
+        };
+        port_tokens.push(quote! { ::tir::ir_schema::PortDesc::new(#name, #rust_ty) });
+        glog_ports.push(format!("port({name:?}, {glog_ty})"));
     }
-    if !assembly_attrs.is_empty() {
-        body.push_str(&format!(
-            "    assembly: {{ {} }},\n",
-            assembly_attrs.join(", ")
-        ));
-    }
-    if !immediates.is_empty() {
-        body.push_str(&format!(
-            "    immediates: List({}),\n",
-            immediates.join(", ")
-        ));
-    }
-    if terminator {
-        body.push_str("    interfaces: (ResourceEffects, Terminator),\n");
+
+    let has_defs = values.iter().any(|(_, def)| *def);
+    let result_tokens = if has_defs {
+        quote! { &[::tir::ir_schema::TypeDesc::Variadic(0)] }
     } else {
-        body.push_str("    interfaces: (ResourceEffects,),\n");
-    }
-    body.push_str("    custom_format: true,\n    machine: true,\n    macro_def: true,\n};\n\n");
-    body
+        quote! { &[] }
+    };
+
+    let iface_tokens = if terminator {
+        quote! {
+            &[
+                ::tir::ir_schema::InterfaceDesc::ResourceEffects,
+                ::tir::ir_schema::InterfaceDesc::Terminator,
+            ]
+        }
+    } else {
+        quote! { &[::tir::ir_schema::InterfaceDesc::ResourceEffects] }
+    };
+
+    let register_ifaces = if terminator {
+        quote! {
+            ::tir::register_op_interface!(
+                #rust_name,
+                ::tir::backend::MachineInstruction,
+                ::tir::ResourceEffects,
+                ::tir::Terminator
+            );
+        }
+    } else {
+        quote! {
+            ::tir::register_op_interface!(
+                #rust_name,
+                ::tir::backend::MachineInstruction,
+                ::tir::ResourceEffects
+            );
+        }
+    };
+
+    let tokens = quote! {
+        #[allow(dead_code)]
+        pub const #desc_const: ::tir::ir_schema::OpDesc = ::tir::ir_schema::OpDesc::new(
+            #full_name,
+            &[#(#port_tokens),*],
+            #result_tokens,
+            #iface_tokens,
+        );
+        ::tir::define_op!(
+            #rust_name,
+            #builder_name,
+            #fn_ident,
+            #desc_const,
+            #dialect,
+            #op_name,
+            #full_name
+        );
+        #register_ifaces
+    };
+
+    let glog_ifaces = if terminator {
+        "[Interface::ResourceEffects, Interface::Terminator]"
+    } else {
+        "[Interface::ResourceEffects]"
+    };
+    let glog_src = format!(
+        "pub let op_{rust_name} = Operation {{\n    name: {full_name:?},\n    operands: [{}],\n    results: [],\n    interfaces: {glog_ifaces},\n    ..op\n}};\n\n",
+        glog_ports.join(", ")
+    );
+    (tokens, glog_src)
 }
 
 fn instruction_program_ts(
@@ -481,7 +499,6 @@ fn emit_assembly_template(
     custom_assembly: bool,
     out: &mut InstrOutputs<'_>,
 ) -> Option<proc_macro2::Ident> {
-    let builder_ident = ctx.builder_ident;
     let mut desc_ident = None;
     let actions = compile_asm_template(template);
     let syntax_arity = actions
@@ -501,11 +518,11 @@ fn emit_assembly_template(
     // this). Each part is either literal text or a typed operand slot.
     if text_only && index == 0 {
         let part_tokens = asm_syntax_parts(&print_parts, ctx.ops_map);
-        let op_name_lit_s = proc_macro2::Literal::string(ctx.op_name);
+        let op_struct_ident = format_ident!("{}Op", ctx.inst.name);
         let mnemonic_lit_s = proc_macro2::Literal::string(ctx.mnemonic_name);
         out.asm_syntax_entries.push(quote! {
             tir::backend::asm_syntax::InstrSyntax {
-                op_name: #op_name_lit_s,
+                kind: <#op_struct_ident as tir::Operation>::native_identity,
                 mnemonic: #mnemonic_lit_s,
                 parts: &[#(#part_tokens),*],
             }
@@ -535,6 +552,7 @@ fn emit_assembly_template(
         });
 
         let info_ident = info_ident(&ctx.inst.name);
+        let op_struct_ident = format_ident!("{}Op", ctx.inst.name);
         out.instruction_parsers_impls.push(quote! {
             fn #parse_fn_ident<'src>(
                 context: &tir::Context,
@@ -545,15 +563,10 @@ fn emit_assembly_template(
                     context,
                     &#ident,
                     #info_ident.encode,
+                    #op_struct_ident::native_identity(),
+                    #op_struct_ident::DESC,
                     parser,
                     insertion,
-                    |attributes| {
-                        let mut op_builder = #builder_ident::new(context);
-                        for attribute in attributes {
-                            op_builder = op_builder.attr_sym(attribute.name, attribute.value);
-                        }
-                        op_builder.try_build()
-                    },
                 )
             }
         });
@@ -704,7 +717,7 @@ fn collect_target_tables(files: &[ast::File]) -> TargetTables {
     }
 }
 struct InstrOutputs<'a> {
-    operation_cdsl: &'a mut String,
+    operation_glog: &'a mut String,
     instruction_defs: &'a mut Vec<proc_macro2::TokenStream>,
     instruction_parsers_impls: &'a mut Vec<proc_macro2::TokenStream>,
     instruction_parser_candidates:
@@ -713,6 +726,7 @@ struct InstrOutputs<'a> {
     instruction_infos: &'a mut Vec<proc_macro2::TokenStream>,
     instruction_info_idents: &'a mut Vec<proc_macro2::Ident>,
     machine_instruction_impls: &'a mut Vec<proc_macro2::TokenStream>,
+    #[allow(dead_code)]
     instruction_custom_format_impls: &'a mut Vec<proc_macro2::TokenStream>,
     instruction_encoder_impls: &'a mut Vec<proc_macro2::TokenStream>,
     instruction_decoder_impls: &'a mut Vec<proc_macro2::TokenStream>,
@@ -1025,32 +1039,15 @@ fn emit_instruction(
     // chain of the call it finalizes whatever its own opcode says.
     let (reads_memory, writes_memory) = behavior_memory_effects(&inst.behavior);
     let touches_memory = reads_memory || writes_memory;
-    let define = format_ident!("__cdsl_{dialect}_{name_ident}");
+    let (op_def_tokens, op_glog) =
+        emit_op_desc_and_define(&name_ident, dialect, &instr_ctx, &values, is_terminator);
+    out.operation_glog.push_str(&op_glog);
     out.instruction_defs.push(quote! {
-        #define!(tir::backend::MachineInstruction);
+        #op_def_tokens
         #terminator_impl
     });
 
-    // One shared printer: what a slot is called, what class it admits and
-    // whether it is a result are fields of the opcode's `InstrInfo`.
     let info_ident = info_ident(&inst.name);
-    out.instruction_custom_format_impls.push(quote! {
-        impl #name_ident {
-            fn custom_print<'a, 'b: 'a>(
-                &'a self,
-                fmt: &'a mut tir::IRFormatter<'b>,
-            ) -> Result<(), std::fmt::Error> {
-                tir::backend::print_machine_op(fmt, self)
-            }
-
-            fn custom_parse<'src>(
-                parser: &mut tir::parse::text::Parser<'src>,
-                context: &tir::Context,
-            ) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)> {
-                tir::backend::parse_machine_op::<Self>(parser, context, &#info_ident)
-            }
-        }
-    });
 
     let width_bytes_lit = {
         let min = proc_macro2::Literal::u8_unsuffixed(min_width_bytes);
@@ -1107,6 +1104,41 @@ fn emit_instruction(
     };
     let mut encode_ident: Option<proc_macro2::Ident> = None;
     let mut fixup_operands = BTreeSet::new();
+    let imm_checks: Vec<_> = ops
+        .iter()
+        .filter_map(|(name, ty)| {
+            let bits = match ty {
+                Type::Bits(w) => *w,
+                Type::Integer => 0u16,
+                _ => return None,
+            };
+            let constraint = operand_constraints.get(name).copied().unwrap_or_default();
+            let align = constraint.align;
+            let nonzero = constraint.nonzero;
+            Some(quote! {
+                (
+                    #name,
+                    tir::backend::operand::ImmediateConstraint {
+                        bits: #bits,
+                        align: #align,
+                        nonzero: #nonzero,
+                    },
+                )
+            })
+        })
+        .collect();
+    let verify_immediates_impl = (!imm_checks.is_empty()).then(|| {
+        quote! {
+            fn verify_immediates(&self, _context: &tir::Context) -> Result<(), tir::Error> {
+                tir::backend::operand::verify_immediates(&self.0, &[#(#imm_checks),*])
+            }
+        }
+    });
+    let resource_effects_body = if touches_memory {
+        quote! { tir::backend::memory_resource_effects(&self.0, #writes_memory) }
+    } else {
+        quote! { Vec::new() }
+    };
     out.machine_instruction_impls.push(quote! {
         impl tir::backend::MachineInstruction for #name_ident {
             fn instance(&self) -> &tir::OpHandle {
@@ -1117,43 +1149,12 @@ fn emit_instruction(
                 &#info_ident
             }
 
-            fn assembly_layout(&self) -> Option<&'static tir::schema::OpLayout> {
-                Some(Self::assembly_layout())
-            }
-
-            fn verify_immediates(&self, context: &tir::Context) -> Result<(), tir::Error> {
-                Self::check_immediates(&self.0.attributes(), context)
-            }
+            #verify_immediates_impl
         }
 
         impl tir::ResourceEffects for #name_ident {
             fn resource_effects(&self) -> Vec<tir::ResourceEffect> {
-                let effect = |resource, access| tir::ResourceEffect {
-                    resource,
-                    access,
-                    observed: self.0.state_operands().into_iter().filter(|value| {
-                        tir::builtin::StateType::view(self.0.context.view().get_value(*value).ty())
-                            .map(|state| state.resource())
-                            == Some(resource)
-                    }).collect(),
-                    produced: self.0.state_results().into_iter().filter(|value| {
-                        tir::builtin::StateType::view(self.0.context.view().get_value(*value).ty())
-                            .map(|state| state.resource())
-                            == Some(resource)
-                    }).collect(),
-                };
-                let mut effects = Vec::new();
-                if #touches_memory {
-                    effects.push(effect(
-                        tir::builtin::StateResource::Memory,
-                        if #writes_memory {
-                            tir::ResourceAccess::Change
-                        } else {
-                            tir::ResourceAccess::Read
-                        },
-                    ));
-                }
-                effects
+                #resource_effects_body
             }
         }
     });
@@ -1178,16 +1179,7 @@ fn emit_instruction(
         out.instruction_encoder_impls.push(encoder);
         encode_ident = Some(format_ident!("ENCODE_{}", inst.name.to_uppercase()));
     }
-
-    out.operation_cdsl.push_str(&operation_cdsl(
-        &name_ident,
-        dialect,
-        &instr_ctx,
-        &values,
-        &fixup_operands,
-        is_terminator,
-        options.text_only,
-    ));
+    let _ = &fixup_operands;
 
     if let Some((decoder, decode_spec_ident, specificity)) = emit_instruction_decoder(
         inst,
@@ -1224,7 +1216,7 @@ fn emit_instruction(
         sched_tables,
         &inst.name,
     );
-    let register_attrs: Vec<_> = ops
+    let register_operands: Vec<_> = ops
         .iter()
         .filter(|(_, ty)| matches!(ty, Type::Struct(_)))
         .map(|(name, _)| {
@@ -1235,11 +1227,11 @@ fn emit_instruction(
             } else {
                 quote! { Def }
             };
-            quote! { (#name, tir::attributes::AttributeRole::#role) }
+            quote! { (#name, tir::backend::RegRole::#role) }
         })
         .collect();
-    if !register_attrs.is_empty() {
-        info_fields.push(quote! { register_attrs: &[#(#register_attrs),*] });
+    if !register_operands.is_empty() {
+        info_fields.push(quote! { register_operands: &[#(#register_operands),*] });
     }
     if let Some(cases) = sched_tables.latency_cases.get(&inst.name) {
         let cases = emit_latency_cases(
@@ -1366,7 +1358,7 @@ pub(super) fn emit_instructions<'a>(
     item_cache: &HashMap<&'a str, &'a ast::Item>,
     sched_tables: &SchedTables,
     options: InstructionOptions<'_>,
-    operation_cdsl: &mut String,
+    operation_glog: &mut String,
 ) -> Result<proc_macro2::TokenStream, TMDLError> {
     let InstructionOptions {
         dialect,
@@ -1418,7 +1410,7 @@ pub(super) fn emit_instructions<'a>(
 
     for inst in instruction_files.iter().flat_map(|f| f.instructions()) {
         let mut out = InstrOutputs {
-            operation_cdsl,
+            operation_glog,
             instruction_defs: &mut instruction_defs,
             instruction_parsers_impls: &mut instruction_parsers_impls,
             instruction_parser_candidates: &mut instruction_parser_candidates,

@@ -1,4 +1,4 @@
-use crate::{Executable, OpId, Pass, PassError};
+use crate::{CompiledPass, OpId, Pass, PassError};
 
 #[derive(Clone, Default)]
 pub struct PromoteNodesPass;
@@ -15,7 +15,7 @@ impl Pass for PromoteNodesPass {
     fn name(&self) -> &'static str {
         "promote-nodes"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::empty())
     }
 }

@@ -1,12 +1,13 @@
 // RUN: not tir opt %s 2>&1 | filecheck %s
 
-module {
-  %fn_fwd = func.func @fwd(%0: !i32) -> !i64 {
-    cfg.br ^done(%0 : !i32)
+builtin.module({
+  %fn_fwd = func.func("fwd", !i64, {
+    ^bb0(%0: !i32):
+    cfg.br(#cfg.target(^done, [%0]))
   ^done(%1: !i64):
-    func.return %1
-  }
-  module_end
-}
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i64>
+  builtin.module_end
+})
 
 // CHECK: branch argument mismatch

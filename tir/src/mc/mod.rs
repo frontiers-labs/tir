@@ -90,7 +90,7 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
                 let arch = env.and_then(|env| env.arch()).ok_or_else(|| {
                     "no --march given and the input declares no target_env 'arch'".to_string()
                 })?;
-                let target = select(arch)?;
+                let target = select(&arch)?;
                 let layout = target.data_layout(&context);
                 chosen = Some(target);
                 Ok(layout)

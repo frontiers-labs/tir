@@ -4,20 +4,30 @@
 // parser reuses it rather than adding a second one, so the round trip is a
 // fixed point.
 
-module {
-  %fn_main = func.func @main(%0: !i32, %1: !i32, %2: !i32, %3: !i32) -> !i32 {
-    %4, %5 = scf.for %6 = %0 to %1 step %2 (%7 = %3) {
-      %8 = addi %6, %2 : !i32
-      %9 = addi %7, %8 : !i32
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32, %1: !i32, %2: !i32, %3: !i32):
+    %4, %5 = scf.for(%0, %1, %2, %3, {
+      (%6: !i32, %7: !i32):
+      %8 = builtin.addi(%6, %2, none, none) : !i32
+      %9 = builtin.addi(%7, %8, none, none) : !i32
       -> %9
-    }
-    func.return %5
-  }
-  module_end
-}
+    }) : (!i32, !i32)
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32, !i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: scf.for %[[C:[0-9]+]] = %{{[0-9]+}} to %{{[0-9]+}} step %[[S:[0-9]+]] (%[[A:[0-9]+]] = %{{[0-9]+}}) {
-// CHECK-NEXT: %[[N:[0-9]+]] = addi %[[C]], %[[S]] : !i32
-// CHECK-NEXT: %[[R:[0-9]+]] = addi %[[A]], %[[N]] : !i32
-// CHECK-NEXT: -> %[[R]]
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = scf.for(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, none, none) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, none, none) : !i32
+// CHECK-NEXT: -> %{{[0-9]+}}
+// CHECK-NEXT: }) : (!i32, !i32)
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !i32, !i32, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

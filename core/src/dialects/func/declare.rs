@@ -1,13 +1,9 @@
-use crate::attributes::AttributeValue;
+pub use super::generated::{DeclareOp, DeclareOpBuilder, declare};
+
 use crate::builtin::FnType;
+use crate::expr::ExprView;
 use crate::symbol_table::visibility_of;
-use crate::{Callable, Context, Error, IRFormatter, Operation, Symbol, TypeId, Visibility};
-
-use crate as tir;
-
-// Declares a function another module defines: a λ node with no body, producing
-// the same `!fn` value a definition would.
-__cdsl_func_DeclareOp!();
+use crate::{Callable, Context, InsertionPoint, Symbol, TypeId, Visibility};
 
 impl Symbol for DeclareOp {
     fn symbol_name(&self) -> String {
@@ -32,11 +28,11 @@ impl Symbol for DeclareOp {
 }
 
 impl Callable for DeclareOp {
-    fn body(&self) -> Option<tir::RegionId> {
+    fn body(&self) -> Option<crate::RegionId> {
         None
     }
 
-    fn value(&self) -> tir::ValueId {
+    fn value(&self) -> crate::ValueId {
         self.fn_value()
     }
 
@@ -53,86 +49,34 @@ impl Callable for DeclareOp {
     }
 }
 
+crate::register_op_interface!(DeclareOp, Symbol, Callable);
+
 impl DeclareOp {
-    /// The λ value this declaration produces: what a call to it takes as callee.
-    pub fn fn_value(&self) -> tir::ValueId {
+    pub fn sym_name(&self) -> String {
+        match self.0.operand_view(0) {
+            Some(ExprView::String(sym)) => self.0.context.resolve(sym),
+            _ => String::new(),
+        }
+    }
+
+    pub fn fn_value(&self) -> crate::ValueId {
         self.result()
     }
 
     fn signature(&self) -> Option<(Vec<TypeId>, TypeId)> {
         FnType::signature_of(&self.0.context.clone(), self.fn_value())
     }
-
-    fn custom_print(&self, fmt: &mut IRFormatter) -> Result<(), std::fmt::Error> {
-        let context = self.0.context.clone();
-        let visibility = match self.symbol_visibility() {
-            Visibility::Private => " private",
-            Visibility::Public => "",
-        };
-        fmt.write(format!(
-            "%{} = func.declare{visibility} @{}",
-            self.fn_value().number(),
-            self.sym_name()
-        ))?;
-        let (arg_types, ret_type) = self
-            .signature()
-            .expect("a declaration's result is a function type");
-        fmt.write("(")?;
-        let registry = context.registry();
-        for (idx, ty) in arg_types.iter().enumerate() {
-            if idx > 0 {
-                fmt.write(", ")?;
-            }
-            registry.print_type(*ty, fmt)?;
-        }
-        fmt.write(") -> ")?;
-        registry.print_type(ret_type, fmt)?;
-        fmt.write("\n")
-    }
-
-    fn custom_parse(
-        parser: &mut tir::parse::text::Parser,
-        context: &Context,
-    ) -> Result<Box<dyn Operation>, (tir::parse::Span, Error)> {
-        use tir::parse::common::Cursor;
-
-        let is_private = parser.parse_token("private");
-        let sym_name = parser
-            .parse_symbol_name()
-            .ok_or_else(|| (parser.span(), Error::ExpectedSymbolName))?
-            .to_string();
-        let arg_types = parser
-            .parse_delimited("(", ")", |parser| {
-                parser
-                    .parse_type(context)?
-                    .ok_or_else(|| (parser.span(), Error::ExpectedType))
-            })?
-            .ok_or_else(|| (parser.span(), Error::ExpectedToken("(")))?;
-
-        if !parser.parse_token("->") {
-            return Err((parser.span(), Error::ExpectedToken("->")));
-        }
-        let ret_type = parser
-            .parse_type(context)?
-            .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
-
-        let mut builder = DeclareOpBuilder::new(context)
-            .attr("sym_name", AttributeValue::Str(sym_name.into()))
-            .result_type(FnType::new(context, &arg_types, ret_type));
-        if is_private {
-            builder = builder.attr(
-                "sym_visibility",
-                AttributeValue::Str("private".to_string().into()),
-            );
-        }
-
-        Ok(Box::new(builder.build()))
-    }
 }
 
-pub fn declare_op(context: &Context, name: &str, ret: TypeId, args: &[TypeId]) -> DeclareOp {
+pub fn declare_op(
+    context: &Context,
+    name: &str,
+    ret: TypeId,
+    args: &[TypeId],
+    insertion: InsertionPoint,
+) -> DeclareOp {
     DeclareOpBuilder::new(context)
-        .attr("sym_name", AttributeValue::Str(name.to_string().into()))
+        .str(name)
         .result_type(FnType::new(context, args, ret))
-        .build()
+        .build(insertion)
 }

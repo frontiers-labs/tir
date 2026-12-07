@@ -1,12 +1,13 @@
 // RUN: not tir opt --verify %s 2>&1 | filecheck %s
 
-module {
-  %f = func.func @main(%p: !ptr.p<!i32>, %value: !i32) {
+builtin.module({
+  %f = func.func("main", !unit, {
+    (%p: !ptr.p<!i32>, %value: !i32):
     %memory = state.entry_state : !state<memory>
-    %next = ptr.store %value, %p state(%memory)
+    %next = ptr.store(%value, %p, false, %memory) : !state<memory>
     -> %memory
-  }
-  module_end
-}
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !unit>
+  builtin.module_end
+})
 
 // CHECK: state %{{[0-9]+}} has incompatible concurrent uses

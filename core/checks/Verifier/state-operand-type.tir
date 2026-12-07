@@ -1,9 +1,10 @@
 // RUN: not tir opt --verify %s
 
-module {
-  %fn_bad = func.func @bad(%0: !ptr.p, %1: !i32) {
-    %2 = ptr.load %0 state(%1) : !i32
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !ptr.p, %1: !i32):
+    %2 = ptr.load(%0, false, %1) : !i32
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !i32) -> !unit>
+  builtin.module_end
+})

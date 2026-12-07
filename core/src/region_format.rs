@@ -34,16 +34,16 @@ pub fn print_block_label(
         fmt.write(")")?;
     }
 
-    let attrs = block.attributes();
-    if !attrs.is_empty() {
-        fmt.write(" {")?;
-        for (i, attr) in attrs.iter().enumerate() {
+    let meta = block.meta();
+    if !meta.is_empty() {
+        fmt.write(" @{")?;
+        for (i, entry) in meta.iter().enumerate() {
             if i > 0 {
                 fmt.write(", ")?;
             }
-            fmt.write(context.resolve(attr.name))?;
+            fmt.write(context.resolve(entry.name))?;
             fmt.write(" = ")?;
-            attr.value.print(fmt, context)?;
+            context.view().expr(entry.value).print(context, fmt)?;
         }
         fmt.write("}")?;
     }
@@ -67,7 +67,7 @@ pub fn print_region(
     for (index, block) in region.iter().enumerate() {
         // The entry block is implicit, so its label appears only when needed to
         // carry attributes.
-        if index > 0 || !block.attributes().is_empty() {
+        if index > 0 || !block.meta().is_empty() {
             print_block_label(fmt, context, &block, index as u32)?;
         }
         for op in block.iter() {
@@ -76,6 +76,64 @@ pub fn print_region(
     }
     fmt.pop();
     fmt.writeln("}")?;
+    fmt.pop_region_block_numbers();
+    Ok(())
+}
+
+/// Prints a region inline as an operand expression (no trailing newline after `}`).
+pub fn print_inline_region(
+    fmt: &mut IRFormatter,
+    context: &Context,
+    region: &RegionHandle,
+) -> Result<(), std::fmt::Error> {
+    if region.is_nodes() {
+        let ops = match fmt.shuffle() {
+            Some(rng) => crate::region::shuffled_topological_order(context, region.id(), rng),
+            None => crate::region::topological_order(context, region.id()),
+        }
+        .unwrap_or_else(|_| region.op_ids());
+        fmt.writeln("{")?;
+        fmt.push();
+        let ports = region.ports();
+        if !ports.is_empty() {
+            fmt.write("(")?;
+            for (i, port) in ports.iter().enumerate() {
+                if i > 0 {
+                    fmt.write(", ")?;
+                }
+                fmt.write(format!("%{}: ", port.id().number()))?;
+                context.registry().print_type(port.ty(), fmt)?;
+            }
+            fmt.writeln("):")?;
+        }
+        for op in ops {
+            context.get_op(op).as_dyn_op().print(fmt)?;
+        }
+        let results = region.results();
+        fmt.write("->")?;
+        if !results.is_empty() {
+            fmt.write(" ")?;
+            print_value_group(fmt, context, &results)?;
+        }
+        fmt.writeln("")?;
+        fmt.pop();
+        fmt.write("}")?;
+        return Ok(());
+    }
+    let numbers = region_block_numbers(region);
+    fmt.push_region_block_numbers(numbers);
+    fmt.writeln("{")?;
+    fmt.push();
+    for (index, block) in region.iter().enumerate() {
+        if index > 0 || !block.arguments().is_empty() || !block.meta().is_empty() {
+            print_block_label(fmt, context, &block, index as u32)?;
+        }
+        for op in block.iter() {
+            op.as_dyn_op().print(fmt)?;
+        }
+    }
+    fmt.pop();
+    fmt.write("}")?;
     fmt.pop_region_block_numbers();
     Ok(())
 }
@@ -201,23 +259,16 @@ pub fn print_generic(
         print_value_list(fmt, &operands)?;
     }
     print_state_operands(fmt, op)?;
-    // `operand_segment_sizes` is bookkeeping the operand groups already spell:
-    // the generic parser recomputes it from the groups it reads back.
-    let segments = context.sym("operand_segment_sizes");
-    let attributes: Vec<_> = op
-        .attributes()
-        .into_iter()
-        .filter(|attribute| Some(attribute.name) != segments)
-        .collect();
-    if !attributes.is_empty() {
-        fmt.write(" {")?;
-        for (index, attribute) in attributes.iter().enumerate() {
+    let meta = op.meta();
+    if !meta.is_empty() {
+        fmt.write(" @{")?;
+        for (index, entry) in meta.iter().enumerate() {
             if index > 0 {
                 fmt.write(", ")?;
             }
-            fmt.write(context.resolve(attribute.name))?;
+            fmt.write(context.resolve(entry.name))?;
             fmt.write(" = ")?;
-            attribute.value.print(fmt, &context)?;
+            context.view().expr(entry.value).print(&context, fmt)?;
         }
         fmt.write("}")?;
     }

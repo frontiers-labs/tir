@@ -1,7 +1,7 @@
 #![allow(dead_code, unused_imports)]
 
 use tir::backend::{AsmDialect, MachineContext};
-use tir::helpers::dialect;
+use tir::dialect;
 use tir_sim::{Executor, ProgramImage};
 
 include!(concat!(env!("OUT_DIR"), "/latency.rs"));
@@ -42,9 +42,8 @@ fn fusion_pair(
     [tir_sim::scoreboard::ScoreboardInstr; 2],
     tir_sim::scoreboard::Prf,
 ) {
-    use tir::attributes::AttributeValue;
-    use tir::backend::{execution_regs, phys_attr, MachineInstruction};
-    use tir::Operation;
+    use tir::backend::{execution_regs, phys_expr, MachineInstruction};
+    use tir::{InsertionPoint, Operation};
     use tir_sim::scoreboard::{phys_regs, Prf, ScoreboardInstr};
 
     let context = tir::Context::with_default_dialects();
@@ -60,11 +59,10 @@ fn fusion_pair(
     let mut pc = first_pc;
     for (index, src, imm) in specifications {
         let op_id = AddImmOpBuilder::new(&context)
-            .attr("dst", phys_attr((RegClass::Gpr.id(), 1)))
-            .attr("src", phys_attr((RegClass::Gpr.id(), src)))
-            .attr("imm", AttributeValue::Int(imm))
-            .try_build()
-            .unwrap();
+            .operand(phys_expr(&context, (RegClass::Gpr.id(), 1)))
+            .operand(phys_expr(&context, (RegClass::Gpr.id(), src)))
+            .int(imm)
+            .build(InsertionPoint::Root);
         let op = context.get_op(op_id.id());
         let mi = op.clone().as_interface::<dyn MachineInstruction>().unwrap();
         let info = mi.info();
@@ -186,15 +184,15 @@ fn conditional_latency_replay_uses_captured_values() {
 }
 
 fn add_imm_latency(imm: i64) -> u16 {
-    use tir::attributes::AttributeValue;
     use tir::backend::MachineInstruction;
-    use tir::Operation;
+    use tir::{InsertionPoint, Operation};
     let context = tir::Context::with_default_dialects();
     context.registry_mut().register_dialect::<LatencyDialect>();
     let op = AddImmOpBuilder::new(&context)
-        .attr("imm", AttributeValue::Int(imm))
-        .try_build()
-        .unwrap();
+        .option(None)
+        .option(None)
+        .int(imm)
+        .build(InsertionPoint::Root);
     let mi = context
         .get_op(op.id())
         .as_interface::<dyn MachineInstruction>()
@@ -217,15 +215,17 @@ fn div_schedule(
     rhs: Option<u16>,
     value: u64,
 ) -> tir::backend::sched::InstrSchedClass {
-    use tir::backend::{phys_attr, MachineInstruction};
-    use tir::Operation;
+    use tir::backend::{phys_expr, MachineInstruction};
+    use tir::{InsertionPoint, Operation};
     let context = tir::Context::with_default_dialects();
     context.registry_mut().register_dialect::<LatencyDialect>();
-    let mut builder = DivOpBuilder::new(&context);
+    let mut builder = DivOpBuilder::new(&context).option(None).option(None);
     if let Some(rhs) = rhs {
-        builder = builder.attr("rhs", phys_attr((RegClass::Gpr.id(), rhs)));
+        builder = builder.operand(phys_expr(&context, (RegClass::Gpr.id(), rhs)));
+    } else {
+        builder = builder.option(None);
     }
-    let op = builder.try_build().unwrap();
+    let op = builder.build(InsertionPoint::Root);
     let mi = context
         .get_op(op.id())
         .as_interface::<dyn MachineInstruction>()

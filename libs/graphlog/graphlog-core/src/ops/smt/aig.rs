@@ -1,8 +1,6 @@
 //! Flat struct-of-arrays structurally hashed And-Inverter Graph (AIG) with QF_BV bit-blasting,
 //! 512-bit SIMD bit-parallel simulation, and cone-of-influence Tseitin CNF encoding.
 
-use std::sync::OnceLock;
-
 use tir_adt::APInt;
 
 use super::cdcl::{CdclSolver, Lit};
@@ -85,36 +83,10 @@ fn hash_pair(a: u32, b: u32) -> u32 {
     (x ^ (x >> 33)) as u32
 }
 
-// ── 512-bit SIMD AIG simulation kernel (AVX-512 / AVX2 / scalar) ────────────
+// ── 512-bit SIMD AIG simulation kernel via `fearless_simd` ──────────────────
 
 mod simd_aig {
-    use super::OnceLock;
-
-    struct AigSimKernels {
-        eval_and_512: unsafe fn(*mut u64, *const u64, *const u64, u64, u64),
-    }
-
-    fn kernels() -> &'static AigSimKernels {
-        static K: OnceLock<AigSimKernels> = OnceLock::new();
-        K.get_or_init(|| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx512f") {
-                    return AigSimKernels {
-                        eval_and_512: x86::avx512_eval_and_512,
-                    };
-                }
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    return AigSimKernels {
-                        eval_and_512: x86::avx2_eval_and_512,
-                    };
-                }
-            }
-            AigSimKernels {
-                eval_and_512: scalar_eval_and_512,
-            }
-        })
-    }
+    use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
     #[inline]
     pub(super) fn eval_and_512(
@@ -124,71 +96,27 @@ mod simd_aig {
         l_mask: u64,
         r_mask: u64,
     ) {
-        // SAFETY: all three arrays hold exactly 8 `u64` words.
-        unsafe {
-            (kernels().eval_and_512)(dst.as_mut_ptr(), lhs.as_ptr(), rhs.as_ptr(), l_mask, r_mask)
-        };
+        dispatch!(Level::new(), simd => eval_and_512_simd(simd, dst, lhs, rhs, l_mask, r_mask));
     }
 
-    fn scalar_eval_and_512(
-        dst: *mut u64,
-        lhs: *const u64,
-        rhs: *const u64,
+    #[inline(always)]
+    fn eval_and_512_simd<S: Simd>(
+        simd: S,
+        dst: &mut [u64; 8],
+        lhs: &[u64; 8],
+        rhs: &[u64; 8],
         l_mask: u64,
         r_mask: u64,
     ) {
-        for i in 0..8 {
-            // SAFETY: callers pass pointers to `[u64; 8]`.
-            unsafe {
-                *dst.add(i) = (*lhs.add(i) ^ l_mask) & (*rhs.add(i) ^ r_mask);
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    mod x86 {
-        use std::arch::x86_64::*;
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn avx512_eval_and_512(
-            dst: *mut u64,
-            lhs: *const u64,
-            rhs: *const u64,
-            l_mask: u64,
-            r_mask: u64,
-        ) {
-            // SAFETY: pointers reference `[u64; 8]` (512 bits).
-            unsafe {
-                let lv = _mm512_xor_si512(
-                    _mm512_loadu_si512(lhs.cast()),
-                    _mm512_set1_epi64(l_mask as i64),
-                );
-                let rv = _mm512_xor_si512(
-                    _mm512_loadu_si512(rhs.cast()),
-                    _mm512_set1_epi64(r_mask as i64),
-                );
-                _mm512_storeu_si512(dst.cast(), _mm512_and_si512(lv, rv));
-            }
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn avx2_eval_and_512(
-            dst: *mut u64,
-            lhs: *const u64,
-            rhs: *const u64,
-            l_mask: u64,
-            r_mask: u64,
-        ) {
-            let lm = _mm256_set1_epi64x(l_mask as i64);
-            let rm = _mm256_set1_epi64x(r_mask as i64);
-            // SAFETY: pointers reference `[u64; 8]` (two 256-bit halves).
-            unsafe {
-                for off in [0usize, 4usize] {
-                    let lv = _mm256_xor_si256(_mm256_loadu_si256(lhs.add(off).cast()), lm);
-                    let rv = _mm256_xor_si256(_mm256_loadu_si256(rhs.add(off).cast()), rm);
-                    _mm256_storeu_si256(dst.add(off).cast(), _mm256_and_si256(lv, rv));
-                }
-            }
+        let lanes = S::u64s::LEN;
+        let lm = S::u64s::splat(simd, l_mask);
+        let rm = S::u64s::splat(simd, r_mask);
+        let mut i = 0;
+        while i + lanes <= 8 {
+            let lv = S::u64s::from_slice(simd, &lhs[i..i + lanes]) ^ lm;
+            let rv = S::u64s::from_slice(simd, &rhs[i..i + lanes]) ^ rm;
+            (lv & rv).store_slice(&mut dst[i..i + lanes]);
+            i += lanes;
         }
     }
 }

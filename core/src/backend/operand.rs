@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::attributes::AttributeValue;
+use crate::expr::ExprView;
 
 /// The declared domain of a TMDL immediate in its unscaled representation.
 #[derive(Clone, Copy, Debug)]
@@ -10,20 +10,34 @@ pub struct ImmediateConstraint {
     pub nonzero: bool,
 }
 
-/// Admit signed and unsigned spellings of the same encoded bit pattern.
-pub fn check_immediate(
-    constraint: ImmediateConstraint,
-    value: &AttributeValue,
+/// Verify each declared immediate operand of `op` against its domain constraint.
+pub fn verify_immediates(
+    op: &crate::OpHandle,
+    checks: &[(&str, ImmediateConstraint)],
 ) -> Result<(), Error> {
+    for &(name, constraint) in checks {
+        if let Some(view @ (ExprView::Int(_) | ExprView::Bits(_))) = op.field_view(name) {
+            check_immediate(constraint, &view)?;
+        }
+    }
+    Ok(())
+}
+
+/// Admit signed and unsigned spellings of the same encoded bit pattern.
+pub fn check_immediate(constraint: ImmediateConstraint, value: &ExprView) -> Result<(), Error> {
     let value = match value {
-        AttributeValue::Int(value) => i128::from(*value),
-        AttributeValue::UInt(value) => i128::from(*value),
+        ExprView::Int(value) => i128::from(*value),
+        ExprView::Bits(bits) => i128::from(bits.to_u64()),
         _ => {
             return Err(Error::VerificationError(
                 "expected an integer immediate".into(),
             ));
         }
     };
+    check_immediate_i128(constraint, value)
+}
+
+pub fn check_immediate_i128(constraint: ImmediateConstraint, value: i128) -> Result<(), Error> {
     let fits = constraint.bits == 0 || constraint.bits >= 64 || {
         let lower = -(1i128 << (constraint.bits - 1));
         let upper = 1i128 << constraint.bits;
@@ -41,8 +55,7 @@ pub fn check_immediate(
     Ok(())
 }
 
-/// Check the integer spellings of a text-only operand. Other text can name a
-/// symbol, a special register or a grouped operand.
+/// Check the integer spellings of a text-only operand.
 pub fn check_text_immediate(constraint: ImmediateConstraint, text: &str) -> Result<(), Error> {
     let digits = text.strip_prefix('-').unwrap_or(text);
     let (radix, digits) = digits
@@ -67,10 +80,9 @@ pub fn check_text_immediate(constraint: ImmediateConstraint, text: &str) -> Resu
     };
     let magnitude = u64::from_str_radix(digits, radix).map_err(|_| out_of_range())?;
     let value = if text.starts_with('-') {
-        let signed = i64::try_from(-i128::from(magnitude)).map_err(|_| out_of_range())?;
-        AttributeValue::Int(signed)
+        -i128::from(magnitude)
     } else {
-        AttributeValue::UInt(magnitude)
+        i128::from(magnitude)
     };
-    check_immediate(constraint, &value)
+    check_immediate_i128(constraint, value)
 }

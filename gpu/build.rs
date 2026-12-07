@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use tir_cdsl::OutputKind::OpDef;
+use graphlog_lang::OutputKind::OpDef;
 use tmdl::{Action, Compiler, OutputKind};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -39,17 +39,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 builder = builder.split_input(input);
             }
         }
-        builder.build().compile_with_rust_writer(|source, package| {
-            Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
-        })
+        builder.build().compile()
     };
 
     compile(Action::EmitRust, "ptx.rs")?;
     compile(Action::EmitOperationList, "ptx_ops.rs")?;
 
-    tir_cdsl::compile([
-        ("gpu::manual::*", OpDef("spirv_manual.rs")),
-        ("gpu::generated::*", OpDef("spirv_generated.rs")),
+    graphlog_lang::compile([
+        ("gpu::spirv_manual::*", OpDef("spirv_manual.rs")),
+        ("gpu::spirv_generated::*", OpDef("spirv_generated.rs")),
     ])?;
+
     Ok(())
 }

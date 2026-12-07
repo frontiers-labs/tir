@@ -5,25 +5,25 @@
 // the read still sees the first write and the memory still ends at 2. The
 // literals sit wherever the block order puts them, right ahead of their reader.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %p = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %one = constant {value = 1} : !i32
-    %two = constant {value = 2} : !i32
-    %ten = constant {value = 10} : !i32
-    ptr.store %one, %p
-    %x = ptr.load %p : !i32
-    ptr.store %two, %p
-    %final = ptr.load %p : !i32
-    %scaled = muli %x, %ten : !i32
-    %sum = addi %scaled, %final : !i32
-    func.return %sum
-  }
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %p = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %one = builtin.constant(1) : !i32
+    %two = builtin.constant(2) : !i32
+    %ten = builtin.constant(10) : !i32
+    ptr.store(%one, %p, false)
+    %x = ptr.load(%p, false) : !i32
+    ptr.store(%two, %p, false)
+    %final = ptr.load(%p, false) : !i32
+    %scaled = builtin.muli(%x, %ten) : !i32
+    %sum = builtin.addi(%scaled, %final, none, none) : !i32
+    func.return(some(%sum), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
-// CFG: %[[S1:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%{{[0-9]+}})
-// CFG: %{{[0-9]+}}, %[[R1:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[S1]]) : !i32
-// CFG: %[[S2:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[R1]])
-// CFG: %{{[0-9]+}}, %[[R2:[0-9]+]] = ptr.load %{{[0-9]+}} state(%[[S2]]) : !i32
-// CFG: func.return %{{[0-9]+}} state(%[[R2]])
+// CFG: %[[S1:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %{{[0-9]+}}) : !state<memory>
+// CFG: %{{[0-9]+}}, %[[R1:[0-9]+]] = ptr.load(%{{[0-9]+}}, false, %[[S1]]) : (!i32, !state<memory>)
+// CFG: %[[S2:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[R1]]) : !state<memory>
+// CFG: %{{[0-9]+}}, %[[R2:[0-9]+]] = ptr.load(%{{[0-9]+}}, false, %[[S2]]) : (!i32, !state<memory>)
+// CFG: func.return(some(%{{[0-9]+}}), [%[[R2]]])

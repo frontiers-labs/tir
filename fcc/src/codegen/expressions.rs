@@ -10,9 +10,8 @@ use crate::lexer::decode_character_constant;
 use crate::sema::{QualType, TypeKind, ValueCategory};
 use tir::NodeId;
 use tir::ValueId;
-use tir::attributes::Predicate;
-use tir::builtin::{IntegerType, NamedType, ops as b};
-use tir::cfg::ops as cb;
+use tir::builtin::{IntegerType, NamedType, Predicate, ops as b};
+use tir::cfg::{ops as cb, target_expr};
 use tir::ptr::{PtrType, ops as p};
 
 impl FnCodegen<'_> {
@@ -95,8 +94,7 @@ impl FnCodegen<'_> {
                             let value = n.value.zero_extend(u64::from(width));
                             LoweredExpr::Value(
                                 b::literal(self.context, &value, ty)
-                                    .at(self.builder.end())
-                                    .build()
+                                    .build(self.builder.end())
                                     .result(),
                             )
                         }
@@ -225,9 +223,10 @@ impl FnCodegen<'_> {
     fn const_of_node(&mut self, node: NodeId, value: i64) -> LoweredExpr {
         let ty = lower_type(self.context, self.typed, node_type(self.typed, node));
         LoweredExpr::Value(
-            b::constant(self.context, value, ty)
-                .at(self.builder.end())
-                .build()
+            b::constant(self.context)
+                .int(value)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
         )
     }
@@ -250,9 +249,10 @@ impl FnCodegen<'_> {
             let lambda = self.symbols.function(self.context, name, &signature);
             let ptr_ty = PtrType::opaque(self.context);
             return Ok(LoweredExpr::Value(
-                b::fn_to_ptr(self.context, lambda, ptr_ty)
-                    .at(self.builder.end())
-                    .build()
+                b::fn_to_ptr(self.context)
+                    .val(lambda)
+                    .result_type(ptr_ty)
+                    .build(self.builder.end())
                     .result(),
             ));
         }
@@ -304,9 +304,12 @@ impl FnCodegen<'_> {
         };
         let record_ty = NamedType::new(self.context, &record.name);
         let field = record.fields[field].name.as_str();
-        let member = p::field(self.context, base_ptr, record_ty, field, ptr_ty)
-            .at(self.builder.end())
-            .build();
+        let member = p::field(self.context)
+            .val(base_ptr)
+            .ty(record_ty)
+            .str(field)
+            .result_type(ptr_ty)
+            .build(self.builder.end());
         Ok(LoweredExpr::Address {
             ptr: member.result(),
             elem,
@@ -400,59 +403,65 @@ impl FnCodegen<'_> {
                     (source_type_layout(self.typed, node_type(self.typed, node)).0 * 8) as u32;
                 let integer_ty = IntegerType::new(self.context, u64::from(width));
                 let bits = b::BitcastOpBuilder::new(self.context)
-                    .input(operand)
+                    .val(operand)
                     .result_type(integer_ty)
-                    .at(self.builder.end())
-                    .build()
+                    .build(self.builder.end())
                     .result();
-                let sign = b::constant(
-                    self.context,
-                    if width == 64 {
+                let sign = b::constant(self.context)
+                    .int(if width == 64 {
                         i64::MIN
                     } else {
                         i64::from(i32::MIN)
-                    },
-                    integer_ty,
-                )
-                .at(self.builder.end())
-                .build()
-                .result();
-                let negated = b::xori(self.context, bits, sign, integer_ty)
-                    .at(self.builder.end())
-                    .build()
+                    })
+                    .result_type(integer_ty)
+                    .build(self.builder.end())
+                    .result();
+                let negated = b::xori(self.context)
+                    .val(bits)
+                    .val(sign)
+                    .result_type(integer_ty)
+                    .build(self.builder.end())
                     .result();
                 b::BitcastOpBuilder::new(self.context)
-                    .input(negated)
+                    .val(negated)
                     .result_type(result_ty)
-                    .at(self.builder.end())
-                    .build()
+                    .build(self.builder.end())
                     .result()
             }
             AstKind::Neg => {
-                let zero = b::constant(self.context, 0, result_ty)
-                    .at(self.builder.end())
-                    .build()
+                let zero = b::constant(self.context)
+                    .int(0)
+                    .result_type(result_ty)
+                    .build(self.builder.end())
                     .result();
-                b::subi(self.context, zero, operand, result_ty)
-                    .at(self.builder.end())
-                    .build()
+                b::subi(self.context)
+                    .val(zero)
+                    .val(operand)
+                    .option(None)
+                    .option(None)
+                    .result_type(result_ty)
+                    .build(self.builder.end())
                     .result()
             }
             AstKind::BitNot => {
-                let ones = b::constant(self.context, -1, result_ty)
-                    .at(self.builder.end())
-                    .build()
+                let ones = b::constant(self.context)
+                    .int(-1)
+                    .result_type(result_ty)
+                    .build(self.builder.end())
                     .result();
-                b::xori(self.context, operand, ones, result_ty)
-                    .at(self.builder.end())
-                    .build()
+                b::xori(self.context)
+                    .val(operand)
+                    .val(ones)
+                    .result_type(result_ty)
+                    .build(self.builder.end())
                     .result()
             }
             AstKind::Not => {
                 let comparison = self.compare_against_zero(operand, Predicate::Eq);
-                b::extui(self.context, comparison, result_ty)
-                    .at(self.builder.end())
-                    .build()
+                b::extui(self.context)
+                    .val(comparison)
+                    .result_type(result_ty)
+                    .build(self.builder.end())
                     .result()
             }
             _ => unreachable!(),
@@ -470,9 +479,11 @@ impl FnCodegen<'_> {
                 "non-addressable increment operand".to_string(),
             ));
         };
-        let old = p::load(self.context, ptr, elem)
-            .at(self.builder.end())
-            .build()
+        let old = p::load(self.context)
+            .val(ptr)
+            .bool(false)
+            .result_type(elem)
+            .build(self.builder.end())
             .result();
         let operand_ty = node_type(self.typed, child);
         let increment = matches!(kind, AstKind::PreInc | AstKind::PostInc);
@@ -480,17 +491,16 @@ impl FnCodegen<'_> {
             let offset_ty =
                 IntegerType::new(self.context, u64::from(self.typed.target().pointer_width()));
             let size = self.pointer_stride(node, *pointee)? as i64;
-            let offset = b::constant(
-                self.context,
-                if increment { size } else { -size },
-                offset_ty,
-            )
-            .at(self.builder.end())
-            .build()
-            .result();
-            p::ptradd(self.context, old, offset, elem)
-                .at(self.builder.end())
-                .build()
+            let offset = b::constant(self.context)
+                .int(if increment { size } else { -size })
+                .result_type(offset_ty)
+                .build(self.builder.end())
+                .result();
+            p::ptradd(self.context)
+                .val(old)
+                .val(offset)
+                .result_type(elem)
+                .build(self.builder.end())
                 .result()
         } else if matches!(
             self.typed.types().kind(operand_ty),
@@ -507,25 +517,36 @@ impl FnCodegen<'_> {
                 one,
             )
         } else {
-            let one = b::constant(self.context, 1, elem)
-                .at(self.builder.end())
-                .build()
+            let one = b::constant(self.context)
+                .int(1)
+                .result_type(elem)
+                .build(self.builder.end())
                 .result();
             if increment {
-                b::addi(self.context, old, one, elem)
-                    .at(self.builder.end())
-                    .build()
+                b::addi(self.context)
+                    .val(old)
+                    .val(one)
+                    .option(None)
+                    .option(None)
+                    .result_type(elem)
+                    .build(self.builder.end())
                     .result()
             } else {
-                b::subi(self.context, old, one, elem)
-                    .at(self.builder.end())
-                    .build()
+                b::subi(self.context)
+                    .val(old)
+                    .val(one)
+                    .option(None)
+                    .option(None)
+                    .result_type(elem)
+                    .build(self.builder.end())
                     .result()
             }
         };
-        p::store(self.context, new, ptr)
-            .at(self.builder.end())
-            .build();
+        p::store(self.context)
+            .val(new)
+            .val(ptr)
+            .bool(false)
+            .build(self.builder.end());
         Ok(LoweredExpr::Value(
             if matches!(kind, AstKind::PostInc | AstKind::PostDec) {
                 old
@@ -572,9 +593,10 @@ impl FnCodegen<'_> {
         if self.context.view().get_value(value).ty() == target {
             return value;
         }
-        b::extui(self.context, value, target)
-            .at(self.builder.end())
-            .build()
+        b::extui(self.context)
+            .val(value)
+            .result_type(target)
+            .build(self.builder.end())
             .result()
     }
 
@@ -591,9 +613,9 @@ impl FnCodegen<'_> {
                 .is_some_and(|semantics| semantics.constant == Some(0))
         {
             let target = lower_type(self.context, self.typed, target);
-            p::null(self.context, target)
-                .at(self.builder.end())
-                .build()
+            p::null(self.context)
+                .result_type(target)
+                .build(self.builder.end())
                 .result()
         } else {
             self.convert_scalar(value, source, target)
@@ -619,9 +641,11 @@ impl FnCodegen<'_> {
         let rhs_node = children.next().unwrap();
         let rhs = self.materialize(self.values[&rhs_node]);
         let rhs = self.as_value_of_node_type(rhs, rhs_node);
-        let lhs = p::load(self.context, ptr, elem)
-            .at(self.builder.end())
-            .build()
+        let lhs = p::load(self.context)
+            .val(ptr)
+            .bool(false)
+            .result_type(elem)
+            .build(self.builder.end())
             .result();
         let source_ty = node_type(self.typed, lhs_node);
         let value = if let TypeKind::Pointer(pointee) = self.typed.types().kind(source_ty) {
@@ -643,9 +667,11 @@ impl FnCodegen<'_> {
             };
             self.convert_scalar(result, operand_ty, source_ty)
         };
-        p::store(self.context, value, ptr)
-            .at(self.builder.end())
-            .build();
+        p::store(self.context)
+            .val(value)
+            .val(ptr)
+            .bool(false)
+            .build(self.builder.end());
         Ok(LoweredExpr::Value(value))
     }
 
@@ -671,9 +697,11 @@ impl FnCodegen<'_> {
                 ));
             };
             let record = NamedType::new(self.context, &self.typed.record(*id).unwrap().name);
-            p::copy(self.context, ptr, source, record)
-                .at(self.builder.end())
-                .build();
+            p::copy(self.context)
+                .val(ptr)
+                .val(source)
+                .ty(record)
+                .build(self.builder.end());
             return Ok(LoweredExpr::Address { ptr, elem });
         }
         let value = self.materialize(rhs);
@@ -693,34 +721,31 @@ impl FnCodegen<'_> {
         let (merge, result) = self.new_block_with_arg(result_ty);
 
         let short_circuit = i64::from(kind == AstKind::LogOr);
-        let short_circuit = b::constant(self.context, short_circuit, result_ty)
-            .at(self.builder.end())
-            .build()
+        let short_circuit = b::constant(self.context)
+            .int(short_circuit)
+            .result_type(result_ty)
+            .build(self.builder.end())
             .result();
         let (if_true, true_args, if_false, false_args) = if kind == AstKind::LogAnd {
             (&rhs_block, vec![], &merge, vec![short_circuit])
         } else {
             (&merge, vec![short_circuit], &rhs_block, vec![])
         };
-        cb::cond_br(
-            self.context,
-            condition,
-            true_args,
-            false_args,
-            if_true.id(),
-            if_false.id(),
-        )
-        .at(self.builder.end())
-        .build();
+        cb::cond_br(self.context)
+            .val(condition)
+            .operand(target_expr(self.context, if_true.id(), &true_args))
+            .operand(target_expr(self.context, if_false.id(), &false_args))
+            .build(self.builder.end());
         self.terminated = true;
 
         self.enter_block(rhs_block);
         let rhs = self.lower_expr_node(rhs_node)?;
         let rhs = self.materialize(rhs);
         let rhs = self.truth_value(rhs);
-        let rhs = b::extui(self.context, rhs, result_ty)
-            .at(self.builder.end())
-            .build()
+        let rhs = b::extui(self.context)
+            .val(rhs)
+            .result_type(result_ty)
+            .build(self.builder.end())
             .result();
         self.branch_to(&merge, vec![rhs]);
 

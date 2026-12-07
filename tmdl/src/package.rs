@@ -44,13 +44,13 @@ struct IselSynthArgs {
     /// Dialect name (defaults to package metadata or directory name).
     #[arg(long)]
     dialect: Option<String>,
-    /// Path to CDSL package root (defaults to `core/defs/lib.cdsl` in workspace).
+    /// Path to Graphlog core IR root (defaults to `core/defs/lib.glog` in workspace).
     #[arg(long)]
-    cdsl_root: Option<PathBuf>,
-    /// Source operation module globs (e.g. "core::dialects::builtin::*").
+    glog_root: Option<PathBuf>,
+    /// Source operation module globs (e.g. "dialects::builtin::*").
     #[arg(long = "ops", required = true)]
     ops: Vec<String>,
-    /// Output path (.cdsl emits CDSL source; .rs compiles to TEGG Rust module).
+    /// Output path (.glog emits Graphlog source; .rs compiles to GLOG bitcode Rust module).
     #[arg(short, long)]
     output: PathBuf,
 }
@@ -164,7 +164,7 @@ pub fn package_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn resolve_cdsl_root(explicit: Option<PathBuf>) -> Result<PathBuf, TMDLError> {
+fn resolve_glog_root(explicit: Option<PathBuf>) -> Result<PathBuf, TMDLError> {
     if let Some(path) = explicit {
         return Ok(path);
     }
@@ -173,7 +173,7 @@ fn resolve_cdsl_root(explicit: Option<PathBuf>) -> Result<PathBuf, TMDLError> {
         .manifest_path
         .parent()
         .ok_or_else(|| TMDLError::Codegen("missing Cargo package directory for `tir`".into()))?;
-    Ok(parent.join("defs").join("lib.cdsl"))
+    Ok(parent.join("defs").join("lib.glog"))
 }
 
 fn isel_synth(args: IselSynthArgs) -> Result<(), TMDLError> {
@@ -205,12 +205,11 @@ fn isel_synth(args: IselSynthArgs) -> Result<(), TMDLError> {
         .dialect
         .or_else(|| metadata.tmdl.map(|c| c.dialect))
         .unwrap_or(name);
-    let cdsl_root = resolve_cdsl_root(args.cdsl_root)?;
+    let glog_root = resolve_glog_root(args.glog_root)?;
 
     let tree = ModuleTree::load(&ModuleSource::Directory(root))?;
     let files = check_modules(&tree, Names::Backend, false)?;
-    let (cdsl, report) =
-        crate::isel_synth::synthesize_isel_cdsl(&files, &dialect, &cdsl_root, &args.ops)?;
+    let synth = crate::isel_synth::synthesize_isel_glog(&files, &dialect, &glog_root, &args.ops)?;
 
     if let Some(parent) = args.output.parent()
         && !parent.as_os_str().is_empty()
@@ -219,12 +218,19 @@ fn isel_synth(args: IselSynthArgs) -> Result<(), TMDLError> {
     }
 
     if args.output.extension().and_then(|e| e.to_str()) == Some("rs") {
-        let cdsl_path = args.output.with_extension("cdsl");
-        fs::write(&cdsl_path, &cdsl)?;
-        crate::isel_synth::compile_isel_cdsl(&cdsl_path, &cdsl_root, &args.output)?;
+        let glog_path = args.output.with_extension("glog");
+        fs::write(&glog_path, &synth.glog)?;
+        crate::isel_synth::compile_isel_glog(
+            &glog_path,
+            &glog_root,
+            &args.output,
+            &synth.rust_tables,
+        )?;
     } else {
-        fs::write(&args.output, &cdsl)?;
+        fs::write(&args.output, &synth.glog)?;
     }
+
+    let report = synth.report;
 
     eprintln!(
         "isel-synth [{dialect}]: {} target instrs, {}/{} source patterns covered, {} Pareto rules -> {}",
@@ -323,28 +329,33 @@ fn build_backend_package_inner(
         println!("cargo:rerun-if-changed={}", module.source_key.display());
     }
     let files = emit_backend(&tree, &dialect, &output)?;
-    if let Some((cdsl_rel, globs)) = isel {
-        let cdsl_root = if cdsl_rel.is_absolute() {
-            cdsl_rel.to_path_buf()
+    if let Some((glog_rel, globs)) = isel {
+        let glog_root = if glog_rel.is_absolute() {
+            glog_rel.to_path_buf()
+        } else if glog_rel.components().count() == 1
+            && glog_rel.extension().is_none()
+            && let Some(pkg) = glog_rel.to_str()
+        {
+            graphlog_lang::resolve_workspace_package(pkg)?
         } else {
-            directory.join(cdsl_rel)
+            directory.join(glog_rel)
         };
-        if let Some(defs_dir) = cdsl_root.parent() {
+        if let Some(defs_dir) = glog_root.parent() {
             println!("cargo:rerun-if-changed={}", defs_dir.display());
         }
         let op_globs: Vec<String> = globs.iter().map(|s| (*s).to_owned()).collect();
-        let (cdsl, _report) =
-            crate::isel_synth::synthesize_isel_cdsl(&files, &dialect, &cdsl_root, &op_globs)?;
-        let cdsl_path = output.join(format!("{dialect}_isel.cdsl"));
+        let synth =
+            crate::isel_synth::synthesize_isel_glog(&files, &dialect, &glog_root, &op_globs)?;
+        let glog_path = output.join(format!("{dialect}_isel.glog"));
         let rs_path = output.join(format!("{dialect}_isel.rs"));
-        fs::write(&cdsl_path, &cdsl)?;
-        crate::isel_synth::compile_isel_cdsl(&cdsl_path, &cdsl_root, &rs_path)?;
+        fs::write(&glog_path, &synth.glog)?;
+        crate::isel_synth::compile_isel_glog(&glog_path, &glog_root, &rs_path, &synth.rust_tables)?;
     }
     Ok(())
 }
 
-fn rust_writer(source: &str, package: &str) -> Result<String, Box<dyn std::error::Error>> {
-    Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
+fn rust_writer(_source: &str, _package: &str) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(String::new())
 }
 
 fn emit_backend(

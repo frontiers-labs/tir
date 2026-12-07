@@ -3,12 +3,11 @@
 // A conditional expression is an `scf.switch` whose arms each compute their
 // operand and whose result is the value the expression takes.
 
-// CHECK: %{{[0-9]+}} = func.func @conditional
-// CHECK: %[[V:[0-9]+]], %{{[0-9]+}}, %{{[0-9]+}} = scf.switch %{{[0-9]+}} args(
-// CHECK: addi
+// CHECK: %{{[0-9]+}} = func.func("conditional",
+// CHECK: %[[V:[0-9]+]], {{.*}} = scf.switch(%{{[0-9]+}}, [], 
+// CHECK: builtin.addi
 // CHECK: ->
-// CHECK: }
-// CHECK-NEXT: (%{{[0-9]+}}, %{{[0-9]+}}) {
-// CHECK: addi
+// CHECK: }, {
+// CHECK: builtin.addi
 // CHECK: ->
-// CHECK: ptr.store %[[V]]
+// CHECK: ptr.store(%[[V]],

@@ -8,19 +8,21 @@
 // shorter 0x6B imm8 form for a small constant (48 6b c7 03 / 6b c7 05), and
 // omits the empty REX on the low-register i32 form. Both valid; TIR's is longer.
 
-module {
-  %fn_scale64 = func.func @scale64(%0: !i64) -> !i64 {
-    %1 = constant {value = 3} : !i64
-    %2 = muli %0, %1 : !i64
-    func.return %2
-  }
-  %fn_scale32 = func.func @scale32(%0: !i32) -> !i32 {
-    %1 = constant {value = 5} : !i32
-    %2 = muli %0, %1 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_scale64 = func.func("scale64", !i64, {
+    ^bb0(%0: !i64):
+    %1 = builtin.constant(3) : !i64
+    %2 = builtin.muli(%0, %1) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i64) -> !i64>
+  %fn_scale32 = func.func("scale32", !i32, {
+    ^bb0(%0: !i32):
+    %1 = builtin.constant(5) : !i32
+    %2 = builtin.muli(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // imul rax, rdi, 3: REX.W=48, 69, ModR/M=11 reg(rax=0) rm(rdi=7) = C7, imm32.
 // CHECK: .section .text

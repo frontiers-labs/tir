@@ -1,4 +1,8 @@
-use crate::{Executable, OpId, Pass, PassError};
+use crate::{CompiledPass, OpId, Pass, PassError};
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
+}
 
 #[derive(Clone, Default)]
 pub struct InstCombineNodesPass;
@@ -28,7 +32,7 @@ impl Pass for InstCombineNodesPass {
     fn name(&self) -> &'static str {
         "instcombine-nodes"
     }
-    fn schedule(&self, _root: OpId) -> Result<Executable, PassError> {
-        Ok(Executable::empty())
+    fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> {
+        CompiledPass::from_bitcode(generated::BITCODE, vec![root.number()])
     }
 }

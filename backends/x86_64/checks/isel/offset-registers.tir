@@ -3,16 +3,18 @@
 // `p` and `p + 8` are one class at two offsets, and two values: storing the
 // second through the first keeps both in registers of their own.
 
-module {
-  %fn_store_next = func.func @store_next(%p: !ptr.p<!ptr.p<!i64>>) {
-    %eight = constant {value = 8} : !i64
-    %q = ptr.ptradd %p, %eight : !ptr.p<!ptr.p<!i64>>
-    ptr.store %q, %p
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_store_next = func.func("store_next", !unit, {
+    ^bb0(%p: !ptr.p<!ptr.p<!i64>>):
+    %eight = builtin.constant(8) : !i64
+    %q = ptr.ptradd(%p, %eight) : !ptr.p<!ptr.p<!i64>>
+    ptr.store(%q, %p, false)
+    func.return(none, [])
+  }) : !fn<(!ptr.p<!ptr.p<!i64>>) -> !unit>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @store_next(%[[P:[0-9]+]]: !ptr.p<!ptr.p<!i64>>)
-// CHECK: %[[Q:[0-9]+]] = x86_64.lea_base_disp %[[P]] {imm = 8} : !x86_64.GPR
-// CHECK: x86_64.mov_store %[[P]], %[[Q]]
+// CHECK-LABEL: func.func("store_next",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!ptr.p<!i64>>):
+// CHECK: %[[Q:[0-9]+]] = x86_64.lea_base_disp(%[[P]], 8) : !x86_64.GPR
+// CHECK: x86_64.mov_store(%[[P]], %[[Q]])

@@ -11,7 +11,6 @@ use graphlog_core::ops::graph::{self, PointMatch};
 use graphlog_core::ops::wcsp::{self, ClassDomainSpec, WcspSpec};
 use graphlog_core::ops::{egraph, table as table_ops};
 use graphlog_core::{Action, Atom, CtorSchema, Guard, Pattern, Table, Term, Type};
-use tir_egglog::{Database, Executable, SolveSpec};
 
 struct SyntheticRaInstance {
     n_vars: usize,
@@ -299,39 +298,6 @@ fn build_graphlog_tables(inst: &SyntheticRaInstance, compressed: bool) -> (Table
     (tbl, spec)
 }
 
-fn build_egglog_db(inst: &SyntheticRaInstance) -> Database {
-    let mut db = Database::new();
-    let i64_s = db.sort("i64").unwrap();
-    let dom = db.add_relation("RegDom", &[i64_s, i64_s, i64_s]);
-    let conf = db.add_relation("RegConflict", &[i64_s, i64_s]);
-    let vconf = db.add_relation("RegValConflict", &[i64_s, i64_s]);
-    let eq = db.add_relation("RegEqual", &[i64_s, i64_s]);
-    let aff = db.add_relation("RegAffinity", &[i64_s, i64_s, i64_s]);
-    let _sol = db.add_relation("RegSol", &[i64_s, i64_s]);
-
-    for &(v, val, cost) in &inst.explicit_doms {
-        let row = [db.base(v as i64), db.base(val as i64), db.base(cost)];
-        db.insert(dom, &row).unwrap();
-    }
-    for &(a, b_v) in &inst.conflicts {
-        let row = [db.base(a as i64), db.base(b_v as i64)];
-        db.insert(conf, &row).unwrap();
-    }
-    for &(a, b_v) in &inst.val_conflicts {
-        let row = [db.base(a as i64), db.base(b_v as i64)];
-        db.insert(vconf, &row).unwrap();
-    }
-    for &(a, b_v) in &inst.equals {
-        let row = [db.base(a as i64), db.base(b_v as i64)];
-        db.insert(eq, &row).unwrap();
-    }
-    for &(a, b_v, w) in &inst.affinities {
-        let row = [db.base(a as i64), db.base(b_v as i64), db.base(w)];
-        db.insert(aff, &row).unwrap();
-    }
-    db
-}
-
 fn verify_and_cost(inst: &SyntheticRaInstance, assign: &HashMap<u32, u32>) -> i64 {
     assert_eq!(assign.len(), inst.n_vars, "every variable must be assigned");
     let mut dom_cost: HashMap<(u32, u32), i64> = HashMap::with_capacity(inst.explicit_doms.len());
@@ -380,22 +346,11 @@ fn bench_wcsp_suite(c: &mut Criterion) {
         ("arm64_1800var", 600usize, 28u32, 0u32, false),
     ];
 
-    let egg_exec = Executable::empty().solve_wcsp(SolveSpec {
-        domain: "RegDom",
-        conflict: "RegConflict",
-        val_conflict: "RegValConflict",
-        equal: "RegEqual",
-        affinity: "RegAffinity",
-        output: "RegSol",
-    });
-
     for (name, n_vals, n_regs, n_pair_regs, two_addr) in cases {
         let inst = build_ra_instance(n_vals, n_regs, n_pair_regs, two_addr);
         let (gl_exp_tbl, gl_exp_spec) = build_graphlog_tables(&inst, false);
         let (gl_cls_tbl, gl_cls_spec) = build_graphlog_tables(&inst, true);
-        let egg_base_db = build_egglog_db(&inst);
 
-        // Verify 100% hard-constraint validity and print objective cost comparison.
         let gl_exp_sol = wcsp::solve_wcsp(&gl_exp_tbl, gl_exp_spec)
             .unwrap()
             .expect("graphlog explicit solved");
@@ -408,26 +363,6 @@ fn bench_wcsp_suite(c: &mut Criterion) {
         let gl_cls_map: HashMap<u32, u32> = gl_cls_sol.assignments().collect();
         let gl_cls_cost = verify_and_cost(&inst, &gl_cls_map);
         assert_eq!(gl_exp_cost, gl_cls_cost);
-
-        let mut egg_check = egg_base_db.clone();
-        egg_exec.run(&mut egg_check).unwrap();
-        let sol_tid = egg_check.table("RegSol").unwrap();
-        let mut egg_map = HashMap::with_capacity(inst.n_vars);
-        for row in egg_check.rows(sol_tid) {
-            if !row.is_subsumed() {
-                let vs: Vec<_> = row.values().collect();
-                let var = egg_check.base_value::<i64>(vs[0]) as u32;
-                let val = egg_check.base_value::<i64>(vs[1]) as u32;
-                egg_map.insert(var, val);
-            }
-        }
-        let egg_cost = verify_and_cost(&inst, &egg_map);
-        eprintln!(
-            "[{name}] vars={} explicit_dom_rows={} conflicts={} | cost: graphlog_pbqp={gl_exp_cost}, tir_egglog={egg_cost}",
-            inst.n_vars,
-            inst.explicit_doms.len(),
-            inst.conflicts.len(),
-        );
 
         let mut group = c.benchmark_group(format!("regalloc_solver/{name}"));
         group.sample_size(20);
@@ -449,13 +384,6 @@ fn bench_wcsp_suite(c: &mut Criterion) {
                         .unwrap()
                         .unwrap(),
                 )
-            });
-        });
-        group.bench_function("tir_egglog_solve_wcsp", |b| {
-            b.iter(|| {
-                let mut db = egg_base_db.clone();
-                egg_exec.run(&mut db).unwrap();
-                black_box(db)
             });
         });
         group.finish();

@@ -1,12 +1,12 @@
-use std::sync::OnceLock;
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 
 use crate::types::TOMBSTONE;
 
 /// Single-threaded, SIMD-vectorized min-root union-find (Hennequin et al., WPMVP '19).
 ///
 /// Maintains the min-root invariant `parent[x] <= x` (root iff `parent[x] == x`) in a
-/// single flat `Vec<u32>`. Batch `find`, conflict-detected `union`, and in-place column
-/// canonicalization dispatch at runtime to AVX-512F+CD, AVX2, or scalar kernels.
+/// single flat `Vec<u32>`. Batch `find`, `union`, and in-place column canonicalization
+/// dispatch at runtime through `fearless_simd`.
 #[derive(Clone, Debug, Default)]
 pub struct UnionFind {
     // Invariant: parent[x] <= x for all x < len; x is a root iff parent[x] == x.
@@ -24,9 +24,13 @@ impl UnionFind {
         Self::default()
     }
 
-    /// Name of the active SIMD kernel backend (`"avx512"`, `"avx2"`, or `"scalar"`).
+    /// Name of the active `fearless_simd` backend.
     pub fn simd_backend() -> &'static str {
-        kernels().name
+        fn backend_name<S: Simd>(_simd: S) -> &'static str {
+            let full = std::any::type_name::<S>();
+            full.rsplit("::").next().unwrap_or(full)
+        }
+        dispatch!(Level::new(), simd => backend_name(simd))
     }
 
     /// Number of allocated e-class IDs.
@@ -91,45 +95,23 @@ impl UnionFind {
     }
 
     /// Vectorized batch `find`: replaces every ID in `ids` with its canonical root.
-    ///
-    /// Uses AVX-512F masked `vpgatherdd` (16 lanes) or AVX2 `vpgatherdd` (8 lanes).
     pub fn find_batch(&self, ids: &mut [u32]) {
         if ids.is_empty() || self.parent.is_empty() {
             return;
         }
-        // SAFETY: `kernels()` selects an ISA verified by runtime feature detection;
-        // pointers and lengths come from valid Rust slices.
-        unsafe {
-            (kernels().find_batch)(
-                self.parent.as_ptr(),
-                self.parent.len(),
-                ids.as_mut_ptr(),
-                ids.len(),
-            );
-        }
+        dispatch!(Level::new(), simd => find_batch_simd(simd, &self.parent, ids));
     }
 
     /// Vectorized batch `union`: merges all `(lhs[i], rhs[i])` pairs.
     ///
-    /// On AVX-512F+CD, processes 16 pairs per step using `vpconflictd` conflict
-    /// detection and masked `vpscatterdd` (Hennequin et al.). Returns `true` if any
-    /// pair merged two distinct classes.
+    /// Returns `true` if any pair merged two distinct classes.
     pub fn union_batch(&mut self, lhs: &[u32], rhs: &[u32]) -> bool {
         assert_eq!(lhs.len(), rhs.len(), "union_batch slices must align");
         if lhs.is_empty() || self.parent.is_empty() {
             return false;
         }
-        // SAFETY: `kernels()` selects an ISA verified by runtime feature detection;
-        // `parent` is exclusively borrowed and `lhs`/`rhs` have equal length.
-        let merged = unsafe {
-            (kernels().union_batch)(
-                self.parent.as_mut_ptr(),
-                self.parent.len(),
-                lhs.as_ptr(),
-                rhs.as_ptr(),
-                lhs.len(),
-            )
-        };
+        let merged =
+            dispatch!(Level::new(), simd => union_batch_simd(simd, &mut self.parent, lhs, rhs));
         if merged {
             self.dirty = true;
         }
@@ -175,15 +157,9 @@ impl UnionFind {
             return false;
         }
         self.dirty = false;
-        let len = self.parent.len();
-        let ptr = self.parent.as_mut_ptr();
-        for i in 0..len {
-            // SAFETY: min-root invariant guarantees `0 <= parent[i] <= i < len`.
-            unsafe {
-                let p = *ptr.add(i) as usize;
-                let root = *ptr.add(p);
-                *ptr.add(i) = root;
-            }
+        for i in 0..self.parent.len() {
+            let p = self.parent[i] as usize;
+            self.parent[i] = self.parent[p];
         }
         true
     }
@@ -209,19 +185,7 @@ impl UnionFind {
         if column.is_empty() || self.parent.is_empty() {
             return false;
         }
-        // SAFETY: `kernels()` selects an ISA verified by runtime feature detection;
-        // `column` and `live` have equal length.
-        unsafe {
-            (kernels().canonicalize_column)(
-                self.parent.as_ptr(),
-                self.parent.len(),
-                column.as_mut_ptr(),
-                live.as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                column.len(),
-            )
-        }
+        dispatch!(Level::new(), simd => canonicalize_column_simd(simd, &self.parent, column, live, None, 0))
     }
 
     /// In-place SIMD canonicalization that also stamps `timestamps[i] = ts` for every
@@ -242,517 +206,201 @@ impl UnionFind {
         if column.is_empty() || self.parent.is_empty() {
             return false;
         }
-        // SAFETY: `kernels()` selects an ISA verified by runtime feature detection;
-        // `column`, `live`, and `timestamps` have equal length.
-        unsafe {
-            (kernels().canonicalize_column)(
-                self.parent.as_ptr(),
-                self.parent.len(),
-                column.as_mut_ptr(),
-                live.as_ptr(),
-                timestamps.as_mut_ptr(),
-                ts,
-                column.len(),
-            )
-        }
+        dispatch!(
+            Level::new(),
+            simd => canonicalize_column_simd(simd, &self.parent, column, live, Some(timestamps), ts)
+        )
     }
 }
 
-struct UfKernels {
-    name: &'static str,
-    find_batch: unsafe fn(parent: *const u32, plen: usize, ids: *mut u32, len: usize),
-    union_batch: unsafe fn(
-        parent: *mut u32,
-        plen: usize,
-        lhs: *const u32,
-        rhs: *const u32,
-        len: usize,
-    ) -> bool,
-    canonicalize_column: unsafe fn(
-        parent: *const u32,
-        plen: usize,
-        col: *mut u32,
-        live: *const u8,
-        timestamps: *mut u32,
-        ts: u32,
-        len: usize,
-    ) -> bool,
-}
-
-fn kernels() -> &'static UfKernels {
-    static SELECTED: OnceLock<&'static UfKernels> = OnceLock::new();
-    SELECTED.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512cd")
-                && std::is_x86_feature_detected!("avx512bw")
-                && std::is_x86_feature_detected!("avx512vl")
-            {
-                return &x86::AVX512;
-            }
-            if std::is_x86_feature_detected!("avx2") {
-                return &x86::AVX2;
-            }
-        }
-        &SCALAR
-    })
-}
-
-static SCALAR: UfKernels = UfKernels {
-    name: "scalar",
-    find_batch: scalar::find_batch,
-    union_batch: scalar::union_batch,
-    canonicalize_column: scalar::canonicalize_column,
-};
-
-mod scalar {
-    #[inline]
-    unsafe fn find_one(parent: *const u32, plen: usize, mut x: u32) -> u32 {
-        if (x as usize) >= plen {
+#[inline(always)]
+fn find_one(parent: &[u32], mut x: u32) -> u32 {
+    if (x as usize) >= parent.len() {
+        return x;
+    }
+    loop {
+        let p = parent[x as usize];
+        if p == x {
             return x;
         }
-        loop {
-            let p = unsafe { *parent.add(x as usize) };
-            if p == x {
-                return x;
-            }
-            x = p;
-        }
-    }
-
-    pub(super) unsafe fn find_batch(parent: *const u32, plen: usize, ids: *mut u32, len: usize) {
-        for i in 0..len {
-            let x = unsafe { *ids.add(i) };
-            let r = unsafe { find_one(parent, plen, x) };
-            unsafe { *ids.add(i) = r };
-        }
-    }
-
-    pub(super) unsafe fn union_batch(
-        parent: *mut u32,
-        plen: usize,
-        lhs: *const u32,
-        rhs: *const u32,
-        len: usize,
-    ) -> bool {
-        let mut merged = false;
-        for i in 0..len {
-            let a = unsafe { *lhs.add(i) };
-            let b = unsafe { *rhs.add(i) };
-            if (a as usize) >= plen || (b as usize) >= plen {
-                continue;
-            }
-            let ra = unsafe { find_one(parent, plen, a) };
-            let rb = unsafe { find_one(parent, plen, b) };
-            if ra != rb {
-                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-                unsafe { *parent.add(hi as usize) = lo };
-                merged = true;
-            }
-        }
-        merged
-    }
-
-    pub(super) unsafe fn canonicalize_column(
-        parent: *const u32,
-        plen: usize,
-        col: *mut u32,
-        live: *const u8,
-        timestamps: *mut u32,
-        ts: u32,
-        len: usize,
-    ) -> bool {
-        let mut changed = false;
-        for i in 0..len {
-            if unsafe { *live.add(i) } == 0 {
-                continue;
-            }
-            let cell = unsafe { *col.add(i) };
-            if (cell as usize) < plen {
-                let root = unsafe { *parent.add(cell as usize) };
-                if root != cell {
-                    unsafe {
-                        *col.add(i) = root;
-                        if !timestamps.is_null() {
-                            *timestamps.add(i) = ts;
-                        }
-                    }
-                    changed = true;
-                }
-            }
-        }
-        changed
+        x = p;
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use std::arch::x86_64::*;
-
-    use super::{UfKernels, scalar};
-
-    pub(super) static AVX512: UfKernels = UfKernels {
-        name: "avx512",
-        find_batch: avx512::find_batch,
-        union_batch: avx512::union_batch,
-        canonicalize_column: avx512::canonicalize_column,
+#[inline(always)]
+fn find_batch_simd<S: Simd>(simd: S, parent: &[u32], ids: &mut [u32]) {
+    let lanes = S::u32s::LEN;
+    let plen = parent.len();
+    let vlen = S::u32s::splat(simd, plen.min(u32::MAX as usize) as u32);
+    let all_mask = if lanes >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
     };
-
-    pub(super) static AVX2: UfKernels = UfKernels {
-        name: "avx2",
-        find_batch: avx2::find_batch,
-        union_batch: avx2::union_batch,
-        canonicalize_column: avx2::canonicalize_column,
-    };
-
-    mod avx512 {
-        use super::*;
-
-        const LANES: usize = 16;
-
-        #[target_feature(enable = "avx512f")]
-        pub(super) unsafe fn find_batch(
-            parent: *const u32,
-            plen: usize,
-            ids: *mut u32,
-            len: usize,
-        ) {
-            let vlen = _mm512_set1_epi32(plen.min(i32::MAX as usize) as i32);
-            let mut i = 0;
-            // 2-wave IMV: interleave two 16-lane ZMM gathers (32 loads in flight) to hide L2/L3 latency.
-            while i + 2 * LANES <= len {
-                let mut x0 = unsafe { _mm512_loadu_si512(ids.add(i).cast()) };
-                let mut x1 = unsafe { _mm512_loadu_si512(ids.add(i + LANES).cast()) };
-                let mut a0 = _mm512_cmplt_epu32_mask(x0, vlen);
-                let mut a1 = _mm512_cmplt_epu32_mask(x1, vlen);
-                while (a0 | a1) != 0 {
-                    if a0 != 0 {
-                        let p0 =
-                            unsafe { _mm512_mask_i32gather_epi32::<4>(x0, a0, x0, parent.cast()) };
-                        a0 = _mm512_mask_cmpneq_epu32_mask(a0, p0, x0);
-                        x0 = p0;
-                    }
-                    if a1 != 0 {
-                        let p1 =
-                            unsafe { _mm512_mask_i32gather_epi32::<4>(x1, a1, x1, parent.cast()) };
-                        a1 = _mm512_mask_cmpneq_epu32_mask(a1, p1, x1);
-                        x1 = p1;
-                    }
+    let mut i = 0;
+    while i + lanes <= ids.len() {
+        let mut cur = [0u32; 16];
+        let mut next = [0u32; 16];
+        cur[..lanes].copy_from_slice(&ids[i..i + lanes]);
+        let mut x = S::u32s::from_slice(simd, &cur[..lanes]);
+        if x.simd_lt(vlen).to_bitmask() != 0 {
+            loop {
+                for l in 0..lanes {
+                    let v = cur[l] as usize;
+                    next[l] = parent.get(v).copied().unwrap_or(cur[l]);
                 }
-                unsafe {
-                    _mm512_storeu_si512(ids.add(i).cast(), x0);
-                    _mm512_storeu_si512(ids.add(i + LANES).cast(), x1);
+                let p = S::u32s::from_slice(simd, &next[..lanes]);
+                if (p.simd_eq(x).to_bitmask() & all_mask) == all_mask {
+                    break;
                 }
-                i += 2 * LANES;
+                cur[..lanes].copy_from_slice(&next[..lanes]);
+                x = p;
             }
-            while i + LANES <= len {
-                let mut x = unsafe { _mm512_loadu_si512(ids.add(i).cast()) };
-                let mut active = _mm512_cmplt_epu32_mask(x, vlen);
-                while active != 0 {
-                    let p =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(x, active, x, parent.cast()) };
-                    active = _mm512_mask_cmpneq_epu32_mask(active, p, x);
-                    x = p;
-                }
-                unsafe { _mm512_storeu_si512(ids.add(i).cast(), x) };
-                i += LANES;
-            }
-            if i < len {
-                unsafe { scalar::find_batch(parent, plen, ids.add(i), len - i) };
-            }
+            ids[i..i + lanes].copy_from_slice(&cur[..lanes]);
         }
+        i += lanes;
+    }
+    for slot in &mut ids[i..] {
+        *slot = find_one(parent, *slot);
+    }
+}
 
-        #[target_feature(enable = "avx512f,avx512cd")]
-        pub(super) unsafe fn union_batch(
-            parent: *mut u32,
-            plen: usize,
-            lhs: *const u32,
-            rhs: *const u32,
-            len: usize,
-        ) -> bool {
-            let vlen = _mm512_set1_epi32(plen.min(i32::MAX as usize) as i32);
-            let mut merged = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut a = unsafe { _mm512_loadu_si512(lhs.add(i).cast()) };
-                let mut b = unsafe { _mm512_loadu_si512(rhs.add(i).cast()) };
-                let mut active =
-                    _mm512_cmplt_epu32_mask(a, vlen) & _mm512_cmplt_epu32_mask(b, vlen);
-                while active != 0 {
-                    // Interleave `a` and `b` root chases (32 gathers in flight) + compress >=2-hop paths.
-                    let a_orig = a;
-                    let b_orig = b;
-                    let a_hop1 =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(a, active, a, parent.cast()) };
-                    let b_hop1 =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(b, active, b, parent.cast()) };
-                    let mut fa = _mm512_mask_cmpneq_epu32_mask(active, a_hop1, a);
-                    let mut fb = _mm512_mask_cmpneq_epu32_mask(active, b_hop1, b);
-                    a = a_hop1;
-                    b = b_hop1;
-                    while (fa | fb) != 0 {
-                        if fa != 0 {
-                            let pa = unsafe {
-                                _mm512_mask_i32gather_epi32::<4>(a, fa, a, parent.cast())
-                            };
-                            fa = _mm512_mask_cmpneq_epu32_mask(fa, pa, a);
-                            a = pa;
-                        }
-                        if fb != 0 {
-                            let pb = unsafe {
-                                _mm512_mask_i32gather_epi32::<4>(b, fb, b, parent.cast())
-                            };
-                            fb = _mm512_mask_cmpneq_epu32_mask(fb, pb, b);
-                            b = pb;
-                        }
-                    }
-                    // Idempotent path compression for lanes that traversed >= 2 hops.
-                    let comp_a = _mm512_mask_cmpneq_epu32_mask(active, a, a_hop1);
-                    if comp_a != 0 {
-                        unsafe {
-                            _mm512_mask_i32scatter_epi32::<4>(parent.cast(), comp_a, a_orig, a);
-                        }
-                    }
-                    let comp_b = _mm512_mask_cmpneq_epu32_mask(active, b, b_hop1);
-                    if comp_b != 0 {
-                        unsafe {
-                            _mm512_mask_i32scatter_epi32::<4>(parent.cast(), comp_b, b_orig, b);
-                        }
-                    }
-
-                    active = _mm512_mask_cmpneq_epu32_mask(active, a, b);
-                    if active == 0 {
-                        break;
-                    }
-                    let lo = _mm512_min_epu32(a, b);
-                    let hi = _mm512_max_epu32(a, b);
-                    // Hennequin et al.: resolve same-`hi` hazards among active lanes via
-                    // `vpconflictd` + `vptestnmd` (ignoring already-retired lanes).
-                    let conflicts = _mm512_maskz_conflict_epi32(active, hi);
-                    let ready = _mm512_mask_testn_epi32_mask(
-                        active,
-                        conflicts,
-                        _mm512_set1_epi32(i32::from(active)),
-                    );
-                    unsafe { _mm512_mask_i32scatter_epi32::<4>(parent.cast(), ready, hi, lo) };
+#[inline(always)]
+fn union_batch_simd<S: Simd>(simd: S, parent: &mut [u32], lhs: &[u32], rhs: &[u32]) -> bool {
+    let lanes = S::u32s::LEN;
+    let plen = parent.len();
+    let vlen = S::u32s::splat(simd, plen.min(u32::MAX as usize) as u32);
+    let all_mask = if lanes >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << lanes) - 1
+    };
+    let mut merged = false;
+    let mut i = 0;
+    while i + lanes <= lhs.len() {
+        let mut ca = [0u32; 16];
+        let mut cb = [0u32; 16];
+        let mut na = [0u32; 16];
+        let mut nb = [0u32; 16];
+        ca[..lanes].copy_from_slice(&lhs[i..i + lanes]);
+        cb[..lanes].copy_from_slice(&rhs[i..i + lanes]);
+        let mut a = S::u32s::from_slice(simd, &ca[..lanes]);
+        let mut b = S::u32s::from_slice(simd, &cb[..lanes]);
+        let valid = a.simd_lt(vlen) & b.simd_lt(vlen);
+        if valid.to_bitmask() != 0 {
+            loop {
+                for l in 0..lanes {
+                    na[l] = parent.get(ca[l] as usize).copied().unwrap_or(ca[l]);
+                    nb[l] = parent.get(cb[l] as usize).copied().unwrap_or(cb[l]);
+                }
+                let pa = S::u32s::from_slice(simd, &na[..lanes]);
+                let pb = S::u32s::from_slice(simd, &nb[..lanes]);
+                let done = pa.simd_eq(a) & pb.simd_eq(b);
+                if (done.to_bitmask() & all_mask) == all_mask {
+                    break;
+                }
+                ca[..lanes].copy_from_slice(&na[..lanes]);
+                cb[..lanes].copy_from_slice(&nb[..lanes]);
+                a = pa;
+                b = pb;
+            }
+            let mut diff_mask = (valid & !a.simd_eq(b)).to_bitmask();
+            while diff_mask != 0 {
+                let l = diff_mask.trailing_zeros() as usize;
+                diff_mask &= diff_mask - 1;
+                let ra = find_one(parent, ca[l]);
+                let rb = find_one(parent, cb[l]);
+                if ra != rb {
+                    let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                    parent[hi as usize] = lo;
                     merged = true;
-                    active &= !ready;
                 }
-                i += LANES;
             }
-            if i < len {
-                merged |=
-                    unsafe { scalar::union_batch(parent, plen, lhs.add(i), rhs.add(i), len - i) };
-            }
-            merged
         }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-        pub(super) unsafe fn canonicalize_column(
-            parent: *const u32,
-            plen: usize,
-            col: *mut u32,
-            live: *const u8,
-            timestamps: *mut u32,
-            ts: u32,
-            len: usize,
-        ) -> bool {
-            let vlen = _mm512_set1_epi32(plen.min(i32::MAX as usize) as i32);
-            let vts = _mm512_set1_epi32(ts as i32);
-            let zero128 = _mm_setzero_si128();
-            let write_ts = !timestamps.is_null();
-            let mut changed = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let live_bytes = unsafe { _mm_loadu_si128(live.add(i).cast()) };
-                let live_mask = _mm_cmpneq_epi8_mask(live_bytes, zero128);
-                if live_mask != 0 {
-                    let cells = unsafe { _mm512_loadu_si512(col.add(i).cast()) };
-                    let active = live_mask & _mm512_cmplt_epu32_mask(cells, vlen);
-                    let roots = unsafe {
-                        _mm512_mask_i32gather_epi32::<4>(cells, active, cells, parent.cast())
-                    };
-                    let moved = _mm512_mask_cmpneq_epu32_mask(active, roots, cells);
-                    if moved != 0 {
-                        unsafe {
-                            _mm512_mask_storeu_epi32(col.add(i).cast(), moved, roots);
-                            if write_ts {
-                                _mm512_mask_storeu_epi32(timestamps.add(i).cast(), moved, vts);
-                            }
-                        }
-                        changed = true;
-                    }
-                }
-                i += LANES;
-            }
-            if i < len {
-                let ts_tail = if write_ts {
-                    unsafe { timestamps.add(i) }
-                } else {
-                    std::ptr::null_mut()
-                };
-                changed |= unsafe {
-                    scalar::canonicalize_column(
-                        parent,
-                        plen,
-                        col.add(i),
-                        live.add(i),
-                        ts_tail,
-                        ts,
-                        len - i,
-                    )
-                };
-            }
-            changed
+        i += lanes;
+    }
+    for (&a, &b) in lhs[i..].iter().zip(&rhs[i..]) {
+        if (a as usize) >= plen || (b as usize) >= plen {
+            continue;
+        }
+        let ra = find_one(parent, a);
+        let rb = find_one(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi as usize] = lo;
+            merged = true;
         }
     }
+    merged
+}
 
-    mod avx2 {
-        use super::*;
-
-        const LANES: usize = 8;
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn find_batch(
-            parent: *const u32,
-            plen: usize,
-            ids: *mut u32,
-            len: usize,
-        ) {
-            let limit = plen.min(i32::MAX as usize) as u32;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut buf = [0u32; LANES];
-                unsafe { std::ptr::copy_nonoverlapping(ids.add(i), buf.as_mut_ptr(), LANES) };
-                if buf.iter().all(|&v| v < limit) {
-                    let mut x = unsafe { _mm256_loadu_si256(buf.as_ptr().cast()) };
-                    loop {
-                        let p = unsafe { _mm256_i32gather_epi32::<4>(parent.cast(), x) };
-                        let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(p, x)));
-                        x = p;
-                        if eq == 0xFF {
-                            break;
-                        }
-                    }
-                    unsafe { _mm256_storeu_si256(ids.add(i).cast(), x) };
-                } else {
-                    unsafe { scalar::find_batch(parent, plen, ids.add(i), LANES) };
-                }
-                i += LANES;
-            }
-            if i < len {
-                unsafe { scalar::find_batch(parent, plen, ids.add(i), len - i) };
-            }
+#[inline(always)]
+fn canonicalize_column_simd<S: Simd>(
+    simd: S,
+    parent: &[u32],
+    column: &mut [u32],
+    live: &[u8],
+    mut timestamps: Option<&mut [u32]>,
+    ts: u32,
+) -> bool {
+    let lanes = S::u32s::LEN;
+    let plen = parent.len();
+    let vlen = S::u32s::splat(simd, plen.min(u32::MAX as usize) as u32);
+    let zero_u32 = S::u32s::splat(simd, 0);
+    let vts = S::u32s::splat(simd, ts);
+    let mut changed = false;
+    let mut i = 0;
+    while i + lanes <= column.len() {
+        let mut live_arr = [0u32; 16];
+        for l in 0..lanes {
+            live_arr[l] = u32::from(live[i + l]);
         }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn union_batch(
-            parent: *mut u32,
-            plen: usize,
-            lhs: *const u32,
-            rhs: *const u32,
-            len: usize,
-        ) -> bool {
-            // Vectorize the `find` pass in 8-lane chunks, then apply min-root merges.
-            let mut a_buf = [0u32; LANES];
-            let mut b_buf = [0u32; LANES];
-            let mut merged = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(lhs.add(i), a_buf.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(rhs.add(i), b_buf.as_mut_ptr(), LANES);
-                    find_batch(parent, plen, a_buf.as_mut_ptr(), LANES);
-                    find_batch(parent, plen, b_buf.as_mut_ptr(), LANES);
-                    merged |=
-                        scalar::union_batch(parent, plen, a_buf.as_ptr(), b_buf.as_ptr(), LANES);
-                }
-                i += LANES;
-            }
-            if i < len {
-                merged |=
-                    unsafe { scalar::union_batch(parent, plen, lhs.add(i), rhs.add(i), len - i) };
-            }
-            merged
-        }
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn canonicalize_column(
-            parent: *const u32,
-            plen: usize,
-            col: *mut u32,
-            live: *const u8,
-            timestamps: *mut u32,
-            ts: u32,
-            len: usize,
-        ) -> bool {
-            let limit = plen.min(i32::MAX as usize) as u32;
-            let write_ts = !timestamps.is_null();
-            let mut changed = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut cells = [0u32; LANES];
-                let mut flags = [0u8; LANES];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(col.add(i), cells.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(live.add(i), flags.as_mut_ptr(), LANES);
-                }
-                if flags.iter().all(|&f| f != 0) && cells.iter().all(|&c| c < limit) {
-                    let x = unsafe { _mm256_loadu_si256(cells.as_ptr().cast()) };
-                    let roots = unsafe { _mm256_i32gather_epi32::<4>(parent.cast(), x) };
-                    let eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(roots, x)));
-                    if eq != 0xFF {
-                        unsafe { _mm256_storeu_si256(col.add(i).cast(), roots) };
-                        if write_ts {
-                            let mut moved = (!eq) as u32 & 0xFF;
-                            while moved != 0 {
-                                let lane = moved.trailing_zeros() as usize;
-                                unsafe { *timestamps.add(i + lane) = ts };
-                                moved &= moved - 1;
-                            }
-                        }
-                        changed = true;
-                    }
+        let is_live = !S::u32s::from_slice(simd, &live_arr[..lanes]).simd_eq(zero_u32);
+        if is_live.to_bitmask() != 0 {
+            let col_slice = &column[i..i + lanes];
+            let cells = S::u32s::from_slice(simd, col_slice);
+            let active = is_live & cells.simd_lt(vlen);
+            let mut root_arr = [0u32; 16];
+            for l in 0..lanes {
+                let c = col_slice[l];
+                root_arr[l] = if live_arr[l] != 0 {
+                    parent.get(c as usize).copied().unwrap_or(c)
                 } else {
-                    let ts_off = if write_ts {
-                        unsafe { timestamps.add(i) }
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    changed |= unsafe {
-                        scalar::canonicalize_column(
-                            parent,
-                            plen,
-                            col.add(i),
-                            live.add(i),
-                            ts_off,
-                            ts,
-                            LANES,
-                        )
-                    };
-                }
-                i += LANES;
-            }
-            if i < len {
-                let ts_tail = if write_ts {
-                    unsafe { timestamps.add(i) }
-                } else {
-                    std::ptr::null_mut()
-                };
-                changed |= unsafe {
-                    scalar::canonicalize_column(
-                        parent,
-                        plen,
-                        col.add(i),
-                        live.add(i),
-                        ts_tail,
-                        ts,
-                        len - i,
-                    )
+                    c
                 };
             }
-            changed
+            let roots = S::u32s::from_slice(simd, &root_arr[..lanes]);
+            let moved = active & !roots.simd_eq(cells);
+            if moved.to_bitmask() != 0 {
+                moved
+                    .select(roots, cells)
+                    .store_slice(&mut column[i..i + lanes]);
+                if let Some(ts_slice) = timestamps.as_deref_mut() {
+                    let old_ts = S::u32s::from_slice(simd, &ts_slice[i..i + lanes]);
+                    moved
+                        .select(vts, old_ts)
+                        .store_slice(&mut ts_slice[i..i + lanes]);
+                }
+                changed = true;
+            }
+        }
+        i += lanes;
+    }
+    for idx in i..column.len() {
+        if live[idx] == 0 {
+            continue;
+        }
+        let cell = column[idx];
+        if (cell as usize) < plen {
+            let root = parent[cell as usize];
+            if root != cell {
+                column[idx] = root;
+                if let Some(ts_slice) = timestamps.as_deref_mut() {
+                    ts_slice[idx] = ts;
+                }
+                changed = true;
+            }
         }
     }
+    changed
 }

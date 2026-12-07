@@ -4,12 +4,13 @@
 // the join of what several reads left: taking the read's own input leaves the
 // two unordered.
 
-module {
-  %fn_bad = func.func @bad(%0: !i32) {
-    %1, %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %3, %4 = ptr.load %1 state(%2) : !i32
-    %5 = ptr.store %0, %1 state(%2)
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !i32):
+    %1, %2 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %3, %4 = ptr.load(%1, false, %2) : (!i32, !state<memory>)
+    %5 = ptr.store(%0, %1, false, %2) : !state<memory>
+    func.return(none, [])
+  }) : !fn<(!i32) -> !unit>
+  builtin.module_end
+})

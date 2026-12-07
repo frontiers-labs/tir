@@ -83,12 +83,7 @@ fn generate_with(input: &str, source: Option<&str>, dialect: &str, text_only: bo
         Some(source) => builder.add_source(input, source),
         None => builder.add_input(input),
     };
-    builder
-        .build()
-        .compile_with_rust_writer(|source, package| {
-            Ok(tir_cdsl::CheckedProgram::emit_rust_source(source, package)?)
-        })
-        .unwrap();
+    builder.build().compile().unwrap();
 
     let rust = fs::read_to_string(dir.join("generated.rs")).unwrap();
     let kinds = kind_table(&rust);

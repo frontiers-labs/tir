@@ -1,23 +1,28 @@
 //! Fixtures shared by the core test modules.
 
-use tir::attributes::AttributeValue;
 use tir::backend::regalloc::{RegClassId, RegClassInfo, RegisterView};
 use tir::backend::{SymbolOp, SymbolOpBuilder};
 use tir::builtin::ModuleOp;
 use tir::func::FuncOp;
 use tir::parse::ir::parse_ir;
-use tir::{BlockHandle, Context, OpId, Operation, RegionId};
+use tir::{BlockHandle, Context, InsertionPoint, OpId, Operation, RegionId};
 #[allow(dead_code)]
 pub mod ops {
     include!(concat!(env!("OUT_DIR"), "/core_fixtures.rs"));
 
-    __cdsl_dep_DefOp!(tir::backend::MachineInstruction);
-    __cdsl_dep_SetFlagsOp!(tir::backend::MachineInstruction);
-    __cdsl_dep_ReadFlagsOp!(tir::backend::MachineInstruction);
-    __cdsl_test_AddTestOp!(tir::backend::MachineInstruction);
-    __cdsl_test_BeqDecodeOp!();
-    __cdsl_test_CmvDecodeOp!();
-    __cdsl_test_NarrowDecodeOp!();
+    pub type AddTestOp = AddOp;
+    pub type AddTestOpBuilder = AddOpBuilder;
+    pub type BeqDecodeOp = BeqOp;
+    pub type BeqDecodeOpBuilder = BeqOpBuilder;
+    pub type CmvDecodeOp = CmvOp;
+    pub type CmvDecodeOpBuilder = CmvOpBuilder;
+    pub type NarrowDecodeOp = NarrowOp;
+    pub type NarrowDecodeOpBuilder = NarrowOpBuilder;
+
+    tir::register_op_interface!(DefOp, tir::backend::MachineInstruction);
+    tir::register_op_interface!(SetFlagsOp, tir::backend::MachineInstruction);
+    tir::register_op_interface!(ReadFlagsOp, tir::backend::MachineInstruction);
+    tir::register_op_interface!(AddTestOp, tir::backend::MachineInstruction);
 }
 
 /// Parse `source` as a module into a fresh context holding the default dialects.
@@ -106,9 +111,9 @@ pub fn asm_symbol(context: &Context, ops: &[OpId]) -> (SymbolOp, BlockHandle) {
     let region = tir::RegionHandle::create(context);
     region.add_block(block.id());
     let symbol = SymbolOpBuilder::new(context)
-        .body(region.id())
-        .attr("name", AttributeValue::Str("f".into()))
-        .build();
+        .str("f")
+        .region(region.id())
+        .build(InsertionPoint::Root);
     (symbol, block)
 }
 

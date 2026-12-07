@@ -5,35 +5,36 @@
 // port with the advanced counter, and the continuation reads them all as
 // parameters.
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_two = func.func @two(%lb: !i64, %ub: !i64, %st: !i64, %a: !i64, %b: !i64) -> !i64 {
-    cfg.br ^bb1(%lb, %a, %b : !i64, !i64, !i64)
+builtin.module({
+  %fn_two = func.func("two", !i64, {
+    ^bb0(%lb: !i64, %ub: !i64, %st: !i64, %a: !i64, %b: !i64):
+    cfg.br(#cfg.target(^bb1, [%lb, %a, %b]))
   ^bb1(%i: !i64, %x: !i64, %y: !i64):
-    %c = cmpi %i, %ub {predicate = "slt"} : !i1
-    cfg.cond_br %c, ^bb2, ^bb3
+    %c = builtin.cmpi(%i, %ub, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%c, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
   ^bb2:
-    %nx = addi %x, %y : !i64
-    %ny = subi %y, %x : !i64
-    %ni = addi %i, %st : !i64
-    cfg.br ^bb1(%ni, %nx, %ny : !i64, !i64, !i64)
+    %nx = builtin.addi(%x, %y, none, none) : !i64
+    %ny = builtin.subi(%y, %x, none, none) : !i64
+    %ni = builtin.addi(%i, %st, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%ni, %nx, %ny]))
   ^bb3:
-    %s = addi %x, %y : !i64
-    func.return %s
-  }
-  module_end
-}
+    %s = builtin.addi(%x, %y, none, none) : !i64
+    func.return(some(%s), [])
+  }) : !fn<(!i64, !i64, !i64, !i64, !i64) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
 // CHECK-NOT: scf.
 // The header reads the counter and one argument per port.
 // CHECK: ^[[HEAD:bb[0-9]+]](%{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64, %{{[0-9]+}}: !i64):
-// CHECK: x86_64.jl {imm = ^[[BODY:bb[0-9]+]]} ^[[EXIT:bb[0-9]+]]
+// CHECK: x86_64.jl(#cfg.target(^[[BODY:bb[0-9]+]], []), #cfg.target(^[[EXIT:bb[0-9]+]], []))
 // CHECK: ^[[BODY]]:
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.sub
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
-// CHECK-NEXT: x86_64.jmp %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} {{.*}}imm = ^[[HEAD]]}
+// CHECK-NEXT: x86_64.jmp(#cfg.target(^[[HEAD]], [%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}]))
 // CHECK: ^[[EXIT]]:
 // CHECK-NEXT: %{{[0-9]+}} = x86_64.add
 // CHECK-NEXT: func.return

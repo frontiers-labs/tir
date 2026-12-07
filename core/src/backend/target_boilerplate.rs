@@ -117,7 +117,7 @@ macro_rules! impl_target_machine {
             fn data_layout(
                 &self,
                 context: &$crate::Context,
-            ) -> Option<$crate::attributes::AttributeValue> {
+            ) -> Option<$crate::ExprId> {
                 let pointer = ($pointer_bits)(&self.config);
                 Some($crate::data_layout_spec(
                     context,
@@ -136,14 +136,14 @@ macro_rules! impl_target_machine {
                 ))
             }
 
-            fn target_env(&self) -> Option<$crate::attributes::AttributeValue> {
+            fn target_env(&self, context: &$crate::Context) -> Option<$crate::ExprId> {
                 let features: Vec<String> = self
                     .config
                     .features()
                     .iter()
                     .map(|feature| feature.name().to_ascii_lowercase())
                     .collect();
-                Some($crate::target_env_spec(self.name(), &features))
+                Some($crate::target_env_spec(context, self.name(), &features))
             }
 
             fn isel_pass(

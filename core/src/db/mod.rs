@@ -1,212 +1,274 @@
-pub(crate) mod attribute_store;
-pub(crate) mod keys;
-pub(crate) mod records;
-pub(crate) mod revisions;
+//! Direct dense arena storage for TIR's live IR alongside `Terms`'s `Table`.
 
-pub(crate) use attribute_store::layout_spec as layout_spec_from_prim;
-pub(crate) use ir_program::table_operation;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
-#[allow(dead_code)]
-mod ir_program {
-    include!(concat!(env!("OUT_DIR"), "/ir_program.rs"));
-}
-
-use std::panic::panic_any;
-
+use graphlog_core::{Table, TableBuilder};
 use smallvec::SmallVec;
-use tir_egglog::{Database, Error, IndexId, LocalTable, Signature, TableId, Value as EggValue};
+use tir_adt::FxBuildHasher;
+use tir_symbolic::term::TermCtors;
 
-use crate::schema::OP_SCHEMAS;
+use crate::expr::{ExprId, ExprView, MetaEntry};
+use crate::value::Use;
+use crate::{BlockId, NativeIdentity, OpId, RegionId, TypeId, ValueId};
 
-pub(crate) fn init_engine() -> (Database, keys::Keys, revisions::Revisions) {
-    let mut db = Database::new();
-    bind_ir_primitives(&mut db).unwrap_or_else(|error| panic!("IR primitives: {error}"));
-    crate::typecheck::bind(&mut db).expect("typechecking primitives");
-    bind_native_ops(&mut db);
-    ir_program::install_schema(&mut db).expect("IR schema");
-    bind_post_schema_primitives(&mut db);
-    let keys = keys::install(&mut db).expect("IR entity keys");
-    let revisions = revisions::Revisions::new(&db);
-    (db, keys, revisions)
+/// Placement of an operation inside the IR hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Place {
+    Root,
+    Block(BlockId),
+    Graph(RegionId),
 }
 
-pub(crate) fn put_row(db: &mut Database, table: TableId, key_len: usize, row: &[EggValue]) {
-    db.remove(table, &row[..key_len]);
-    db.insert(table, row)
-        .unwrap_or_else(|error| panic!("IR table write: {error}"));
+/// Defining site of an SSA value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Defines {
+    Unbound,
+    Result(OpId),
+    BlockArg(BlockId),
+    RegionPort(RegionId),
 }
 
-pub(crate) fn erase_indexed(db: &mut Database, table: TableId, index: IndexId, key: &[EggValue]) {
-    let arity = db.schema().table(table).key_arity();
-    let keys: Vec<SmallVec<[EggValue; 4]>> = db
-        .listed(index, key)
-        .map(|row| row.values().take(arity).collect())
-        .collect();
-    for row_key in keys {
-        db.remove(table, &row_key);
-    }
+/// Fixed partition handles for TIR's type-term table inside `Table(0)`.
+#[derive(Clone, Copy, Debug)]
+pub struct IrCtors {
+    pub terms: TermCtors,
 }
 
-pub(crate) fn reader_at(db: &mut Database) -> LocalTable {
-    ir_program::structural_scope(db)
-        .expect("IR structural scope")
-        .table_reader_at()
-        .clone()
-}
-
-pub(crate) fn depends_on(db: &mut Database) -> LocalTable {
-    ir_program::structural_scope(db)
-        .expect("IR structural scope")
-        .table_depends_on()
-        .clone()
-}
-
-fn bind_native_ops(db: &mut Database) {
-    for schema in OP_SCHEMAS {
-        if let Err(error) = (schema.bind)(db) {
-            panic_any(error.to_string());
+impl IrCtors {
+    /// Registers TIR's type-term partitions on `builder`.
+    pub fn register(builder: &mut TableBuilder) -> Self {
+        Self {
+            terms: TermCtors::register(builder),
         }
     }
 }
 
-fn bind_ir_primitives(db: &mut Database) -> Result<(), Error> {
-    ir_program::bind_integer_width(db, tir_symbolic::term::integer_width)?;
-    ir_program::bind_ctor_variadic_tail(db, tir_symbolic::term::ctor_variadic_tail)?;
-    ir_program::bind_layout_index_option(db, attribute_store::layout_index_option)?;
-    ir_program::bind_layout_opaque_pointer_width(db, attribute_store::layout_opaque_pointer_width)?;
-    ir_program::bind_bool_attribute(db, attribute_store::boolean)?;
-    ir_program::bind_case_attribute(db, attribute_store::case_name)?;
-    ir_program::bind_int_attribute(db, attribute_store::int_literal)?;
-    ir_program::bind_signed_int_attribute(db, attribute_store::signed_int)?;
-    ir_program::bind_predicate_attribute(db, attribute_store::predicate)?;
-    ir_program::bind_type_attribute(db, attribute_store::type_value)?;
-    ir_program::bind_case_at(db, attribute_store::case_at)?;
-    ir_program::bind_int_to_string(db, attribute_store::int_to_string)?;
-    ir_program::bind_bit_attribute(db, attribute_store::bit_value)?;
-    ir_program::bind_int_attr_value(db, attribute_store::int_attr_value)?;
-    ir_program::bind_fp_exceptions_observable(db, attribute_store::fp_exceptions_observable)?;
-    ir_program::bind_int_aligned(db, attribute_store::int_aligned)?;
-    ir_program::bind_inc_last_segment(db, attribute_store::inc_last_segment)?;
-    ir_program::bind_operand_segments(db, attribute_store::operand_segments)?;
-    ir_program::bind_segments_1(db, attribute_store::segments_1)?;
-    ir_program::bind_segments_2(db, attribute_store::segments_2)?;
-    ir_program::bind_segments_3(db, attribute_store::segments_3)?;
-    ir_program::bind_segments_4(db, attribute_store::segments_4)?;
-    ir_program::bind_attr_dict_len(db, attribute_store::attr_dict_len)?;
-    ir_program::bind_attr_dict_key(db, attribute_store::attr_dict_key)?;
-    ir_program::bind_attr_dict_val(db, attribute_store::attr_dict_val)?;
-    ir_program::bind_attr_dict_1(db, attribute_store::attr_dict_1)?;
-    ir_program::bind_attr_dict_insert(db, attribute_store::attr_dict_insert)?;
-    ir_program::bind_attr_array_len(db, attribute_store::attr_array_len)?;
-    ir_program::bind_attr_array_get(db, attribute_store::attr_array_get)?;
-    ir_program::bind_attr_array_1(db, attribute_store::attr_array_1)?;
-    ir_program::bind_attr_array_append(db, attribute_store::attr_array_append)?;
-    ir_program::bind_phys_reg_class(db, attribute_store::phys_reg_class)?;
-    ir_program::bind_phys_reg_index(db, attribute_store::phys_reg_index)
+/// Dense in-memory IR store and def-use indices for a [`Context`](crate::Context).
+#[derive(Default)]
+pub(crate) struct IrCache {
+    pub(crate) ops: Vec<Option<OperationRecord>>,
+    pub(crate) regions: Vec<Option<RegionRecord>>,
+    pub(crate) blocks: Vec<Option<BlockRecord>>,
+    pub(crate) values: Vec<Option<ValueRecord>>,
+    pub(crate) expr_views: Vec<ExprView>,
+    pub(crate) expr_intern: HashMap<ExprView, ExprId, FxBuildHasher>,
+    pub(crate) val_uses: HashMap<ValueId, SmallVec<[Use; 4]>, FxBuildHasher>,
+    pub(crate) yield_uses: HashMap<ValueId, SmallVec<[(RegionId, usize); 2]>, FxBuildHasher>,
+    pub(crate) kind_to_slot: HashMap<NativeIdentity, u32, FxBuildHasher>,
+    pub(crate) slot_to_kind: Vec<NativeIdentity>,
+    pub(crate) revision: u64,
 }
 
-fn bind_post_schema_primitives(db: &mut Database) {
-    ir_program::bind_type_size_bytes(db, |p, op, ty| {
-        crate::layout::type_size_bytes(p, op.raw(), ty)
-    })
-    .unwrap_or_else(|error| panic!("IR type size bytes: {error}"));
-    ir_program::bind_type_align_bytes(db, |p, op, ty| {
-        crate::layout::type_align_bytes(p, op.raw(), ty)
-    })
-    .unwrap_or_else(|error| panic!("IR type align bytes: {error}"));
-    ir_program::bind_block_ref_attribute(db, |p, block| attribute_store::block_ref(p, block.raw()))
-        .unwrap_or_else(|error| panic!("IR block ref attribute: {error}"));
-    ir_program::bind_value_number(db, |_p, value| Some(i64::from(value.raw())))
-        .unwrap_or_else(|error| panic!("IR value number: {error}"));
-    ir_program::bind_assignment_attr(db, |p, entries| {
-        attribute_store::assignment_attr(
-            p,
-            entries.into_iter().map(|(v, h)| (v.raw(), h)).collect(),
-        )
-    })
-    .unwrap_or_else(|error| panic!("IR assignment attr: {error}"));
-    ir_program::bind_assigned_register(db, |p, handle, value| {
-        attribute_store::assigned_register(p, handle, value.raw())
-    })
-    .unwrap_or_else(|error| panic!("IR assigned register: {error}"));
-    ir_program::bind_spill_slot(db, |p, handle, value| {
-        attribute_store::spill_slot(p, handle, value.raw())
-    })
-    .unwrap_or_else(|error| panic!("IR spill slot: {error}"));
-    ir_program::bind_spill_slots_attr(db, |p, entries| {
-        attribute_store::spill_slots_attr(
-            p,
-            entries.into_iter().map(|(v, s)| (v.raw(), s)).collect(),
-        )
-    })
-    .unwrap_or_else(|error| panic!("IR spill slots attr: {error}"));
+impl IrCache {
+    #[inline]
+    pub(crate) fn op(&self, id: OpId) -> Option<&OperationRecord> {
+        self.ops.get(id.raw() as usize)?.as_ref()
+    }
 
-    let i64_sort = db.sort("i64").expect("i64 sort");
-    let bool_sort = db.sort("bool").expect("bool sort");
-    let bigint_sort = db.sort("BigInt").expect("BigInt sort");
-    let op_sort = db.sort("OperationId").expect("OperationId sort");
+    #[inline]
+    pub(crate) fn op_mut(&mut self, id: OpId) -> Option<&mut OperationRecord> {
+        self.ops.get_mut(id.raw() as usize)?.as_mut()
+    }
 
-    db.add_primitive(
-        "integer_attribute",
-        Signature {
-            inputs: vec![i64_sort, i64_sort],
-            output: bigint_sort,
-        },
-        |p, values| {
-            let [handle, width] = *values else {
-                return None;
-            };
-            let output = attribute_store::integer(
-                p,
-                p.base_value::<i64>(handle),
-                p.base_value::<i64>(width),
-            )?;
-            Some(p.base(output))
-        },
-    );
-    db.add_primitive(
-        "literal_attribute",
-        Signature {
-            inputs: vec![i64_sort, bigint_sort],
-            output: i64_sort,
-        },
-        |p, values| {
-            let [width, bits] = *values else {
-                return None;
-            };
-            let output = attribute_store::literal(
-                p,
-                p.base_value::<i64>(width),
-                p.base_value::<tir_egglog::sort::BigInt>(bits),
-            )?;
-            Some(p.base(output))
-        },
-    );
-    db.add_primitive(
-        "invocation",
-        Signature {
-            inputs: vec![bool_sort],
-            output: i64_sort,
-        },
-        |p, values| {
-            let [_] = *values else {
-                return None;
-            };
-            let id = i64::try_from(p.invocation_id()?).ok()?;
-            Some(p.base(id))
-        },
-    );
-    db.add_primitive(
-        "invocation_root",
-        Signature {
-            inputs: vec![bool_sort],
-            output: op_sort,
-        },
-        |p, values| {
-            let [_] = *values else {
-                return None;
-            };
-            Some(p.find(p.invocation_arg(0)?))
-        },
-    );
+    #[inline]
+    pub(crate) fn region(&self, id: RegionId) -> Option<&RegionRecord> {
+        self.regions.get(id.raw() as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn region_mut(&mut self, id: RegionId) -> Option<&mut RegionRecord> {
+        self.regions.get_mut(id.raw() as usize)?.as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn block(&self, id: BlockId) -> Option<&BlockRecord> {
+        self.blocks.get(id.raw() as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn block_mut(&mut self, id: BlockId) -> Option<&mut BlockRecord> {
+        self.blocks.get_mut(id.raw() as usize)?.as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn value(&self, id: ValueId) -> Option<&ValueRecord> {
+        self.values.get(id.number() as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn value_mut(&mut self, id: ValueId) -> Option<&mut ValueRecord> {
+        self.values.get_mut(id.number() as usize)?.as_mut()
+    }
+
+    #[inline]
+    pub(crate) fn expr(&self, id: ExprId) -> &ExprView {
+        &self.expr_views[id.raw() as usize]
+    }
+
+    pub(crate) fn intern_expr(&mut self, view: ExprView) -> ExprId {
+        if let Some(&id) = self.expr_intern.get(&view) {
+            return id;
+        }
+        let id = ExprId::new(self.expr_views.len() as u32);
+        self.expr_views.push(view.clone());
+        self.expr_intern.insert(view, id);
+        id
+    }
+
+    pub(crate) fn intern_kind(&mut self, kind: NativeIdentity) -> u32 {
+        if let Some(&slot) = self.kind_to_slot.get(&kind) {
+            return slot;
+        }
+        let slot = self.slot_to_kind.len() as u32;
+        self.slot_to_kind.push(kind);
+        self.kind_to_slot.insert(kind, slot);
+        slot
+    }
+
+    pub(crate) fn walk_expr(&self, expr: ExprId, visit: &mut impl FnMut(&ExprView)) {
+        let Some(view) = self.expr_views.get(expr.raw() as usize) else {
+            return;
+        };
+        visit(view);
+        match view {
+            ExprView::Option(Some(inner)) => self.walk_expr(*inner, visit),
+            ExprView::List(items) | ExprView::Term { args: items, .. } => {
+                for &item in items {
+                    self.walk_expr(item, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn collect_expr_values(&self, expr: ExprId, out: &mut SmallVec<[ValueId; 4]>) {
+        self.walk_expr(expr, &mut |v| {
+            if let ExprView::Val(id) = v {
+                out.push(*id);
+            }
+        });
+    }
+
+    pub(crate) fn collect_expr_regions(&self, expr: ExprId, out: &mut SmallVec<[RegionId; 2]>) {
+        self.walk_expr(expr, &mut |v| {
+            if let ExprView::Region(id) = v {
+                out.push(*id);
+            }
+        });
+    }
+
+    pub(crate) fn replace_expr_value(
+        &mut self,
+        expr: ExprId,
+        old: ValueId,
+        new: ValueId,
+    ) -> ExprId {
+        let Some(view) = self.expr_views.get(expr.raw() as usize).cloned() else {
+            return expr;
+        };
+        match view {
+            ExprView::Val(v) if v == old => self.intern_expr(ExprView::Val(new)),
+            ExprView::Option(Some(inner)) => {
+                let updated = self.replace_expr_value(inner, old, new);
+                if updated == inner {
+                    expr
+                } else {
+                    self.intern_expr(ExprView::Option(Some(updated)))
+                }
+            }
+            ExprView::List(items) => {
+                let mut changed = false;
+                let updated: Box<[ExprId]> = items
+                    .iter()
+                    .map(|&item| {
+                        let u = self.replace_expr_value(item, old, new);
+                        if u != item {
+                            changed = true;
+                        }
+                        u
+                    })
+                    .collect();
+                if changed {
+                    self.intern_expr(ExprView::List(updated))
+                } else {
+                    expr
+                }
+            }
+            ExprView::Term { name, args } => {
+                let mut changed = false;
+                let updated: Box<[ExprId]> = args
+                    .iter()
+                    .map(|&arg| {
+                        let u = self.replace_expr_value(arg, old, new);
+                        if u != arg {
+                            changed = true;
+                        }
+                        u
+                    })
+                    .collect();
+                if changed {
+                    self.intern_expr(ExprView::Term {
+                        name,
+                        args: updated,
+                    })
+                } else {
+                    expr
+                }
+            }
+            _ => expr,
+        }
+    }
+}
+
+/// Live operation record stored in [`IrCache`].
+#[derive(Clone, Debug)]
+pub(crate) struct OperationRecord {
+    pub(crate) kind: NativeIdentity,
+    pub(crate) place: Place,
+    pub(crate) pos: i64,
+    pub(crate) display: i64,
+    pub(crate) operands: SmallVec<[ExprId; 4]>,
+    pub(crate) results: SmallVec<[ValueId; 2]>,
+    pub(crate) meta: SmallVec<[MetaEntry; 2]>,
+}
+
+/// Live region record stored in [`IrCache`].
+#[derive(Clone, Debug)]
+pub(crate) struct RegionRecord {
+    pub(crate) is_nodes: bool,
+    pub(crate) owner: Option<OpId>,
+    pub(crate) slot: i64,
+    pub(crate) entry: Option<BlockId>,
+    pub(crate) ports: SmallVec<[ValueId; 4]>,
+    pub(crate) yields: SmallVec<[ExprId; 2]>,
+    /// BlockIds for `Blocks` regions, OpIds for `Nodes` regions.
+    pub(crate) members: Vec<u32>,
+}
+
+/// Live block record stored in [`IrCache`].
+#[derive(Clone, Debug)]
+pub(crate) struct BlockRecord {
+    pub(crate) region: Option<RegionId>,
+    pub(crate) pos: i64,
+    pub(crate) args: SmallVec<[ValueId; 4]>,
+    pub(crate) ops: Vec<OpId>,
+    pub(crate) meta: SmallVec<[MetaEntry; 2]>,
+}
+
+/// Live SSA value record stored in [`IrCache`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ValueRecord {
+    pub(crate) ty: TypeId,
+    pub(crate) def: Defines,
+    pub(crate) slot: u32,
+}
+
+// Initializes a fresh `Table` for `Terms` and an empty `IrCache`.
+pub(crate) fn init_table() -> (Rc<RefCell<Table>>, IrCtors, RefCell<IrCache>) {
+    let mut builder = TableBuilder::new("TIR");
+    let ctors = IrCtors::register(&mut builder);
+    let table = Rc::new(RefCell::new(builder.build()));
+    (table, ctors, RefCell::new(IrCache::default()))
 }

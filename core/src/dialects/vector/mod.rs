@@ -126,10 +126,16 @@ impl VectorType {
                 let name = parser
                     .parse_ident()
                     .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
-                let elem_parser = context
-                    .registry()
-                    .get_type_parser("builtin", name)
-                    .map_err(|err| (parser.span(), err))?;
+                let elem_parser =
+                    context
+                        .registry()
+                        .type_parser("builtin", name)
+                        .ok_or_else(|| {
+                            (
+                                parser.span(),
+                                Error::UnknownType("builtin".into(), name.into()),
+                            )
+                        })?;
                 let element = elem_parser(name, &mut crate::parse::text::Parser::new(""), context)
                     .map_err(|(_, err)| (parser.span(), err))?;
                 if !parser.parse_token(">") {
@@ -151,18 +157,12 @@ impl VectorType {
     }
 }
 
-// An elementwise operation works lane by lane: its operands and its result
-// are one vector type.
+#[allow(dead_code, unused_imports)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/vector_ops.rs"));
+}
 
-__cdsl_vector_AddOp!();
-__cdsl_vector_SubOp!();
-__cdsl_vector_MulOp!();
-
-// `vector_len(avl)` yields the number of lanes the target grants for a request
-// of `avl` — `min(avl, VLMAX)` on RVV, where it selects as `vsetvli rd, avl`.
-// The strip-mine primitive: a loop asks for the remaining trip count and
-// advances by however many lanes the hardware grants, feeding the result to its
-// elementwise ops' `vl` operands (EVL-style tail folding, no epilogue loop).
-// The `sew` attribute names the element width the grant is for — how many
-// lanes fit is a function of it (VLMAX = VLEN / SEW · LMUL).
-__cdsl_vector_VectorLenOp!();
+pub use generated::{
+    AddOp, AddOpBuilder, MulOp, MulOpBuilder, SubOp, SubOpBuilder, VectorLenOp, VectorLenOpBuilder,
+    add, mul, sub, vector_len,
+};

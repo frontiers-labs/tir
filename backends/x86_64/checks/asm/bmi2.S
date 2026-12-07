@@ -22,23 +22,23 @@ bmi2_ops:
 	shrx rax, rbx, rcx
 	shrx eax, ebx, ecx
 
-# CHECK:      asm.symbol {name = "bmi2_ops"}
-# CHECK-NEXT: x86_64.bzhi {dst = rax, src = rbx, ctl = rcx}
-# CHECK-NEXT: x86_64.bzhi32 {dst = eax, src = ebx, ctl = ecx}
-# CHECK-NEXT: x86_64.mulx {hi = rax, lo = rbx, src = rcx}
-# CHECK-NEXT: x86_64.mulx32 {hi = eax, lo = ebx, src = ecx}
-# CHECK-NEXT: x86_64.pdep {dst = rax, src1 = rbx, src2 = rcx}
-# CHECK-NEXT: x86_64.pdep32 {dst = eax, src1 = ebx, src2 = ecx}
-# CHECK-NEXT: x86_64.pext {dst = rax, src1 = rbx, src2 = rcx}
-# CHECK-NEXT: x86_64.pext32 {dst = eax, src1 = ebx, src2 = ecx}
-# CHECK-NEXT: x86_64.rorx {dst = rax, src = rbx, imm = 4}
-# CHECK-NEXT: x86_64.rorx32 {dst = eax, src = ebx, imm = 4}
-# CHECK-NEXT: x86_64.sarx {dst = rax, src = rbx, ctl = rcx}
-# CHECK-NEXT: x86_64.sarx32 {dst = eax, src = ebx, ctl = ecx}
-# CHECK-NEXT: x86_64.shlx {dst = rax, src = rbx, ctl = rcx}
-# CHECK-NEXT: x86_64.shlx32 {dst = eax, src = ebx, ctl = ecx}
-# CHECK-NEXT: x86_64.shrx {dst = rax, src = rbx, ctl = rcx}
-# CHECK-NEXT: x86_64.shrx32 {dst = eax, src = ebx, ctl = ecx}
+# CHECK:      asm.symbol("bmi2_ops", {
+# CHECK-NEXT: x86_64.bzhi(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.bzhi32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.mulx(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.mulx32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.pdep(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.pdep32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.pext(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.pext32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.rorx(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), 4)
+# CHECK-NEXT: x86_64.rorx32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), 4)
+# CHECK-NEXT: x86_64.sarx(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.sarx32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.shlx(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.shlx32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.shrx(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.shrx32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
 
 # ENC:      [0xC4, 0xE2, 0xF0, 0xF5, 0xC3]
 # ENC:      [0xC4, 0xE2, 0x70, 0xF5, 0xC3]

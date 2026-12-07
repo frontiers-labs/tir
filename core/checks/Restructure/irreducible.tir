@@ -4,26 +4,28 @@
 // other. Restructuring gives it one entry — a dispatch on which of the two the
 // edge wanted — instead of copying either of them.
 
-module {
-  %fn_irr = func.func @irr(%0: !i1, %1: !i32) -> !i32 {
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_irr = func.func("irr", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %2 = addi %1, %1 : !i32
-    cfg.br ^bb2
+    %2 = builtin.addi(%1, %1, none, none) : !i32
+    cfg.br(#cfg.target(^bb2, []))
   ^bb2:
-    %3 = subi %1, %1 : !i32
-    cfg.cond_br %0, ^bb1, ^bb3
+    %3 = builtin.subi(%1, %1, none, none) : !i32
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb3, []))
   ^bb3:
-    func.return %1
-  }
-  module_end
-}
+    func.return(some(%1), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @irr
+// CHECK-LABEL: %{{[0-9]+}} = func.func("irr",
 // CHECK-NOT: br
-// CHECK: scf.loop (%[[SEL:[0-9]+]] = %{{[0-9]+}}) {
+// CHECK: scf.loop(%{{[0-9]+}}, {
+// CHECK-NEXT: (%[[SEL:[0-9]+]]: !i1):
+// CHECK: scf.switch(%[[SEL]], [], [{
+// CHECK: %{{[0-9]+}} = builtin.addi
+// CHECK: %{{[0-9]+}} = builtin.subi
 // CHECK: scf.switch
-// CHECK: %{{[0-9]+}} = addi
-// CHECK: scf.switch
-// CHECK: %{{[0-9]+}} = subi
 // CHECK: -> %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}

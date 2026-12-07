@@ -1,35 +1,33 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::HashSet,
     rc::Rc,
-    sync::{Arc, OnceLock, atomic::AtomicU32},
+    sync::{Arc, atomic::AtomicU32},
 };
 
+use graphlog_core::Table;
 use tir_adt::Sym;
-use tir_egglog::{Database, DatabaseId};
 
 use crate::{
     OpId,
-    attributes::{AttributeValue, NamedAttribute},
     block::{BlockHandle, BlockId},
     builder::IrBuilder,
     builtin::BuiltinDialect,
-    db,
+    db::{self, IrCache, IrCtors},
     dialects::{
         cfg::CfgDialect, fp::FpDialect, func::FuncDialect, scf::ScfDialect, state::StateDialect,
     },
+    expr::{ExprId, ExprView, MetaEntry},
     operation::OpHandle,
     parse::Span,
     ptr::PtrDialect,
     region::{RegionHandle, RegionId},
     registry::Registry,
-    schema::OP_SCHEMAS,
     ty::Terms,
     vector::VectorDialect,
     view::IrView,
 };
 
-/// A context owns the structural IR relations in its egglog engine.
+/// A context owns the live IR directly inside a [`graphlog_core::Table`].
 #[derive(Clone)]
 pub struct Context(Rc<Inner>);
 
@@ -40,45 +38,26 @@ impl AsRef<Terms> for Context {
 }
 
 struct Inner {
-    engine: Rc<RefCell<Database>>,
+    table: Rc<RefCell<Table>>,
+    ctors: IrCtors,
+    cache: RefCell<IrCache>,
     terms: Rc<Terms>,
-    next_id: Arc<AtomicU32>,
     origin: Cell<Option<Span>>,
-    keys: db::keys::Keys,
-    revisions: db::revisions::Revisions,
     registry: RefCell<Registry>,
 }
 
 impl Context {
     pub fn new() -> Self {
-        let (engine, keys, revisions) = db::init_engine();
-        let next_id = Arc::new(AtomicU32::new(0));
-        let engine = Rc::new(RefCell::new(engine));
-        let terms = Rc::new(Terms::with_engine(engine.clone(), next_id.clone()));
-        static UNIQUE_ATTR_NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
-        let attr_names = UNIQUE_ATTR_NAMES.get_or_init(|| {
-            let mut seen = HashSet::new();
-            let mut names = Vec::new();
-            for schema in OP_SCHEMAS {
-                for attribute in schema.attributes {
-                    if seen.insert(attribute.name) {
-                        names.push(attribute.name);
-                    }
-                }
-            }
-            names
-        });
-        for &name in attr_names {
-            terms.intern_symbol(name);
-        }
+        let (table, ctors, cache) = db::init_table();
+        let next_entity = Arc::new(AtomicU32::new(0));
+        let terms = Rc::new(Terms::with_table(table.clone(), ctors.terms, next_entity));
         let registry = RefCell::new(Registry::new(terms.clone()));
         Self(Rc::new(Inner {
-            engine,
+            table,
+            ctors,
+            cache,
             terms,
-            next_id,
             origin: Cell::new(None),
-            keys,
-            revisions,
             registry,
         }))
     }
@@ -102,78 +81,48 @@ impl Context {
         context
     }
 
-    /// Borrow the dialect, operation-interface, and type registry.
+    /// Borrow the dialect, operation-interface, expression-spelling, and type registry.
     pub fn registry(&self) -> Ref<'_, Registry> {
         self.0.registry.borrow()
     }
 
-    /// Borrow the dialect, operation-interface, and type registry mutably.
+    /// Borrow the registry mutably.
     pub fn registry_mut(&self) -> RefMut<'_, Registry> {
         self.0.registry.borrow_mut()
     }
 
     /// Borrow a read-only structural query view over the live IR.
     pub fn view(&self) -> IrView<'_> {
-        IrView::new(&self.0.engine, &self.0.keys, &self.0.terms)
+        IrView::new(&self.0.cache, &self.0.terms)
     }
 
     /// Borrow an IR construction and mutation handle.
     pub fn builder(&self) -> IrBuilder<'_> {
-        IrBuilder::new(
-            &self.0.engine,
-            &self.0.keys,
-            &self.0.terms,
-            &self.0.next_id,
-            &self.0.origin,
-        )
+        IrBuilder::new(&self.0.cache, &self.0.terms, &self.0.origin)
     }
 
-    // Intern an [`AttributeValue`] into the IR database and return its handle.
-    pub(crate) fn encode_attribute(&self, value: crate::attributes::AttributeValue) -> i64 {
-        let db = self.0.engine.borrow();
-        crate::db::attribute_store::encode_id(&db, &self.0.next_id, value, None)
+    /// Inspect the backing `graphlog-core` [`Table`].
+    pub fn table(&self) -> Ref<'_, Table> {
+        self.0.table.borrow()
     }
 
-    /// Inspect the relations that own the live IR.
-    pub fn database(&self) -> Ref<'_, Database> {
-        self.0.engine.borrow()
+    pub(crate) fn intern_kind(&self, kind: crate::NativeIdentity) -> u32 {
+        self.0.cache.borrow_mut().intern_kind(kind)
     }
 
-    /// Borrow the live IR relations mutably to run a compiled CDSL program.
-    pub fn database_mut(&self) -> RefMut<'_, Database> {
-        self.0.engine.borrow_mut()
+    /// Borrow the backing `graphlog-core` [`Table`] mutably.
+    pub fn table_mut(&self) -> RefMut<'_, Table> {
+        self.0.table.borrow_mut()
     }
 
-    /// Convert an unshared context into a standalone database for Egglog experiments.
-    /// Returns `None` if another handle still shares the database.
-    pub fn into_database(self) -> Option<Database> {
-        let Inner {
-            engine,
-            terms,
-            registry,
-            ..
-        } = Rc::into_inner(self.0)?;
-        drop(registry);
-        drop(terms);
-        Rc::into_inner(engine).map(RefCell::into_inner)
+    /// Fixed partition handles inside the backing [`Table`].
+    pub fn ctors(&self) -> IrCtors {
+        self.0.ctors
     }
 
-    #[cfg(feature = "interp")]
-    pub(crate) fn eqsat_database_with_tables(
-        &self,
-        tables: &[&tir_egglog::LocalTable],
-    ) -> Result<(Database, Vec<tir_egglog::LocalTable>), tir_egglog::Error> {
-        self.database().clone_with_local_tables(tables)
-    }
-
-    /// A revision that advances whenever facts affecting `root`'s subtree change.
-    pub fn subtree_revision(&self, root: OpId) -> u64 {
-        let mut db = self.database_mut();
-        self.0.revisions.subtree(&mut db, &self.0.keys, root)
-    }
-
-    pub(crate) fn ir_revision(&self) -> (DatabaseId, u64) {
-        self.0.revisions.all(&self.database())
+    /// Monotonic revision counter that advances on every IR mutation.
+    pub fn ir_revision(&self) -> u64 {
+        self.0.cache.borrow().revision
     }
 
     pub fn terms(&self) -> &Terms {
@@ -192,8 +141,14 @@ impl Context {
         self.terms().symbol_text(sym)
     }
 
-    pub fn named_attribute(&self, name: &str, value: AttributeValue) -> NamedAttribute {
-        NamedAttribute::new(self.intern(name), value)
+    /// Intern a typed expression directly into the context's [`Table`].
+    pub fn expr(&self, view: ExprView) -> ExprId {
+        self.builder().intern_expr(view)
+    }
+
+    /// Construct a typed key-value metadata entry.
+    pub fn meta(&self, name: &str, value: ExprId) -> MetaEntry {
+        MetaEntry::new(self.intern(name), value)
     }
 
     pub fn get_op(&self, id: OpId) -> OpHandle {

@@ -1,24 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
-#[allow(dead_code)]
-mod generated {
-    include!(concat!(env!("OUT_DIR"), "/interp.rs"));
-}
-
-use generated::{Class, Index, OperationId};
-type Label = Class<generated::Label>;
-type Slot = Class<generated::Slot>;
-
 use super::*;
-use crate::attributes::AttributeValue;
-use crate::{Context, OpId, Operation, TypeId, ValueId, func::FuncOp};
+use crate::builtin::{AddiOp, CmpiOp, ConstantOp, SubiOp};
+use crate::cfg::{BranchOp, CondBranchOp, SwitchOp};
+use crate::expr::ExprView;
+use crate::func::{CallOp, FuncOp, ReturnOp};
+use crate::ptr::LoadOp;
+use crate::ub::TrapOp;
+use crate::{BlockId, Context, Operation, TypeId, ValueId};
 
 /// Failure to represent a TIR operation or verify its resulting program.
 #[derive(Debug)]
 pub enum BuildError {
-    Rules(tir_egglog::Error),
-    LoadRules(tir_egglog::LoadError),
     Unsupported(String),
     InvalidProgram(VerifyError),
 }
@@ -26,114 +20,55 @@ pub enum BuildError {
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LoadRules(err) => err.fmt(f),
-            Self::Rules(err) => err.fmt(f),
             Self::Unsupported(reason) => f.write_str(reason),
             Self::InvalidProgram(err) => write!(f, "{err:?}"),
         }
     }
 }
+
 impl std::error::Error for BuildError {}
-impl From<tir_egglog::Error> for BuildError {
-    fn from(err: tir_egglog::Error) -> Self {
-        Self::Rules(err)
-    }
-}
-impl From<Box<dyn std::error::Error>> for BuildError {
-    fn from(err: Box<dyn std::error::Error>) -> Self {
-        let err = match err.downcast::<tir_egglog::LoadError>() {
-            Ok(load) => return Self::LoadRules(*load),
-            Err(err) => err,
-        };
-        match err.downcast::<tir_egglog::Error>() {
-            Ok(rules) => Self::Rules(*rules),
-            Err(err) => Self::Unsupported(err.to_string()),
-        }
-    }
-}
+
 type Result<T> = std::result::Result<T, BuildError>;
 
-/// Compile a TIR function and its direct callees. The entry function is Func(0).
+/// Compile a TIR function and its direct callees. The entry function is `Func(0)`.
 pub fn build(entry: &FuncOp) -> Result<Program> {
     let ctx = &entry.handle().context;
     crate::check_types(ctx).map_err(|err| BuildError::Unsupported(err.to_string()))?;
-    let (mut db, _) = ctx.eqsat_database_with_tables(&[])?;
-    let mut rules = generated::Program::load(&mut db)?;
-    let root = OperationId::from_raw(entry.id().number());
-    rules.insert_interp_root((root,))?;
-    rules.compile()?;
-    rules.rebuild()?;
-    if let Some((id, kind)) = rules.error_op().next().transpose()? {
-        let mut detail = kind.as_str().to_owned();
-        if detail == "ptr.load" {
-            detail = "load result must be an integer".into();
-            for row in rules.bad_load_attr() {
-                let (load, name) = row?;
-                if load == id {
-                    detail = format!("load attribute {name}");
-                    break;
+
+    let mut funcs = vec![entry.clone()];
+    let mut seen = BTreeMap::new();
+    seen.insert(entry.id(), Func(0));
+
+    // Discover directly called functions in the same module.
+    let mut cursor = 0;
+    while cursor < funcs.len() {
+        let f = funcs[cursor].clone();
+        cursor += 1;
+        let region = f.body_region();
+        for block in region.iter() {
+            for op_id in block.op_ids() {
+                let op = ctx.get_op(op_id);
+                if let Some(call) = op.as_op::<CallOp>() {
+                    let callee_val = call.callee();
+                    if let Some(def_op) = ctx.view().get_value(callee_val).defining_op()
+                        && let Some(callee_fn) = ctx.get_op(def_op).as_op::<FuncOp>()
+                        && !seen.contains_key(&callee_fn.id())
+                    {
+                        let idx = Func(funcs.len() as u32);
+                        seen.insert(callee_fn.id(), idx);
+                        funcs.push(callee_fn);
+                    }
                 }
             }
         }
-        return Err(BuildError::Unsupported(format!(
-            "unsupported {detail} at operation {}",
-            id.raw()
-        )));
     }
-    let ix = Indexes::new(&mut rules);
-    let mut entries = rules
-        .entry_classes(tir_egglog::Color::BASE)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|&(f, _)| (f != root, f));
-    if entries.first().map(|r| r.0) != Some(root) {
-        return Err(BuildError::Unsupported(
-            "function has no representable body".into(),
-        ));
-    }
-    let functions = entries
-        .iter()
-        .enumerate()
-        .map(|(i, &(f, _))| (f, Func(i as u32)))
-        .collect();
+
     let mut builder = Builder::default();
-    for (function, entry) in entries {
-        builder.functions.push(materialize(
-            &rules,
-            ctx,
-            &ix,
-            &functions,
-            function,
-            entry,
-            &mut builder.constants,
-        )?);
+    for f in funcs {
+        let lowered = lower_function(ctx, &f, &seen, &mut builder.constants)?;
+        builder.functions.push(lowered);
     }
     builder.build().map_err(BuildError::InvalidProgram)
-}
-
-struct Indexes {
-    owned: Index<OperationId, generated::ReachBlockClassRow>,
-    params: Index<Label, generated::OutParamClassRow>,
-    code: Index<Label, generated::EmitClassRow>,
-    cases: Index<Label, generated::CaseBitsClassRow>,
-    flow: Index<Label, generated::FlowClassRow>,
-    args: Index<Label, generated::OutArgClassRow>,
-    callees: Index<OperationId, generated::CallCalleeRow>,
-    call_args: Index<OperationId, generated::CallArgClassRow>,
-}
-
-impl Indexes {
-    fn new(rules: &mut generated::Program<'_>) -> Self {
-        Self {
-            owned: rules.index_reach_block_by_function(),
-            params: rules.index_out_param_by_block(),
-            code: rules.index_emit_by_block(),
-            cases: rules.index_case_bits_by_block(),
-            flow: rules.index_flow_by_block(),
-            args: rules.index_out_arg_by_block(),
-            callees: rules.index_call_callee_by_operation(),
-            call_args: rules.index_call_arg_by_operation(),
-        }
-    }
 }
 
 fn width(ctx: &Context, ty: TypeId) -> Result<u32> {
@@ -149,269 +84,213 @@ fn width(ctx: &Context, ty: TypeId) -> Result<u32> {
         })
 }
 
-fn ordered<R, K: Ord>(
-    rows: impl Iterator<Item = std::result::Result<R, Box<dyn std::error::Error>>>,
-    key: impl FnMut(&R) -> K,
-) -> Result<Vec<R>> {
-    let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-    rows.sort_by_key(key);
-    Ok(rows)
-}
+fn lower_function(
+    ctx: &Context,
+    func: &FuncOp,
+    funcs: &BTreeMap<crate::OpId, Func>,
+    constants: &mut Vec<APInt>,
+) -> Result<Function> {
+    if func.has_result_address() {
+        return Err(BuildError::Unsupported(
+            "indirect return not supported".into(),
+        ));
+    }
+    let result_width = width(ctx, func.ret_type())?;
+    let pointer_width =
+        crate::layout::DataLayout::for_op(ctx, func.id()).and_then(|l| l.pointer_size());
 
-struct Slots<'a> {
-    ctx: &'a Context,
-    slot_values: BTreeMap<Slot, ValueId>,
-    temp_bools: BTreeSet<Slot>,
-    temp_likes: BTreeMap<Slot, ValueId>,
-    pointer_width: Option<u32>,
-    numbers: BTreeMap<Slot, Reg>,
-    widths: Vec<u32>,
-}
+    let region = func.body_region();
+    let block_list: Vec<_> = region.iter().collect();
+    if block_list.is_empty() {
+        return Err(BuildError::Unsupported("function has no blocks".into()));
+    }
+    let block_ids: BTreeMap<BlockId, u32> = block_list
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id(), i as u32))
+        .collect();
 
-impl Slots<'_> {
-    fn value_width(&self, id: ValueId) -> Result<u32> {
-        let ty = self.ctx.view().get_value(id).ty();
-        if crate::ptr::PtrType::view(self.ctx, ty).is_some() {
-            self.pointer_width.ok_or_else(|| {
+    let mut widths: Vec<u32> = Vec::new();
+    let mut reg_map: BTreeMap<ValueId, Reg> = BTreeMap::new();
+
+    let mut value_reg = |v: ValueId| -> Result<Reg> {
+        if let Some(&r) = reg_map.get(&v) {
+            return Ok(r);
+        }
+        let ty = ctx.view().get_value(v).ty();
+        let w = if crate::ptr::PtrType::view(ctx, ty).is_some() {
+            pointer_width.ok_or_else(|| {
                 BuildError::Unsupported(
                     "pointer argument needs a layout with a pointer width".into(),
                 )
-            })
+            })?
         } else {
-            width(self.ctx, ty)
-        }
-    }
-
-    fn reg(&mut self, v: Slot) -> Result<Reg> {
-        if let Some(r) = self.numbers.get(&v) {
-            return Ok(*r);
-        }
-        let w = if let Some(&id) = self.slot_values.get(&v) {
-            self.value_width(id)?
-        } else if self.temp_bools.contains(&v) {
-            1
-        } else if let Some(&id) = self.temp_likes.get(&v) {
-            self.value_width(id)?
-        } else {
-            return Err(BuildError::Unsupported(format!(
-                "missing type for virtual slot {v:?}"
-            )));
+            width(ctx, ty)?
         };
-        let r = Reg(self.widths.len() as u32);
-        self.widths.push(w);
-        self.numbers.insert(v, r);
+        let r = Reg(widths.len() as u32);
+        widths.push(w);
+        reg_map.insert(v, r);
         Ok(r)
-    }
-}
+    };
 
-fn materialize(
-    rules: &generated::Program<'_>,
-    ctx: &Context,
-    ix: &Indexes,
-    functions: &BTreeMap<OperationId, Func>,
-    function: OperationId,
-    entry: Label,
-    constants: &mut Vec<APInt>,
-) -> Result<Function> {
-    let op = |k: OperationId| ctx.get_op(OpId::from_number(k.raw()));
-    let Some(AttributeValue::Type(ty)) = op(function).attr("ret_type") else {
-        return Err(BuildError::Unsupported(
-            "expected a single integer return type".into(),
-        ));
-    };
-    let result_width = width(ctx, ty)?;
-    let mut labels: Vec<_> = rules
-        .listed(&ix.owned, function)?
-        .map(|r| r.map(|(_, label)| label))
-        .collect::<std::result::Result<_, _>>()?;
-    labels.sort_by_key(|&l| (l != entry, l));
-    let block_ids: BTreeMap<_, _> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (l, i as u32))
-        .collect();
-    let slot_values = rules
-        .slot_of_classes(tir_egglog::Color::BASE)
-        .map(|r| r.map(|(slot, v)| (slot, ValueId::from_number(v.raw()))))
-        .collect::<std::result::Result<_, _>>()?;
-    let temp_bools = rules
-        .temp_bool_classes(tir_egglog::Color::BASE)
-        .map(|r| r.map(|(slot,)| slot))
-        .collect::<std::result::Result<_, _>>()?;
-    let temp_likes = rules
-        .temp_like_classes(tir_egglog::Color::BASE)
-        .map(|r| r.map(|(slot, v)| (slot, ValueId::from_number(v.raw()))))
-        .collect::<std::result::Result<_, _>>()?;
-    let mut slots = Slots {
-        ctx,
-        slot_values,
-        temp_bools,
-        temp_likes,
-        pointer_width: crate::layout::DataLayout::for_op(ctx, op(function).id)
-            .and_then(|l| l.pointer_size()),
-        numbers: BTreeMap::new(),
-        widths: Vec::new(),
-    };
     let mut f = Function {
+        widths: Vec::new(),
         result_width,
-        widths: vec![],
-        blocks: vec![],
-        args: vec![],
-        edges: vec![],
+        blocks: Vec::new(),
+        edges: Vec::new(),
+        args: Vec::new(),
     };
-    for label in labels {
-        let params = ordered(rules.listed(&ix.params, label)?, |r| (r.1, r.2, r.3))?
-            .into_iter()
-            .map(|(_, _, _, _, value)| slots.reg(value))
-            .collect::<Result<Vec<_>>>()?;
-        if label == entry {
-            let function_op = op(function)
-                .as_op::<FuncOp>()
-                .ok_or_else(|| BuildError::Unsupported("expected a function definition".into()))?;
-            if function_op.has_result_address() || function_op.parameters().len() != params.len() {
-                return Err(BuildError::Unsupported(format!(
-                    "unrepresentable entry parameters for function {}",
-                    function.raw()
-                )));
-            }
+
+    let push_edge = |f: &mut Function, dest: BlockId, args: Vec<Reg>| -> Result<EdgeId> {
+        let &block = block_ids
+            .get(&dest)
+            .ok_or_else(|| BuildError::Unsupported("edge leaves function".into()))?;
+        let args_id = Args(f.args.len() as u32);
+        f.args.push(args);
+        let edge_id = EdgeId(f.edges.len() as u32);
+        f.edges.push(Edge {
+            block,
+            args: args_id,
+        });
+        Ok(edge_id)
+    };
+
+    for block in &block_list {
+        let mut params = Vec::new();
+        for arg in block.arguments() {
+            params.push(value_reg(arg.id())?);
         }
-        let mut targets = BTreeMap::new();
-        let arguments = ordered(rules.listed(&ix.args, label)?, |r| (r.2, r.3, r.4))?;
-        for flow in rules.listed(&ix.flow, label)? {
-            let (_, side, target) = flow?;
-            let arguments = arguments
-                .iter()
-                .filter(|r| r.1 == side)
-                .map(|r| slots.reg(r.5))
-                .collect::<Result<Vec<_>>>()?;
-            let dest = *block_ids
-                .get(&target)
-                .ok_or_else(|| BuildError::Unsupported("edge leaves function".into()))?;
-            targets.insert(side, EdgeId(f.edges.len() as u32));
-            f.edges.push(Edge {
-                block: dest,
-                args: Args(f.args.len() as u32),
-            });
-            f.args.push(arguments);
-        }
-        let edge = |i| {
-            targets
-                .get(&i)
-                .copied()
-                .ok_or_else(|| BuildError::Unsupported(format!("missing edge {i}")))
-        };
         let mut code = Vec::new();
-        for (_, _, _, operation, kind, output, lhs, rhs) in
-            ordered(rules.listed(&ix.code, label)?, |r| (r.1, r.2))?
-        {
-            let inst = match kind.as_str() {
-                kind @ ("constant" | "zero" | "one" | "signbit" | "case_literal") => {
-                    let dst = slots.reg(output)?;
-                    let w = u64::from(slots.widths[dst.0 as usize]);
-                    let bits = match kind {
-                        "case_literal" => {
-                            let (_, index, text) = rules
-                                .listed(&ix.cases, label)?
-                                .next()
-                                .transpose()?
-                                .ok_or_else(|| {
-                                    BuildError::Unsupported("missing switch literal".into())
-                                })?;
-                            let case = if text.is_empty() {
-                                use crate::CaseGuard;
-                                op(operation)
-                                    .as_op::<crate::cfg::SwitchOp>()
-                                    .and_then(|s| s.cases().get(index as usize).copied())
-                            } else {
-                                text.parse().ok()
-                            }
-                            .ok_or_else(|| {
-                                BuildError::Unsupported("invalid switch literal".into())
-                            })?;
-                            APInt::new(w, case)
+        for op_id in block.op_ids() {
+            let op = ctx.get_op(op_id);
+            match op.kind() {
+                k if k == ConstantOp::native_identity() => {
+                    let res = op.results()[0];
+                    let dst = value_reg(res)?;
+                    let w = u64::from(width(ctx, ctx.view().get_value(res).ty())?);
+                    let bits = match op.operand_view(0) {
+                        Some(ExprView::Int(i)) => APInt::new_signed(w, i),
+                        Some(ExprView::Bits(b)) => b,
+                        Some(ExprView::Bool(b)) => APInt::new(w, u64::from(b)),
+                        _ => {
+                            return Err(BuildError::Unsupported(
+                                "expected integer constant".into(),
+                            ));
                         }
-                        "zero" => APInt::zero(w),
-                        "one" => APInt::one(w),
-                        "signbit" => APInt::one(w).shl(w - 1),
-                        _ => match op(operation).attr("value") {
-                            Some(AttributeValue::Int(i)) => APInt::new_signed(w, i),
-                            Some(AttributeValue::UInt(i)) => APInt::new(w, i),
-                            Some(AttributeValue::Bool(b)) => APInt::new(w, u64::from(b)),
-                            Some(AttributeValue::Wide(limbs)) => APInt::from_limbs(w, &limbs),
-                            _ => {
-                                return Err(BuildError::Unsupported(
-                                    "expected an integer literal".into(),
-                                ));
-                            }
-                        },
                     };
-                    let index = Const(constants.len() as u32);
+                    let idx = Const(constants.len() as u32);
                     constants.push(bits);
-                    Inst::Constant(dst, index)
+                    code.push(Inst::Constant(dst, idx));
                 }
-                "add" => Inst::Add(slots.reg(output)?, slots.reg(lhs)?, slots.reg(rhs)?),
-                "sub" => Inst::Sub(slots.reg(output)?, slots.reg(lhs)?, slots.reg(rhs)?),
-                "eq" => Inst::Eq(slots.reg(output)?, slots.reg(lhs)?, slots.reg(rhs)?),
-                "ult" => Inst::Ult(slots.reg(output)?, slots.reg(lhs)?, slots.reg(rhs)?),
-                "poison_if" => Inst::PoisonIf(slots.reg(output)?, slots.reg(lhs)?, slots.reg(rhs)?),
-                "load" => {
-                    let dst = slots.reg(output)?;
-                    let address = slots.reg(lhs)?;
-                    let load = op(operation);
-                    let layout =
-                        crate::layout::DataLayout::for_op(ctx, load.id).ok_or_else(|| {
-                            BuildError::Unsupported("load has no pointer layout".into())
-                        })?;
-                    let output_val = *slots.slot_values.get(&output).ok_or_else(|| {
-                        BuildError::Unsupported("load output is not an IR value".into())
-                    })?;
-                    let result_ty = ctx.view().get_value(output_val).ty();
-                    if layout.pointer_size() != Some(slots.widths[address.0 as usize])
-                        || layout
-                            .layout_of(result_ty)
-                            .is_some_and(|ty| ty.size != u64::from(slots.widths[dst.0 as usize]))
-                    {
-                        return Err(BuildError::Unsupported(format!(
-                            "load at {:?} requires a different address or storage width",
-                            load.id
-                        )));
+                k if k == AddiOp::native_identity() => {
+                    let dst = value_reg(op.results()[0])?;
+                    let ops = op.operands();
+                    code.push(Inst::Add(dst, value_reg(ops[0])?, value_reg(ops[1])?));
+                }
+                k if k == SubiOp::native_identity() => {
+                    let dst = value_reg(op.results()[0])?;
+                    let ops = op.operands();
+                    code.push(Inst::Sub(dst, value_reg(ops[0])?, value_reg(ops[1])?));
+                }
+                k if k == CmpiOp::native_identity() => {
+                    let dst = value_reg(op.results()[0])?;
+                    let ops = op.operands();
+                    let l = value_reg(ops[0])?;
+                    let r = value_reg(ops[1])?;
+                    let pred = match op.operand_view(2) {
+                        Some(ExprView::Term { args, .. }) if !args.is_empty() => {
+                            match ctx.view().expr(args[0]) {
+                                ExprView::String(s) => ctx.resolve(s),
+                                _ => String::new(),
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    match pred.as_str() {
+                        "eq" => code.push(Inst::Eq(dst, l, r)),
+                        "ult" => code.push(Inst::Ult(dst, l, r)),
+                        other => {
+                            return Err(BuildError::Unsupported(format!(
+                                "unsupported cmpi predicate `{other}`"
+                            )));
+                        }
                     }
-                    Inst::Load(dst, address)
                 }
-                "require" => Inst::Require(slots.reg(lhs)?),
-                "return" => Inst::Return(slots.reg(lhs)?),
-                "branch" => Inst::Branch(slots.reg(lhs)?, edge(0)?, edge(1)?),
-                "jump" => Inst::Jump(edge(0)?),
-                "call" => {
-                    let (_, target) = rules
-                        .listed(&ix.callees, operation)?
-                        .next()
-                        .transpose()?
-                        .ok_or_else(|| BuildError::Unsupported("missing callee".into()))?;
-                    let callee = *functions
-                        .get(&target)
-                        .ok_or_else(|| BuildError::Unsupported("callee has no body".into()))?;
-                    let values = ordered(rules.listed(&ix.call_args, operation)?, |r| r.1)?;
-                    let id = Args(f.args.len() as u32);
-                    f.args.push(
-                        values
-                            .iter()
-                            .map(|arg| slots.reg(arg.2))
-                            .collect::<Result<_>>()?,
-                    );
-                    Inst::Call(slots.reg(output)?, callee, id)
+                k if k == LoadOp::native_identity() => {
+                    let dst = value_reg(op.results()[0])?;
+                    let ptr = value_reg(op.operands()[0])?;
+                    code.push(Inst::Load(dst, ptr));
+                }
+                k if k == CallOp::native_identity() => {
+                    let call = op.clone().as_op::<CallOp>().unwrap();
+                    let callee_def = ctx
+                        .view()
+                        .get_value(call.callee())
+                        .defining_op()
+                        .and_then(|id| funcs.get(&id).copied())
+                        .ok_or_else(|| {
+                            BuildError::Unsupported("indirect or external call".into())
+                        })?;
+                    let call_args: Vec<Reg> = call
+                        .args()
+                        .into_iter()
+                        .map(&mut value_reg)
+                        .collect::<Result<_>>()?;
+                    let args_id = Args(f.args.len() as u32);
+                    f.args.push(call_args);
+                    let dst = value_reg(op.results()[0])?;
+                    code.push(Inst::Call(dst, callee_def, args_id));
+                }
+                k if k == BranchOp::native_identity() => {
+                    let br = op.clone().as_op::<BranchOp>().unwrap();
+                    let args: Vec<Reg> = br
+                        .dest_args()
+                        .into_iter()
+                        .map(&mut value_reg)
+                        .collect::<Result<_>>()?;
+                    let e = push_edge(&mut f, br.dest(), args)?;
+                    code.push(Inst::Jump(e));
+                }
+                k if k == CondBranchOp::native_identity() => {
+                    let cbr = op.clone().as_op::<CondBranchOp>().unwrap();
+                    let cond = value_reg(cbr.condition())?;
+                    let t_args: Vec<Reg> = cbr
+                        .true_args()
+                        .into_iter()
+                        .map(&mut value_reg)
+                        .collect::<Result<_>>()?;
+                    let f_args: Vec<Reg> = cbr
+                        .false_args()
+                        .into_iter()
+                        .map(&mut value_reg)
+                        .collect::<Result<_>>()?;
+                    let te = push_edge(&mut f, cbr.true_dest(), t_args)?;
+                    let fe = push_edge(&mut f, cbr.false_dest(), f_args)?;
+                    code.push(Inst::Branch(cond, te, fe));
+                }
+                k if k == ReturnOp::native_identity() => {
+                    let ret = op.clone().as_op::<ReturnOp>().unwrap();
+                    let val = ret
+                        .returned_value()
+                        .ok_or_else(|| BuildError::Unsupported("void return".into()))?;
+                    code.push(Inst::Return(value_reg(val)?));
+                }
+                k if k == TrapOp::native_identity() => code.push(Inst::Trap),
+                k if k == SwitchOp::native_identity() => {
+                    let _ = op.clone().as_op::<SwitchOp>();
+                    return Err(BuildError::Unsupported("cfg.switch in interp".into()));
                 }
                 _ => {
                     return Err(BuildError::Unsupported(format!(
-                        "unsupported instruction {kind} at operation {}",
-                        operation.raw()
+                        "unsupported {} at operation {}",
+                        op.schema().map_or("<op>", |s| s.desc.name),
+                        op_id.number()
                     )));
                 }
-            };
-            code.push(inst);
+            }
         }
         f.blocks.push(Block { params, code });
     }
-    f.widths = slots.widths;
+    f.widths = widths;
     Ok(f)
 }

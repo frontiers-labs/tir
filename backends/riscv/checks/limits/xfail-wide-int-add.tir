@@ -4,10 +4,11 @@
 
 // i128 is wider than the selected XLEN and is rejected before selection.
 
-module {
-  %fn_a = func.func @a(%0: !i128, %1: !i128) -> !i128 {
-    %2 = addi %0, %1 : !i128
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_a = func.func("a", !i128, {
+    ^bb0(%0: !i128, %1: !i128):
+    %2 = builtin.addi(%0, %1, none, none) : !i128
+    func.return(some(%2), [])
+  }) : !fn<(!i128, !i128) -> !i128>
+  builtin.module_end
+})

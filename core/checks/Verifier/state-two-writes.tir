@@ -3,12 +3,13 @@
 // One state names the memory at one point, so two writes taking it would
 // describe two futures for the same memory.
 
-module {
-  %fn_bad = func.func @bad(%0: !i32) {
-    %1, %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %3 = ptr.store %0, %1 state(%2)
-    %4 = ptr.store %0, %1 state(%2)
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !i32):
+    %1, %2 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %3 = ptr.store(%0, %1, false, %2) : !state<memory>
+    %4 = ptr.store(%0, %1, false, %2) : !state<memory>
+    func.return(none, [])
+  }) : !fn<(!i32) -> !unit>
+  builtin.module_end
+})

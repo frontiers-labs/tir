@@ -6,12 +6,12 @@
 entry:
     add a0, a1, a2
 
-# CHECK:      module {
-# CHECK-NEXT:   asm.section {
-# CHECK-NEXT:     asm.symbol {name = "foo"} {
-# CHECK-NEXT:       riscv.add {rd = x10, rs1 = x11, rs2 = x12}
+# CHECK:      builtin.module({
+# CHECK-NEXT:   asm.section(".text", {
+# CHECK-NEXT:     asm.symbol("foo", {
+# CHECK-NEXT:       riscv.add(#asm.phys_reg("riscv", "GPR", 10), #asm.phys_reg("riscv", "GPR", 11), #asm.phys_reg("riscv", "GPR", 12))
 # CHECK-NEXT:       asm.symbol_end
-# CHECK-NEXT:     }
-# CHECK-NEXT:   }
-# CHECK-NEXT:   module_end
-# CHECK-NEXT: }
+# CHECK-NEXT:     })
+# CHECK-NEXT:   })
+# CHECK-NEXT:   builtin.module_end
+# CHECK-NEXT: })

@@ -2,8 +2,8 @@
 
 // Referencing an alias that was never defined is a parse error.
 
-module {layout.spec = #missing} {
-  module_end
-}
+builtin.module({
+  builtin.module_end
+}) @{layout.spec = #missing}
 
-// CHECK: UnknownAttributeAlias(\"missing\")
+// CHECK: expected term #layout.spec, got #missing

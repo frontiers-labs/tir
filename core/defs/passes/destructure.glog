@@ -1,0 +1,395 @@
+// Declarative RVSDG-to-CFG destructuring pass (Reissmann §5.1.1) in Graphlog.
+//
+// Phase 1: Computes topological SCC schedule over def-use edges (`std::graph::scc`).
+// Phase 2: Computes demand cones (header / continue / exit for Theta; body for Gamma & Callable).
+// Phase 3: Stratified checks & part partitioning (refuses undemanded side effects; splits cones).
+// Phase 4: Emits generic `ir::cfg_*` CFG blueprint commit relations.
+
+use std::{Nat, Option, Pass, saturate};
+use std::graph::scc;
+use ir::{
+    OperationId, RegionId, ValueId, RegionMode, CfgBlockRole, BranchSide,
+    op_dep, is_callable, has_resource_change, op_region, val_def, region, region_port, region_yield,
+    theta, theta_continue, theta_exit, gamma, gamma_arm,
+    pass_error,
+    cfg_block, cfg_block_port, cfg_block_op, cfg_split_br, cfg_split_switch,
+    cfg_br_region, cfg_br_after, cfg_br_arg, cfg_cond_br_region, cfg_cond_br_after,
+    cfg_cond_arg, cfg_region_to_blocks,
+};
+
+pub let topo_scc(op: OperationId, comp: Nat): Prop;
+pub let cyclic_op(op: OperationId): Prop;
+
+// Demand cones within each Nodes region `r`:
+pub let in_header(r: RegionId, o: OperationId): Prop;
+pub let dem_cont(r: RegionId, o: OperationId): Prop;
+pub let dem_exit(r: RegionId, o: OperationId): Prop;
+pub let demanded(r: RegionId, o: OperationId): Prop;
+
+// Stratified cone presence flags for Theta body `r`:
+pub let has_cont_cone(r: RegionId): Prop;
+pub let has_exit_cone(r: RegionId): Prop;
+
+// ── Phase 2: Monotone demand propagation ─────────────────────────────────────
+
+pub let seed_header = |lop: OperationId, r: RegionId, pv: ValueId, o: OperationId, sl: Nat| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && val_def(pv, o, sl) && op_region(o, r),
+        in_header(r, o),
+    )
+};
+
+pub let prop_header = |r: RegionId, u: OperationId, p: OperationId| {
+    Rewrite::InferCond(
+        in_header(r, u) && op_dep(u, p) && op_region(p, r),
+        in_header(r, p),
+    )
+};
+
+pub let seed_cont = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId, o: OperationId, rsl: Nat| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && theta_continue(lop, sl, v) && val_def(v, o, rsl) && op_region(o, r),
+        dem_cont(r, o),
+    )
+};
+
+pub let prop_cont = |r: RegionId, u: OperationId, p: OperationId| {
+    Rewrite::InferCond(
+        dem_cont(r, u) && op_dep(u, p) && op_region(p, r),
+        dem_cont(r, p),
+    )
+};
+
+pub let seed_exit = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId, o: OperationId, rsl: Nat| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && theta_exit(lop, sl, v) && val_def(v, o, rsl) && op_region(o, r),
+        dem_exit(r, o),
+    )
+};
+
+pub let prop_exit = |r: RegionId, u: OperationId, p: OperationId| {
+    Rewrite::InferCond(
+        dem_exit(r, u) && op_dep(u, p) && op_region(p, r),
+        dem_exit(r, p),
+    )
+};
+
+pub let seed_gamma_dem = |gop: OperationId, idx: Nat, r: RegionId, sl: Nat, v: ValueId, o: OperationId, rsl: Nat| {
+    Rewrite::InferCond(
+        gamma_arm(gop, idx, r) && region_yield(r, sl, v) && val_def(v, o, rsl) && op_region(o, r),
+        demanded(r, o),
+    )
+};
+
+pub let seed_func_dem = |r: RegionId, owner: OperationId, sl: Nat, v: ValueId, o: OperationId, rsl: Nat| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Nodes, owner)
+            && is_callable(owner)
+            && region_yield(r, sl, v)
+            && val_def(v, o, rsl)
+            && op_region(o, r),
+        demanded(r, o),
+    )
+};
+
+pub let dem_from_header = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(in_header(r, o), demanded(r, o))
+};
+
+pub let dem_from_cont = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(dem_cont(r, o), demanded(r, o))
+};
+
+pub let dem_from_exit = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(dem_exit(r, o), demanded(r, o))
+};
+
+pub let prop_demanded = |r: RegionId, u: OperationId, p: OperationId| {
+    Rewrite::InferCond(
+        demanded(r, u) && op_dep(u, p) && op_region(p, r),
+        demanded(r, p),
+    )
+};
+
+// ── Phase 3: Stratified cone partitioning & undemanded effect check ──────────
+
+pub let err_undemanded = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(
+        op_region(o, r) && has_resource_change(o) && !demanded(r, o),
+        pass_error(o, "leaves a dependency no result demands"),
+    )
+};
+
+pub let mark_cont_cone = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(dem_cont(r, o) && !in_header(r, o), has_cont_cone(r))
+};
+
+pub let mark_exit_cone = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(dem_exit(r, o) && !in_header(r, o), has_exit_cone(r))
+};
+
+// Place Theta header, continue-cone, and exit-cone ops into `(Entry/Continue/Exit, r)`:
+pub let place_header_op = |r: RegionId, o: OperationId, rank: Nat| {
+    Rewrite::InferCond(
+        in_header(r, o) && topo_scc(o, rank),
+        cfg_block_op(CfgBlockRole::Entry, r, o, rank),
+    )
+};
+
+pub let place_cont_op = |r: RegionId, o: OperationId, rank: Nat| {
+    Rewrite::InferCond(
+        dem_cont(r, o) && !in_header(r, o) && topo_scc(o, rank),
+        cfg_block_op(CfgBlockRole::Continue, r, o, rank),
+    )
+};
+
+pub let place_exit_op = |r: RegionId, o: OperationId, rank: Nat| {
+    Rewrite::InferCond(
+        dem_exit(r, o) && !in_header(r, o) && topo_scc(o, rank),
+        cfg_block_op(CfgBlockRole::Exit, r, o, rank),
+    )
+};
+
+// Place Gamma arm ops into `(Entry, arm_reg)`:
+pub let place_gamma_op = |gop: OperationId, idx: Nat, r: RegionId, o: OperationId, rank: Nat| {
+    Rewrite::InferCond(
+        gamma_arm(gop, idx, r) && demanded(r, o) && topo_scc(o, rank),
+        cfg_block_op(CfgBlockRole::Entry, r, o, rank),
+    )
+};
+
+// Place Callable Nodes body ops into `(Entry, r)`:
+pub let place_func_op = |r: RegionId, owner: OperationId, o: OperationId, rank: Nat| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Nodes, owner)
+            && is_callable(owner)
+            && demanded(r, o)
+            && topo_scc(o, rank),
+        cfg_block_op(CfgBlockRole::Entry, r, o, rank),
+    )
+};
+
+// ── Phase 4: Emit CFG blocks, ports, and edges ───────────────────────────────
+
+// Function Nodes region -> Blocks region:
+pub let emit_func_blk = |r: RegionId, owner: OperationId| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Nodes, owner) && is_callable(owner),
+        cfg_block(CfgBlockRole::Entry, r),
+    )
+};
+
+pub let emit_func_port = |r: RegionId, owner: OperationId, sl: Nat, pv: ValueId| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Nodes, owner) && is_callable(owner) && region_port(r, sl, pv),
+        cfg_block_port(CfgBlockRole::Entry, r, sl, pv),
+    )
+};
+
+pub let emit_func_convert = |r: RegionId, owner: OperationId| {
+    Rewrite::InferCond(
+        region(r, RegionMode::Nodes, owner) && is_callable(owner),
+        cfg_region_to_blocks(r, CfgBlockRole::Entry, r),
+    )
+};
+
+// Theta (`scf.loop`) blocks & split:
+pub let emit_theta_hdr = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(theta(lop, r, pv), cfg_block(CfgBlockRole::Entry, r))
+};
+
+pub let emit_theta_port = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, port_v: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && region_port(r, sl, port_v),
+        cfg_block_port(CfgBlockRole::Entry, r, sl, port_v),
+    )
+};
+
+pub let emit_theta_cont_blk = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_cont_cone(r),
+        cfg_block(CfgBlockRole::Continue, r),
+    )
+};
+
+pub let emit_theta_exit_blk = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_exit_cone(r),
+        cfg_block(CfgBlockRole::Exit, r),
+    )
+};
+
+pub let emit_theta_split = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(theta(lop, r, pv), cfg_split_br(lop, CfgBlockRole::Entry, r))
+};
+
+// Theta header branch (4 combinations of `has_cont_cone` x `has_exit_cone`):
+pub let emit_theta_br_00 = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && !has_cont_cone(r) && !has_exit_cone(r),
+        cfg_cond_br_after(CfgBlockRole::Entry, r, pv, CfgBlockRole::Entry, r, lop),
+    )
+};
+
+pub let emit_theta_br_10 = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_cont_cone(r) && !has_exit_cone(r),
+        cfg_cond_br_after(CfgBlockRole::Entry, r, pv, CfgBlockRole::Continue, r, lop),
+    )
+};
+
+pub let emit_theta_br_01 = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && !has_cont_cone(r) && has_exit_cone(r),
+        cfg_cond_br_region(
+            CfgBlockRole::Entry,
+            r,
+            pv,
+            CfgBlockRole::Entry,
+            r,
+            CfgBlockRole::Exit,
+            r,
+        ),
+    )
+};
+
+pub let emit_theta_br_11 = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_cont_cone(r) && has_exit_cone(r),
+        cfg_cond_br_region(
+            CfgBlockRole::Entry,
+            r,
+            pv,
+            CfgBlockRole::Continue,
+            r,
+            CfgBlockRole::Exit,
+            r,
+        ),
+    )
+};
+
+// Direct header true-args (when no continue cone) vs continue-cone branch args:
+pub let emit_theta_hdr_targs = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && !has_cont_cone(r) && theta_continue(lop, sl, v),
+        cfg_cond_arg(CfgBlockRole::Entry, r, BranchSide::True, sl, v),
+    )
+};
+
+pub let emit_theta_hdr_fargs = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && !has_exit_cone(r) && theta_exit(lop, sl, v),
+        cfg_cond_arg(CfgBlockRole::Entry, r, BranchSide::False, sl, v),
+    )
+};
+
+pub let emit_theta_cont_br = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_cont_cone(r),
+        cfg_br_region(CfgBlockRole::Continue, r, CfgBlockRole::Entry, r),
+    )
+};
+
+pub let emit_theta_cont_args = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_cont_cone(r) && theta_continue(lop, sl, v),
+        cfg_br_arg(CfgBlockRole::Continue, r, sl, v),
+    )
+};
+
+pub let emit_theta_exit_br = |lop: OperationId, r: RegionId, pv: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_exit_cone(r),
+        cfg_br_after(CfgBlockRole::Exit, r, lop),
+    )
+};
+
+pub let emit_theta_exit_args = |lop: OperationId, r: RegionId, pv: ValueId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        theta(lop, r, pv) && has_exit_cone(r) && theta_exit(lop, sl, v),
+        cfg_br_arg(CfgBlockRole::Exit, r, sl, v),
+    )
+};
+
+// Gamma (`scf.switch`) arm blocks, ports, split, and merge edges:
+pub let emit_gamma_arm_blk = |gop: OperationId, idx: Nat, r: RegionId| {
+    Rewrite::InferCond(gamma_arm(gop, idx, r), cfg_block(CfgBlockRole::Entry, r))
+};
+
+pub let emit_gamma_arm_port = |gop: OperationId, idx: Nat, r: RegionId, sl: Nat, pv: ValueId| {
+    Rewrite::InferCond(
+        gamma_arm(gop, idx, r) && region_port(r, sl, pv),
+        cfg_block_port(CfgBlockRole::Entry, r, sl, pv),
+    )
+};
+
+pub let emit_gamma_split = |gop: OperationId, pv: ValueId| {
+    Rewrite::InferCond(gamma(gop, pv), cfg_split_switch(gop))
+};
+
+pub let emit_gamma_arm_br = |gop: OperationId, idx: Nat, r: RegionId| {
+    Rewrite::InferCond(
+        gamma_arm(gop, idx, r),
+        cfg_br_after(CfgBlockRole::Entry, r, gop),
+    )
+};
+
+pub let emit_gamma_arm_args = |gop: OperationId, idx: Nat, r: RegionId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        gamma_arm(gop, idx, r) && region_yield(r, sl, v),
+        cfg_br_arg(CfgBlockRole::Entry, r, sl, v),
+    )
+};
+
+pub fn run() -> Pass<()> {
+    scc(op_dep, Option::Some(topo_scc), Option::Some(cyclic_op));
+    saturate([
+        seed_header,
+        prop_header,
+        seed_cont,
+        prop_cont,
+        seed_exit,
+        prop_exit,
+        seed_gamma_dem,
+        seed_func_dem,
+        dem_from_header,
+        dem_from_cont,
+        dem_from_exit,
+        prop_demanded,
+    ]);
+    saturate([
+        err_undemanded,
+        mark_cont_cone,
+        mark_exit_cone,
+        place_header_op,
+        place_cont_op,
+        place_exit_op,
+        place_gamma_op,
+        place_func_op,
+    ]);
+    saturate([
+        emit_func_blk,
+        emit_func_port,
+        emit_func_convert,
+        emit_theta_hdr,
+        emit_theta_port,
+        emit_theta_cont_blk,
+        emit_theta_exit_blk,
+        emit_theta_split,
+        emit_theta_br_00,
+        emit_theta_br_10,
+        emit_theta_br_01,
+        emit_theta_br_11,
+        emit_theta_hdr_targs,
+        emit_theta_hdr_fargs,
+        emit_theta_cont_br,
+        emit_theta_cont_args,
+        emit_theta_exit_br,
+        emit_theta_exit_args,
+        emit_gamma_arm_blk,
+        emit_gamma_arm_port,
+        emit_gamma_split,
+        emit_gamma_arm_br,
+        emit_gamma_arm_args,
+    ])
+}

@@ -23,7 +23,7 @@ module {
 }
 
 // CHECK: %[[ENV:[0-9]+]] = state.entry_state : !state<fp.env>
-// CHECK: %[[JOIN:[0-9]+]] = scf.switch %{{[0-9]+}} args(%[[ENV]]) (%[[ELSE:[0-9]+]]) {
+// CHECK: %[[JOIN:[0-9]+]] = scf.switch(%{, [], [{[0-9]+}} args(%[[ENV]]) (%[[ELSE:[0-9]+]]) {
 // CHECK: %[[DOWN:[0-9]+]] = fp.set_round {{.*}} state(%[[ELSE]])
 // CHECK-NEXT: %{{[0-9]+}}, %[[DOWN_READ:[0-9]+]] = fp.add {{.*}} state(%[[DOWN]]) {semantics = {rounding = "dynamic"}}
 // CHECK: -> %[[DOWN_READ]]

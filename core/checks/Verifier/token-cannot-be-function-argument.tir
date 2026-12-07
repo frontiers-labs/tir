@@ -1,8 +1,9 @@
 // RUN: not tir opt --verify %s
 
-module {
-  %fn_bad = func.func @bad(%0: !token) {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_bad = func.func("bad", !unit, {
+    ^bb0(%0: !token):
+    func.return(none, [])
+  }) : !fn<(!token) -> !unit>
+  builtin.module_end
+})

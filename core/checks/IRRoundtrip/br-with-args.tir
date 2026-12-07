@@ -1,19 +1,21 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_fwd = func.func @fwd(%0: !i32) -> !i32 {
-    cfg.br ^bb1(%0 : !i32)
+builtin.module({
+  %fn_fwd = func.func("fwd", !i32, {
+    ^bb0(%0: !i32):
+    cfg.br(#cfg.target(^bb1, [%0]))
   ^bb1(%1: !i32):
-    func.return %1
-  }
-  module_end
-}
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @fwd(%{{[0-9]+}}: !i32) -> !i32 {
-// CHECK-NEXT: cfg.br ^bb1(%{{[0-9]+}} : !i32)
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("fwd", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32):
+// CHECK-NEXT: cfg.br(#cfg.target(^bb1, [%{{[0-9]+}}]))
 // CHECK-NEXT: ^bb1(%{{[0-9]+}}: !i32):
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

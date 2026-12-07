@@ -3,7 +3,7 @@
 // A declaration names a definition supplied elsewhere, so it can never be
 // private to this module.
 
-module {
-  %fn_external = func.declare private @external(!i32) -> !i32
-  module_end
-}
+builtin.module({
+  %fn_external = func.declare("external") : !fn<(!i32) -> !i32> @{sym_visibility = "private"}
+  builtin.module_end
+})

@@ -1,21 +1,21 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_jump = func.func @jump() -> !i32 {
-    cfg.br ^bb1
+builtin.module({
+  %fn_jump = func.func("jump", !i32, {
+    cfg.br(#cfg.target(^bb1, []))
   ^bb1:
-    %0 = constant {value = 42} : !i32
-    func.return %0
-  }
-  module_end
-}
+    %0 = builtin.constant(42) : !i32
+    func.return(some(%0), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @jump() -> !i32 {
-// CHECK-NEXT: cfg.br ^bb1
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("jump", !i32, {
+// CHECK-NEXT: cfg.br(#cfg.target(^bb1, []))
 // CHECK-NEXT: ^bb1:
-// CHECK-NEXT: %{{[0-9]+}} = constant {value = 42} : !i32
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(42) : !i32
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

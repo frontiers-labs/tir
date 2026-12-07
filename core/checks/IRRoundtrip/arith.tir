@@ -1,23 +1,25 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_arith_demo = func.func @arith_demo(%0: !i32, %1: !i32) -> !i32 {
-    %2 = constant {value = 7} : !i32
-    %3 = constant {value = 6} : !i32
-    %4 = muli %2, %3 : !i32
-    %5 = addi %4, %0 : !i32
-    func.return %5
-  }
-  module_end
-}
+builtin.module({
+  %fn_arith_demo = func.func("arith_demo", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.constant(7) : !i32
+    %3 = builtin.constant(6) : !i32
+    %4 = builtin.muli(%2, %3) : !i32
+    %5 = builtin.addi(%4, %0, none, none) : !i32
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @arith_demo(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32) -> !i32 {
-// CHECK-NEXT: %{{[0-9]+}} = constant {value = 7} : !i32
-// CHECK-NEXT: %{{[0-9]+}} = constant {value = 6} : !i32
-// CHECK-NEXT: %{{[0-9]+}} = muli %{{[0-9]+}}, %{{[0-9]+}} : !i32
-// CHECK-NEXT: %{{[0-9]+}} = addi %{{[0-9]+}}, %{{[0-9]+}} : !i32
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("arith_demo", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(7) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(6) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.muli(%{{[0-9]+}}, %{{[0-9]+}}) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, none, none) : !i32
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

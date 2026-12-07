@@ -2,10 +2,16 @@ use crate::{Terminator, dialect};
 
 use crate as tir;
 
+#[allow(dead_code, unused_imports)]
+pub(crate) mod generated {
+    include!(concat!(env!("OUT_DIR"), "/scf_ops.rs"));
+}
+
 pub mod nodes;
 pub mod ordered;
-pub use nodes::{ForOp, LoopOp, SwitchOp};
-pub use ordered::OrderedForOp;
+pub use generated::{YieldOp, YieldOpBuilder, r#yield};
+pub use nodes::{ForOp, ForOpBuilder, LoopOp, LoopOpBuilder, SwitchOp, SwitchOpBuilder};
+pub use ordered::{OrderedForOp, OrderedForOpBuilder};
 
 pub mod ops {
     pub use super::nodes::{r#for, r#loop, switch};
@@ -26,9 +32,5 @@ dialect! {
     }
 }
 
-// The back edge of an `scf.ordered_for`: it names what the next iteration
-// carries. An unordered body names its results outright and has no
-// terminator, so nothing else needs this.
-__cdsl_scf_YieldOp!();
-
 impl Terminator for YieldOp {}
+crate::register_op_interface!(YieldOp, Terminator);

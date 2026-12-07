@@ -7,6 +7,6 @@ define i64 @at_least_one(i64 %value) {
   ret i64 %result
 }
 
-; CHECK-LABEL: func.func @at_least_one
-; CHECK: cmpi {{.*}} {predicate = "sge"}
-; CHECK: func.return
+; CHECK-LABEL: func.func("at_least_one",
+; CHECK: builtin.cmpi({{.*}}, #builtin.int_pred("sge"))
+; CHECK: func.return(

@@ -1,15 +1,16 @@
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV64
 // RUN: tir mc --march=rv32i --stage=isel %s | filecheck %s --check-prefixes=CHECK,RV32
 
-module {
-  %fn_add = func.func @add(%0: !i32, %1: !i32) -> !i32 {
-    %2 = addi %0, %1 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_add = func.func("add", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.addi(%0, %1, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
 // On RV64 an i32 add selects the word op; on RV32 the word ops do not exist
 // and plain add is the 32-bit add.
-// RV64: %[[V2:[0-9]+]] = riscv.addw %[[V0:[0-9]+]], %[[V1:[0-9]+]] : !riscv.GPR
-// RV32: %[[V2:[0-9]+]] = riscv.add %[[V0:[0-9]+]], %[[V1:[0-9]+]] : !riscv.GPR
+// RV64: %[[V2:[0-9]+]] = riscv.addw(%[[V0:[0-9]+]], %[[V1:[0-9]+]]) : !riscv.GPR
+// RV32: %[[V2:[0-9]+]] = riscv.add(%[[V0:[0-9]+]], %[[V1:[0-9]+]]) : !riscv.GPR

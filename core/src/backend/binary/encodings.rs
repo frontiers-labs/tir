@@ -11,8 +11,8 @@
 //! the register indices — and the guards are what the hand-written
 //! encoding-only twins used to be.
 
-use tir::attributes::{AttributeValue, NamedAttribute, RegisterAttr};
-use tir::backend::RegAssignment;
+use tir::backend::{RegAssignment, decode_phys_view, phys_expr};
+use tir::expr::{ExprId, ExprView};
 use tir::{Context, NewOp, OpHandle, OpId};
 
 use crate::backend::binary::{BinaryEmitError, EncodedFixup, EncodedInst, FixupTarget};
@@ -162,22 +162,26 @@ enum Operand {
 }
 
 #[derive(Clone, Copy)]
-enum AttrSource<'a> {
+enum OperandSource<'a> {
     Op(&'a OpHandle),
-    Attrs(&'a Context, &'a [NamedAttribute]),
+    Named(&'a Context, &'a [(&'static str, ExprId)]),
 }
 
-impl AttrSource<'_> {
-    fn get(&self, name: &str) -> Option<AttributeValue> {
+impl OperandSource<'_> {
+    fn context(&self) -> &Context {
         match self {
-            Self::Op(op) => op.attr(name),
-            Self::Attrs(context, attrs) => {
-                let sym = context.sym(name)?;
-                attrs
-                    .iter()
-                    .find(|attr| attr.name == sym)
-                    .map(|attr| attr.value.clone())
-            }
+            Self::Op(op) => &op.context,
+            Self::Named(context, _) => context,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<ExprView> {
+        match self {
+            Self::Op(op) => op.field_view(name),
+            Self::Named(context, operands) => operands
+                .iter()
+                .find(|(field, _)| *field == name)
+                .map(|(_, expr)| context.view().expr(*expr)),
         }
     }
 }
@@ -185,12 +189,12 @@ impl AttrSource<'_> {
 /// The operand values of one instruction, resolved once and shared by the
 /// guards that select a shape and the fields that spell it.
 struct Operands<'a> {
-    source: AttrSource<'a>,
+    source: OperandSource<'a>,
     resolved: Vec<(&'static str, Operand)>,
 }
 
 impl<'a> Operands<'a> {
-    fn new(source: AttrSource<'a>) -> Self {
+    fn new(source: OperandSource<'a>) -> Self {
         Operands {
             source,
             resolved: Vec::new(),
@@ -201,23 +205,25 @@ impl<'a> Operands<'a> {
         if let Some(index) = self.resolved.iter().position(|(held, _)| *held == name) {
             return &self.resolved[index].1;
         }
+        let ctx = self.source.context();
         let value = match self.source.get(name) {
-            Some(AttributeValue::Register(RegisterAttr::Physical { index, .. })) => {
+            Some(ref view) if decode_phys_view(ctx, view).is_some() => {
+                let (_, index) = decode_phys_view(ctx, view).unwrap();
                 Operand::Known {
                     bits: u128::from(index),
                     signed: i128::from(index),
                 }
             }
-            Some(AttributeValue::Int(v)) => Operand::Known {
+            Some(ExprView::Int(v)) => Operand::Known {
                 bits: v as u128,
                 signed: i128::from(v),
             },
-            Some(AttributeValue::UInt(v)) => Operand::Known {
-                bits: u128::from(v),
-                signed: i128::from(v),
+            Some(ExprView::Bits(b)) => Operand::Known {
+                bits: u128::from(b.to_u64()),
+                signed: i128::from(b.to_u64()),
             },
-            Some(AttributeValue::Str(s)) => Operand::Fixup(FixupTarget::Symbol(s.to_string())),
-            Some(AttributeValue::Block(b)) => Operand::Fixup(FixupTarget::Block(b)),
+            Some(ExprView::String(s)) => Operand::Fixup(FixupTarget::Symbol(ctx.resolve(s))),
+            Some(ExprView::Block(b)) => Operand::Fixup(FixupTarget::Block(b)),
             _ => Operand::Missing,
         };
         self.resolved.push((name, value));
@@ -380,14 +386,14 @@ fn select<'a>(operands: &mut Operands, spec: &'a EncodeSpec) -> Option<&'a Encod
         .find(|shape| shape.guard.holds(operands) == Truth::Yes)
 }
 
-/// Encode attribute-only assembly, rejecting SSA and graph operations.
+/// Encode physical assembly, rejecting SSA and graph operations.
 pub fn encode_with(
     op: &OpHandle,
     spec: &EncodeSpec,
     _assignment: &RegAssignment,
 ) -> Result<EncodedInst, BinaryEmitError> {
     let cannot_encode = || BinaryEmitError::CannotEncode {
-        op: format!("{} {:?}", op.name(), op.attributes()),
+        op: format!("{} {:?}", op.name(), op.expr_operands()),
     };
     if !op.operands().is_empty()
         || !op.results().is_empty()
@@ -395,19 +401,19 @@ pub fn encode_with(
     {
         return Err(cannot_encode());
     }
-    encode_assembly(AttrSource::Op(op), spec).ok_or_else(cannot_encode)
+    encode_assembly(OperandSource::Op(op), spec).ok_or_else(cannot_encode)
 }
 
-// Whether `attributes` satisfy at least one encoding shape of `spec`.
-pub(crate) fn can_encode_attributes(
+// Whether `operands` satisfy at least one encoding shape of `spec`.
+pub(crate) fn can_encode_operands(
     context: &Context,
-    attributes: &[NamedAttribute],
+    operands: &[(&'static str, ExprId)],
     spec: &EncodeSpec,
 ) -> bool {
-    encode_assembly(AttrSource::Attrs(context, attributes), spec).is_some()
+    encode_assembly(OperandSource::Named(context, operands), spec).is_some()
 }
 
-fn encode_assembly(source: AttrSource<'_>, spec: &EncodeSpec) -> Option<EncodedInst> {
+fn encode_assembly(source: OperandSource<'_>, spec: &EncodeSpec) -> Option<EncodedInst> {
     let mut operands = Operands::new(source);
     let shape = select(&mut operands, spec)?;
     let mut word = shape.const_word;
@@ -452,7 +458,7 @@ pub fn encoded_width(op: &OpHandle, spec: &EncodeSpec, _assignment: &RegAssignme
     match spec.shapes {
         [shape] => shape.width_bytes,
         _ => {
-            let mut operands = Operands::new(AttrSource::Op(op));
+            let mut operands = Operands::new(OperandSource::Op(op));
             select(&mut operands, spec).map_or(spec.width_bytes.1, |shape| shape.width_bytes)
         }
     }
@@ -519,9 +525,9 @@ pub struct DecodeShape {
 /// emitted for instructions the generator can invert.
 pub struct DecodeSpec {
     /// The constructor of the decoded operation's declared Rust type.
-    pub construct: fn(&Context, Vec<NamedAttribute>) -> NewOp,
+    pub construct: fn(&Context, &[(&'static str, ExprId)]) -> NewOp,
     pub shapes: &'static [DecodeShape],
-    /// Every attribute the op declares; decoding fills all of them.
+    /// Every operand the op declares; decoding fills all of them.
     pub attrs: &'static [&'static str],
 }
 
@@ -552,31 +558,25 @@ pub fn decode_with(context: &Context, word: u32, spec: &DecodeSpec) -> Option<Op
         .shapes
         .iter()
         .find(|shape| word & shape.fixed_mask == shape.const_word)?;
-    let attributes: Vec<NamedAttribute> = shape
+    let operands: Vec<(&'static str, ExprId)> = shape
         .fields
         .iter()
         .map(|field| {
             let value = gather(word, field.runs);
-            let attr = match field.kind {
+            let expr = match field.kind {
                 DecodeFieldKind::Register(class) => {
-                    AttributeValue::Register(RegisterAttr::Physical {
-                        class,
-                        index: register_index(class, value, field.runs),
-                    })
+                    phys_expr(context, (class, register_index(class, value, field.runs)))
                 }
-                DecodeFieldKind::Int => AttributeValue::Int(value as i64),
+                DecodeFieldKind::Int => context.expr(ExprView::Int(value as i64)),
             };
-            context.named_attribute(field.attr, attr)
+            (field.attr, expr)
         })
         .collect();
     for declared in spec.attrs {
-        if !attributes
-            .iter()
-            .any(|a| Some(a.name) == context.sym(declared))
-        {
-            panic!("Missing required attribute: {declared}");
+        if !operands.iter().any(|(name, _)| name == declared) {
+            panic!("Missing required operand: {declared}");
         }
     }
-    let instance = (spec.construct)(context, attributes);
+    let instance = (spec.construct)(context, &operands);
     Some(instance.insert(context, tir::InsertionPoint::Root).id)
 }

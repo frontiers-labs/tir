@@ -5,12 +5,14 @@
 // Backends emit one object symbol per name, so every overload must have been
 // mangled away before lowering.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    func.return %0
-  }
-  %fn_f = func.func @f(%1: !f64) -> !f64 {
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    func.return(some(%0), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_f = func.func("f", !f64, {
+    ^bb0(%1: !f64):
+    func.return(some(%1), [])
+  }) : !fn<(!f64) -> !f64>
+  builtin.module_end
+})

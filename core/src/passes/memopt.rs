@@ -1,9 +1,7 @@
-//! Memory optimization pass executed in CDSL (`core/defs/passes/memopt.cdsl`).
+//! Memory optimization pass executed on Graphlog (`core/defs/passes/memopt.glog`).
 
-use crate::{OpId, Pass, PassError};
-use tir_egglog::Executable;
+use crate::{CompiledPass, OpId, Pass, PassError};
 
-#[allow(dead_code)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/memopt.rs"));
 }
@@ -24,9 +22,7 @@ impl Pass for MemoryOptPass {
         "memopt"
     }
 
-    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
-        Ok(generated::run(generated::OperationId::from_raw(
-            root.number(),
-        )))
+    fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> {
+        CompiledPass::from_bitcode(generated::BITCODE, vec![root.number()])
     }
 }

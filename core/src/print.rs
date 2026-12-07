@@ -1,12 +1,9 @@
 //! Printing an operation as a standalone IR file.
 //!
-//! A metadata spec — a data layout, a target environment — is long enough that
-//! spelling it inline buries the operation it is attached to. Printing hoists
-//! every such spec into a `#name = ...` alias definition ahead of the file, the
-//! form [`parse_ir`](crate::parse::ir::parse_ir) accepts, leaving the operation
-//! itself carrying nothing but references.
+//! Large metadata specs (`layout.spec`, `target.env`) hoist to `#name = ...`
+//! alias definitions ahead of the module body.
 
-use crate::attributes::AttributeValue;
+use crate::expr::ExprId;
 use crate::{Context, IRFormatter, LAYOUT_SPEC, OpId, Operation, TARGET_ENV};
 
 /// Print `op` and the alias definitions of the metadata specs it carries.
@@ -18,36 +15,31 @@ pub fn print_ir(
     let mut aliases = vec![];
     collect_aliases(context, op.id(), &mut aliases);
 
-    // Definitions print before the alias table is installed, so a spec renders
-    // as itself rather than as a reference to itself.
-    for (name, value) in &aliases {
+    for &(ref name, value) in &aliases {
         fmt.write(format!("#{name} = "))?;
-        value.print(fmt, context)?;
+        context.view().expr(value).print(context, fmt)?;
         fmt.write("\n")?;
     }
     if !aliases.is_empty() {
         fmt.write("\n")?;
     }
 
-    fmt.set_attribute_aliases(aliases);
+    fmt.set_expr_aliases(aliases);
     op.print(fmt)
 }
 
-fn collect_aliases(context: &Context, op: OpId, aliases: &mut Vec<(String, AttributeValue)>) {
+fn collect_aliases(context: &Context, op: OpId, aliases: &mut Vec<(String, ExprId)>) {
     let instance = context.get_op(op);
-    for attribute in instance.attributes() {
-        let name = context.resolve(attribute.name);
-        let aliased = matches!(name.as_str(), LAYOUT_SPEC | TARGET_ENV)
-            && matches!(
-                attribute.value,
-                AttributeValue::Dict(_) | AttributeValue::LayoutSpec(_)
-            );
-        if !aliased || aliases.iter().any(|(_, value)| *value == attribute.value) {
+    for entry in instance.meta() {
+        let name = context.resolve(entry.name);
+        if !matches!(name.as_str(), LAYOUT_SPEC | TARGET_ENV) {
             continue;
         }
-        // An alias is one identifier: `layout.spec` is written `#layout_spec`.
-        let name = unique_name(&name.replace('.', "_"), aliases);
-        aliases.push((name, attribute.value.clone()));
+        if aliases.iter().any(|(_, value)| *value == entry.value) {
+            continue;
+        }
+        let alias = unique_name(&name.replace('.', "_"), aliases);
+        aliases.push((alias, entry.value));
     }
 
     for region in instance.regions() {
@@ -57,7 +49,7 @@ fn collect_aliases(context: &Context, op: OpId, aliases: &mut Vec<(String, Attri
     }
 }
 
-fn unique_name(base: &str, aliases: &[(String, AttributeValue)]) -> String {
+fn unique_name(base: &str, aliases: &[(String, ExprId)]) -> String {
     let taken = |candidate: &str| aliases.iter().any(|(name, _)| name == candidate);
     if !taken(base) {
         return base.to_string();

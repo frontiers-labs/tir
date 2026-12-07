@@ -5,23 +5,24 @@ use crate::ast::AstKind;
 use crate::sema::{IntegerKind, QualType, TypeKind};
 use std::cmp::Ordering;
 use tir::NodeId;
-use tir::attributes::Predicate;
-use tir::builtin::{FloatType, IntegerType, ops as b};
+use tir::builtin::{FloatType, IntegerType, Predicate, ops as b};
 use tir::fp::{self, BinaryOp};
 use tir::ptr::{PtrType, ops as p};
-use tir::{TypeId, ValueId};
+use tir::{ExprView, TypeId, ValueId};
 
 impl FnCodegen<'_> {
     pub(super) fn float_constant(&self, bits: u64, ty: TypeId) -> ValueId {
         let float = FloatType::view(&self.context, ty).expect("floating constant type");
         let bits_ty = IntegerType::new(self.context, u64::from(float.bit_width()));
-        let bits = b::constant(self.context, bits as i64, bits_ty)
-            .at(self.builder.end())
-            .build()
+        let bits = b::constant(self.context)
+            .int(bits as i64)
+            .result_type(bits_ty)
+            .build(self.builder.end())
             .result();
-        b::bitcast(self.context, bits, ty)
-            .at(self.builder.end())
-            .build()
+        b::bitcast(self.context)
+            .val(bits)
+            .result_type(ty)
+            .build(self.builder.end())
             .result()
     }
 
@@ -43,9 +44,11 @@ impl FnCodegen<'_> {
 
     pub(super) fn alloca(&mut self, elem: TypeId, size: u64, align: u64) -> Slot {
         let ptr_ty = PtrType::opaque(self.context);
-        let op = p::alloca(self.context, size, align, ptr_ty)
-            .at(self.builder.end())
-            .build();
+        let op = p::alloca(self.context)
+            .int(size as i64)
+            .int(align as i64)
+            .result_type(ptr_ty)
+            .build(self.builder.end());
         Slot {
             ptr: op.result(),
             elem,
@@ -66,9 +69,9 @@ impl FnCodegen<'_> {
             {
                 let target = lower_type(self.context, self.typed, target);
                 LoweredExpr::Value(
-                    p::null(self.context, target)
-                        .at(self.builder.end())
-                        .build()
+                    p::null(self.context)
+                        .result_type(target)
+                        .build(self.builder.end())
                         .result(),
                 )
             } else if matches!(self.typed.types().kind(source), TypeKind::Array(_, _))
@@ -111,14 +114,16 @@ impl FnCodegen<'_> {
             };
             let target_ty = lower_type(self.context, self.typed, target);
             return if self.typed.integer_is_signed(source) == Some(true) {
-                fp::from_si(self.context, value, target_ty)
-                    .at(self.builder.end())
-                    .build()
+                fp::from_si(self.context)
+                    .val(value)
+                    .result_type(target_ty)
+                    .build(self.builder.end())
                     .result()
             } else {
-                fp::from_ui(self.context, value, target_ty)
-                    .at(self.builder.end())
-                    .build()
+                fp::from_ui(self.context)
+                    .val(value)
+                    .result_type(target_ty)
+                    .build(self.builder.end())
                     .result()
             };
         }
@@ -132,14 +137,16 @@ impl FnCodegen<'_> {
                 return self.promote_boolean_result(condition, target_ty);
             }
             return if self.typed.integer_is_signed(target) == Some(true) {
-                fp::to_si(self.context, value, target_ty)
-                    .at(self.builder.end())
-                    .build()
+                fp::to_si(self.context)
+                    .val(value)
+                    .result_type(target_ty)
+                    .build(self.builder.end())
                     .result()
             } else {
-                fp::to_ui(self.context, value, target_ty)
-                    .at(self.builder.end())
-                    .build()
+                fp::to_ui(self.context)
+                    .val(value)
+                    .result_type(target_ty)
+                    .build(self.builder.end())
                     .result()
             };
         }
@@ -148,9 +155,10 @@ impl FnCodegen<'_> {
             return if self.context.view().get_value(value).ty() == target_ty {
                 value
             } else {
-                fp::convert(self.context, value, target_ty)
-                    .at(self.builder.end())
-                    .build()
+                fp::convert(self.context)
+                    .val(value)
+                    .result_type(target_ty)
+                    .build(self.builder.end())
                     .result()
             };
         }
@@ -186,17 +194,20 @@ impl FnCodegen<'_> {
     fn resize(&mut self, value: ValueId, from: u32, to: u32, signed: bool) -> ValueId {
         let ty = IntegerType::new(self.context, u64::from(to));
         match to.cmp(&from) {
-            Ordering::Greater if signed => b::extsi(self.context, value, ty)
-                .at(self.builder.end())
-                .build()
+            Ordering::Greater if signed => b::extsi(self.context)
+                .val(value)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
-            Ordering::Greater => b::extui(self.context, value, ty)
-                .at(self.builder.end())
-                .build()
+            Ordering::Greater => b::extui(self.context)
+                .val(value)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
-            Ordering::Less => b::trunci(self.context, value, ty)
-                .at(self.builder.end())
-                .build()
+            Ordering::Less => b::trunci(self.context)
+                .val(value)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
             Ordering::Equal => value,
         }
@@ -213,9 +224,11 @@ impl FnCodegen<'_> {
         let signed = || self.typed.integer_is_signed(source_ty).unwrap();
         macro_rules! bin {
             ($op:path) => {
-                $op(self.context, lhs, rhs, ty)
-                    .at(self.builder.end())
-                    .build()
+                $op(self.context)
+                    .val(lhs)
+                    .val(rhs)
+                    .result_type(ty)
+                    .build(self.builder.end())
                     .result()
             };
         }
@@ -224,19 +237,24 @@ impl FnCodegen<'_> {
         // was promoted and does not reach here as itself.
         let int = self.typed.target().integer_width(IntegerKind::Int);
         let nsw = signed() && self.typed.integer_width(source_ty).unwrap_or(0) >= int;
+        let nsw_expr = nsw.then(|| self.context.expr(ExprView::Bool(true)));
         match kind {
-            AstKind::Add | AstKind::AddAssign if nsw => b::addi(self.context, lhs, rhs, ty)
-                .nsw(true)
-                .at(self.builder.end())
-                .build()
+            AstKind::Add | AstKind::AddAssign => b::addi(self.context)
+                .val(lhs)
+                .val(rhs)
+                .option(nsw_expr)
+                .option(None)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
-            AstKind::Sub | AstKind::SubAssign if nsw => b::subi(self.context, lhs, rhs, ty)
-                .nsw(true)
-                .at(self.builder.end())
-                .build()
+            AstKind::Sub | AstKind::SubAssign => b::subi(self.context)
+                .val(lhs)
+                .val(rhs)
+                .option(nsw_expr)
+                .option(None)
+                .result_type(ty)
+                .build(self.builder.end())
                 .result(),
-            AstKind::Add | AstKind::AddAssign => bin!(b::addi),
-            AstKind::Sub | AstKind::SubAssign => bin!(b::subi),
             AstKind::Mul | AstKind::MulAssign => bin!(b::muli),
             AstKind::Div | AstKind::DivAssign if signed() => bin!(b::divsi),
             AstKind::Div | AstKind::DivAssign => bin!(b::divui),
@@ -274,12 +292,11 @@ impl FnCodegen<'_> {
             _ => unreachable!(),
         };
         b::CmpIOpBuilder::new(self.context)
-            .lhs(lhs)
-            .rhs(rhs)
-            .predicate(predicate)
+            .val(lhs)
+            .val(rhs)
+            .operand(predicate.to_expr(self.context, "builtin.int_pred"))
             .result_type(IntegerType::new(self.context, 1))
-            .at(self.builder.end())
-            .build()
+            .build(self.builder.end())
             .result()
     }
 
@@ -287,25 +304,46 @@ impl FnCodegen<'_> {
         let address_ty =
             IntegerType::new(self.context, u64::from(self.typed.target().pointer_width()));
         let null = self.null_pointer();
-        p::ptrdiff(self.context, pointer, null, address_ty)
-            .at(self.builder.end())
-            .build()
+        p::ptrdiff(self.context)
+            .val(pointer)
+            .val(null)
+            .result_type(address_ty)
+            .build(self.builder.end())
             .result()
     }
 
     fn address_as_pointer(&mut self, address: ValueId) -> ValueId {
         let null = self.null_pointer();
-        p::ptradd(self.context, null, address, PtrType::opaque(self.context))
-            .at(self.builder.end())
-            .build()
+        p::ptradd(self.context)
+            .val(null)
+            .val(address)
+            .result_type(PtrType::opaque(self.context))
+            .build(self.builder.end())
             .result()
     }
 
     pub(super) fn null_pointer(&mut self) -> ValueId {
-        p::null(self.context, PtrType::opaque(self.context))
-            .at(self.builder.end())
-            .build()
+        p::null(self.context)
+            .result_type(PtrType::opaque(self.context))
+            .build(self.builder.end())
             .result()
+    }
+
+    fn emit_compare_op<T: tir::Operation>(
+        &self,
+        term: &str,
+        predicate: Predicate,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> ValueId {
+        tir::operation::OpBuilder::<T>::new(self.context)
+            .val(lhs)
+            .val(rhs)
+            .operand(predicate.to_expr(self.context, term))
+            .result_type(IntegerType::new(self.context, 1))
+            .build(self.builder.end())
+            .handle()
+            .results()[0]
     }
 
     pub(super) fn lower_pointer_compare(
@@ -314,14 +352,7 @@ impl FnCodegen<'_> {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
-        tir::ptr::CmpOpBuilder::new(self.context)
-            .lhs(lhs)
-            .rhs(rhs)
-            .predicate(predicate)
-            .result_type(IntegerType::new(self.context, 1))
-            .at(self.builder.end())
-            .build()
-            .result()
+        self.emit_compare_op::<tir::ptr::CmpOp>("ptr.pred", predicate, lhs, rhs)
     }
 
     pub(super) fn lower_floating_compare(
@@ -348,16 +379,7 @@ impl FnCodegen<'_> {
         lhs: ValueId,
         rhs: ValueId,
     ) -> ValueId {
-        fp::cmp(
-            self.context,
-            lhs,
-            rhs,
-            predicate,
-            IntegerType::new(self.context, 1),
-        )
-        .at(self.builder.end())
-        .build()
-        .result()
+        self.emit_compare_op::<fp::CmpOp>("fp.pred", predicate, lhs, rhs)
     }
 
     pub(super) fn emit_fp_binop(&self, kind: AstKind, lhs: ValueId, rhs: ValueId) -> ValueId {
@@ -390,35 +412,40 @@ impl FnCodegen<'_> {
             pointer_width,
             self.typed.integer_is_signed(index_ty).unwrap(),
         );
-        let scale = b::constant(self.context, stride as i64, offset_ty)
-            .at(self.builder.end())
-            .build()
+        let scale = b::constant(self.context)
+            .int(stride as i64)
+            .result_type(offset_ty)
+            .build(self.builder.end())
             .result();
-        let offset = b::muli(self.context, index, scale, offset_ty)
-            .at(self.builder.end())
-            .build()
+        let offset = b::muli(self.context)
+            .val(index)
+            .val(scale)
+            .result_type(offset_ty)
+            .build(self.builder.end())
             .result();
         let offset = if subtract {
-            let zero = b::constant(self.context, 0, offset_ty)
-                .at(self.builder.end())
-                .build()
+            let zero = b::constant(self.context)
+                .int(0)
+                .result_type(offset_ty)
+                .build(self.builder.end())
                 .result();
-            b::subi(self.context, zero, offset, offset_ty)
-                .at(self.builder.end())
-                .build()
+            b::subi(self.context)
+                .val(zero)
+                .val(offset)
+                .option(None)
+                .option(None)
+                .result_type(offset_ty)
+                .build(self.builder.end())
                 .result()
         } else {
             offset
         };
-        p::ptradd(
-            self.context,
-            base,
-            offset,
-            lower_type(self.context, self.typed, pointer_ty),
-        )
-        .at(self.builder.end())
-        .build()
-        .result()
+        p::ptradd(self.context)
+            .val(base)
+            .val(offset)
+            .result_type(lower_type(self.context, self.typed, pointer_ty))
+            .build(self.builder.end())
+            .result()
     }
 
     pub(super) fn lower_pointer_difference(
@@ -432,18 +459,23 @@ impl FnCodegen<'_> {
         // divided out at that width, then fitted to `ptrdiff_t`.
         let pointer_width = self.typed.target().pointer_width();
         let address_ty = IntegerType::new(self.context, u64::from(pointer_width));
-        let mut count = p::ptrdiff(self.context, lhs, rhs, address_ty)
-            .at(self.builder.end())
-            .build()
+        let mut count = p::ptrdiff(self.context)
+            .val(lhs)
+            .val(rhs)
+            .result_type(address_ty)
+            .build(self.builder.end())
             .result();
         if stride != 1 {
-            let divisor = b::constant(self.context, stride as i64, address_ty)
-                .at(self.builder.end())
-                .build()
+            let divisor = b::constant(self.context)
+                .int(stride as i64)
+                .result_type(address_ty)
+                .build(self.builder.end())
                 .result();
-            count = b::divsi(self.context, count, divisor, address_ty)
-                .at(self.builder.end())
-                .build()
+            count = b::divsi(self.context)
+                .val(count)
+                .val(divisor)
+                .result_type(address_ty)
+                .build(self.builder.end())
                 .result();
         }
         let result_width = self.typed.integer_width(result_ty).unwrap();
@@ -456,13 +488,16 @@ impl FnCodegen<'_> {
         }
         let offset_ty =
             IntegerType::new(self.context, u64::from(self.typed.target().pointer_width()));
-        let offset = b::constant(self.context, offset as i64, offset_ty)
-            .at(self.builder.end())
-            .build()
+        let offset = b::constant(self.context)
+            .int(offset as i64)
+            .result_type(offset_ty)
+            .build(self.builder.end())
             .result();
-        p::ptradd(self.context, base, offset, PtrType::opaque(self.context))
-            .at(self.builder.end())
-            .build()
+        p::ptradd(self.context)
+            .val(base)
+            .val(offset)
+            .result_type(PtrType::opaque(self.context))
+            .build(self.builder.end())
             .result()
     }
 }

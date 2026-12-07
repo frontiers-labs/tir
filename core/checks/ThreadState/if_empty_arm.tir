@@ -4,27 +4,29 @@
 // the chain as an argument and yields it untouched, so the memory the gate leaves
 // behind is the memory it was given whenever that arm runs.
 
-module {
-  %fn_h = func.func @h(%0: !i1, %1: !i32) -> !i32 {
-    %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    ptr.store %1, %2
-    cfg.cond_br %0, ^then, ^join
+builtin.module({
+  %fn_h = func.func("h", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
+    %2 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    ptr.store(%1, %2, false)
+    cfg.cond_br(%0, #cfg.target(^then, []), #cfg.target(^join, []))
   ^then:
-    ptr.store %1, %2
-    cfg.br ^join
+    ptr.store(%1, %2, false)
+    cfg.br(#cfg.target(^join, []))
   ^join:
-    %3 = ptr.load %2 : !i32
-    func.return %3
-  }
-  module_end
-}
+    %3 = ptr.load(%2, false) : !i32
+    func.return(some(%3), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @h
-// CHECK: %[[GATE:[0-9]+]] = scf.switch %{{[0-9]+}} args(%[[IN:[0-9]+]]) (%[[E:[0-9]+]]) {
+// CHECK-LABEL: %{{[0-9]+}} = func.func("h",
+// CHECK: %[[GATE:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], %[[IN:[0-9]+]], [{
+// CHECK-NEXT: (%[[E:[0-9]+]]: !state<memory>):
 // CHECK-NEXT: -> %[[E]]
-// CHECK-NEXT: }
-// CHECK-NEXT: (%[[T:[0-9]+]]) {
-// CHECK-NEXT: %[[T1:[0-9]+]] = ptr.store %{{[0-9]+}}, %{{[0-9]+}} state(%[[T]])
+// CHECK-NEXT: }, {
+// CHECK-NEXT: (%[[T:[0-9]+]]: !state<memory>):
+// CHECK-NEXT: %[[T1:[0-9]+]] = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %[[T]]) : !state<memory>
 // CHECK-NEXT: -> %[[T1]]
-// CHECK-NEXT: }
-// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load %{{[0-9]+}} state(%[[GATE]]) : !i32
+// CHECK-NEXT: }]) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false, %[[GATE]]) : (!i32, !state<memory>)

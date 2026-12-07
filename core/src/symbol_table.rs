@@ -13,8 +13,8 @@ use std::collections::HashMap;
 
 use tir_adt::IndexMap;
 
-use crate::attributes::AttributeValue;
 use crate::builtin::{GlobalOp, NamedType, TypeDefOp};
+use crate::expr::ExprView;
 use crate::ty::TypeArg;
 use crate::{Context, OpId, Operation, Symbol, TypeId, Visibility};
 
@@ -254,93 +254,131 @@ pub fn merge_modules(context: &Context, into: OpId, from: OpId) -> Result<(), cr
         }
         moved.push(op);
     }
-    let mut surviving_target: Vec<OpId> = target
-        .op_ids()
-        .into_iter()
-        .filter(|op| !erase.contains(op))
-        .collect();
-    let split = surviving_target.len().saturating_sub(1);
-    surviving_target.splice(split..split, moved.iter().copied());
-    let placements: Vec<(OpId, crate::BlockId, i64)> = surviving_target
-        .into_iter()
-        .enumerate()
-        .map(|(position, op)| (op, target.id(), position as i64))
-        .collect();
-    let (moved_roots, renames_plan) = if renames.is_empty() {
-        (Vec::new(), MergeRenames::default())
-    } else {
-        (
-            moved.clone(),
-            collect_type_renames(context, &moved, &renames),
-        )
-    };
-    context.builder().apply_module_merge(
-        &erase,
-        &placements,
-        &moved_roots,
-        &renames_plan.types,
-        &renames_plan.attrs,
-    );
+    for &id in &erase {
+        context.builder().erase_operation(id);
+    }
+    let split = target.len().saturating_sub(1);
+    for (offset, &op) in moved.iter().enumerate() {
+        context.builder().insert(
+            crate::InsertionPoint::Block {
+                block: target.id(),
+                position: split + offset,
+            },
+            op,
+        );
+    }
+    if !renames.is_empty() {
+        apply_type_renames(context, &moved, &renames);
+    }
     SymbolTable::build(context, into).verify(context)
 }
 
-#[derive(Default)]
-struct MergeRenames {
-    types: Vec<(TypeId, TypeId)>,
-    attrs: Vec<(OpId, String, AttributeValue)>,
-}
-
-// Collect the renamed types and attributes across every op under `roots`.
-fn collect_type_renames(
-    context: &Context,
-    roots: &[OpId],
-    renames: &HashMap<String, String>,
-) -> MergeRenames {
+fn apply_type_renames(context: &Context, roots: &[OpId], renames: &HashMap<String, String>) {
+    let builder = context.builder();
     let mut memo = HashMap::new();
-    let mut attrs = Vec::new();
-    for op in crate::analysis::subtree_ops(context, roots) {
-        let instance = context.get_op(op);
-        for result in instance.results().iter() {
-            rename_type(
-                context,
-                context.view().get_value(*result).ty(),
-                renames,
-                &mut memo,
-            );
+    for op_id in crate::analysis::subtree_ops(context, roots) {
+        let handle = context.get_op(op_id);
+        if let Some(def) = handle.clone().as_op::<TypeDefOp>()
+            && let Some(renamed) = renames.get(&def.sym_name())
+        {
+            let name_expr = context.expr(ExprView::String(context.intern(renamed)));
+            builder.set_op_operand(op_id, 0, name_expr);
         }
-        let renamed = instance
-            .clone()
-            .as_op::<TypeDefOp>()
-            .and_then(|definition| renames.get(&definition.sym_name()));
-        for attribute in instance.attributes() {
-            let name = context.resolve(attribute.name);
-            let updated = match renamed {
-                Some(new_name) if name == "sym_name" => AttributeValue::from(new_name.as_str()),
-                _ => attribute
-                    .value
-                    .clone()
-                    .map_types(&mut |ty| rename_type(context, ty, renames, &mut memo)),
-            };
-            if updated != attribute.value {
-                attrs.push((op, name.to_owned(), updated));
+        let expr_ops = handle.expr_operands();
+        for (idx, &expr) in expr_ops.iter().enumerate() {
+            let rewritten = rename_expr(context, expr, renames, &mut memo);
+            if rewritten != expr {
+                builder.set_op_operand(op_id, idx, rewritten);
             }
         }
-        for region in instance.regions().iter() {
-            let region = context.get_region(*region);
-            if region.is_nodes() {
-                for port in region.ports() {
-                    rename_type(context, port.ty(), renames, &mut memo);
+        for res in handle.results() {
+            let ty = context.view().get_value(res).ty();
+            let new_ty = rename_type(context, ty, renames, &mut memo);
+            if new_ty != ty {
+                builder.retype_value(res, new_ty);
+            }
+        }
+        for region_id in handle.regions() {
+            let region = context.get_region(region_id);
+            for port in region.ports() {
+                let new_ty = rename_type(context, port.ty(), renames, &mut memo);
+                if new_ty != port.ty() {
+                    builder.retype_value(port.id(), new_ty);
                 }
             }
-            for block in region.block_ids() {
-                for argument in context.get_block(block).arguments() {
-                    rename_type(context, argument.ty(), renames, &mut memo);
+            for block in region.iter() {
+                for arg in block.arguments() {
+                    let new_ty = rename_type(context, arg.ty(), renames, &mut memo);
+                    if new_ty != arg.ty() {
+                        builder.retype_value(arg.id(), new_ty);
+                    }
                 }
             }
         }
     }
-    let types = memo.into_iter().filter(|(old, new)| old != new).collect();
-    MergeRenames { types, attrs }
+}
+
+fn rename_expr(
+    context: &Context,
+    expr: crate::ExprId,
+    renames: &HashMap<String, String>,
+    memo: &mut HashMap<TypeId, TypeId>,
+) -> crate::ExprId {
+    match context.view().expr(expr) {
+        ExprView::Type(ty) => {
+            let new_ty = rename_type(context, ty, renames, memo);
+            if new_ty == ty {
+                expr
+            } else {
+                context.expr(ExprView::Type(new_ty))
+            }
+        }
+        ExprView::Option(Some(inner)) => {
+            let new_inner = rename_expr(context, inner, renames, memo);
+            if new_inner == inner {
+                expr
+            } else {
+                context.expr(ExprView::Option(Some(new_inner)))
+            }
+        }
+        ExprView::List(items) => {
+            let mut changed = false;
+            let mapped: Box<[crate::ExprId]> = items
+                .iter()
+                .map(|&item| {
+                    let next = rename_expr(context, item, renames, memo);
+                    if next != item {
+                        changed = true;
+                    }
+                    next
+                })
+                .collect();
+            if changed {
+                context.expr(ExprView::List(mapped))
+            } else {
+                expr
+            }
+        }
+        ExprView::Term { name, args } => {
+            let mut changed = false;
+            let mapped: Box<[crate::ExprId]> = args
+                .iter()
+                .map(|&arg| {
+                    let next = rename_expr(context, arg, renames, memo);
+                    if next != arg {
+                        changed = true;
+                    }
+                    next
+                })
+                .collect();
+            if changed {
+                context.expr(ExprView::Term { name, args: mapped })
+            } else {
+                expr
+            }
+        }
+        _ => expr,
+    }
 }
 
 fn rename_type(
@@ -411,18 +449,21 @@ pub fn format_symbol(context: &Context, name: &str, signature: Option<&[TypeId]>
     }
 }
 
+/// Reads `sym_name` from operand 0 (`ExprView::String`).
 pub fn symbol_name_of(op: &impl Operation) -> String {
-    match op.attr("sym_name") {
-        Some(AttributeValue::Str(name)) => name.to_string(),
-        _ => panic!("symbol must carry sym_name"),
+    let handle = op.handle();
+    match handle.operand_view(0) {
+        Some(ExprView::String(sym)) => handle.context.resolve(sym),
+        _ => panic!("symbol op must carry sym_name in operand 0"),
     }
 }
 
-/// Reads the optional `sym_visibility` attribute; a symbol without one is public.
+/// Reads optional `sym_visibility` metadata; absent means public.
 pub fn visibility_of(op: &impl Operation) -> Visibility {
+    let handle = op.handle();
     let private = matches!(
-        op.attr("sym_visibility"),
-        Some(AttributeValue::Str(value)) if &*value == "private"
+        handle.meta_view("sym_visibility"),
+        Some(ExprView::String(sym)) if handle.context.resolve(sym) == "private"
     );
     if private {
         Visibility::Private

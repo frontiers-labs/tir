@@ -5,15 +5,16 @@ use tir_capi::*;
 use super::support::{owned, parse_module, Ctx};
 
 const MODULE: &str = r#"
-module {
-  func.func @f(%0: !i32, %1: !i32) -> !i32 {
-    %2 = muli %0, %1 : !i32
-    %3 = constant {value = 1} : !i32
-    %4 = addi %2, %3 : !i32
-    func.return %4
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("f", !i32, {
+  ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.muli(%0, %1) : !i32
+    %3 = builtin.constant(1) : !i32 @{value = 1}
+    %4 = builtin.addi(%2, %3, none, none) : !i32
+    func.return(some(%4), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 "#;
 
 fn name(ctx: Ctx, op: u32) -> String {
@@ -78,6 +79,7 @@ fn traverses_structure_and_operands() {
 fn reads_attributes() {
     let ctx = tir_context_create();
     let module = parse_module(ctx, MODULE);
+    assert_ne!(module, TIR_INVALID_ID);
     let constant = find(ctx, module, "constant");
 
     let n = unsafe { tir_op_num_attributes(ctx, constant) };

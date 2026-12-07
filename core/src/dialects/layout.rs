@@ -1,35 +1,29 @@
-//! The `layout` dialect: the layout spec a scope carries and the ops that ask
-//! for querying layouts.
-//!
-//! A spec is the `#layout.spec<..>` attribute. Its options set the byte order
-//! and the target's widths; its entries give a type, or a pattern of types,
-//! its size and alignment in bits as terms over the pattern's variables, in
-//! the `!nat.*` functions:
-//!
-//! ```text
-//! #layout.spec<endianness = "little", stack_align = 128, native = 64,
-//!   !i<W> = {size = !nat.align_to<W, 8>, abi = !nat.min<!nat.pow2_ceil<W>, 64>},
-//!   !f32 = {size = 32, abi = 32}, !ptr.p = {size = 64, abi = 64}>
-//! ```
-//!
-//! A key leaves out what it does not constrain: `!ptr.p` gives every pointer
-//! its layout. The most specific key matching a type wins. A named type with
-//! no matching key takes its layout from its body.
-//!
-//! `layout.sizeof`, `layout.alignof` and `layout.offsetof` query in bits.
-
-use std::sync::Arc;
+//! The `layout` dialect: the layout spec a scope carries and the ops that query layouts.
 
 use tir_symbolic::term::{ctor, no_carrier, valid};
 
-use crate::attributes::AttributeValue;
-use crate::parse::Span;
-use crate::parse::common::Cursor;
-use crate::parse::text::Parser;
+use crate::expr::{ExprId, ExprView};
 use crate::ty::{Ctor, Kind, Param, Terms, TypeArg, TypeCtor};
-use crate::{Context, Error, IRFormatter, TypeId, dialect};
+use crate::{Context, TypeId, dialect};
 
 use crate as tir;
+
+#[allow(dead_code, unused_imports)]
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/layout_ops.rs"));
+
+    pub type SizeOfOp = SizeofOp;
+    pub type SizeOfOpBuilder = SizeofOpBuilder;
+    pub type AlignOfOp = AlignofOp;
+    pub type AlignOfOpBuilder = AlignofOpBuilder;
+    pub type OffsetOfOp = OffsetofOp;
+    pub type OffsetOfOpBuilder = OffsetofOpBuilder;
+}
+
+pub use generated::{
+    AlignOfOp, AlignOfOpBuilder, OffsetOfOp, OffsetOfOpBuilder, SizeOfOp, SizeOfOpBuilder, alignof,
+    offsetof, sizeof,
+};
 
 pub mod ops {
     pub use super::{AlignOfOp, OffsetOfOp, SizeOfOp};
@@ -56,71 +50,29 @@ const fn nat(name: &'static str, params: &'static [(&'static str, Param)]) -> Ct
 
 const BINARY: &[(&str, Param)] = &[("a", Param::One(Kind::Nat)), ("b", Param::One(Kind::Nat))];
 
-// The functions a spec entry computes a size or an alignment with.
 static ALIGN_TO: Ctor = nat("align_to", BINARY);
 static MIN: Ctor = nat("min", BINARY);
 static MAX: Ctor = nat("max", BINARY);
 static POW2_CEIL: Ctor = nat("pow2_ceil", &[("a", Param::One(Kind::Nat))]);
 
+const SPEC_TERM: &str = "layout.spec";
+const OPT_TERM: &str = "layout.opt";
+const ENTRY_TERM: &str = "layout.entry";
+
 /// The size and alignments a spec entry gives the types its key matches.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypeEntry {
-    /// The type, or a pattern: a variable stands for any width, and an
-    /// argument the key leaves out matches anything.
     pub key: TypeId,
-    /// The names of the pattern's variables, by index.
     pub vars: Vec<String>,
     pub size: TypeArg,
     pub abi: TypeArg,
     pub preferred: Option<TypeArg>,
 }
 
-impl TypeEntry {
-    // `{size = .., abi = .., preferred = ..}`: bit counts, or terms over the
-    // key's variables.
-    fn from_dict(key: TypeId, vars: Vec<String>, value: AttributeValue) -> Result<Self, String> {
-        let AttributeValue::Dict(fields) = value else {
-            return Err("a layout entry is {size = .., abi = ..}".into());
-        };
-        let mut terms = [None, None, None];
-        for (field, value) in *fields {
-            let slot = match field.as_str() {
-                "size" => 0,
-                "abi" => 1,
-                "preferred" => 2,
-                _ => {
-                    return Err(format!(
-                        "unknown layout field '{field}' (expected size, abi, preferred)"
-                    ));
-                }
-            };
-            terms[slot] = Some(match value {
-                AttributeValue::Type(term) => TypeArg::Type(term),
-                value => TypeArg::Nat(
-                    value
-                        .as_int()
-                        .and_then(|bits| u64::try_from(bits).ok())
-                        .ok_or_else(|| format!("layout field '{field}' is not a bit count"))?,
-                ),
-            });
-        }
-        let [Some(size), Some(abi), preferred] = terms else {
-            return Err("a layout entry needs a size and an abi alignment".into());
-        };
-        Ok(Self {
-            key,
-            vars,
-            size,
-            abi,
-            preferred,
-        })
-    }
-}
-
-/// The value of a `#layout.spec<..>` attribute.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Decoded layout specification carried in `layout.spec` metadata terms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSpec {
-    pub(crate) options: Vec<(String, AttributeValue)>,
+    pub(crate) options: Vec<(String, ExprId)>,
     pub(crate) entries: Vec<TypeEntry>,
 }
 
@@ -129,14 +81,11 @@ impl LayoutSpec {
         Self::default()
     }
 
-    /// Set the option `key`: `endianness`, `stack_align`, `native`, `index`,
-    /// `cache_line`, or one a dialect defines.
-    pub fn with_option(mut self, key: &str, value: AttributeValue) -> Self {
+    pub fn with_option(mut self, key: &str, value: ExprId) -> Self {
         self.set_option(key, value);
         self
     }
 
-    /// Give `ty` a size and an ABI alignment, in bits.
     pub fn with_type(mut self, ty: TypeId, size: u64, abi: u64) -> Self {
         self.set_entry(TypeEntry {
             key: ty,
@@ -148,20 +97,19 @@ impl LayoutSpec {
         self
     }
 
-    /// Add `entry`, replacing the one with the same key.
     pub fn with_entry(mut self, entry: TypeEntry) -> Self {
         self.set_entry(entry);
         self
     }
 
-    pub fn option(&self, key: &str) -> Option<&AttributeValue> {
+    pub fn option(&self, key: &str) -> Option<ExprId> {
         self.options
             .iter()
             .find(|(name, _)| name == key)
-            .map(|(_, value)| value)
+            .map(|(_, value)| *value)
     }
 
-    fn set_option(&mut self, key: &str, value: AttributeValue) {
+    fn set_option(&mut self, key: &str, value: ExprId) {
         match self.options.iter_mut().find(|(name, _)| name == key) {
             Some((_, slot)) => *slot = value,
             None => self.options.push((key.to_string(), value)),
@@ -175,39 +123,120 @@ impl LayoutSpec {
         }
     }
 
-    /// Lay `inner`, a spec of a nested scope, over this one: its options and
-    /// entries replace the ones with the same key.
     pub fn merge(&mut self, inner: &LayoutSpec) {
-        for (key, value) in &inner.options {
-            self.set_option(key, value.clone());
+        for &(ref key, value) in &inner.options {
+            self.set_option(key, value);
         }
         for entry in &inner.entries {
             self.set_entry(entry.clone());
         }
     }
 
-    /// This spec with `f` applied to every entry's key and every type an
-    /// option holds.
-    pub fn map_types(&self, f: &mut dyn FnMut(TypeId) -> TypeId) -> Self {
-        Self {
-            options: self
-                .options
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone().map_types(f)))
-                .collect(),
-            entries: self
-                .entries
-                .iter()
-                .map(|entry| TypeEntry {
-                    key: f(entry.key),
-                    ..entry.clone()
-                })
-                .collect(),
+    /// Encode this `LayoutSpec` as a hash-consed `layout.spec` `DynExpr` term.
+    pub fn to_expr(&self, context: &Context) -> ExprId {
+        let opt_ctor = context.intern(OPT_TERM);
+        let entry_ctor = context.intern(ENTRY_TERM);
+        let spec_ctor = context.intern(SPEC_TERM);
+
+        let mut args = Vec::with_capacity(self.options.len() + self.entries.len());
+        for (key, value) in &self.options {
+            let k_sym = context.intern(key);
+            let k_expr = context.expr(ExprView::String(k_sym));
+            args.push(context.expr(ExprView::Term {
+                name: opt_ctor,
+                args: Box::new([k_expr, *value]),
+            }));
         }
+        for entry in &self.entries {
+            let key_expr = context.expr(ExprView::Type(entry.key));
+            let vars_expr = context.expr(ExprView::List(
+                entry
+                    .vars
+                    .iter()
+                    .map(|v| {
+                        let s = context.intern(v);
+                        context.expr(ExprView::String(s))
+                    })
+                    .collect(),
+            ));
+            let size_expr = encode_type_arg(context, &entry.size);
+            let abi_expr = encode_type_arg(context, &entry.abi);
+            let pref_expr = match &entry.preferred {
+                Some(p) => {
+                    let e = encode_type_arg(context, p);
+                    context.expr(ExprView::Option(Some(e)))
+                }
+                None => context.expr(ExprView::Option(None)),
+            };
+            args.push(context.expr(ExprView::Term {
+                name: entry_ctor,
+                args: Box::new([key_expr, vars_expr, size_expr, abi_expr, pref_expr]),
+            }));
+        }
+        context.expr(ExprView::Term {
+            name: spec_ctor,
+            args: args.into_boxed_slice(),
+        })
     }
 
-    /// The most specific entry matching `ty`, with the widths its variables
-    /// stand for.
+    /// Decode a `layout.spec` `DynExpr` term back into a [`LayoutSpec`].
+    pub fn from_expr(context: &Context, expr: ExprId) -> Option<Self> {
+        let ir = context.view();
+        let ExprView::Term { name, args } = ir.expr(expr) else {
+            return None;
+        };
+        if context.resolve(name) != SPEC_TERM {
+            return None;
+        }
+        let mut spec = LayoutSpec::new();
+        for &arg in args.iter() {
+            let ExprView::Term {
+                name: item_name,
+                args: item_args,
+            } = ir.expr(arg)
+            else {
+                continue;
+            };
+            match context.resolve(item_name).as_str() {
+                OPT_TERM if item_args.len() == 2 => {
+                    if let ExprView::String(k_sym) = ir.expr(item_args[0]) {
+                        spec.set_option(&context.resolve(k_sym), item_args[1]);
+                    }
+                }
+                ENTRY_TERM if item_args.len() >= 4 => {
+                    let ExprView::Type(key) = ir.expr(item_args[0]) else {
+                        continue;
+                    };
+                    let vars = match ir.expr(item_args[1]) {
+                        ExprView::List(vs) => vs
+                            .iter()
+                            .filter_map(|&v| match ir.expr(v) {
+                                ExprView::String(s) => Some(context.resolve(s)),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let size = decode_type_arg(context, item_args[2])?;
+                    let abi = decode_type_arg(context, item_args[3])?;
+                    let preferred = match item_args.get(4).map(|&e| ir.expr(e)) {
+                        Some(ExprView::Option(Some(inner))) => decode_type_arg(context, inner),
+                        _ => None,
+                    };
+                    spec.set_entry(TypeEntry {
+                        key,
+                        vars,
+                        size,
+                        abi,
+                        preferred,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some(spec)
+    }
+
     pub fn entry_for(&self, terms: &Terms, ty: TypeId) -> Option<(&TypeEntry, Vec<u64>)> {
         self.entry_for_in(terms, ty)
     }
@@ -242,7 +271,6 @@ impl LayoutSpec {
         best.map(|(_, entry, bound)| (entry, bound))
     }
 
-    /// `ty`'s size, ABI and preferred alignment in bits, by its entry.
     pub fn entry_layout(&self, terms: &Terms, ty: TypeId) -> Option<(u64, u64, u64)> {
         self.entry_layout_in(terms, ty)
     }
@@ -261,85 +289,38 @@ impl LayoutSpec {
         };
         Some((size, abi, preferred))
     }
+}
 
-    // `<option = value, !key = {size = .., abi = .., preferred = ..}, ..>`. A
-    // key is a type in the generic codec; a name it leaves unbound is a
-    // variable its entry's terms read.
-    pub(crate) fn parse(parser: &mut Parser<'_>, context: &Context) -> Result<Self, (Span, Error)> {
-        let mut spec = LayoutSpec::new();
-        let items = parser.parse_delimited("<", ">", |parser| {
-            let key = match parser.peek_char() {
-                Some('!') => {
-                    let enclosing = std::mem::take(&mut parser.type_params);
-                    parser.open_type_params = true;
-                    let key = parser.parse_type(context);
-                    parser.open_type_params = false;
-                    let vars = std::mem::replace(&mut parser.type_params, enclosing);
-                    Ok((
-                        key?.ok_or_else(|| (parser.span(), Error::ExpectedType))?,
-                        vars,
-                    ))
-                }
-                _ => Err(parser
-                    .parse_ident()
-                    .ok_or_else(|| (parser.span(), Error::ExpectedToken("a layout spec key")))?
-                    .to_string()),
-            };
-            if !parser.parse_token("=") {
-                return Err((parser.span(), Error::ExpectedToken("=")));
-            }
-            let vars = key
-                .as_ref()
-                .map(|(_, vars)| vars.clone())
-                .unwrap_or_default();
-            let enclosing = std::mem::replace(&mut parser.type_params, vars);
-            let value = parser.parse_attribute_value(context);
-            parser.type_params = enclosing;
-            let value = value?.ok_or_else(|| (parser.span(), Error::ExpectedToken("attribute")))?;
-            match key {
-                Ok((key, vars)) => TypeEntry::from_dict(key, vars, value)
-                    .map(Ok)
-                    .map_err(|message| (parser.span(), Error::VerificationError(message))),
-                Err(option) => Ok(Err((option, value))),
-            }
-        })?;
-        let items = items.ok_or_else(|| (parser.span(), Error::ExpectedToken("<")))?;
-        for item in items {
-            match item {
-                Ok(entry) => spec.set_entry(entry),
-                Err((key, value)) => spec.set_option(&key, value),
-            }
+fn encode_type_arg(context: &Context, arg: &TypeArg) -> ExprId {
+    match arg {
+        TypeArg::Nat(n) => context.expr(ExprView::Int(*n as i64)),
+        TypeArg::Type(t) => context.expr(ExprView::Type(*t)),
+        TypeArg::Var(idx) => {
+            let ctor = context.intern("layout.var");
+            let idx_e = context.expr(ExprView::Int(i64::from(*idx)));
+            context.expr(ExprView::Term {
+                name: ctor,
+                args: Box::new([idx_e]),
+            })
         }
-        Ok(spec)
+        _ => context.expr(ExprView::Int(0)),
     }
+}
 
-    pub(crate) fn print(&self, fmt: &mut IRFormatter, context: &Context) -> std::fmt::Result {
-        fmt.write("#layout.spec<")?;
-        let mut first = true;
-        let mut separate = |fmt: &mut IRFormatter| match std::mem::replace(&mut first, false) {
-            true => Ok(()),
-            false => fmt.write(", "),
-        };
-        for (key, value) in &self.options {
-            separate(fmt)?;
-            fmt.write(format!("{key} = "))?;
-            value.print(fmt, context)?;
-        }
-        for entry in &self.entries {
-            separate(fmt)?;
-            let text = |arg: &TypeArg| context.registry().type_arg_to_string(arg, &entry.vars);
-            fmt.write(text(&TypeArg::Type(entry.key)))?;
-            fmt.write(format!(
-                " = {{size = {}, abi = {}",
-                text(&entry.size),
-                text(&entry.abi)
-            ))?;
-            if let Some(preferred) = &entry.preferred {
-                fmt.write(format!(", preferred = {}", text(preferred)))?;
+fn decode_type_arg(context: &Context, expr: ExprId) -> Option<TypeArg> {
+    let ir = context.view();
+    match ir.expr(expr) {
+        ExprView::Int(n) => u64::try_from(n).ok().map(TypeArg::Nat),
+        ExprView::Type(t) => Some(TypeArg::Type(t)),
+        ExprView::Term { name, args }
+            if context.resolve(name) == "layout.var" && args.len() == 1 =>
+        {
+            match ir.expr(args[0]) {
+                ExprView::Int(idx) => u32::try_from(idx).ok().map(TypeArg::Var),
+                _ => None,
             }
-            fmt.write("}")?;
         }
-        fmt.write(">")
+        _ => None,
     }
 }
 
@@ -393,7 +374,6 @@ fn matches_in<L: TermLookup>(
     }
 }
 
-/// The value of a width term, its variables replaced by `widths`.
 pub fn eval(terms: &Terms, arg: &TypeArg, widths: &[u64]) -> Option<u64> {
     eval_in(terms, arg, widths)
 }
@@ -434,33 +414,24 @@ pub(crate) fn align_to(value: u64, align: u64) -> Option<u64> {
     value.div_ceil(align).checked_mul(align)
 }
 
-// The size, in bits, of a type under the spec in scope.
-__cdsl_layout_SizeOfOp!();
+impl crate::Speculatable for SizeOfOp {}
+impl crate::Speculatable for AlignOfOp {}
+impl crate::Speculatable for OffsetOfOp {}
+crate::register_op_interface!(SizeOfOp, crate::Speculatable);
+crate::register_op_interface!(AlignOfOp, crate::Speculatable);
+crate::register_op_interface!(OffsetOfOp, crate::Speculatable);
 
-// The ABI alignment, in bits, of a type under the spec in scope.
-__cdsl_layout_AlignOfOp!();
-
-// The offset, in bits, of field `field` of `ty` under the spec in scope:
-// `layout.offsetof {ty = !Node, field = "next"} : !i64`.
-__cdsl_layout_OffsetOfOp!();
-
-/// `layout.sizeof {ty = ty} : !i<width>`.
+/// `layout.sizeof(ty) : !i<width>`.
 pub fn size_of(context: &Context, ty: TypeId, width: u32) -> SizeOfOpBuilder {
     SizeOfOpBuilder::new(context)
-        .attr("ty", AttributeValue::Type(ty))
+        .ty(ty)
         .result_type(crate::builtin::IntegerType::new(context, u64::from(width)))
 }
 
-/// `layout.offsetof {ty = ty, field = field} : !i<width>`.
+/// `layout.offsetof(ty, field) : !i<width>`.
 pub fn offset_of(context: &Context, ty: TypeId, field: &str, width: u32) -> OffsetOfOpBuilder {
     OffsetOfOpBuilder::new(context)
-        .attr("ty", AttributeValue::Type(ty))
-        .attr("field", AttributeValue::from(field))
+        .ty(ty)
+        .str(field)
         .result_type(crate::builtin::IntegerType::new(context, u64::from(width)))
-}
-
-impl From<LayoutSpec> for AttributeValue {
-    fn from(spec: LayoutSpec) -> Self {
-        AttributeValue::LayoutSpec(Arc::new(spec))
-    }
 }

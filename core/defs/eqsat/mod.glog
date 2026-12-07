@@ -1,0 +1,167 @@
+// Algebraic, bitwise, floating-point, and memory equality saturation pass in Graphlog.
+
+use std::{Nat, Int, Bool, Option, Pass, saturate, extract};
+use dialects::builtin::{
+    addi, andi, constant, muli, ori, shli, shrsi, shrui, subi, xori,
+};
+use dialects::fp;
+use dialects::ptr;
+
+pub let defined<t: Type>(x: t): Prop;
+
+// ── 1. Identities & Idempotence ──────────────────────────────────────────────
+
+pub let add_zero<w: Nat> = |x: Integer<w>, nsw: Option<Bool>, nuw: Option<Bool>| {
+    Rewrite::Uncond(addi(x, constant(0), nsw, nuw), x)
+};
+
+pub let sub_zero<w: Nat> = |x: Integer<w>, nsw: Option<Bool>, nuw: Option<Bool>| {
+    Rewrite::Uncond(subi(x, constant(0), nsw, nuw), x)
+};
+
+pub let or_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(ori(x, constant(0)), x)
+};
+
+pub let xor_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(xori(x, constant(0)), x)
+};
+
+pub let shl_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(shli(x, constant(0)), x)
+};
+
+pub let shrui_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(shrui(x, constant(0)), x)
+};
+
+pub let shrsi_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(shrsi(x, constant(0)), x)
+};
+
+pub let and_self<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(andi(x, x), x)
+};
+
+pub let or_self<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(ori(x, x), x)
+};
+
+pub let mul_one<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(muli(x, constant(1)), x)
+};
+
+// ── 2. Definedness-Guarded Folds & Absorption ────────────────────────────────
+
+pub let const_defined<w: Nat> = |k: Int| {
+    Rewrite::Infer(constant<w>(k), defined(constant<w>(k)))
+};
+
+pub let and_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Cond(defined(x), andi(x, constant(0)), constant(0))
+};
+
+pub let mul_zero<w: Nat> = |x: Integer<w>| {
+    Rewrite::Cond(defined(x), muli(x, constant(0)), constant(0))
+};
+
+pub let xor_self<w: Nat> = |x: Integer<w>| {
+    Rewrite::Cond(defined(x), xori(x, x), constant(0))
+};
+
+pub let sub_self<w: Nat> = |x: Integer<w>, nsw: Option<Bool>, nuw: Option<Bool>| {
+    Rewrite::Cond(defined(x), subi(x, x, nsw, nuw), constant(0))
+};
+
+pub let and_absorb<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Cond(defined(y), andi(x, ori(x, y)), x)
+};
+
+pub let or_absorb<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Cond(defined(y), ori(x, andi(x, y)), x)
+};
+
+pub let xor_cancel<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Cond(defined(y), xori(xori(x, y), y), x)
+};
+
+// ── 3. Wrapping Cancellation & Reconstructions ───────────────────────────────
+
+pub let undo_add<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Cond(
+        defined(y),
+        subi(addi(x, y, Option::None, Option::None), y, Option::None, Option::None),
+        x,
+    )
+};
+
+pub let undo_sub<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Cond(
+        defined(y),
+        addi(subi(x, y, Option::None, Option::None), y, Option::None, Option::None),
+        x,
+    )
+};
+
+pub let double_neg<w: Nat> = |x: Integer<w>| {
+    Rewrite::Uncond(
+        subi(constant(0), subi(constant(0), x, Option::None, Option::None), Option::None, Option::None),
+        x,
+    )
+};
+
+pub let bit_or_and<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Uncond(xori(ori(x, y), andi(x, y)), xori(x, y))
+};
+
+pub let bit_xor_and<w: Nat> = |x: Integer<w>, y: Integer<w>| {
+    Rewrite::Uncond(xori(xori(x, y), andi(x, y)), ori(x, y))
+};
+
+pub let factor_mul<w: Nat> = |x: Integer<w>, y: Integer<w>, f: Integer<w>| {
+    Rewrite::Uncond(
+        addi(muli(x, f), muli(y, f), Option::None, Option::None),
+        muli(addi(x, y, Option::None, Option::None), f),
+    )
+};
+
+// ── 4. Floating-Point, Pointer, and Memory Rewrites ──────────────────────────
+
+pub let ptradd_zero<w: Nat> = |p: Ptr| {
+    Rewrite::Uncond(ptr::ptradd<w>(p, constant<w>(0)), p)
+};
+
+pub let store_load<t: Type> = |v: t, p: Ptr, m: Memory| {
+    Rewrite::Uncond(ptr::load<t>(p, false, ptr::store<t>(v, p, false, m)).0, v)
+};
+
+pub let load_state_id<t: Type> = |p: Ptr, m: Memory| {
+    Rewrite::Uncond(ptr::load<t>(p, false, m).1, m)
+};
+
+pub let load_defined<t: Type> = |p: Ptr, m: Memory| {
+    Rewrite::Infer(ptr::load<t>(p, false, m).0, defined(ptr::load<t>(p, false, m).0))
+};
+
+// ── 5. Constant Folding ──────────────────────────────────────────────────────
+
+pub let fold_addi<w: Nat> = Rewrite::Fold(addi<w>);
+pub let fold_subi<w: Nat> = Rewrite::Fold(subi<w>);
+pub let fold_muli<w: Nat> = Rewrite::Fold(muli<w>);
+pub let fold_andi<w: Nat> = Rewrite::Fold(andi<w>);
+pub let fold_ori<w: Nat> = Rewrite::Fold(ori<w>);
+pub let fold_xori<w: Nat> = Rewrite::Fold(xori<w>);
+pub let fold_shli<w: Nat> = Rewrite::Fold(shli<w>);
+
+pub fn run(root: OpNode) -> Pass<OpNode> {
+    saturate([
+        add_zero, sub_zero, or_zero, xor_zero, shl_zero, shrui_zero, shrsi_zero,
+        and_self, or_self, mul_one,
+        const_defined, and_zero, mul_zero, xor_self, sub_self,
+        and_absorb, or_absorb, xor_cancel,
+        undo_add, undo_sub, double_neg, bit_or_and, bit_xor_and, factor_mul,
+        ptradd_zero, store_load, load_state_id, load_defined,
+        fold_addi, fold_subi, fold_muli, fold_andi, fold_ori, fold_xori, fold_shli,
+    ]);
+    extract(root)
+}

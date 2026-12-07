@@ -5,35 +5,32 @@
 
 use std::ffi::c_char;
 
-use tir::attributes::AttributeValue;
-use tir::{RegionId, TypeId, ValueId};
+use tir::{ExprView, RegionId, TypeId, ValueId};
 
 use crate::{TIR_INVALID_ID, into_cstring, op_instance, set_error, with_context};
 
-fn attr_kind_code(value: &AttributeValue) -> i32 {
+fn expr_kind_code(ctx: &tir::Context, value: &ExprView) -> i32 {
     match value {
-        // A predicate is a string to a C consumer: it reads and prints as one.
-        AttributeValue::Str(_) | AttributeValue::Predicate(_) => 0,
-        AttributeValue::Int(_) => 1,
-        AttributeValue::UInt(_) => 2,
-        AttributeValue::F32(_) => 3,
-        AttributeValue::F64(_) => 4,
-        AttributeValue::Bool(_) => 5,
-        AttributeValue::Array(_) => 6,
-        AttributeValue::Dict(_) | AttributeValue::Wide(_) | AttributeValue::LayoutSpec(_) => 7,
-        AttributeValue::Register(_) => 8,
-        AttributeValue::Type(_) => 9,
-        AttributeValue::Block(_) => 10,
-        AttributeValue::Value(_) => 11,
+        ExprView::String(_) => 0,
+        ExprView::Int(_) => 1,
+        ExprView::Bits(_) => 2,
+        ExprView::Bool(_) => 5,
+        ExprView::List(_) => 6,
+        ExprView::Term { .. } if tir::backend::decode_phys_view(ctx, value).is_some() => 8,
+        ExprView::Term { .. } | ExprView::Option(_) => 7,
+        ExprView::Type(_) => 9,
+        ExprView::Block(_) => 10,
+        ExprView::Val(_) => 11,
+        ExprView::Region(_) => 7,
     }
 }
 
-fn attr_value(ctx: &tir::Context, op: u32, i: usize) -> Option<AttributeValue> {
+fn meta_value(ctx: &tir::Context, op: u32, i: usize) -> Option<ExprView> {
     let op = op_instance(ctx, op)?;
-    match op.attributes().get(i) {
-        Some(a) => Some(a.value.clone()),
+    match op.meta().get(i) {
+        Some(m) => Some(ctx.view().expr(m.value)),
         None => {
-            set_error(format!("attribute index {i} out of range"));
+            set_error(format!("metadata index {i} out of range"));
             None
         }
     }
@@ -287,18 +284,18 @@ pub unsafe extern "C" fn tir_type_to_string(ctx: *const tir::Context, ty: u32) -
     })
 }
 
-/// Number of attributes of op `op`, or `usize::MAX` on error.
+/// Number of metadata entries of op `op`, or `usize::MAX` on error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tir_op_num_attributes(ctx: *const tir::Context, op: u32) -> usize {
     with_context(ctx, usize::MAX, |ctx| {
-        op_instance(ctx, op).map_or(usize::MAX, |o| o.attributes().len())
+        op_instance(ctx, op).map_or(usize::MAX, |o| o.meta().len())
     })
 }
 
-/// Name of the `i`-th attribute of op `op` as an owned C string, or null on
+/// Name of the `i`-th metadata entry of op `op` as an owned C string, or null on
 /// error. Free with `tir_string_free`.
 ///
 /// # Safety
@@ -313,17 +310,17 @@ pub unsafe extern "C" fn tir_op_attribute_name(
         let Some(op) = op_instance(ctx, op) else {
             return std::ptr::null_mut();
         };
-        match op.attributes().get(i) {
-            Some(a) => into_cstring(ctx.resolve(a.name)),
+        match op.meta().get(i) {
+            Some(m) => into_cstring(ctx.resolve(m.name)),
             None => {
-                set_error(format!("attribute index {i} out of range"));
+                set_error(format!("metadata index {i} out of range"));
                 std::ptr::null_mut()
             }
         }
     })
 }
 
-/// Kind code of the `i`-th attribute of op `op` (see the `TIR_ATTR_*` macros),
+/// Kind code of the `i`-th metadata entry of op `op` (see the `TIR_ATTR_*` macros),
 /// or `-1` on error.
 ///
 /// # Safety
@@ -331,30 +328,48 @@ pub unsafe extern "C" fn tir_op_attribute_name(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tir_op_attribute_kind(ctx: *const tir::Context, op: u32, i: usize) -> i32 {
     with_context(ctx, -1, |ctx| {
-        attr_value(ctx, op, i).map_or(-1, |v| attr_kind_code(&v))
+        meta_value(ctx, op, i).map_or(-1, |v| expr_kind_code(ctx, &v))
     })
 }
 
-// Write a `$variant` attribute to `*out`; any other kind, or a null `out`, is
-// reported as not `$kind`.
-macro_rules! read_attribute {
-    ($ctx:expr, $op:expr, $i:expr, $out:expr, $variant:ident, $kind:literal) => {
-        with_context($ctx, false, |ctx| match attr_value(ctx, $op, $i) {
-            Some(AttributeValue::$variant(v)) if !$out.is_null() => {
-                unsafe { *$out = v };
+unsafe fn read_meta_scalar<T>(
+    ctx: *const tir::Context,
+    op: u32,
+    i: usize,
+    out: *mut T,
+    err: &'static str,
+    extract: impl FnOnce(ExprView) -> Option<T>,
+) -> bool {
+    with_context(ctx, false, |ctx| match meta_value(ctx, op, i) {
+        Some(v) => match extract(v) {
+            Some(val) if !out.is_null() => {
+                unsafe { *out = val };
                 true
             }
-            Some(_) => {
-                set_error(concat!("attribute is not ", $kind));
+            _ => {
+                set_error(err);
                 false
             }
-            None => false,
-        })
-    };
+        },
+        None => false,
+    })
 }
 
-/// Read a signed-int attribute into `*out`. Returns false if the attribute is a
-/// different kind or on error.
+fn as_i64(v: ExprView) -> Option<i64> {
+    match v {
+        ExprView::Int(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn as_bool(v: ExprView) -> Option<bool> {
+    match v {
+        ExprView::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Read a signed-int metadata entry into `*out`. Returns false on kind mismatch or error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle; `out` must be null or a writable `int64_t`.
@@ -365,10 +380,10 @@ pub unsafe extern "C" fn tir_op_attribute_int(
     i: usize,
     out: *mut i64,
 ) -> bool {
-    read_attribute!(ctx, op, i, out, Int, "a signed integer")
+    unsafe { read_meta_scalar(ctx, op, i, out, "metadata is not a signed integer", as_i64) }
 }
 
-/// Read an unsigned-int attribute into `*out`. Returns false on kind mismatch or error.
+/// Read an unsigned-int metadata entry into `*out`. Returns false on kind mismatch or error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle; `out` must be null or a writable `uint64_t`.
@@ -379,11 +394,23 @@ pub unsafe extern "C" fn tir_op_attribute_uint(
     i: usize,
     out: *mut u64,
 ) -> bool {
-    read_attribute!(ctx, op, i, out, UInt, "an unsigned integer")
+    unsafe {
+        read_meta_scalar(
+            ctx,
+            op,
+            i,
+            out,
+            "metadata is not an unsigned integer",
+            |v| match v {
+                ExprView::Bits(b) => Some(b.to_u64()),
+                ExprView::Int(n) if n >= 0 => Some(n as u64),
+                _ => None,
+            },
+        )
+    }
 }
 
-/// Read a floating-point attribute (`F32` or `F64`) into `*out`. Returns false
-/// on kind mismatch or error.
+/// Read a floating-point metadata entry into `*out`. Returns false on kind mismatch or error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle; `out` must be null or a writable `double`.
@@ -394,25 +421,19 @@ pub unsafe extern "C" fn tir_op_attribute_float(
     i: usize,
     out: *mut f64,
 ) -> bool {
-    with_context(ctx, false, |ctx| {
-        let value = match attr_value(ctx, op, i) {
-            Some(AttributeValue::F32(v)) => v as f64,
-            Some(AttributeValue::F64(v)) => v,
-            Some(_) => {
-                set_error("attribute is not a float");
-                return false;
-            }
-            None => return false,
-        };
-        if out.is_null() {
-            return false;
-        }
-        unsafe { *out = value };
-        true
-    })
+    unsafe {
+        read_meta_scalar(ctx, op, i, out, "metadata is not a float", |v| match v {
+            ExprView::Bits(b) => Some(if b.width() == 32 {
+                f64::from(f32::from_bits(b.to_u64() as u32))
+            } else {
+                f64::from_bits(b.to_u64())
+            }),
+            _ => None,
+        })
+    }
 }
 
-/// Read a boolean attribute into `*out`. Returns false on kind mismatch or error.
+/// Read a boolean metadata entry into `*out`. Returns false on kind mismatch or error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle; `out` must be null or a writable `bool`.
@@ -423,10 +444,10 @@ pub unsafe extern "C" fn tir_op_attribute_bool(
     i: usize,
     out: *mut bool,
 ) -> bool {
-    read_attribute!(ctx, op, i, out, Bool, "a bool")
+    unsafe { read_meta_scalar(ctx, op, i, out, "metadata is not a bool", as_bool) }
 }
 
-/// Value of a string attribute as an owned C string, or null on kind mismatch or
+/// Value of a string metadata entry as an owned C string, or null on kind mismatch or
 /// error. Free with `tir_string_free`.
 ///
 /// # Safety
@@ -438,11 +459,10 @@ pub unsafe extern "C" fn tir_op_attribute_string(
     i: usize,
 ) -> *mut c_char {
     with_context(ctx, std::ptr::null_mut(), |ctx| {
-        match attr_value(ctx, op, i) {
-            Some(AttributeValue::Str(s)) => into_cstring(s.to_string()),
-            Some(AttributeValue::Predicate(p)) => into_cstring(p.name().to_string()),
+        match meta_value(ctx, op, i) {
+            Some(ExprView::String(s)) => into_cstring(ctx.resolve(s)),
             Some(_) => {
-                set_error("attribute is not a string");
+                set_error("metadata is not a string");
                 std::ptr::null_mut()
             }
             None => std::ptr::null_mut(),
@@ -450,23 +470,23 @@ pub unsafe extern "C" fn tir_op_attribute_string(
     })
 }
 
-/// Type id of a type attribute, or [`TIR_INVALID_ID`] on kind mismatch or error.
+/// Type id of a type metadata entry, or [`TIR_INVALID_ID`] on kind mismatch or error.
 ///
 /// # Safety
 /// `ctx` must be a valid context handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tir_op_attribute_type(ctx: *const tir::Context, op: u32, i: usize) -> u32 {
-    with_context(ctx, TIR_INVALID_ID, |ctx| match attr_value(ctx, op, i) {
-        Some(AttributeValue::Type(t)) => t.number(),
+    with_context(ctx, TIR_INVALID_ID, |ctx| match meta_value(ctx, op, i) {
+        Some(ExprView::Type(t)) => t.number(),
         Some(_) => {
-            set_error("attribute is not a type");
+            set_error("metadata is not a type");
             TIR_INVALID_ID
         }
         None => TIR_INVALID_ID,
     })
 }
 
-/// Block id of a block-reference attribute, or [`TIR_INVALID_ID`] on kind
+/// Block id of a block-reference metadata entry, or [`TIR_INVALID_ID`] on kind
 /// mismatch or error.
 ///
 /// # Safety
@@ -477,10 +497,10 @@ pub unsafe extern "C" fn tir_op_attribute_block(
     op: u32,
     i: usize,
 ) -> u32 {
-    with_context(ctx, TIR_INVALID_ID, |ctx| match attr_value(ctx, op, i) {
-        Some(AttributeValue::Block(b)) => b.number(),
+    with_context(ctx, TIR_INVALID_ID, |ctx| match meta_value(ctx, op, i) {
+        Some(ExprView::Block(b)) => b.number(),
         Some(_) => {
-            set_error("attribute is not a block reference");
+            set_error("metadata is not a block reference");
             TIR_INVALID_ID
         }
         None => TIR_INVALID_ID,

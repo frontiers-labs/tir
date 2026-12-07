@@ -2,15 +2,17 @@
 
 // A post-indexed store also writes `base + offset` back to its base register.
 // That sum alone covers no access, so the arithmetic must not select the store.
-module {
-  %f = func.func @negative_offset(%a: !i64) -> !i64 {
-    %offset = constant {value = -8} : !i64
-    %result = addi %a, %offset : !i64
-    func.return %result
-  }
-  module_end
-}
+builtin.module({
+  %f = func.func("negative_offset", !i64, {
+    ^bb0(%a: !i64):
+    %offset = builtin.constant(-8) : !i64
+    %result = builtin.addi(%a, %offset, none, none) : !i64
+    func.return(some(%result), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @negative_offset(%[[A:[0-9]+]]: !i64) -> !i64
-// CHECK: %[[R:[0-9]+]] = arm64.sub_imm %[[A]] {imm = 8} : !arm64.GPRsp
-// CHECK: func.return %[[R]]
+// CHECK-LABEL: func.func("negative_offset",
+// CHECK-NEXT: ^bb0(%[[A:[0-9]+]]: !i64):
+// CHECK: %[[R:[0-9]+]] = arm64.sub_imm(%[[A]], 8) : !arm64.GPRsp
+// CHECK: func.return(some(%[[R]]), [])

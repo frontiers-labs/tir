@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
+
+use fearless_simd::{Level, dispatch};
 
 use crate::node::{Partition, Table};
 use crate::ops::join::{
@@ -148,7 +149,49 @@ pub fn extract(table: &mut Table, root: u32) -> Result<ExtractedTerm, Error> {
 }
 
 /// Extracts minimum-cost [`ExtractedTerm`]s for all `roots` sharing one SIMD SSSP pass.
+/// Extracts the minimum-cost term for every root e-class using SIMD SSSP.
 pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTerm>, Error> {
+    let (canon_roots, costs, winners) = compute_costs_and_winners(table, roots)?;
+    let mut visiting = HashSet::new();
+    let mut results = Vec::with_capacity(canon_roots.len());
+    for &rc in &canon_roots {
+        visiting.clear();
+        let mut budget = usize::MAX;
+        let term = build_extracted(table, rc, &costs, &winners, &mut visiting, &mut budget)?
+            .ok_or(Error::Unextractable { id: rc })?;
+        results.push(term);
+    }
+    Ok(results)
+}
+
+/// Extracts minimum-cost terms for `roots`, returning `None` for any root whose
+/// expanded tree exceeds `max_nodes` (preventing exponential tree blowup on shared DAGs).
+pub fn extract_many_bounded(
+    table: &mut Table,
+    roots: &[u32],
+    max_nodes: usize,
+) -> Result<Vec<Option<ExtractedTerm>>, Error> {
+    let (canon_roots, costs, winners) = compute_costs_and_winners(table, roots)?;
+    let mut visiting = HashSet::new();
+    let mut results = Vec::with_capacity(canon_roots.len());
+    for &rc in &canon_roots {
+        visiting.clear();
+        let mut budget = max_nodes;
+        results.push(build_extracted(
+            table,
+            rc,
+            &costs,
+            &winners,
+            &mut visiting,
+            &mut budget,
+        )?);
+    }
+    Ok(results)
+}
+
+type CostsAndWinners = (Vec<u32>, Vec<u32>, Vec<Option<Winner>>);
+
+fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAndWinners, Error> {
     table_ops::rebuild(table)?;
     let canon_roots: Vec<u32> = roots.iter().map(|&r| table_ops::find(table, r)).collect();
 
@@ -175,8 +218,12 @@ pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTer
         })
         .collect();
 
-    let kset = sssp_kernels();
+    let level = Level::new();
+    let mut round_of = vec![u32::MAX; table.uf.len()];
+    let mut prev_costs = costs.clone();
+    let mut round = 0u32;
     loop {
+        round = round.saturating_add(1);
         let mut changed = false;
         for (idx, meta) in node_cols_per_part.iter().enumerate() {
             let Some((node_cols, has_containers)) = meta else {
@@ -186,7 +233,7 @@ pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTer
             if *has_containers {
                 changed |= relax_partition_general(table, part, &mut costs);
             } else {
-                changed |= relax_partition_simd(kset, part, node_cols, &mut costs);
+                changed |= relax_partition_simd(level, part, node_cols, &mut costs);
             }
         }
 
@@ -205,7 +252,14 @@ pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTer
             }
         }
 
-        if !changed {
+        if changed {
+            for (ec, (&c, prev)) in costs.iter().zip(prev_costs.iter_mut()).enumerate() {
+                if c < *prev {
+                    round_of[ec] = round;
+                    *prev = c;
+                }
+            }
+        } else {
             break;
         }
     }
@@ -216,60 +270,37 @@ pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTer
         }
     }
 
-    let winners = select_winners(table, &costs);
-    let mut visiting = HashSet::new();
-    let mut results = Vec::with_capacity(canon_roots.len());
-    for &rc in &canon_roots {
-        visiting.clear();
-        results.push(build_extracted(table, rc, &costs, &winners, &mut visiting)?);
-    }
-    Ok(results)
+    let winners = select_winners(table, &costs, &round_of);
+    Ok((canon_roots, costs, winners))
 }
 
 fn relax_partition_simd(
-    kset: &SsspKernels,
+    level: Level,
     part: &Partition,
     node_cols: &[usize],
     costs: &mut [u32],
 ) -> bool {
-    let len = part.live.len();
     let base_cost = part.schema().cost;
     let out_col = &part.out_col;
     let live = &part.live;
     match node_cols {
-        [] => unsafe {
-            (kset.relax_0)(
+        [] => dispatch!(level, simd => sssp_simd::relax_0(simd, base_cost, out_col, live, costs)),
+        [c0] => dispatch!(
+            level,
+            simd => sssp_simd::relax_1(simd, base_cost, &part.key_cols[*c0], out_col, live, costs)
+        ),
+        [c0, c1] => dispatch!(
+            level,
+            simd => sssp_simd::relax_2(
+                simd,
                 base_cost,
-                out_col.as_ptr(),
-                live.as_ptr(),
-                len,
-                costs.as_mut_ptr(),
-                costs.len(),
+                &part.key_cols[*c0],
+                &part.key_cols[*c1],
+                out_col,
+                live,
+                costs,
             )
-        },
-        [c0] => unsafe {
-            (kset.relax_1)(
-                base_cost,
-                part.key_cols[*c0].as_ptr(),
-                out_col.as_ptr(),
-                live.as_ptr(),
-                len,
-                costs.as_mut_ptr(),
-                costs.len(),
-            )
-        },
-        [c0, c1] => unsafe {
-            (kset.relax_2)(
-                base_cost,
-                part.key_cols[*c0].as_ptr(),
-                part.key_cols[*c1].as_ptr(),
-                out_col.as_ptr(),
-                live.as_ptr(),
-                len,
-                costs.as_mut_ptr(),
-                costs.len(),
-            )
-        },
+        ),
         _ => relax_partition_k_node(part, node_cols, costs),
     }
 }
@@ -287,7 +318,7 @@ fn relax_partition_k_node(part: &Partition, node_cols: &[usize], costs: &mut [u3
                 finite = false;
                 break;
             }
-            sum = sum.saturating_add(child_cost);
+            sum = sum.saturating_add(child_cost).min(u32::MAX - 1);
         }
         if !finite {
             continue;
@@ -317,7 +348,7 @@ fn relax_partition_general(table: &Table, part: &Partition, costs: &mut [u32]) -
     changed
 }
 
-fn select_winners(table: &Table, final_costs: &[u32]) -> Vec<Option<Winner>> {
+fn select_winners(table: &Table, final_costs: &[u32], round_of: &[u32]) -> Vec<Option<Winner>> {
     let mut winners: Vec<Option<Winner>> = vec![None; final_costs.len()];
     for (idx, part) in table.partitions.iter().enumerate() {
         if part.schema().out_type != Some(Type::Node) {
@@ -331,7 +362,16 @@ fn select_winners(table: &Table, final_costs: &[u32]) -> Vec<Option<Winner>> {
             if target == u32::MAX || winners[ec as usize].is_some() {
                 continue;
             }
-            if row_cost_plain(table, part, row, final_costs) == Some(target) {
+            if row_cost_plain(table, part, row, final_costs) == Some(target)
+                && (target < u32::MAX - 1
+                    || row_children_strictly_earlier(
+                        table,
+                        part,
+                        row,
+                        round_of,
+                        round_of[ec as usize],
+                    ))
+            {
                 winners[ec as usize] = Some(Winner::Ctor(CtorId(idx as u32), row));
             }
         }
@@ -343,7 +383,9 @@ fn select_winners(table: &Table, final_costs: &[u32]) -> Vec<Option<Winner>> {
                 continue;
             }
             for &refined in targets {
-                if final_costs[refined as usize] == target {
+                if final_costs[refined as usize] == target
+                    && (target < u32::MAX - 1 || round_of[refined as usize] < round_of[spec])
+                {
                     winners[spec] = Some(Winner::RefinedTo(refined));
                     break;
                 }
@@ -353,11 +395,48 @@ fn select_winners(table: &Table, final_costs: &[u32]) -> Vec<Option<Winner>> {
     winners
 }
 
+fn row_children_strictly_earlier(
+    table: &Table,
+    part: &Partition,
+    row: RowId,
+    round_of: &[u32],
+    parent_round: u32,
+) -> bool {
+    for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
+        let val = part.key(row, c_idx);
+        match ty {
+            Type::Node => {
+                if round_of[val as usize] >= parent_round {
+                    return false;
+                }
+            }
+            Type::NodeList => {
+                if let Some(elems) = table.resolve_node_list(val)
+                    && elems.iter().any(|&e| round_of[e as usize] >= parent_round)
+                {
+                    return false;
+                }
+            }
+            Type::NodeOption => {
+                if let Some(Some(e)) = table.resolve_node_option(val)
+                    && round_of[e as usize] >= parent_round
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn row_cost_plain(table: &Table, part: &Partition, row: RowId, costs: &[u32]) -> Option<u32> {
     let mut sum = part.schema().cost;
     for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
         let val = part.key(row, c_idx);
-        sum = sum.saturating_add(arg_cost_plain(table, ty, val, costs)?);
+        sum = sum
+            .saturating_add(arg_cost_plain(table, ty, val, costs)?)
+            .min(u32::MAX - 1);
     }
     Some(sum)
 }
@@ -397,29 +476,42 @@ fn build_extracted(
     costs: &[u32],
     winners: &[Option<Winner>],
     visiting: &mut HashSet<u32>,
-) -> Result<ExtractedTerm, Error> {
+    budget: &mut usize,
+) -> Result<Option<ExtractedTerm>, Error> {
+    if *budget == 0 {
+        return Ok(None);
+    }
+    *budget -= 1;
     if !visiting.insert(ec) {
         return Err(Error::Unextractable { id: ec });
     }
     let winner = winners[ec as usize].ok_or(Error::Unextractable { id: ec })?;
     let res = match winner {
-        Winner::RefinedTo(target) => build_extracted(table, target, costs, winners, visiting)?,
+        Winner::RefinedTo(target) => {
+            build_extracted(table, target, costs, winners, visiting, budget)?
+        }
         Winner::Ctor(ctor, row) => {
             let part = &table.partitions[ctor.0 as usize];
             let mut children = Vec::with_capacity(part.n_keys());
+            let mut complete = true;
             for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
                 let val = part.key(row, c_idx);
-                children.push(build_extracted_arg(
-                    table, ty, val, costs, winners, visiting,
-                )?);
+                if let Some(arg) =
+                    build_extracted_arg(table, ty, val, costs, winners, visiting, budget)?
+                {
+                    children.push(arg);
+                } else {
+                    complete = false;
+                    break;
+                }
             }
-            ExtractedTerm {
+            complete.then_some(ExtractedTerm {
                 ctor,
                 row,
                 eclass: ec,
                 cost: costs[ec as usize],
                 children,
-            }
+            })
         }
     };
     visiting.remove(&ec);
@@ -433,633 +525,272 @@ fn build_extracted_arg(
     costs: &[u32],
     winners: &[Option<Winner>],
     visiting: &mut HashSet<u32>,
-) -> Result<ExtractedArg, Error> {
+    budget: &mut usize,
+) -> Result<Option<ExtractedArg>, Error> {
     match ty {
-        Type::Node => Ok(ExtractedArg::Term(Box::new(build_extracted(
-            table, val, costs, winners, visiting,
-        )?))),
+        Type::Node => Ok(
+            build_extracted(table, val, costs, winners, visiting, budget)?
+                .map(|t| ExtractedArg::Term(Box::new(t))),
+        ),
         Type::NodeList => {
             let elems = table.resolve_node_list(val).unwrap_or(&[]);
             let mut out = Vec::with_capacity(elems.len());
             for &e in elems {
-                out.push(build_extracted(table, e, costs, winners, visiting)?);
+                let Some(t) = build_extracted(table, e, costs, winners, visiting, budget)? else {
+                    return Ok(None);
+                };
+                out.push(t);
             }
-            Ok(ExtractedArg::List(out))
+            Ok(Some(ExtractedArg::List(out)))
         }
         Type::NodeOption => match table.resolve_node_option(val).flatten() {
-            Some(e) => Ok(ExtractedArg::NodeOption(Some(Box::new(build_extracted(
-                table, e, costs, winners, visiting,
-            )?)))),
-            None => Ok(ExtractedArg::NodeOption(None)),
+            Some(e) => Ok(build_extracted(table, e, costs, winners, visiting, budget)?
+                .map(|t| ExtractedArg::NodeOption(Some(Box::new(t))))),
+            None => Ok(Some(ExtractedArg::NodeOption(None))),
         },
-        Type::ScalarOption => Ok(ExtractedArg::ScalarOption(
+        Type::ScalarOption => Ok(Some(ExtractedArg::ScalarOption(
             table.resolve_scalar_option(val).flatten(),
-        )),
-        _ => Ok(ExtractedArg::Scalar(val)),
+        ))),
+        _ => Ok(Some(ExtractedArg::Scalar(val))),
     }
 }
 
-struct SsspKernels {
-    relax_0: unsafe fn(
-        base: u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
-    ) -> bool,
-    relax_1: unsafe fn(
-        base: u32,
-        k0: *const u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
-    ) -> bool,
-    relax_2: unsafe fn(
-        base: u32,
-        k0: *const u32,
-        k1: *const u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
-    ) -> bool,
-}
+mod sssp_simd {
+    use fearless_simd::{Simd, prelude::*};
 
-fn sssp_kernels() -> &'static SsspKernels {
-    static SELECTED: OnceLock<&'static SsspKernels> = OnceLock::new();
-    SELECTED.get_or_init(|| {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512cd")
-                && std::is_x86_feature_detected!("avx512bw")
-                && std::is_x86_feature_detected!("avx512vl")
-            {
-                return &sssp_x86::AVX512;
-            }
-            if std::is_x86_feature_detected!("avx2") {
-                return &sssp_x86::AVX2;
-            }
-        }
-        &SSSP_SCALAR
-    })
-}
+    #[inline(always)]
+    fn sat_add_finite<S: Simd>(simd: S, a: S::u32s, b: S::u32s) -> S::u32s {
+        let max_fin = S::u32s::splat(simd, u32::MAX - 1);
+        let sum = a + b;
+        let overflow = sum.simd_lt(a) | sum.simd_eq(S::u32s::splat(simd, u32::MAX));
+        overflow.select(max_fin, sum)
+    }
 
-static SSSP_SCALAR: SsspKernels = SsspKernels {
-    relax_0: sssp_scalar::relax_0,
-    relax_1: sssp_scalar::relax_1,
-    relax_2: sssp_scalar::relax_2,
-};
-
-mod sssp_scalar {
-    pub(super) unsafe fn relax_0(
+    #[inline(always)]
+    pub(super) fn relax_0<S: Simd>(
+        simd: S,
         base: u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
+        out_col: &[u32],
+        live: &[u8],
+        costs: &mut [u32],
     ) -> bool {
+        let lanes = S::u32s::LEN;
+        let clen = costs.len();
+        let vbase = S::u32s::splat(simd, base.min(u32::MAX - 1));
+        let vclen = S::u32s::splat(simd, clen.min(u32::MAX as usize) as u32);
+        let zero = S::u32s::splat(simd, 0);
         let mut changed = false;
-        for i in 0..len {
-            if unsafe { *live.add(i) } == 0 {
-                continue;
-            }
-            let ec = unsafe { *out_col.add(i) } as usize;
-            if ec < clen {
-                let slot = unsafe { &mut *costs.add(ec) };
-                if base < *slot {
-                    *slot = base;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    pub(super) unsafe fn relax_1(
-        base: u32,
-        k0: *const u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
-    ) -> bool {
-        let mut changed = false;
-        for i in 0..len {
-            if unsafe { *live.add(i) } == 0 {
-                continue;
-            }
-            let a = unsafe { *k0.add(i) } as usize;
-            let ec = unsafe { *out_col.add(i) } as usize;
-            if a >= clen || ec >= clen {
-                continue;
-            }
-            let ca = unsafe { *costs.add(a) };
-            if ca == u32::MAX {
-                continue;
-            }
-            let cand = base.saturating_add(ca);
-            let slot = unsafe { &mut *costs.add(ec) };
-            if cand < *slot {
-                *slot = cand;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(super) unsafe fn relax_2(
-        base: u32,
-        k0: *const u32,
-        k1: *const u32,
-        out_col: *const u32,
-        live: *const u8,
-        len: usize,
-        costs: *mut u32,
-        clen: usize,
-    ) -> bool {
-        let mut changed = false;
-        for i in 0..len {
-            if unsafe { *live.add(i) } == 0 {
-                continue;
-            }
-            let a = unsafe { *k0.add(i) } as usize;
-            let b = unsafe { *k1.add(i) } as usize;
-            let ec = unsafe { *out_col.add(i) } as usize;
-            if a >= clen || b >= clen || ec >= clen {
-                continue;
-            }
-            let ca = unsafe { *costs.add(a) };
-            let cb = unsafe { *costs.add(b) };
-            if ca == u32::MAX || cb == u32::MAX {
-                continue;
-            }
-            let cand = base.saturating_add(ca).saturating_add(cb);
-            let slot = unsafe { &mut *costs.add(ec) };
-            if cand < *slot {
-                *slot = cand;
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod sssp_x86 {
-    use std::arch::x86_64::*;
-
-    use super::{SsspKernels, sssp_scalar};
-
-    pub(super) static AVX512: SsspKernels = SsspKernels {
-        relax_0: avx512::relax_0,
-        relax_1: avx512::relax_1,
-        relax_2: avx512::relax_2,
-    };
-
-    pub(super) static AVX2: SsspKernels = SsspKernels {
-        relax_0: avx2::relax_0,
-        relax_1: avx2::relax_1,
-        relax_2: avx2::relax_2,
-    };
-
-    mod avx512 {
-        use super::*;
-
-        const LANES: usize = 16;
-
-        #[inline]
-        #[target_feature(enable = "avx512f")]
-        fn sat_add_u32(a: __m512i, b: __m512i, inf: __m512i) -> __m512i {
-            let sum = _mm512_add_epi32(a, b);
-            let overflow = _mm512_cmplt_epu32_mask(sum, a);
-            _mm512_mask_mov_epi32(sum, overflow, inf)
-        }
-
-        // Conflict-detected masked scatter of `cand < costs[ec]`, resolving same-`ec`
-        // lanes iteratively via AVX-512CD `vpconflictd` + `vptestnmd` so the minimum wins.
-        #[inline]
-        #[target_feature(enable = "avx512f,avx512cd")]
-        unsafe fn scatter_min(
-            costs: *mut u32,
-            ec: __m512i,
-            cand: __m512i,
-            mut better: u16,
-            inf: __m512i,
-        ) {
-            let conflicts = _mm512_maskz_conflict_epi32(better, ec);
-            while better != 0 {
-                let ready = _mm512_mask_testn_epi32_mask(
-                    better,
-                    conflicts,
-                    _mm512_set1_epi32(i32::from(better)),
-                );
-                unsafe { _mm512_mask_i32scatter_epi32::<4>(costs.cast(), ready, ec, cand) };
-                better &= !ready;
-                if better != 0 {
-                    let cur =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(inf, better, ec, costs.cast()) };
-                    better = _mm512_mask_cmplt_epu32_mask(better, cand, cur);
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512cd,avx512bw,avx512vl")]
-        pub(super) unsafe fn relax_0(
-            base: u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let vbase = _mm512_set1_epi32(base as i32);
-            let vclen = _mm512_set1_epi32(clen.min(i32::MAX as usize) as i32);
-            let inf = _mm512_set1_epi32(-1);
-            let zero128 = _mm_setzero_si128();
-            let mut changed = false;
-            let mut i = 0;
-
-            while i + LANES <= len {
-                let lmask =
-                    _mm_cmpneq_epi8_mask(unsafe { _mm_loadu_si128(live.add(i).cast()) }, zero128);
-                if lmask != 0 {
-                    let ec = unsafe { _mm512_loadu_si512(out_col.add(i).cast()) };
-                    let active = lmask & _mm512_cmplt_epu32_mask(ec, vclen);
-                    let old =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(inf, active, ec, costs.cast()) };
-                    let better = _mm512_mask_cmplt_epu32_mask(active, vbase, old);
-                    if better != 0 {
-                        unsafe { scatter_min(costs, ec, vbase, better, inf) };
+        let mut i = 0;
+        while i + lanes <= live.len() {
+            let live_v = S::u32s::from_fn(simd, |l| u32::from(live[i + l]));
+            let is_live = !live_v.simd_eq(zero);
+            if is_live.to_bitmask() != 0 {
+                let ecs = S::u32s::from_slice(simd, &out_col[i..i + lanes]);
+                let active = is_live & ecs.simd_lt(vclen);
+                let old = S::u32s::from_fn(simd, |l| {
+                    let e = ecs[l] as usize;
+                    if live[i + l] != 0 && e < clen {
+                        costs[e]
+                    } else {
+                        0
+                    }
+                });
+                let mut better = (active & vbase.simd_lt(old)).to_bitmask();
+                while better != 0 {
+                    let l = better.trailing_zeros() as usize;
+                    better &= better - 1;
+                    let e = ecs[l] as usize;
+                    if base < costs[e] {
+                        costs[e] = base.min(u32::MAX - 1);
                         changed = true;
                     }
                 }
-                i += LANES;
             }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_0(base, out_col.add(i), live.add(i), len - i, costs, clen)
-                };
-            }
-            changed
+            i += lanes;
         }
-
-        #[target_feature(enable = "avx512f,avx512cd,avx512bw,avx512vl")]
-        pub(super) unsafe fn relax_1(
-            base: u32,
-            k0: *const u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let vbase = _mm512_set1_epi32(base as i32);
-            let vclen = _mm512_set1_epi32(clen.min(i32::MAX as usize) as i32);
-            let inf = _mm512_set1_epi32(-1);
-            let zero128 = _mm_setzero_si128();
-            let mut changed = false;
-            let mut i = 0;
-
-            while i + LANES <= len {
-                let lmask =
-                    _mm_cmpneq_epi8_mask(unsafe { _mm_loadu_si128(live.add(i).cast()) }, zero128);
-                if lmask != 0 {
-                    let a = unsafe { _mm512_loadu_si512(k0.add(i).cast()) };
-                    let ec = unsafe { _mm512_loadu_si512(out_col.add(i).cast()) };
-                    let active = lmask
-                        & _mm512_cmplt_epu32_mask(a, vclen)
-                        & _mm512_cmplt_epu32_mask(ec, vclen);
-                    let ca =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(inf, active, a, costs.cast()) };
-                    let finite = _mm512_mask_cmpneq_epu32_mask(active, ca, inf);
-                    if finite != 0 {
-                        let cand = sat_add_u32(vbase, ca, inf);
-                        let old = unsafe {
-                            _mm512_mask_i32gather_epi32::<4>(inf, finite, ec, costs.cast())
-                        };
-                        let better = _mm512_mask_cmplt_epu32_mask(finite, cand, old);
-                        if better != 0 {
-                            unsafe { scatter_min(costs, ec, cand, better, inf) };
-                            changed = true;
-                        }
-                    }
-                }
-                i += LANES;
+        let capped = base.min(u32::MAX - 1);
+        for idx in i..live.len() {
+            if live[idx] == 0 {
+                continue;
             }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_1(
-                        base,
-                        k0.add(i),
-                        out_col.add(i),
-                        live.add(i),
-                        len - i,
-                        costs,
-                        clen,
-                    )
-                };
+            let ec = out_col[idx] as usize;
+            if ec < clen && capped < costs[ec] {
+                costs[ec] = capped;
+                changed = true;
             }
-            changed
         }
-
-        #[expect(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx512f,avx512cd,avx512bw,avx512vl")]
-        pub(super) unsafe fn relax_2(
-            base: u32,
-            k0: *const u32,
-            k1: *const u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let vbase = _mm512_set1_epi32(base as i32);
-            let vclen = _mm512_set1_epi32(clen.min(i32::MAX as usize) as i32);
-            let inf = _mm512_set1_epi32(-1);
-            let zero128 = _mm_setzero_si128();
-            let mut changed = false;
-            let mut i = 0;
-
-            while i + LANES <= len {
-                let lmask =
-                    _mm_cmpneq_epi8_mask(unsafe { _mm_loadu_si128(live.add(i).cast()) }, zero128);
-                if lmask != 0 {
-                    let a = unsafe { _mm512_loadu_si512(k0.add(i).cast()) };
-                    let b = unsafe { _mm512_loadu_si512(k1.add(i).cast()) };
-                    let ec = unsafe { _mm512_loadu_si512(out_col.add(i).cast()) };
-                    let active = lmask
-                        & _mm512_cmplt_epu32_mask(a, vclen)
-                        & _mm512_cmplt_epu32_mask(b, vclen)
-                        & _mm512_cmplt_epu32_mask(ec, vclen);
-                    let ca =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(inf, active, a, costs.cast()) };
-                    let cb =
-                        unsafe { _mm512_mask_i32gather_epi32::<4>(inf, active, b, costs.cast()) };
-                    let finite = _mm512_mask_cmpneq_epu32_mask(active, ca, inf)
-                        & _mm512_mask_cmpneq_epu32_mask(active, cb, inf);
-                    if finite != 0 {
-                        let cand = sat_add_u32(sat_add_u32(vbase, ca, inf), cb, inf);
-                        let old = unsafe {
-                            _mm512_mask_i32gather_epi32::<4>(inf, finite, ec, costs.cast())
-                        };
-                        let better = _mm512_mask_cmplt_epu32_mask(finite, cand, old);
-                        if better != 0 {
-                            unsafe { scatter_min(costs, ec, cand, better, inf) };
-                            changed = true;
-                        }
-                    }
-                }
-                i += LANES;
-            }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_2(
-                        base,
-                        k0.add(i),
-                        k1.add(i),
-                        out_col.add(i),
-                        live.add(i),
-                        len - i,
-                        costs,
-                        clen,
-                    )
-                };
-            }
-            changed
-        }
+        changed
     }
 
-    mod avx2 {
-        use super::*;
-
-        const LANES: usize = 8;
-
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn relax_0(
-            base: u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let limit = clen.min(i32::MAX as usize) as u32;
-            let mut changed = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut ecs = [0u32; LANES];
-                let mut flags = [0u8; LANES];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(out_col.add(i), ecs.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(live.add(i), flags.as_mut_ptr(), LANES);
-                }
-                if flags.iter().all(|&f| f != 0) && ecs.iter().all(|&e| e < limit) {
-                    let vec = unsafe { _mm256_loadu_si256(ecs.as_ptr().cast()) };
-                    let old = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), vec) };
-                    let mut old_arr = [0u32; LANES];
-                    unsafe { _mm256_storeu_si256(old_arr.as_mut_ptr().cast(), old) };
-                    for lane in 0..LANES {
-                        if base < old_arr[lane] {
-                            let slot = unsafe { &mut *costs.add(ecs[lane] as usize) };
-                            if base < *slot {
-                                *slot = base;
-                                changed = true;
-                            }
+    #[inline(always)]
+    pub(super) fn relax_1<S: Simd>(
+        simd: S,
+        base: u32,
+        k0: &[u32],
+        out_col: &[u32],
+        live: &[u8],
+        costs: &mut [u32],
+    ) -> bool {
+        let lanes = S::u32s::LEN;
+        let clen = costs.len();
+        let vbase = S::u32s::splat(simd, base);
+        let vinf = S::u32s::splat(simd, u32::MAX);
+        let vclen = S::u32s::splat(simd, clen.min(u32::MAX as usize) as u32);
+        let zero = S::u32s::splat(simd, 0);
+        let mut changed = false;
+        let mut i = 0;
+        while i + lanes <= live.len() {
+            let live_v = S::u32s::from_fn(simd, |l| u32::from(live[i + l]));
+            let is_live = !live_v.simd_eq(zero);
+            if is_live.to_bitmask() != 0 {
+                let a = S::u32s::from_slice(simd, &k0[i..i + lanes]);
+                let ecs = S::u32s::from_slice(simd, &out_col[i..i + lanes]);
+                let active = is_live & a.simd_lt(vclen) & ecs.simd_lt(vclen);
+                let ca = S::u32s::from_fn(simd, |l| {
+                    let idx = a[l] as usize;
+                    if live[i + l] != 0 && idx < clen {
+                        costs[idx]
+                    } else {
+                        u32::MAX
+                    }
+                });
+                let finite = active & !ca.simd_eq(vinf);
+                if finite.to_bitmask() != 0 {
+                    let cand = sat_add_finite(simd, vbase, ca);
+                    let old = S::u32s::from_fn(simd, |l| {
+                        let e = ecs[l] as usize;
+                        if live[i + l] != 0 && e < clen {
+                            costs[e]
+                        } else {
+                            0
+                        }
+                    });
+                    let mut better = (finite & cand.simd_lt(old)).to_bitmask();
+                    while better != 0 {
+                        let l = better.trailing_zeros() as usize;
+                        better &= better - 1;
+                        let e = ecs[l] as usize;
+                        let c = cand[l];
+                        if c < costs[e] {
+                            costs[e] = c;
+                            changed = true;
                         }
                     }
-                } else {
-                    changed |= unsafe {
-                        sssp_scalar::relax_0(base, out_col.add(i), live.add(i), LANES, costs, clen)
-                    };
                 }
-                i += LANES;
             }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_0(base, out_col.add(i), live.add(i), len - i, costs, clen)
-                };
-            }
-            changed
+            i += lanes;
         }
+        for idx in i..live.len() {
+            if live[idx] == 0 {
+                continue;
+            }
+            let a = k0[idx] as usize;
+            let ec = out_col[idx] as usize;
+            if a >= clen || ec >= clen {
+                continue;
+            }
+            let ca = costs[a];
+            if ca == u32::MAX {
+                continue;
+            }
+            let cand = base.saturating_add(ca).min(u32::MAX - 1);
+            if cand < costs[ec] {
+                costs[ec] = cand;
+                changed = true;
+            }
+        }
+        changed
+    }
 
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn relax_1(
-            base: u32,
-            k0: *const u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let limit = clen.min(i32::MAX as usize) as u32;
-            let mut changed = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut a_arr = [0u32; LANES];
-                let mut ecs = [0u32; LANES];
-                let mut flags = [0u8; LANES];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(k0.add(i), a_arr.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(out_col.add(i), ecs.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(live.add(i), flags.as_mut_ptr(), LANES);
-                }
-                if flags.iter().all(|&f| f != 0)
-                    && a_arr.iter().all(|&v| v < limit)
-                    && ecs.iter().all(|&e| e < limit)
-                {
-                    let va = unsafe { _mm256_loadu_si256(a_arr.as_ptr().cast()) };
-                    let vec = unsafe { _mm256_loadu_si256(ecs.as_ptr().cast()) };
-                    let ca = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), va) };
-                    let old = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), vec) };
-                    let mut ca_arr = [0u32; LANES];
-                    let mut old_arr = [0u32; LANES];
-                    unsafe {
-                        _mm256_storeu_si256(ca_arr.as_mut_ptr().cast(), ca);
-                        _mm256_storeu_si256(old_arr.as_mut_ptr().cast(), old);
+    #[inline(always)]
+    pub(super) fn relax_2<S: Simd>(
+        simd: S,
+        base: u32,
+        k0: &[u32],
+        k1: &[u32],
+        out_col: &[u32],
+        live: &[u8],
+        costs: &mut [u32],
+    ) -> bool {
+        let lanes = S::u32s::LEN;
+        let clen = costs.len();
+        let vbase = S::u32s::splat(simd, base);
+        let vinf = S::u32s::splat(simd, u32::MAX);
+        let vclen = S::u32s::splat(simd, clen.min(u32::MAX as usize) as u32);
+        let zero = S::u32s::splat(simd, 0);
+        let mut changed = false;
+        let mut i = 0;
+        while i + lanes <= live.len() {
+            let live_v = S::u32s::from_fn(simd, |l| u32::from(live[i + l]));
+            let is_live = !live_v.simd_eq(zero);
+            if is_live.to_bitmask() != 0 {
+                let a = S::u32s::from_slice(simd, &k0[i..i + lanes]);
+                let b = S::u32s::from_slice(simd, &k1[i..i + lanes]);
+                let ecs = S::u32s::from_slice(simd, &out_col[i..i + lanes]);
+                let active = is_live & a.simd_lt(vclen) & b.simd_lt(vclen) & ecs.simd_lt(vclen);
+                let ca = S::u32s::from_fn(simd, |l| {
+                    let idx = a[l] as usize;
+                    if live[i + l] != 0 && idx < clen {
+                        costs[idx]
+                    } else {
+                        u32::MAX
                     }
-                    for lane in 0..LANES {
-                        if ca_arr[lane] != u32::MAX {
-                            let cand = base.saturating_add(ca_arr[lane]);
-                            if cand < old_arr[lane] {
-                                let slot = unsafe { &mut *costs.add(ecs[lane] as usize) };
-                                if cand < *slot {
-                                    *slot = cand;
-                                    changed = true;
-                                }
-                            }
+                });
+                let cb = S::u32s::from_fn(simd, |l| {
+                    let idx = b[l] as usize;
+                    if live[i + l] != 0 && idx < clen {
+                        costs[idx]
+                    } else {
+                        u32::MAX
+                    }
+                });
+                let finite = active & !ca.simd_eq(vinf) & !cb.simd_eq(vinf);
+                if finite.to_bitmask() != 0 {
+                    let cand = sat_add_finite(simd, sat_add_finite(simd, vbase, ca), cb);
+                    let old = S::u32s::from_fn(simd, |l| {
+                        let e = ecs[l] as usize;
+                        if live[i + l] != 0 && e < clen {
+                            costs[e]
+                        } else {
+                            0
+                        }
+                    });
+                    let mut better = (finite & cand.simd_lt(old)).to_bitmask();
+                    while better != 0 {
+                        let l = better.trailing_zeros() as usize;
+                        better &= better - 1;
+                        let e = ecs[l] as usize;
+                        let c = cand[l];
+                        if c < costs[e] {
+                            costs[e] = c;
+                            changed = true;
                         }
                     }
-                } else {
-                    changed |= unsafe {
-                        sssp_scalar::relax_1(
-                            base,
-                            k0.add(i),
-                            out_col.add(i),
-                            live.add(i),
-                            LANES,
-                            costs,
-                            clen,
-                        )
-                    };
                 }
-                i += LANES;
             }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_1(
-                        base,
-                        k0.add(i),
-                        out_col.add(i),
-                        live.add(i),
-                        len - i,
-                        costs,
-                        clen,
-                    )
-                };
-            }
-            changed
+            i += lanes;
         }
-
-        #[expect(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx2")]
-        pub(super) unsafe fn relax_2(
-            base: u32,
-            k0: *const u32,
-            k1: *const u32,
-            out_col: *const u32,
-            live: *const u8,
-            len: usize,
-            costs: *mut u32,
-            clen: usize,
-        ) -> bool {
-            let limit = clen.min(i32::MAX as usize) as u32;
-            let mut changed = false;
-            let mut i = 0;
-            while i + LANES <= len {
-                let mut a_arr = [0u32; LANES];
-                let mut b_arr = [0u32; LANES];
-                let mut ecs = [0u32; LANES];
-                let mut flags = [0u8; LANES];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(k0.add(i), a_arr.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(k1.add(i), b_arr.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(out_col.add(i), ecs.as_mut_ptr(), LANES);
-                    std::ptr::copy_nonoverlapping(live.add(i), flags.as_mut_ptr(), LANES);
-                }
-                if flags.iter().all(|&f| f != 0)
-                    && a_arr.iter().all(|&v| v < limit)
-                    && b_arr.iter().all(|&v| v < limit)
-                    && ecs.iter().all(|&e| e < limit)
-                {
-                    let va = unsafe { _mm256_loadu_si256(a_arr.as_ptr().cast()) };
-                    let vb = unsafe { _mm256_loadu_si256(b_arr.as_ptr().cast()) };
-                    let vec = unsafe { _mm256_loadu_si256(ecs.as_ptr().cast()) };
-                    let ca = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), va) };
-                    let cb = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), vb) };
-                    let old = unsafe { _mm256_i32gather_epi32::<4>(costs.cast(), vec) };
-                    let mut ca_arr = [0u32; LANES];
-                    let mut cb_arr = [0u32; LANES];
-                    let mut old_arr = [0u32; LANES];
-                    unsafe {
-                        _mm256_storeu_si256(ca_arr.as_mut_ptr().cast(), ca);
-                        _mm256_storeu_si256(cb_arr.as_mut_ptr().cast(), cb);
-                        _mm256_storeu_si256(old_arr.as_mut_ptr().cast(), old);
-                    }
-                    for lane in 0..LANES {
-                        if ca_arr[lane] != u32::MAX && cb_arr[lane] != u32::MAX {
-                            let cand = base
-                                .saturating_add(ca_arr[lane])
-                                .saturating_add(cb_arr[lane]);
-                            if cand < old_arr[lane] {
-                                let slot = unsafe { &mut *costs.add(ecs[lane] as usize) };
-                                if cand < *slot {
-                                    *slot = cand;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    changed |= unsafe {
-                        sssp_scalar::relax_2(
-                            base,
-                            k0.add(i),
-                            k1.add(i),
-                            out_col.add(i),
-                            live.add(i),
-                            LANES,
-                            costs,
-                            clen,
-                        )
-                    };
-                }
-                i += LANES;
+        for idx in i..live.len() {
+            if live[idx] == 0 {
+                continue;
             }
-            if i < len {
-                changed |= unsafe {
-                    sssp_scalar::relax_2(
-                        base,
-                        k0.add(i),
-                        k1.add(i),
-                        out_col.add(i),
-                        live.add(i),
-                        len - i,
-                        costs,
-                        clen,
-                    )
-                };
+            let a = k0[idx] as usize;
+            let b = k1[idx] as usize;
+            let ec = out_col[idx] as usize;
+            if a >= clen || b >= clen || ec >= clen {
+                continue;
             }
-            changed
+            let ca = costs[a];
+            let cb = costs[b];
+            if ca == u32::MAX || cb == u32::MAX {
+                continue;
+            }
+            let cand = base.saturating_add(ca).saturating_add(cb).min(u32::MAX - 1);
+            if cand < costs[ec] {
+                costs[ec] = cand;
+                changed = true;
+            }
         }
+        changed
     }
 }

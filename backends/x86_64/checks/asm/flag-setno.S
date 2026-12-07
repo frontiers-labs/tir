@@ -15,8 +15,8 @@ _start:
     test rax, rax
     setno r8b
 
-# IR: x86_64.setno {dst = bl}
-# IR: x86_64.setno {dst = r8b}
+# IR: x86_64.setno(#asm.phys_reg("x86_64", "GPR8", 3))
+# IR: x86_64.setno(#asm.phys_reg("x86_64", "GPR8", 8))
 # ENC: [0x0F, 0x91, 0xC3]
 # ENC: [0x41, 0x0F, 0x91, 0xC0]
 # EXEC: final registers:

@@ -1,19 +1,38 @@
 //! Table-driven instruction encoding, patching and decoding.
 
-use tir::attributes::{AttributeValue, RegisterAttr};
 use tir::backend::binary::{
     decode_with, encode_with, encoded_width, patch_with, BinaryEmitError, CmpOp, DecodeField,
     DecodeFieldKind, DecodeShape, DecodeSpec, EncodeField, EncodeShape, EncodeSpec, EncodedInst,
     FieldRun, FixupTarget, Guard, PatchField,
 };
 use tir::backend::regalloc::{RegClassId, RegClassInfo};
-use tir::backend::{RegAssignment, RegClassType};
-use tir::{Context, InsertionPoint, NewOp, NewOpParts, OpHandle, Operation};
+use tir::backend::{decode_phys_view, phys_expr, RegAssignment, RegClassType};
+use tir::{Context, ExprId, ExprView, InsertionPoint, MetaEntry, NewOp, OpHandle, Operation};
 
 use super::fixtures::{ops, r, reg_class};
 
-fn phys(index: u16) -> AttributeValue {
-    AttributeValue::Register(RegisterAttr::Physical { class: r(), index })
+enum TestField {
+    Phys(u16),
+    Int(i64),
+    Str(&'static str),
+}
+
+fn test_context() -> Context {
+    let context = Context::with_default_dialects();
+    {
+        let mut reg = context.registry_mut();
+        reg.register_reg_classes(&super::fixtures::R_CLASSES);
+        reg.register_reg_classes(&NARROW_CLASSES);
+    }
+    context
+}
+
+fn field_expr(context: &Context, value: TestField) -> ExprId {
+    match value {
+        TestField::Phys(index) => phys_expr(context, (r(), index)),
+        TestField::Int(v) => context.expr(ExprView::Int(v)),
+        TestField::Str(s) => context.expr(ExprView::String(context.intern(s))),
+    }
 }
 
 const fn run(op_lo: u16, word_lo: u16, width: u16) -> FieldRun {
@@ -68,28 +87,25 @@ fn enc(op: &OpHandle, spec: &EncodeSpec) -> Result<EncodedInst, BinaryEmitError>
     encode_with(op, spec, &RegAssignment::default())
 }
 
-fn op_with(attrs: Vec<(&str, AttributeValue)>) -> (Context, tir::OpHandle) {
-    let context = Context::with_default_dialects();
-    let handle = build(&context, attrs, Vec::new());
+fn op_with(fields: Vec<(&str, TestField)>) -> (Context, tir::OpHandle) {
+    let context = test_context();
+    let handle = build(&context, fields, Vec::new());
     (context, handle)
 }
 
 fn build(
     context: &Context,
-    attrs: Vec<(&str, AttributeValue)>,
+    fields: Vec<(&str, TestField)>,
     results: Vec<tir::ValueId>,
 ) -> tir::OpHandle {
-    let attributes = attrs
+    let meta = fields
         .into_iter()
-        .map(|(name, value)| context.named_attribute(name, value))
+        .map(|(name, value)| MetaEntry {
+            name: context.intern(name),
+            value: field_expr(context, value),
+        })
         .collect();
-    let instance = NewOp::new::<ops::AddTestOp>(
-        context.clone(),
-        vec![],
-        results,
-        vec![],
-        NewOpParts { attributes },
-    );
+    let instance = NewOp::new::<ops::AddTestOp>(vec![], results, meta);
     instance.insert(context, InsertionPoint::Root)
 }
 
@@ -110,7 +126,10 @@ const LUI: EncodeSpec = EncodeSpec {
 
 #[test]
 fn encode_scatters_register_and_immediate() {
-    let (_context, op) = op_with(vec![("rd", phys(5)), ("imm", AttributeValue::Int(0x12345))]);
+    let (_context, op) = op_with(vec![
+        ("rd", TestField::Phys(5)),
+        ("imm", TestField::Int(0x12345)),
+    ]);
     let encoded = enc(&op, &LUI).unwrap();
     assert_eq!(
         encoded.bytes,
@@ -121,21 +140,20 @@ fn encode_scatters_register_and_immediate() {
 
 #[test]
 fn encode_rejects_out_of_range_and_unallocated() {
-    let (_context, op) = op_with(vec![("rd", phys(5)), ("imm", AttributeValue::Int(1048576))]);
+    let (_context, op) = op_with(vec![
+        ("rd", TestField::Phys(5)),
+        ("imm", TestField::Int(1048576)),
+    ]);
     assert!(enc(&op, &LUI).is_err());
 
     // SSA register results cannot be encoded directly.
-    let context = Context::with_default_dialects();
+    let context = test_context();
     let ty = RegClassType::new(&context, r());
     let unplaced = context.builder().create_value(ty, None).id();
-    let op = build(
-        &context,
-        vec![("imm", AttributeValue::Int(1))],
-        vec![unplaced],
-    );
+    let op = build(&context, vec![("imm", TestField::Int(1))], vec![unplaced]);
     assert!(enc(&op, &LUI).is_err());
 
-    let (_context, op) = op_with(vec![("rd", phys(5)), ("imm", AttributeValue::Int(1))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(5)), ("imm", TestField::Int(1))]);
     let encoded = enc(&op, &LUI).expect("assembly encodes");
     assert_eq!(encoded.bytes, (55u32 | (5 << 7) | (1 << 12)).to_le_bytes());
 }
@@ -162,13 +180,13 @@ const ADDI4SPN: EncodeSpec = EncodeSpec {
 
 #[test]
 fn encode_rejects_values_the_operand_constraints_exclude() {
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("imm", AttributeValue::Int(6))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("imm", TestField::Int(6))]);
     assert!(enc(&op, &ADDI4SPN).is_err());
 
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("imm", AttributeValue::Int(0))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("imm", TestField::Int(0))]);
     assert!(enc(&op, &ADDI4SPN).is_err());
 
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("imm", AttributeValue::Int(8))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("imm", TestField::Int(8))]);
     let encoded = enc(&op, &ADDI4SPN).expect("encodes");
     assert_eq!(encoded.bytes, ((1u16 << 2) | (2 << 5)).to_le_bytes());
 }
@@ -176,8 +194,8 @@ fn encode_rejects_values_the_operand_constraints_exclude() {
 #[test]
 fn encode_leaves_symbol_operand_as_fixup() {
     let (_context, op) = op_with(vec![
-        ("rd", phys(5)),
-        ("imm", AttributeValue::Str("g".into())),
+        ("rd", TestField::Phys(5)),
+        ("imm", TestField::Str("g")),
     ]);
     let encoded = enc(&op, &LUI).unwrap();
     assert_eq!(encoded.bytes, (55u32 | (5 << 7)).to_le_bytes());
@@ -219,11 +237,11 @@ const MOV_RR: EncodeSpec = EncodeSpec {
 
 #[test]
 fn encode_picks_the_shape_a_register_index_selects() {
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("rs", phys(2))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("rs", TestField::Phys(2))]);
     let encoded = enc(&op, &MOV_RR).expect("encodes");
     assert_eq!(encoded.bytes, vec![0x8b, 0xc0 | (1 << 3) | 2]);
 
-    let (_context, op) = op_with(vec![("rd", phys(9)), ("rs", phys(2))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(9)), ("rs", TestField::Phys(2))]);
     let encoded = enc(&op, &MOV_RR).expect("encodes");
     assert_eq!(encoded.bytes, vec![0x44, 0x8b, 0xc0 | (1 << 3) | 2]);
 }
@@ -278,11 +296,14 @@ const ADD_IMM: EncodeSpec = EncodeSpec {
 
 #[test]
 fn encode_picks_the_shape_an_immediate_fits() {
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("imm", AttributeValue::Int(5))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("imm", TestField::Int(5))]);
     let encoded = enc(&op, &ADD_IMM).expect("encodes");
     assert_eq!(encoded.bytes, vec![0x83, 0xc1, 5]);
 
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("imm", AttributeValue::Int(1000))]);
+    let (_context, op) = op_with(vec![
+        ("rd", TestField::Phys(1)),
+        ("imm", TestField::Int(1000)),
+    ]);
     let encoded = enc(&op, &ADD_IMM).expect("encodes");
     assert_eq!(encoded.bytes, vec![0x81, 0xc1, 0xe8, 0x03, 0, 0]);
 }
@@ -293,8 +314,8 @@ fn encode_gives_a_fixup_the_widest_shape_and_its_patch() {
     // and whether it is zero. A symbol answers "does not fit" and leaves the
     // rest unknown, which is enough to reject that shape and take the widest.
     let (_context, op) = op_with(vec![
-        ("rd", phys(1)),
-        ("imm", AttributeValue::Str("g".into())),
+        ("rd", TestField::Phys(1)),
+        ("imm", TestField::Str("g")),
     ]);
     let mut encoded = enc(&op, &ADD_IMM).expect("encodes");
     assert_eq!(encoded.bytes, vec![0x81, 0xc1, 0, 0, 0, 0]);
@@ -308,10 +329,10 @@ fn encode_gives_a_fixup_the_widest_shape_and_its_patch() {
 
 #[test]
 fn encoded_width_is_the_selected_shapes_width() {
-    let (_context, op) = op_with(vec![("rd", phys(1)), ("rs", phys(2))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(1)), ("rs", TestField::Phys(2))]);
     assert_eq!(encoded_width(&op, &MOV_RR, &RegAssignment::default()), 2);
 
-    let (_context, op) = op_with(vec![("rd", phys(9)), ("rs", phys(2))]);
+    let (_context, op) = op_with(vec![("rd", TestField::Phys(9)), ("rs", TestField::Phys(2))]);
     assert_eq!(encoded_width(&op, &MOV_RR, &RegAssignment::default()), 3);
 }
 
@@ -356,14 +377,14 @@ const TEST_IMM: EncodeSpec = EncodeSpec {
 fn a_guard_reads_the_operands_bit_pattern_not_its_spelling() {
     // -1 and 255 are one `bits<8>` pattern, so they choose the same shape —
     // the one the pattern, read as the encoding holds it, satisfies.
-    let (_context, op) = op_with(vec![("imm", AttributeValue::Int(-1))]);
+    let (_context, op) = op_with(vec![("imm", TestField::Int(-1))]);
     let signed = enc(&op, &TEST_IMM).expect("encodes");
-    let (_context, op) = op_with(vec![("imm", AttributeValue::UInt(255))]);
+    let (_context, op) = op_with(vec![("imm", TestField::Int(255))]);
     let unsigned = enc(&op, &TEST_IMM).expect("encodes");
     assert_eq!(signed.bytes, vec![0x01, 0xff]);
     assert_eq!(signed.bytes, unsigned.bytes);
 
-    let (_context, op) = op_with(vec![("imm", AttributeValue::Int(7))]);
+    let (_context, op) = op_with(vec![("imm", TestField::Int(7))]);
     let small = enc(&op, &TEST_IMM).expect("encodes");
     assert_eq!(small.bytes, vec![0x02, 0x00]);
 }
@@ -372,7 +393,7 @@ fn a_guard_reads_the_operands_bit_pattern_not_its_spelling() {
 fn a_guard_over_an_unresolved_operand_selects_no_shape() {
     // The symbol's value decides the shape, and it is not known yet: refusing
     // to encode is the only honest answer.
-    let (_context, op) = op_with(vec![("imm", AttributeValue::Str("g".into()))]);
+    let (_context, op) = op_with(vec![("imm", TestField::Str("g"))]);
     assert!(enc(&op, &TEST_IMM).is_err());
 }
 
@@ -413,17 +434,8 @@ fn patch_rejects_unrepresentable_values() {
     assert!(patch_with(&mut bytes[..2], 16, &BEQ_PATCH).is_none());
 }
 
-fn decoded_op<T: Operation>(
-    context: &Context,
-    attributes: Vec<tir::attributes::NamedAttribute>,
-) -> NewOp {
-    NewOp::new::<T>(
-        context.clone(),
-        vec![],
-        vec![],
-        vec![],
-        NewOpParts { attributes },
-    )
+fn decoded_op<T: Operation>(context: &Context, named: &[(&'static str, ExprId)]) -> NewOp {
+    tir::operation::new_op_from_named::<T>(context, named)
 }
 
 const BEQ_DECODE: DecodeSpec = DecodeSpec {
@@ -441,14 +453,18 @@ const BEQ_DECODE: DecodeSpec = DecodeSpec {
 
 #[test]
 fn decode_matches_and_gathers() {
-    let context = Context::with_default_dialects();
+    let context = test_context();
     let word = 99u32 | (5 << 15) | (1 << 8); // rs1 = 5, imm bit1 set
     let id = decode_with(&context, word, &BEQ_DECODE).expect("decodes");
     let op = context.get_op(id);
     assert_eq!(op.dialect().as_str(), "test");
     assert_eq!(op.name().as_str(), "beq");
-    assert_eq!(op.attr("rs1"), Some(phys(5)));
-    assert_eq!(op.attr("imm"), Some(AttributeValue::Int(2)));
+    assert_eq!(
+        op.field_view("rs1")
+            .and_then(|v| decode_phys_view(&context, &v)),
+        Some((r(), 5))
+    );
+    assert_eq!(op.field_view("imm"), Some(ExprView::Int(2)));
 
     assert!(decode_with(&context, word | 1 << 14, &BEQ_DECODE).is_none());
 }
@@ -470,26 +486,36 @@ const CMV_DECODE: DecodeSpec = DecodeSpec {
 
 #[test]
 fn decode_matches_a_two_byte_shape_in_the_fetch_window() {
-    let context = Context::with_default_dialects();
+    let context = test_context();
     // The high half of the word belongs to the next instruction and must not
     // take part in the match.
     let word = 0x8002u32 | (5 << 7) | (2 << 2) | (0xdead << 16);
     let id = decode_with(&context, word, &CMV_DECODE).expect("decodes");
     let op = context.get_op(id);
     assert_eq!(op.name().as_str(), "cmv");
-    assert_eq!(op.attr("rd"), Some(phys(5)));
-    assert_eq!(op.attr("rs"), Some(phys(2)));
+    assert_eq!(
+        op.field_view("rd")
+            .and_then(|v| decode_phys_view(&context, &v)),
+        Some((r(), 5))
+    );
+    assert_eq!(
+        op.field_view("rs")
+            .and_then(|v| decode_phys_view(&context, &v)),
+        Some((r(), 2))
+    );
 }
 
-static RC: RegClassInfo = reg_class("RC", "R", &[8, 9, 10, 11, 12, 13, 14, 15], 1, 0, false);
-static HOLEY: RegClassInfo = reg_class(
-    "Rholey",
-    "R",
-    &[0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    1,
-    0,
-    false,
-);
+static NARROW_CLASSES: [RegClassInfo; 2] = [
+    reg_class("RC", "R", &[8, 9, 10, 11, 12, 13, 14, 15], 1, 0, false),
+    reg_class(
+        "Rholey",
+        "R",
+        &[0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        1,
+        0,
+        false,
+    ),
+];
 
 /// A three-bit field of a class spanning `x8..x15`, like RVC `GPRC`, and one
 /// of a class with members on both sides of the field, like x86 `GPRaddrIndex`.
@@ -502,12 +528,12 @@ const NARROW_DECODE: DecodeSpec = DecodeSpec {
         fields: &[
             decoded(
                 "rc",
-                DecodeFieldKind::Register(RegClassId::new(&RC)),
+                DecodeFieldKind::Register(RegClassId::new(&NARROW_CLASSES[0])),
                 &[run(0, 0, 3)],
             ),
             decoded(
                 "rh",
-                DecodeFieldKind::Register(RegClassId::new(&HOLEY)),
+                DecodeFieldKind::Register(RegClassId::new(&NARROW_CLASSES[1])),
                 &[run(0, 3, 3)],
             ),
         ],
@@ -516,9 +542,16 @@ const NARROW_DECODE: DecodeSpec = DecodeSpec {
 
 #[test]
 fn decode_completes_a_narrow_register_field_from_its_class() {
-    let context = Context::with_default_dialects();
+    let context = test_context();
     let op = context.get_op(decode_with(&context, 1 | 4 << 3, &NARROW_DECODE).expect("decodes"));
-    let reg = |class, index| AttributeValue::Register(RegisterAttr::Physical { class, index });
-    assert_eq!(op.attr("rc"), Some(reg(RegClassId::new(&RC), 9)));
-    assert_eq!(op.attr("rh"), Some(reg(RegClassId::new(&HOLEY), 4)));
+    assert_eq!(
+        op.field_view("rc")
+            .and_then(|v| decode_phys_view(&context, &v)),
+        Some((RegClassId::new(&NARROW_CLASSES[0]), 9))
+    );
+    assert_eq!(
+        op.field_view("rh")
+            .and_then(|v| decode_phys_view(&context, &v)),
+        Some((RegClassId::new(&NARROW_CLASSES[1]), 4))
+    );
 }

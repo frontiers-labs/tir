@@ -1,90 +1,98 @@
-use std::cell::{Ref, RefCell};
+use std::cell::RefCell;
 
+use smallvec::SmallVec;
 use tir_adt::Sym;
-use tir_egglog::{Database, IndexId, NativeIdentity, Value as EggValue};
 
 use crate::{
-    BlockId, InsertionPoint, OpId, RegionId, TypeId,
-    attributes::{AttributeValue, NamedAttribute},
-    db::{
-        attribute_store,
-        keys::Keys,
-        records::{BlockRow, Defines, OperationRow, Place, Record, RegionRow, ValueRow},
-    },
-    operation::{RegionIds, ValueIds},
+    BlockId, InsertionPoint, NativeIdentity, OpId, RegionId,
+    db::{Defines, IrCache, OperationRecord, Place},
+    expr::{ExprId, ExprView, MetaEntry},
+    operation::{ExprIds, RegionIds, ValueIds},
     ty::Terms,
     value::{Use, Value, ValueId},
 };
 
-/// Read-only structural query view over the IR relations.
-///
-/// Persistent relation queries borrow the underlying database immutably using
-/// pre-registered indices.
+/// Read-only structural query view over the context's live IR store.
 #[derive(Clone, Copy)]
 pub struct IrView<'a> {
-    engine: &'a RefCell<Database>,
-    keys: &'a Keys,
+    cache: &'a RefCell<IrCache>,
     terms: &'a Terms,
 }
 
 impl<'a> IrView<'a> {
-    pub(crate) fn new(engine: &'a RefCell<Database>, keys: &'a Keys, terms: &'a Terms) -> Self {
-        Self {
-            engine,
-            keys,
-            terms,
-        }
+    pub(crate) fn new(cache: &'a RefCell<IrCache>, terms: &'a Terms) -> Self {
+        Self { cache, terms }
     }
 
-    fn database(&self) -> Ref<'_, Database> {
-        self.engine.borrow()
+    pub(crate) fn with_op<R>(&self, id: OpId, f: impl FnOnce(&OperationRecord) -> R) -> Option<R> {
+        let cache = self.cache.borrow();
+        Some(f(cache.op(id)?))
     }
 
-    fn record<R: Record>(&self, id: u32) -> Option<R> {
-        R::read(&self.database(), self.keys, id)
+    pub(crate) fn with_expr<R>(&self, id: ExprId, f: impl FnOnce(&ExprView) -> R) -> R {
+        let cache = self.cache.borrow();
+        f(cache.expr(id))
     }
 
-    fn value_record(&self, id: ValueId) -> Option<ValueRow> {
-        ValueRow::read(&self.database(), self.keys, id)
-    }
-
-    pub(crate) fn operation_kind(&self, id: OpId) -> Option<NativeIdentity> {
-        Some(self.record::<OperationRow>(id.raw())?.kind)
-    }
-
-    pub(crate) fn op_location(&self, id: OpId) -> Option<crate::parse::Span> {
-        let location = self.record::<OperationRow>(id.raw())?.location;
-        u32::try_from(location).ok().map(crate::parse::Span)
+    /// Decode a hash-consed typed expression node.
+    pub fn expr(&self, id: ExprId) -> ExprView {
+        self.cache.borrow().expr(id).clone()
     }
 
     pub fn has_operation(&self, id: OpId) -> bool {
-        self.record::<OperationRow>(id.raw()).is_some()
+        self.cache.borrow().op(id).is_some()
+    }
+
+    pub fn all_live_ops(&self) -> Vec<OpId> {
+        let cache = self.cache.borrow();
+        cache
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.as_ref().map(|_| OpId::new(i as u32)))
+            .collect()
     }
 
     pub fn has_value(&self, id: ValueId) -> bool {
-        self.value_record(id).is_some()
+        self.cache.borrow().value(id).is_some()
     }
 
     pub fn has_region(&self, id: RegionId) -> bool {
-        self.record::<RegionRow>(id.raw()).is_some()
+        self.cache.borrow().region(id).is_some()
     }
 
     pub fn has_block(&self, id: BlockId) -> bool {
-        self.record::<BlockRow>(id.raw()).is_some()
+        self.cache.borrow().block(id).is_some()
+    }
+
+    /// Returns the type-backed [`NativeIdentity`] of a live operation.
+    pub fn operation_kind(&self, id: OpId) -> Option<NativeIdentity> {
+        Some(self.cache.borrow().op(id)?.kind)
+    }
+
+    // Returns the source byte span recorded in `origin` metadata, if any.
+    #[allow(dead_code)]
+    pub(crate) fn op_location(&self, id: OpId) -> Option<crate::parse::Span> {
+        let expr_id = self.op_meta_value(id, "origin")?;
+        match self.expr(expr_id) {
+            ExprView::Int(n) => u32::try_from(n).ok().map(crate::parse::Span),
+            _ => None,
+        }
     }
 
     pub fn get_value(&self, id: ValueId) -> Value {
-        let row = self.value_record(id).expect("live value");
-        let defining = match row.def {
+        let cache = self.cache.borrow();
+        let rec = cache.value(id).expect("live value");
+        let defining = match rec.def {
             Defines::Result(op) => Some(op),
             _ => None,
         };
-        Value::new(id, TypeId::from_number(row.ty as u32), defining)
+        Value::new(id, rec.ty, defining)
     }
 
     pub fn block_of_argument(&self, id: ValueId) -> Option<BlockId> {
-        match self.value_record(id)?.def {
-            Defines::BlockArgument(block) => Some(block),
+        match self.cache.borrow().value(id)?.def {
+            Defines::BlockArg(b) => Some(b),
             _ => None,
         }
     }
@@ -94,23 +102,24 @@ impl<'a> IrView<'a> {
     }
 
     pub fn parent_block(&self, op: OpId) -> Option<BlockId> {
-        match self.record::<OperationRow>(op.raw())?.place {
-            Place::Block(block) => Some(block),
+        match self.cache.borrow().op(op)?.place {
+            Place::Block(b) => Some(b),
             _ => None,
         }
     }
 
     pub fn parent_nodes_region(&self, op: OpId) -> Option<RegionId> {
-        match self.record::<OperationRow>(op.raw())?.place {
-            Place::Graph(region) => Some(region),
+        match self.cache.borrow().op(op)?.place {
+            Place::Graph(r) => Some(r),
             _ => None,
         }
     }
 
     pub fn region_of_op(&self, op: OpId) -> Option<RegionId> {
-        match self.record::<OperationRow>(op.raw())?.place {
-            Place::Graph(region) => Some(region),
-            Place::Block(block) => self.parent_region(block),
+        let cache = self.cache.borrow();
+        match cache.op(op)?.place {
+            Place::Graph(r) => Some(r),
+            Place::Block(b) => cache.block(b)?.region,
             Place::Root => None,
         }
     }
@@ -120,277 +129,317 @@ impl<'a> IrView<'a> {
     }
 
     pub fn parent_region(&self, b: BlockId) -> Option<RegionId> {
-        self.record::<BlockRow>(b.raw())?.region
+        self.cache.borrow().block(b)?.region
     }
 
     pub(crate) fn region_parent_op(&self, r: RegionId) -> Option<OpId> {
-        self.record::<RegionRow>(r.raw())?.owner
+        self.cache.borrow().region(r)?.owner
     }
 
-    pub(crate) fn region_entry(&self, region: RegionId) -> Option<BlockId> {
-        self.record::<RegionRow>(region.raw())?.entry
+    pub(crate) fn region_entry(&self, r: RegionId) -> Option<BlockId> {
+        self.cache.borrow().region(r)?.entry
     }
 
     pub(crate) fn region_is_nodes(&self, r: RegionId) -> bool {
-        self.record::<RegionRow>(r.raw())
-            .is_some_and(|row| row.mode == "graph")
+        self.cache
+            .borrow()
+            .region(r)
+            .is_some_and(|rec| rec.is_nodes)
     }
 
-    fn indexed_operands<C: FromIterator<ValueId>>(&self, index: IndexId, owner: u32) -> C {
-        let db = self.database();
-        let keys = self.keys;
-        let owner_key = db.find(EggValue::new(owner));
-        db.listed(index, &[owner_key])
-            .map(|row| keys.operand.decode(&db, row[2]).expect("live operand"))
-            .collect()
+    /// All typed expression operands of `op` in positional slot order.
+    pub fn op_expr_operands(&self, op: OpId) -> ExprIds {
+        self.cache
+            .borrow()
+            .op(op)
+            .map(|r| r.operands.clone())
+            .unwrap_or_default()
     }
 
+    fn walk_op_operands(&self, op: OpId, mut visit: impl FnMut(&ExprView)) {
+        let cache = self.cache.borrow();
+        let Some(rec) = cache.op(op) else {
+            return;
+        };
+        for &expr in &rec.operands {
+            cache.walk_expr(expr, &mut visit);
+        }
+    }
+
+    /// All SSA [`ValueId`]s read by `op` across its typed operands (including
+    /// values nested inside `Option`, `List`, or dialect `Term` expressions).
     pub fn op_operands(&self, op: OpId) -> ValueIds {
-        self.indexed_operands(self.keys.operand_by_op, op.raw())
+        let mut out = ValueIds::new();
+        self.walk_op_operands(op, |v| {
+            if let ExprView::Val(id) = v {
+                out.push(*id);
+            }
+        });
+        out
     }
 
     pub fn op_results(&self, op: OpId) -> ValueIds {
-        self.definitions(Defines::Result(op)).into_iter().collect()
+        self.cache
+            .borrow()
+            .op(op)
+            .map(|r| r.results.iter().copied().collect())
+            .unwrap_or_default()
     }
 
-    fn definitions(&self, definition: Defines) -> Vec<ValueId> {
-        let db = self.database();
-        let keys = self.keys;
-        let Some(def_val) = definition.lookup(&db, keys) else {
+    /// All [`RegionId`]s carried by `op`'s typed operands (both direct
+    /// `ExprView::Region` operands and `List<Region>` arm lists).
+    pub fn op_regions(&self, op: OpId) -> RegionIds {
+        let mut out = RegionIds::new();
+        self.walk_op_operands(op, |v| {
+            if let ExprView::Region(id) = v {
+                out.push(*id);
+            }
+        });
+        out
+    }
+
+    /// CFG successor blocks and their operand slot indices encoded in `op`'s operands.
+    pub fn op_successors(&self, id: OpId) -> Vec<(BlockId, Vec<usize>)> {
+        let cache = self.cache.borrow();
+        let Some(rec) = cache.op(id) else {
             return Vec::new();
         };
-        db.listed(keys.value_by_def, &[def_val])
-            .filter_map(|row| {
-                keys.decode_value_spec(&db, row[2])
-                    .map(|(id, _, _)| ValueId::from_number(id))
+        let mut out = Vec::new();
+        let mut val_offset = 0usize;
+        for &expr in &rec.operands {
+            self.collect_successors(&cache, expr, &mut val_offset, &mut out);
+        }
+        out
+    }
+
+    fn collect_successors(
+        &self,
+        cache: &IrCache,
+        expr: ExprId,
+        val_offset: &mut usize,
+        out: &mut Vec<(BlockId, Vec<usize>)>,
+    ) {
+        match cache.expr(expr) {
+            ExprView::Val(_) => {
+                *val_offset += 1;
+            }
+            ExprView::Block(b) => {
+                out.push((*b, Vec::new()));
+            }
+            ExprView::Option(Some(inner)) => {
+                self.collect_successors(cache, *inner, val_offset, out);
+            }
+            ExprView::List(items) => {
+                for &item in items.iter() {
+                    self.collect_successors(cache, item, val_offset, out);
+                }
+            }
+            ExprView::Term { name, args }
+                if self.terms.symbol_text(*name) == crate::cfg::TARGET_TERM =>
+            {
+                if let Some(&first) = args.first()
+                    && let ExprView::Block(b) = cache.expr(first)
+                {
+                    let start = *val_offset;
+                    if let Some(&second) = args.get(1)
+                        && let ExprView::List(arg_items) = cache.expr(second)
+                    {
+                        for &a in arg_items.iter() {
+                            if matches!(cache.expr(a), ExprView::Val(_)) {
+                                *val_offset += 1;
+                            }
+                        }
+                    }
+                    out.push((*b, (start..*val_offset).collect()));
+                }
+            }
+            ExprView::Term { args, .. } => {
+                for &arg in args.iter() {
+                    self.collect_successors(cache, arg, val_offset, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Typed key-value metadata entries attached to `op`.
+    pub fn op_meta(&self, op: OpId) -> Vec<MetaEntry> {
+        self.cache
+            .borrow()
+            .op(op)
+            .map(|r| r.meta.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Looks up one metadata value on `op` by interned [`Sym`].
+    pub fn op_meta_sym(&self, op: OpId, name: Sym) -> Option<ExprId> {
+        let cache = self.cache.borrow();
+        cache
+            .op(op)?
+            .meta
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.value)
+    }
+
+    /// Looks up one metadata value on `op` by string key.
+    pub fn op_meta_value(&self, op: OpId, name: &str) -> Option<ExprId> {
+        let sym = self.terms.symbol_lookup(name)?;
+        self.op_meta_sym(op, sym)
+    }
+
+    /// Typed key-value metadata entries attached to block `b`.
+    pub fn block_meta(&self, b: BlockId) -> Vec<MetaEntry> {
+        self.cache
+            .borrow()
+            .block(b)
+            .map(|r| r.meta.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Looks up one metadata value on block `b` by string key.
+    pub fn block_meta_value(&self, b: BlockId, name: &str) -> Option<ExprId> {
+        let sym = self.terms.symbol_lookup(name)?;
+        let cache = self.cache.borrow();
+        cache
+            .block(b)?
+            .meta
+            .iter()
+            .find(|entry| entry.name == sym)
+            .map(|entry| entry.value)
+    }
+
+    fn values_from_ids(cache: &IrCache, ids: &[ValueId]) -> Vec<Value> {
+        ids.iter()
+            .map(|&id| {
+                let vrec = cache.value(id).expect("live value");
+                let defining = match vrec.def {
+                    Defines::Result(op) => Some(op),
+                    _ => None,
+                };
+                Value::new(id, vrec.ty, defining)
             })
             .collect()
-    }
-
-    pub fn op_regions(&self, op: OpId) -> RegionIds {
-        let db = self.database();
-        let keys = self.keys;
-        let Some(owner_val) = keys.opt_op.lookup(&db, Some(op.raw())) else {
-            return RegionIds::new();
-        };
-        db.listed(keys.region_by_owner, &[owner_val])
-            .map(|row| RegionId::new(db.find(row[0]).raw()))
-            .collect()
-    }
-
-    pub fn op_successors(&self, op: OpId) -> Vec<(BlockId, Vec<usize>)> {
-        let db = self.database();
-        let keys = self.keys;
-        let op_key = db.find(EggValue::new(op.raw()));
-        db.listed(keys.successor_by_op, &[op_key])
-            .map(|row| {
-                let edge = row[1];
-                let dest = BlockId::new(db.find(row[2]).raw());
-                let slots = db
-                    .listed(keys.successor_arg_by_edge, &[op_key, edge])
-                    .map(|arg| db.base_value::<i64>(arg[3]) as usize)
-                    .collect();
-                (dest, slots)
-            })
-            .collect()
-    }
-
-    fn declared_value(&self, id: ValueId) -> Value {
-        let ty = self.value_record(id).expect("parameter").declared;
-        Value::new(id, TypeId::from_number(ty as u32), None)
     }
 
     pub fn block_arguments(&self, block: BlockId) -> Vec<Value> {
-        self.definitions(Defines::BlockArgument(block))
-            .into_iter()
-            .map(|v| self.declared_value(v))
-            .collect()
+        let cache = self.cache.borrow();
+        cache
+            .block(block)
+            .map(|rec| Self::values_from_ids(&cache, &rec.args))
+            .unwrap_or_default()
     }
 
     pub fn region_ports(&self, region: RegionId) -> Vec<Value> {
-        self.definitions(Defines::RegionPort(region))
-            .into_iter()
-            .map(|v| self.declared_value(v))
-            .collect()
+        let cache = self.cache.borrow();
+        cache
+            .region(region)
+            .map(|rec| Self::values_from_ids(&cache, &rec.ports))
+            .unwrap_or_default()
     }
 
+    /// Typed expressions yielded by an unordered `Nodes` region.
+    pub fn region_yield_exprs(&self, region: RegionId) -> Vec<ExprId> {
+        self.cache
+            .borrow()
+            .region(region)
+            .map(|r| r.yields.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// SSA values yielded by an unordered `Nodes` region.
     pub fn region_results(&self, region: RegionId) -> Vec<ValueId> {
-        self.indexed_operands(self.keys.yield_by_region, region.raw())
-    }
-
-    fn members(&self, place: Place, index: IndexId) -> Vec<OpId> {
-        let db = self.database();
-        let keys = self.keys;
-        let Some(place_val) = place.lookup(&db, keys) else {
+        let cache = self.cache.borrow();
+        let Some(rec) = cache.region(region) else {
             return Vec::new();
         };
-        db.listed(index, &[place_val])
-            .map(|row| OpId::new(db.find(row[0]).raw()))
-            .collect()
+        let mut out: SmallVec<[ValueId; 4]> = SmallVec::new();
+        for &expr in &rec.yields {
+            cache.collect_expr_values(expr, &mut out);
+        }
+        out.into_vec()
+    }
+
+    pub fn block_len(&self, block: BlockId) -> usize {
+        self.cache.borrow().block(block).map_or(0, |r| r.ops.len())
     }
 
     pub fn block_ops(&self, block: BlockId) -> Vec<OpId> {
-        self.members(Place::Block(block), self.keys.op_by_place_pos)
+        self.cache
+            .borrow()
+            .block(block)
+            .map(|r| r.ops.clone())
+            .unwrap_or_default()
     }
 
     pub fn region_ops(&self, region: RegionId) -> Vec<OpId> {
-        self.members(Place::Graph(region), self.keys.op_by_place_display)
-    }
-
-    pub(crate) fn graph_op_count(&self, region: RegionId) -> usize {
-        let db = self.database();
-        let keys = self.keys;
-        let Some(place_val) = Place::Graph(region).lookup(&db, keys) else {
-            return 0;
+        let cache = self.cache.borrow();
+        let Some(rec) = cache.region(region) else {
+            return Vec::new();
         };
-        db.listed_len(keys.op_by_place_display, &[place_val])
+        if !rec.is_nodes {
+            return Vec::new();
+        }
+        rec.members.iter().copied().map(OpId::new).collect()
     }
 
     pub fn region_blocks(&self, region: RegionId) -> Vec<BlockId> {
-        let db = self.database();
-        let keys = self.keys;
-        let Some(reg_val) = keys.opt_region.lookup(&db, Some(region.raw())) else {
+        let cache = self.cache.borrow();
+        let Some(rec) = cache.region(region) else {
             return Vec::new();
         };
-        db.listed(keys.block_by_region, &[reg_val])
-            .map(|row| BlockId::new(db.find(row[0]).raw()))
-            .collect()
+        if rec.is_nodes {
+            return Vec::new();
+        }
+        rec.members.iter().copied().map(BlockId::new).collect()
     }
 
     pub fn insertion_point(&self, op: OpId) -> InsertionPoint {
-        if let Some(region) = self.parent_nodes_region(op) {
-            return InsertionPoint::Region(region);
-        }
-        match self.parent_block(op) {
-            Some(block) => InsertionPoint::Block {
-                block,
-                position: self
-                    .block_ops(block)
-                    .iter()
-                    .take_while(|&&held| held != op)
-                    .count(),
-            },
-            None => InsertionPoint::Root,
+        let cache = self.cache.borrow();
+        match cache.op(op).map(|r| r.place) {
+            Some(Place::Graph(region)) => InsertionPoint::Region(region),
+            Some(Place::Block(block)) => {
+                let position = cache
+                    .block(block)
+                    .map_or(0, |b| b.ops.iter().take_while(|&&held| held != op).count());
+                InsertionPoint::Block { block, position }
+            }
+            _ => InsertionPoint::Root,
         }
     }
 
     pub fn uses_of(&self, value: ValueId) -> Vec<Use> {
-        let db = self.database();
-        let keys = self.keys;
-        keys.operand
-            .classes(&db, value)
-            .into_iter()
-            .flat_map(|class| {
-                db.listed(keys.operand_by_expr, &[class])
-                    .map(|row| {
-                        Use::new(
-                            OpId::new(db.find(row[0]).raw()),
-                            db.base_value::<i64>(row[1]) as usize,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        self.cache
+            .borrow()
+            .val_uses
+            .get(&value)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
     }
 
     pub fn users_of(&self, value: ValueId) -> Vec<OpId> {
-        self.uses_of(value)
-            .into_iter()
-            .map(|r#use| r#use.op)
-            .collect()
+        self.uses_of(value).into_iter().map(|u| u.op).collect()
     }
 
     pub fn use_count(&self, value: ValueId) -> usize {
-        self.uses_of(value).len()
+        self.cache
+            .borrow()
+            .val_uses
+            .get(&value)
+            .map_or(0, SmallVec::len)
     }
 
     pub fn is_used(&self, value: ValueId) -> bool {
-        let db = self.database();
-        let keys = self.keys;
-        keys.operand
-            .classes(&db, value)
-            .into_iter()
-            .any(|class| db.listed_len(keys.operand_by_expr, &[class]) > 0)
+        self.use_count(value) > 0
     }
 
     pub fn result_uses(&self, value: ValueId) -> Vec<(RegionId, usize)> {
-        let db = self.database();
-        let keys = self.keys;
-        keys.operand
-            .classes(&db, value)
-            .into_iter()
-            .flat_map(|class| {
-                db.listed(keys.yield_by_expr, &[class])
-                    .map(|row| {
-                        (
-                            RegionId::new(db.find(row[0]).raw()),
-                            db.base_value::<i64>(row[1]) as usize,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    fn attributes(&self, owner: Option<EggValue>) -> Vec<NamedAttribute> {
-        let Some(owner) = owner else {
-            return Vec::new();
-        };
-        let raw: Vec<(String, AttributeValue)> = {
-            let db = self.database();
-            let keys = self.keys;
-            db.listed(keys.attribute_by_owner, &[owner])
-                .map(|row| {
-                    (
-                        db.base_value::<String>(row[1]),
-                        (*attribute_store::get(&db, row[2])).clone(),
-                    )
-                })
-                .collect()
-        };
-        let terms = self.terms;
-        raw.into_iter()
-            .map(|(name, value)| NamedAttribute::new(terms.intern_symbol(&name), value))
-            .collect()
-    }
-
-    pub fn op_attributes(&self, op: OpId) -> Vec<NamedAttribute> {
-        let owner = self.keys.attr_owner_op.lookup(&self.database(), op.raw());
-        self.attributes(owner)
-    }
-
-    pub fn block_attributes(&self, b: BlockId) -> Vec<NamedAttribute> {
-        let owner = self.keys.attr_owner_block.lookup(&self.database(), b.raw());
-        self.attributes(owner)
-    }
-
-    pub(crate) fn op_attr_sym(&self, op: OpId, name: Sym) -> Option<AttributeValue> {
-        let name = self.terms.symbol_text(name);
-        self.with_attr(op, &name, Clone::clone)
-    }
-
-    pub fn block_attr(&self, b: BlockId, name: &str) -> Option<AttributeValue> {
-        let db = self.database();
-        let keys = self.keys;
-        let owner = keys.attr_owner_block.lookup(&db, b.raw())?;
-        let handle = db.lookup(keys.attribute_table, &[owner, db.base(name.to_owned())])?;
-        Some((*attribute_store::get(&db, handle)).clone())
-    }
-
-    pub fn with_attr<R>(
-        &self,
-        op: OpId,
-        name: &str,
-        read: impl FnOnce(&AttributeValue) -> R,
-    ) -> Option<R> {
-        let value = {
-            let db = self.database();
-            let keys = self.keys;
-            let owner = keys.attr_owner_op.lookup(&db, op.raw())?;
-            let handle = db.lookup(keys.attribute_table, &[owner, db.base(name.to_owned())])?;
-            attribute_store::get(&db, handle)
-        };
-        Some(read(&value))
+        self.cache
+            .borrow()
+            .yield_uses
+            .get(&value)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
     }
 
     pub fn values_among(&self, ids: &[ValueId]) -> ValueIds {
@@ -402,11 +451,13 @@ impl<'a> IrView<'a> {
     }
 
     fn filter_states(&self, ids: &[ValueId], states: bool) -> ValueIds {
+        let cache = self.cache.borrow();
         ids.iter()
             .copied()
             .filter(|id| {
-                self.has_value(*id)
-                    && crate::builtin::StateType::view(self.get_value(*id).ty()).is_some() == states
+                cache
+                    .value(*id)
+                    .is_some_and(|v| crate::builtin::StateType::view(v.ty).is_some() == states)
             })
             .collect()
     }

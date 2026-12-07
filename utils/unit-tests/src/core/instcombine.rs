@@ -9,42 +9,46 @@ use super::fixtures;
 // orders, so whichever runs first the pass has met labels the next one
 // needs, in an order that function would not have met them in.
 const SHARED_LABELS: [&str; 4] = [
-    r#"  %f0 = func.func @telescope(%x: !i32, %y: !i32, %z: !i32) -> !i32 {
-    %a = subi %x, %y : !i32
-    %b = subi %y, %z : !i32
-    %result = addi %a, %b : !i32
-    func.return %result
-  }
+    r#"  %f0 = func.func("telescope", !i32, {
+  ^bb0(%x: !i32, %y: !i32, %z: !i32):
+    %a = builtin.subi(%x, %y, none, none) : !i32
+    %b = builtin.subi(%y, %z, none, none) : !i32
+    %result = builtin.addi(%a, %b, none, none) : !i32
+    func.return(some(%result), [])
+  }) : !fn<(!i32, !i32, !i32) -> !i32>
 "#,
-    r#"  %f1 = func.func @scaled(%x: !i64, %y: !i64) -> !i64 {
-    %one = constant {value = 1} : !i64
-    %four = constant {value = 4} : !i64
-    %scale = muli %one, %four : !i64
-    %wide = muli %x, %scale : !i64
-    %sum = addi %wide, %y : !i64
-    %back = subi %sum, %y : !i64
-    func.return %back
-  }
+    r#"  %f1 = func.func("scaled", !i64, {
+  ^bb0(%x: !i64, %y: !i64):
+    %one = builtin.constant(1) : !i64
+    %four = builtin.constant(4) : !i64
+    %scale = builtin.muli(%one, %four) : !i64
+    %wide = builtin.muli(%x, %scale) : !i64
+    %sum = builtin.addi(%wide, %y, none, none) : !i64
+    %back = builtin.subi(%sum, %y, none, none) : !i64
+    func.return(some(%back), [])
+  }) : !fn<(!i64, !i64) -> !i64>
 "#,
-    r#"  %f2 = func.func @mixed(%x: !i32, %w: !i64) -> !i32 {
-    %narrow = trunci %w : !i32
-    %again = trunci %w : !i32
-    %sum = addi %narrow, %x : !i32
-    %swapped = addi %x, %again : !i32
-    %both = muli %sum, %swapped : !i32
-    %zero = constant {value = 0} : !i32
-    %kept = addi %both, %zero : !i32
-    func.return %kept
-  }
+    r#"  %f2 = func.func("mixed", !i32, {
+  ^bb0(%x: !i32, %w: !i64):
+    %narrow = builtin.trunci(%w) : !i32
+    %again = builtin.trunci(%w) : !i32
+    %sum = builtin.addi(%narrow, %x, none, none) : !i32
+    %swapped = builtin.addi(%x, %again, none, none) : !i32
+    %both = builtin.muli(%sum, %swapped) : !i32
+    %zero = builtin.constant(0) : !i32
+    %kept = builtin.addi(%both, %zero, none, none) : !i32
+    func.return(some(%kept), [])
+  }) : !fn<(!i32, !i64) -> !i32>
 "#,
-    r#"  %f3 = func.func @masked(%x: !i8, %y: !i8) -> !i8 {
-    %both = andi %x, %y : !i8
-    %either = ori %x, %y : !i8
-    %diff = xori %both, %either : !i8
-    %sum = addi %diff, %both : !i8
-    %back = subi %sum, %both : !i8
-    func.return %back
-  }
+    r#"  %f3 = func.func("masked", !i8, {
+  ^bb0(%x: !i8, %y: !i8):
+    %both = builtin.andi(%x, %y) : !i8
+    %either = builtin.ori(%x, %y) : !i8
+    %diff = builtin.xori(%both, %either) : !i8
+    %sum = builtin.addi(%diff, %both, none, none) : !i8
+    %back = builtin.subi(%sum, %both, none, none) : !i8
+    func.return(some(%back), [])
+  }) : !fn<(!i8, !i8) -> !i8>
 "#,
 ];
 

@@ -6,26 +6,28 @@
 // instead. Before the operand carried its alignment, `ldr` bound the 6 and the
 // encoding silently dropped it to 0.
 
-module {
-  %fn_aligned = func.func @aligned(%0: !ptr.p<!i64>) -> !i64 {
-    %1 = constant {value = 8} : !i64
-    %2 = ptr.ptradd %0, %1 : !ptr.p<!i64>
-    %3 = ptr.load %2 : !i64
-    func.return %3
-  }
+builtin.module({
+  %fn_aligned = func.func("aligned", !i64, {
+    ^bb0(%0: !ptr.p<!i64>):
+    %1 = builtin.constant(8) : !i64
+    %2 = ptr.ptradd(%0, %1) : !ptr.p<!i64>
+    %3 = ptr.load(%2, false) : !i64
+    func.return(some(%3), [])
+  }) : !fn<(!ptr.p<!i64>) -> !i64>
 
-  %fn_misaligned = func.func @misaligned(%0: !ptr.p<!i64>) -> !i64 {
-    %1 = constant {value = 6} : !i64
-    %2 = ptr.ptradd %0, %1 : !ptr.p<!i64>
-    %3 = ptr.load %2 : !i64
-    func.return %3
-  }
-  module_end
-}
+  %fn_misaligned = func.func("misaligned", !i64, {
+    ^bb0(%0: !ptr.p<!i64>):
+    %1 = builtin.constant(6) : !i64
+    %2 = ptr.ptradd(%0, %1) : !ptr.p<!i64>
+    %3 = ptr.load(%2, false) : !i64
+    func.return(some(%3), [])
+  }) : !fn<(!ptr.p<!i64>) -> !i64>
+  builtin.module_end
+})
 
-// CHECK: func.func @aligned(
-// CHECK: %{{[0-9]+}} = arm64.load_doubleword %{{[0-9]+}} {imm = 8} : !arm64.GPR
+// CHECK: func.func("aligned",
+// CHECK: %{{[0-9]+}} = arm64.load_doubleword(%{{[0-9]+}}, 8) : !arm64.GPR
 
-// CHECK: func.func @misaligned(
-// CHECK-NOT: arm64.load_doubleword {
-// CHECK: %{{[0-9]+}} = arm64.load_doubleword_unscaled %{{[0-9]+}} {imm = 6} : !arm64.GPR
+// CHECK: func.func("misaligned",
+// CHECK-NOT: arm64.load_doubleword({)
+// CHECK: %{{[0-9]+}} = arm64.load_doubleword_unscaled(%{{[0-9]+}}, 6) : !arm64.GPR

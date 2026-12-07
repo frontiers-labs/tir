@@ -3,20 +3,25 @@
 // Two functions may share a name as long as their argument types differ; each
 // call resolves to the overload matching its operand types.
 
-module {
-  %fn_i = func.func @f(%0: !i32) -> !i32 {
-    func.return %0
-  }
-  %fn_d = func.func @f(%1: !f64) -> !f64 {
-    func.return %1
-  }
-  %fn_caller = func.func @caller(%2: !i32, %3: !f64) -> !f64 {
-    %4 = func.call %fn_i(%2 : !i32) -> !i32
-    %5 = func.call %fn_d(%3 : !f64) -> !f64
-    func.return %5
-  }
-  module_end
-}
+builtin.module({
+  %fn_i = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    func.return(some(%0), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_d = func.func("f", !f64, {
+    ^bb0(%1: !f64):
+    func.return(some(%1), [])
+  }) : !fn<(!f64) -> !f64>
+  %fn_caller = func.func("caller", !f64, {
+    ^bb0(%2: !i32, %3: !f64):
+    %4 = func.call(%fn_i, %2, []) : !i32
+    %5 = func.call(%fn_d, %3, []) : !f64
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !f64) -> !f64>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @f(%{{[0-9]+}}: !i32) -> !i32 {
-// CHECK: %{{[0-9]+}} = func.func @f(%{{[0-9]+}}: !f64) -> !f64 {
+// CHECK: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32):
+// CHECK: %{{[0-9]+}} = func.func("f", !f64, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !f64):

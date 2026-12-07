@@ -3,12 +3,8 @@
 ; A switch is one branch on its value: each case and the default is an edge
 ; entered on the phi values it names, however many edges reach one block.
 
-; CHECK: func.func @choose
-; CHECK: cfg.switch %{{[0-9]+}} : !i32, [
-; CHECK-NEXT: default: ^bb1(%{{[0-9]+}} : !i32),
-; CHECK-NEXT: 0: ^bb1(%{{[0-9]+}} : !i32),
-; CHECK-NEXT: -1: ^bb1(%{{[0-9]+}} : !i32)
-; CHECK-NEXT: ]
+; CHECK: func.func("choose",
+; CHECK: cfg.switch(%{{[0-9]+}}, #cfg.target(^bb1, [%{{[0-9]+}}]), [0, 4294967295], [#cfg.target(^bb1, [%{{[0-9]+}}]), #cfg.target(^bb1, [%{{[0-9]+}}])])
 
 define i32 @choose(i32 %x) {
 entry.loop:

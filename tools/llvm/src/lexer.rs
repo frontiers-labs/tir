@@ -4,13 +4,9 @@
 //! classify is dropped, which keeps unsupported top-level lines (metadata,
 //! attribute groups, target triples) from aborting the lex.
 
-use chumsky::span::SimpleSpan;
 use logos::Logos;
 
-pub type Span = SimpleSpan;
-pub type Spanned<'src> = (Token<'src>, Span);
-
-#[derive(Logos, Debug, Clone, PartialEq)]
+#[derive(Logos, Debug, Clone, Copy, PartialEq)]
 #[logos(skip r"[ \t\r]+")]
 // `;`/`//` comments and string literals are dropped. `allow_greedy` silences
 // logos' scan-to-end warning; clippy then sees the repeated meta as duplicated,
@@ -70,9 +66,38 @@ pub enum Token<'src> {
     Ident(&'src str),
 }
 
-pub fn lex(src: &str) -> Vec<Spanned<'_>> {
-    Token::lexer(src)
-        .spanned()
-        .filter_map(|(tok, span)| tok.ok().map(|t| (t, SimpleSpan::from(span))))
-        .collect()
+fn is_paren_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "range" | "captures" | "initializes" | "dereferenceable" | "dereferenceable_or_null"
+    )
+}
+
+pub fn lex(src: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::with_capacity(src.len() / 5);
+    let mut lexer = Token::lexer(src).filter_map(Result::ok).peekable();
+    while let Some(tok) = lexer.next() {
+        if let Token::Ident(name) = tok
+            && is_paren_attr(name)
+            && matches!(lexer.peek(), Some(Token::LParen))
+        {
+            let _ = lexer.next();
+            let mut depth = 1u32;
+            for inner in lexer.by_ref() {
+                match inner {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        tokens.push(tok);
+    }
+    tokens
 }

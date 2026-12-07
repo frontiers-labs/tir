@@ -22,23 +22,23 @@ alu32:
 	imul eax, ebx
 	imul r8d, r9d
 
-# CHECK:      asm.symbol {name = "alu32"}
-# CHECK-NEXT: x86_64.add32 {dst = eax, src = ebx}
-# CHECK-NEXT: x86_64.sub32 {dst = ecx, src = edx}
-# CHECK-NEXT: x86_64.and32 {dst = esi, src = edi}
-# CHECK-NEXT: x86_64.or32 {dst = ebp, src = esp}
-# CHECK-NEXT: x86_64.xor32 {dst = eax, src = eax}
-# CHECK-NEXT: x86_64.mov32 {dst = ebx, src = ecx}
-# CHECK-NEXT: x86_64.add_imm32 {dst = eax, imm = 42}
-# CHECK-NEXT: x86_64.and_imm32 {dst = ecx, imm = 255}
-# CHECK-NEXT: x86_64.or_imm32 {dst = edx, imm = 1}
-# CHECK-NEXT: x86_64.xor_imm32 {dst = esi, imm = 7}
-# CHECK-NEXT: x86_64.mov_imm32 {dst = edi, imm = 100}
-# CHECK-NEXT: x86_64.shl32 {dst = eax, imm = 3}
-# CHECK-NEXT: x86_64.shr32 {dst = ebx, imm = 1}
-# CHECK-NEXT: x86_64.sar32 {dst = ecx, imm = 31}
-# CHECK-NEXT: x86_64.add32 {dst = r8d, src = r9d}
-# CHECK-NEXT: x86_64.mov32 {dst = r15d, src = r10d}
-# CHECK-NEXT: x86_64.add_imm32 {dst = r12d, imm = 42}
-# CHECK-NEXT: x86_64.imul32 {dst = eax, src = ebx}
-# CHECK-NEXT: x86_64.imul32 {dst = r8d, src = r9d}
+# CHECK:      asm.symbol("alu32", {
+# CHECK-NEXT: x86_64.add32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
+# CHECK-NEXT: x86_64.sub32(#asm.phys_reg("x86_64", "GPR32", 1), #asm.phys_reg("x86_64", "GPR32", 2))
+# CHECK-NEXT: x86_64.and32(#asm.phys_reg("x86_64", "GPR32", 6), #asm.phys_reg("x86_64", "GPR32", 7))
+# CHECK-NEXT: x86_64.or32(#asm.phys_reg("x86_64", "GPR32", 5), #asm.phys_reg("x86_64", "GPR32", 4))
+# CHECK-NEXT: x86_64.xor32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 0))
+# CHECK-NEXT: x86_64.mov32(#asm.phys_reg("x86_64", "GPR32", 3), #asm.phys_reg("x86_64", "GPR32", 1))
+# CHECK-NEXT: x86_64.add_imm32(#asm.phys_reg("x86_64", "GPR32", 0), 42)
+# CHECK-NEXT: x86_64.and_imm32(#asm.phys_reg("x86_64", "GPR32", 1), 255)
+# CHECK-NEXT: x86_64.or_imm32(#asm.phys_reg("x86_64", "GPR32", 2), 1)
+# CHECK-NEXT: x86_64.xor_imm32(#asm.phys_reg("x86_64", "GPR32", 6), 7)
+# CHECK-NEXT: x86_64.mov_imm32(#asm.phys_reg("x86_64", "GPR32", 7), 100)
+# CHECK-NEXT: x86_64.shl32(#asm.phys_reg("x86_64", "GPR32", 0), 3)
+# CHECK-NEXT: x86_64.shr32(#asm.phys_reg("x86_64", "GPR32", 3), 1)
+# CHECK-NEXT: x86_64.sar32(#asm.phys_reg("x86_64", "GPR32", 1), 31)
+# CHECK-NEXT: x86_64.add32(#asm.phys_reg("x86_64", "GPR32", 8), #asm.phys_reg("x86_64", "GPR32", 9))
+# CHECK-NEXT: x86_64.mov32(#asm.phys_reg("x86_64", "GPR32", 15), #asm.phys_reg("x86_64", "GPR32", 10))
+# CHECK-NEXT: x86_64.add_imm32(#asm.phys_reg("x86_64", "GPR32", 12), 42)
+# CHECK-NEXT: x86_64.imul32(#asm.phys_reg("x86_64", "GPR32", 0), #asm.phys_reg("x86_64", "GPR32", 3))
+# CHECK-NEXT: x86_64.imul32(#asm.phys_reg("x86_64", "GPR32", 8), #asm.phys_reg("x86_64", "GPR32", 9))

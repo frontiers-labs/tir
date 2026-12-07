@@ -1,15 +1,17 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_add = func.func @add(%0: !i32, %1: !i32) -> !i32 {
-    func.return %0
-  }
-  module_end
-}
+builtin.module({
+  %fn_add = func.func("add", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    func.return(some(%0), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @add(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32) -> !i32 {
-// CHECK-NEXT: func.return %{{[0-9]+}}
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("add", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

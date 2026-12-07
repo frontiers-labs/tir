@@ -387,7 +387,7 @@ impl<T: Eq + Hash + Clone> Interner<T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContainerInterner {
     values: Vec<Vec<u32>>,
-    index: HashMap<Vec<u32>, u32>,
+    index: HashMap<Vec<u32>, u32, tir_adt::FxBuildHasher>,
 }
 
 impl ContainerInterner {

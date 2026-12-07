@@ -4,22 +4,32 @@
 // bounds and the carried ports, and its parser puts back the comparison, the
 // increment and the exit values the shape pins, which --verify then checks.
 
-module {
-  %fn_main = func.func @main(%0: !i32, %1: !i32, %2: !i32) -> !i32 {
-    %3 = constant {value = 0} : !i32
-    %4, %5 = scf.for %6 = %0 to %1 step %2 (%7 = %3) {
-      %8 = constant {value = 1} : !i32
-      %9 = addi %7, %8 : !i32
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    ^bb0(%0: !i32, %1: !i32, %2: !i32):
+    %3 = builtin.constant(0) : !i32
+    %4, %5 = scf.for(%0, %1, %2, %3, {
+      (%6: !i32, %7: !i32):
+      %8 = builtin.constant(1) : !i32
+      %9 = builtin.addi(%7, %8, none, none) : !i32
       -> %9
-    }
-    func.return %5
-  }
-  module_end
-}
+    }) : (!i32, !i32)
+    func.return(some(%5), [])
+  }) : !fn<(!i32, !i32, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: %[[I:[0-9]+]], %[[R:[0-9]+]] = scf.for %[[C:[0-9]+]] = %{{[0-9]+}} to %{{[0-9]+}} step %{{[0-9]+}} (%[[A:[0-9]+]] = %{{[0-9]+}}) {
-// CHECK-NEXT: %[[ONE:[0-9]+]] = constant {value = 1} : !i32
-// CHECK-NEXT: %[[N:[0-9]+]] = addi %[[A]], %[[ONE]] : !i32
-// CHECK-NEXT: -> %[[N]]
-// CHECK-NEXT: }
-// CHECK-NEXT: func.return %[[R]]
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(0) : !i32
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = scf.for(%{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32, %{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(1) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, none, none) : !i32
+// CHECK-NEXT: -> %{{[0-9]+}}
+// CHECK-NEXT: }) : (!i32, !i32)
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !i32, !i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

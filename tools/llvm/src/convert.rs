@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 use tir::BlockHandle;
 
-use tir::attributes::{AttributeValue, Predicate};
-use tir::builtin::{self, FloatType, FnType, IntegerType, UnitType, VarArgsType, ops as bops};
-use tir::cfg::ops as cbops;
+use tir::builtin::{
+    self, FloatType, FnType, IntegerType, Predicate, UnitType, VarArgsType, ops as bops,
+};
+use tir::cfg::{ops as cbops, target_expr};
 use tir::fp::{self, BinaryOp};
 use tir::func::ops as func_ops;
 use tir::ptr::{PtrType, ops as pops};
-use tir::{Context, Operand, Operation, TypeId, ValueId};
+use tir::{Context, ExprId, ExprView, InsertionPoint, Operation, RegionHandle, TypeId, ValueId};
 
 use crate::ast::{self, BinOp, CastOp, Inst, Type};
 use crate::error::Error;
@@ -22,23 +23,26 @@ use crate::error::Error;
 pub fn import(
     context: &Context,
     module: &ast::Module,
-    data_layout: Option<&AttributeValue>,
-    target_env: Option<&AttributeValue>,
+    data_layout: Option<ExprId>,
+    target_env: Option<ExprId>,
 ) -> Result<builtin::ModuleOp, Error> {
-    let mut m = bops::module(context, None);
+    let mod_region = RegionHandle::create(context);
+    let mod_entry = BlockHandle::create(context, vec![]);
+    mod_region.add_block(mod_entry.id());
+    let mut m = bops::ModuleOpBuilder::new(context).region(mod_region.id());
     if let Some(spec) = data_layout {
-        m = m.attr(tir::LAYOUT_SPEC, spec.clone());
+        m = m.meta(tir::LAYOUT_SPEC, spec);
     }
     if let Some(env) = target_env {
-        m = m.attr(tir::TARGET_ENV, env.clone());
+        m = m.meta(tir::TARGET_ENV, env);
     }
-    let m = m.build();
+    let m = m.build(InsertionPoint::Root);
     let builder = m.body();
     let mut callees = Callees::new(builder.clone());
     let layout = Layout {
         named: module.named_types.iter().cloned().collect(),
         pointer_width: data_layout
-            .and_then(|layout| tir::DataLayout::from_value(context, layout))
+            .and_then(|layout| tir::DataLayout::from_expr(context, layout))
             .and_then(|layout| layout.pointer_size())
             .unwrap_or(64),
     };
@@ -88,21 +92,22 @@ pub fn import(
             .enumerate()
             .filter_map(|(index, param)| param.noundef.then_some(index))
             .collect::<Vec<_>>();
-        let mut op = func_ops::func(
-            context,
-            func.name.as_str(),
-            ret_ty,
-            FnType::new(context, &parameters, ret_ty),
-            Some(region.id()),
-        )
-        .defined_arguments(&defined_args);
-        if let Some(signed) = func.signed_return_extension {
-            op = op.attr(
-                "return_extend_signed",
-                tir::attributes::AttributeValue::Bool(signed),
-            );
+        let mut op = func_ops::FuncOpBuilder::new(context)
+            .str(func.name.as_str())
+            .ty(ret_ty)
+            .region(region.id())
+            .result_type(FnType::new(context, &parameters, ret_ty));
+        if !defined_args.is_empty() {
+            let vals: Box<[ExprId]> = defined_args
+                .iter()
+                .map(|&i| context.expr(ExprView::Int(i as i64)))
+                .collect();
+            op = op.meta("defined_args", context.expr(ExprView::List(vals)));
         }
-        let op = op.at(builder.end()).build();
+        if let Some(signed) = func.signed_return_extension {
+            op = op.meta("return_extend_signed", context.expr(ExprView::Bool(signed)));
+        }
+        let op = op.build(builder.end());
         callees.define(&func.name, op.fn_value());
         prepared.push((func, region, entry_args));
     }
@@ -118,7 +123,7 @@ pub fn import(
             &function_types,
         )?;
     }
-    bops::module_end(context).at(builder.end()).build();
+    bops::module_end(context).build(builder.end());
     Ok(m)
 }
 
@@ -146,11 +151,8 @@ impl Callees {
         if let Some(&value) = self.by_name.get(name) {
             return value;
         }
-        let declaration = tir::func::declare_op(context, name, ret, args);
+        let declaration = tir::func::declare_op(context, name, ret, args, self.module_body.end());
         let value = declaration.fn_value();
-        context
-            .builder()
-            .insert(self.module_body.end(), declaration.id());
         self.by_name.insert(name.to_string(), value);
         value
     }
@@ -206,57 +208,58 @@ fn lower_globals(
             ast::GlobalInitializer::Symbols(symbols) => {
                 let pointer_bytes = u64::from(layout.pointer_width / 8);
                 let bytes = vec![0; size as usize];
-                let relocations = symbols
+                let reloc_ctor = context.intern("builtin.reloc");
+                let relocations: Box<[ExprId]> = symbols
                     .iter()
                     .enumerate()
                     .map(|(index, symbol)| {
-                        AttributeValue::Dict(Box::new(std::collections::BTreeMap::from([
-                            (
-                                "offset".into(),
-                                AttributeValue::UInt(index as u64 * pointer_bytes),
-                            ),
-                            ("symbol".into(), AttributeValue::Str(symbol.clone().into())),
-                            ("addend".into(), AttributeValue::Int(0)),
-                            ("width".into(), AttributeValue::UInt(pointer_bytes)),
-                        ])))
+                        let sym = context.intern(symbol);
+                        context.expr(ExprView::Term {
+                            name: reloc_ctor,
+                            args: Box::new([
+                                context.expr(ExprView::Int((index as u64 * pointer_bytes) as i64)),
+                                context.expr(ExprView::String(sym)),
+                                context.expr(ExprView::Int(0)),
+                                context.expr(ExprView::Int(pointer_bytes as i64)),
+                            ]),
+                        })
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
                 bops::global_bytes(context, &global.name, bytes, global.align)
-                    .attr("relocations", AttributeValue::Array(relocations.into()))
+                    .meta("relocations", context.expr(ExprView::List(relocations)))
             }
             ast::GlobalInitializer::SymbolDifferences(differences) => {
-                let entries = differences
+                let diff_ctor = context.intern("builtin.sym_diff");
+                let entries: Box<[ExprId]> = differences
                     .iter()
                     .enumerate()
                     .map(|(index, difference)| {
-                        AttributeValue::Dict(Box::new(std::collections::BTreeMap::from([
-                            ("offset".into(), AttributeValue::UInt(index as u64 * 4)),
-                            (
-                                "symbol".into(),
-                                AttributeValue::Str(difference.symbol.clone().into()),
-                            ),
-                            (
-                                "base".into(),
-                                AttributeValue::Str(difference.base.clone().into()),
-                            ),
-                            ("width".into(), AttributeValue::UInt(4)),
-                        ])))
+                        let sym = context.intern(&difference.symbol);
+                        let base = context.intern(&difference.base);
+                        context.expr(ExprView::Term {
+                            name: diff_ctor,
+                            args: Box::new([
+                                context.expr(ExprView::Int((index as u64 * 4) as i64)),
+                                context.expr(ExprView::String(sym)),
+                                context.expr(ExprView::String(base)),
+                                context.expr(ExprView::Int(4)),
+                            ]),
+                        })
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
                 bops::global_bytes(context, &global.name, vec![0; size as usize], global.align)
-                    .attr("symbol_differences", AttributeValue::Array(entries.into()))
+                    .meta("symbol_differences", context.expr(ExprView::List(entries)))
             }
         };
         if global.private {
-            builder = builder.attr(
-                "sym_visibility",
-                AttributeValue::Str("private".to_string().into()),
-            );
+            let sym = context.intern("private");
+            builder = builder.meta("sym_visibility", context.expr(ExprView::String(sym)));
         }
         if global.constant {
-            builder = builder.attr("section", AttributeValue::Str(".rodata".to_string().into()));
+            let sym = context.intern(".rodata");
+            builder = builder.meta("section", context.expr(ExprView::String(sym)));
         }
-        let op = builder.at(body.end()).build();
+        let op = builder.build(body.end());
         values.insert(global.name.clone(), op.address());
     }
     Ok(values)
@@ -567,6 +570,66 @@ fn affine_no_wrap_index<'a>(
     Some((source, variable, gep_index(*constant, *width)))
 }
 
+fn lower_fneg(
+    context: &Context,
+    body: &BlockHandle,
+    ty: &Type,
+    input: ValueId,
+) -> Result<ValueId, Error> {
+    let Type::Float(width) = *ty else {
+        return Err(Error::Unsupported(format!("fneg on non-float type {ty:?}")));
+    };
+    let bits_ty = IntegerType::new(context, u64::from(width));
+    let bits = bops::bitcast(context)
+        .val(input)
+        .result_type(bits_ty)
+        .build(body.end())
+        .result();
+    let sign = constant(context, body, 1_i64 << (width - 1), bits_ty);
+    let negated = bops::xori(context)
+        .val(bits)
+        .val(sign)
+        .result_type(bits_ty)
+        .build(body.end())
+        .result();
+    Ok(bops::bitcast(context)
+        .val(negated)
+        .result_type(lower_type(context, ty)?)
+        .build(body.end())
+        .result())
+}
+
+fn lower_fcmp(
+    context: &Context,
+    body: &BlockHandle,
+    pred: &str,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Result<ValueId, Error> {
+    let predicate = parse_predicate(
+        if pred == "ult" { "oge" } else { pred },
+        Predicate::FLOAT,
+        "fcmp",
+    )?;
+    let comparison = fp::CmpOpBuilder::new(context)
+        .val(lhs)
+        .val(rhs)
+        .operand(predicate.to_expr(context, "fp.pred"))
+        .result_type(IntegerType::new(context, 1))
+        .build(body.end())
+        .result();
+    if pred == "ult" {
+        Ok(bops::xori(context)
+            .val(comparison)
+            .val(constant(context, body, 1, IntegerType::new(context, 1)))
+            .result_type(IntegerType::new(context, 1))
+            .build(body.end())
+            .result())
+    } else {
+        Ok(comparison)
+    }
+}
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn lower_inst(
     context: &Context,
@@ -607,20 +670,21 @@ fn lower_inst(
                         }
                         let ret = lower_type(context, ret)?;
                         let function = callees.value(context, name, &params, ret);
-                        bops::fn_to_ptr(context, function, PtrType::opaque(context))
-                            .at(body.end())
-                            .build()
+                        bops::fn_to_ptr(context)
+                            .val(function)
+                            .result_type(PtrType::opaque(context))
+                            .build(body.end())
                             .result()
                     }
                 },
-                ast::Operand::Null => pops::null(context, PtrType::opaque(context))
-                    .at(body.end())
-                    .build()
+                ast::Operand::Null => pops::null(context)
+                    .result_type(PtrType::opaque(context))
+                    .build(body.end())
                     .result(),
                 ast::Operand::Undef => match $ty {
-                    Type::Ptr(_) => pops::null(context, PtrType::opaque(context))
-                        .at(body.end())
-                        .build()
+                    Type::Ptr(_) => pops::null(context)
+                        .result_type(PtrType::opaque(context))
+                        .build(body.end())
                         .result(),
                     Type::Float(width) => float_bits(context, body, 0, *width, $ty)?,
                     _ => constant(context, body, 0, lower_type(context, $ty)?),
@@ -670,25 +734,8 @@ fn lower_inst(
         }
         Inst::FNeg { result, ty, value } => {
             let input = val!(value, ty);
-            let width = match ty {
-                Type::Float(width @ (32 | 64)) => *width,
-                _ => return Err(Error::Unsupported("fneg type".into())),
-            };
-            let bits_ty = IntegerType::new(context, u64::from(width));
-            // LLVM fneg flips the sign bit, including for zero and NaN.
-            let bits = bops::bitcast(context, input, bits_ty)
-                .at(body.end())
-                .build()
-                .result();
-            let sign = constant(context, body, 1_i64 << (width - 1), bits_ty);
-            let negated = bops::xori(context, bits, sign, bits_ty)
-                .at(body.end())
-                .build()
-                .result();
-            let op = bops::bitcast(context, negated, lower_type(context, ty)?)
-                .at(body.end())
-                .build();
-            values.insert(result.clone(), op.result());
+            let id = lower_fneg(context, body, ty, input)?;
+            values.insert(result.clone(), id);
         }
         Inst::ICmp {
             result,
@@ -711,32 +758,7 @@ fn lower_inst(
         } => {
             let lhs = val!(lhs, ty);
             let rhs = val!(rhs, ty);
-            let predicate = parse_predicate(
-                if pred == "ult" { "oge" } else { pred },
-                Predicate::FLOAT,
-                "fcmp",
-            )?;
-            let op = fp::CmpOpBuilder::new(context)
-                .lhs(lhs)
-                .rhs(rhs)
-                .predicate(predicate)
-                .result_type(IntegerType::new(context, 1))
-                .at(body.end())
-                .build();
-            let comparison = op.result();
-            let value = if pred == "ult" {
-                bops::xori(
-                    context,
-                    comparison,
-                    constant(context, body, 1, IntegerType::new(context, 1)),
-                    IntegerType::new(context, 1),
-                )
-                .at(body.end())
-                .build()
-                .result()
-            } else {
-                comparison
-            };
+            let value = lower_fcmp(context, body, pred, lhs, rhs)?;
             values.insert(result.clone(), value);
         }
         Inst::Cast {
@@ -773,22 +795,30 @@ fn lower_inst(
         Inst::Alloca { result, ty, align } => {
             let bytes = type_size(ty, layout)?;
             let align = align.unwrap_or(type_align(ty, layout)?);
-            let o = pops::alloca(context, bytes, align, PtrType::opaque(context))
-                .at(body.end())
-                .build();
+            let o = pops::alloca(context)
+                .int(bytes as i64)
+                .int(align as i64)
+                .result_type(PtrType::opaque(context))
+                .build(body.end());
             values.insert(result.clone(), o.result());
         }
         Inst::Load { result, ty, ptr } => {
             let p = val!(ptr, &Type::Ptr(None));
-            let o = pops::load(context, p, lower_type(context, ty)?)
-                .at(body.end())
-                .build();
+            let o = pops::load(context)
+                .val(p)
+                .bool(false)
+                .result_type(lower_type(context, ty)?)
+                .build(body.end());
             values.insert(result.clone(), o.result());
         }
         Inst::Store { ty, value, ptr } => {
             let v = val!(value, ty);
             let p = val!(ptr, &Type::Ptr(None));
-            pops::store(context, v, p).at(body.end()).build();
+            pops::store(context)
+                .val(v)
+                .val(p)
+                .bool(false)
+                .build(body.end());
         }
         Inst::GetElementPtr {
             result,
@@ -888,13 +918,18 @@ fn lower_inst(
         }
         Inst::Ret { value } => match value {
             None => {
-                func_ops::r#return(context, Operand::none())
-                    .at(body.end())
-                    .build();
+                func_ops::r#return(context)
+                    .option(None)
+                    .list([])
+                    .build(body.end());
             }
             Some((ty, op)) => {
                 let v = val!(op, ty);
-                func_ops::r#return(context, v).at(body.end()).build();
+                let v_expr = context.expr(ExprView::Val(v));
+                func_ops::r#return(context)
+                    .option(Some(v_expr))
+                    .list([])
+                    .build(body.end());
             }
         },
         Inst::Call {
@@ -945,32 +980,36 @@ fn lower_inst(
                     let address = *values
                         .get(name)
                         .ok_or_else(|| Error::UndefinedValue(name.clone()))?;
-                    bops::ptr_to_fn(context, address, signature)
-                        .at(body.end())
-                        .build()
+                    bops::ptr_to_fn(context)
+                        .val(address)
+                        .result_type(signature)
+                        .build(body.end())
                         .result()
                 }
                 _ => return Err(Error::Unsupported("invalid call target".into())),
             };
-            let mut call = func_ops::call(context, callee, arg_ids, ret_ty);
+            let mut call = func_ops::CallOpBuilder::new(context).val(callee);
+            for arg in arg_ids {
+                call = call.val(arg);
+            }
+            call = call.list([]).result_type(ret_ty);
             if args.iter().any(|arg| arg.signed_extension.is_some()) {
-                use tir::attributes::AttributeValue;
-                let extensions = args
+                let extensions: Box<[ExprId]> = args
                     .iter()
                     .map(|arg| {
-                        AttributeValue::Int(match arg.signed_extension {
+                        context.expr(ExprView::Int(match arg.signed_extension {
                             Some(true) => 1,
                             Some(false) => 2,
                             None => 0,
-                        })
+                        }))
                     })
-                    .collect::<Vec<_>>();
-                call = call.attr(
+                    .collect();
+                call = call.meta(
                     "abi_argument_extensions",
-                    AttributeValue::Array(extensions.into()),
+                    context.expr(ExprView::List(extensions)),
                 );
             }
-            let o = call.at(body.end()).build();
+            let o = call.build(body.end());
             if let Some(name) = result {
                 values.insert(name.clone(), o.result());
             }
@@ -989,15 +1028,35 @@ fn lower_binary(
 ) -> Result<ValueId, Error> {
     macro_rules! integer {
         ($builder:path) => {{
-            Ok($builder(context, lhs, rhs, ty)
-                .at(body.end())
-                .build()
+            Ok($builder(context)
+                .val(lhs)
+                .val(rhs)
+                .result_type(ty)
+                .build(body.end())
                 .result())
         }};
     }
     let fp = match kind {
-        BinOp::Add => return integer!(bops::addi),
-        BinOp::Sub => return integer!(bops::subi),
+        BinOp::Add => {
+            return Ok(bops::addi(context)
+                .val(lhs)
+                .val(rhs)
+                .option(None)
+                .option(None)
+                .result_type(ty)
+                .build(body.end())
+                .result());
+        }
+        BinOp::Sub => {
+            return Ok(bops::subi(context)
+                .val(lhs)
+                .val(rhs)
+                .option(None)
+                .option(None)
+                .result_type(ty)
+                .build(body.end())
+                .result());
+        }
         BinOp::Mul => return integer!(bops::muli),
         BinOp::And => return integer!(bops::andi),
         BinOp::Or => return integer!(bops::ori),
@@ -1050,7 +1109,9 @@ fn lower_br(
         values,
         globals,
     )?;
-    cbops::br(context, args, target).at(body.end()).build();
+    cbops::br(context)
+        .operand(target_expr(context, target, &args))
+        .build(body.end());
     Ok(())
 }
 
@@ -1085,16 +1146,11 @@ fn lower_cond_br(
         values,
         globals,
     )?;
-    cbops::cond_br(
-        context,
-        condition,
-        true_args,
-        false_args,
-        true_block,
-        false_block,
-    )
-    .at(body.end())
-    .build();
+    cbops::cond_br(context)
+        .val(condition)
+        .operand(target_expr(context, true_block, &true_args))
+        .operand(target_expr(context, false_block, &false_args))
+        .build(body.end());
     Ok(())
 }
 
@@ -1132,11 +1188,21 @@ fn lower_switch(
             ))
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let (default_block, default_args) = successor(default)?;
+    let case_vals: Vec<ExprId> = cases
+        .iter()
+        .map(|(v, _)| context.expr(ExprView::Int(*v as i64)))
+        .collect();
+    let case_targets: Vec<ExprId> = cases
+        .iter()
+        .map(|(_, (b, args))| target_expr(context, *b, args))
+        .collect();
     tir::cfg::SwitchOpBuilder::new(context)
-        .selector(selector)
-        .successors(cases, successor(default)?)
-        .at(body.end())
-        .build();
+        .val(selector)
+        .operand(target_expr(context, default_block, &default_args))
+        .list(case_vals)
+        .list(case_targets)
+        .build(body.end());
     Ok(())
 }
 
@@ -1153,15 +1219,19 @@ fn lower_intrinsic(
         return Ok(None);
     }
     if name.starts_with("llvm.memcpy.") {
-        pops::memcpy(context, args[0], args[1], args[2])
-            .at(body.end())
-            .build();
+        pops::memcpy(context)
+            .val(args[0])
+            .val(args[1])
+            .val(args[2])
+            .build(body.end());
         return Ok(None);
     }
     if name.starts_with("llvm.memset.") {
-        pops::memset(context, args[0], args[1], args[2])
-            .at(body.end())
-            .build();
+        pops::memset(context)
+            .val(args[0])
+            .val(args[1])
+            .val(args[2])
+            .build(body.end());
         return Ok(None);
     }
     if name.starts_with("llvm.umax.") {
@@ -1175,19 +1245,25 @@ fn lower_intrinsic(
     if name == "llvm.load.relative.i64" {
         let offset_ty = IntegerType::new(context, u64::from(layout.pointer_width));
         let offset = resize_signed(context, body, args[1], offset_ty);
-        let address = pops::ptradd(context, args[0], offset, PtrType::opaque(context))
-            .at(body.end())
-            .build()
+        let address = pops::ptradd(context)
+            .val(args[0])
+            .val(offset)
+            .result_type(PtrType::opaque(context))
+            .build(body.end())
             .result();
-        let relative = pops::load(context, address, IntegerType::new(context, 32))
-            .at(body.end())
-            .build()
+        let relative = pops::load(context)
+            .val(address)
+            .bool(false)
+            .result_type(IntegerType::new(context, 32))
+            .build(body.end())
             .result();
         let relative = resize_signed(context, body, relative, offset_ty);
         return Ok(Some(
-            pops::ptradd(context, args[0], relative, ret_ty)
-                .at(body.end())
-                .build()
+            pops::ptradd(context)
+                .val(args[0])
+                .val(relative)
+                .result_type(ret_ty)
+                .build(body.end())
                 .result(),
         ));
     }
@@ -1211,26 +1287,30 @@ fn resize_integer(
 ) -> ValueId {
     let width = |ty| IntegerType::view(context, ty).map(|integer| integer.width());
     match width(context.view().get_value(value).ty()).cmp(&width(ty)) {
-        std::cmp::Ordering::Less if signed => bops::extsi(context, value, ty)
-            .at(body.end())
-            .build()
+        std::cmp::Ordering::Less if signed => bops::extsi(context)
+            .val(value)
+            .result_type(ty)
+            .build(body.end())
             .result(),
-        std::cmp::Ordering::Less => bops::extui(context, value, ty)
-            .at(body.end())
-            .build()
+        std::cmp::Ordering::Less => bops::extui(context)
+            .val(value)
+            .result_type(ty)
+            .build(body.end())
             .result(),
-        std::cmp::Ordering::Greater => bops::trunci(context, value, ty)
-            .at(body.end())
-            .build()
+        std::cmp::Ordering::Greater => bops::trunci(context)
+            .val(value)
+            .result_type(ty)
+            .build(body.end())
             .result(),
         std::cmp::Ordering::Equal => value,
     }
 }
 
 fn constant(context: &Context, body: &BlockHandle, value: i64, ty: TypeId) -> ValueId {
-    bops::constant(context, value, ty)
-        .at(body.end())
-        .build()
+    bops::constant(context)
+        .int(value)
+        .result_type(ty)
+        .build(body.end())
         .result()
 }
 
@@ -1279,9 +1359,10 @@ fn float_bits(
         bits,
         IntegerType::new(context, u64::from(width)),
     );
-    Ok(bops::bitcast(context, bits, ty)
-        .at(body.end())
-        .build()
+    Ok(bops::bitcast(context)
+        .val(bits)
+        .result_type(ty)
+        .build(body.end())
         .result())
 }
 
@@ -1298,28 +1379,34 @@ fn lower_select(
     let work_ty = match ty {
         Type::Ptr(_) => {
             let int_ty = IntegerType::new(context, u64::from(layout.pointer_width));
-            let null = pops::null(context, PtrType::opaque(context))
-                .at(body.end())
-                .build();
-            if_true = pops::ptrdiff(context, if_true, null.result(), int_ty)
-                .at(body.end())
-                .build()
+            let null = pops::null(context)
+                .result_type(PtrType::opaque(context))
+                .build(body.end());
+            if_true = pops::ptrdiff(context)
+                .val(if_true)
+                .val(null.result())
+                .result_type(int_ty)
+                .build(body.end())
                 .result();
-            if_false = pops::ptrdiff(context, if_false, null.result(), int_ty)
-                .at(body.end())
-                .build()
+            if_false = pops::ptrdiff(context)
+                .val(if_false)
+                .val(null.result())
+                .result_type(int_ty)
+                .build(body.end())
                 .result();
             int_ty
         }
         Type::Float(width) => {
             let int_ty = IntegerType::new(context, u64::from(*width));
-            if_true = bops::bitcast(context, if_true, int_ty)
-                .at(body.end())
-                .build()
+            if_true = bops::bitcast(context)
+                .val(if_true)
+                .result_type(int_ty)
+                .build(body.end())
                 .result();
-            if_false = bops::bitcast(context, if_false, int_ty)
-                .at(body.end())
-                .build()
+            if_false = bops::bitcast(context)
+                .val(if_false)
+                .result_type(int_ty)
+                .build(body.end())
                 .result();
             int_ty
         }
@@ -1329,40 +1416,52 @@ fn lower_select(
     let mask = if context.view().get_value(cond).ty() == work_ty {
         cond
     } else {
-        bops::extsi(context, cond, work_ty)
-            .at(body.end())
-            .build()
+        bops::extsi(context)
+            .val(cond)
+            .result_type(work_ty)
+            .build(body.end())
             .result()
     };
-    let selected_true = bops::andi(context, if_true, mask, work_ty)
-        .at(body.end())
-        .build()
+    let selected_true = bops::andi(context)
+        .val(if_true)
+        .val(mask)
+        .result_type(work_ty)
+        .build(body.end())
         .result();
-    let inverted = bops::xori(context, mask, constant(context, body, -1, work_ty), work_ty)
-        .at(body.end())
-        .build()
+    let inverted = bops::xori(context)
+        .val(mask)
+        .val(constant(context, body, -1, work_ty))
+        .result_type(work_ty)
+        .build(body.end())
         .result();
-    let selected_false = bops::andi(context, if_false, inverted, work_ty)
-        .at(body.end())
-        .build()
+    let selected_false = bops::andi(context)
+        .val(if_false)
+        .val(inverted)
+        .result_type(work_ty)
+        .build(body.end())
         .result();
-    let selected = bops::ori(context, selected_true, selected_false, work_ty)
-        .at(body.end())
-        .build()
+    let selected = bops::ori(context)
+        .val(selected_true)
+        .val(selected_false)
+        .result_type(work_ty)
+        .build(body.end())
         .result();
     Ok(match ty {
         Type::Ptr(_) => {
-            let null = pops::null(context, PtrType::opaque(context))
-                .at(body.end())
-                .build();
-            pops::ptradd(context, null.result(), selected, result_ty)
-                .at(body.end())
-                .build()
+            let null = pops::null(context)
+                .result_type(PtrType::opaque(context))
+                .build(body.end());
+            pops::ptradd(context)
+                .val(null.result())
+                .val(selected)
+                .result_type(result_ty)
+                .build(body.end())
                 .result()
         }
-        Type::Float(_) => bops::bitcast(context, selected, result_ty)
-            .at(body.end())
-            .build()
+        Type::Float(_) => bops::bitcast(context)
+            .val(selected)
+            .result_type(result_ty)
+            .build(body.end())
             .result(),
         _ => selected,
     })
@@ -1380,21 +1479,19 @@ fn lower_icmp(
     let predicate = parse_predicate(predicate, Predicate::INTEGER, "pointer icmp")?;
     Ok(if matches!(ty, Type::Ptr(_)) {
         tir::ptr::CmpOpBuilder::new(context)
-            .lhs(lhs)
-            .rhs(rhs)
-            .predicate(predicate)
+            .val(lhs)
+            .val(rhs)
+            .operand(predicate.to_expr(context, "ptr.pred"))
             .result_type(result_ty)
-            .at(body.end())
-            .build()
+            .build(body.end())
             .result()
     } else {
         bops::CmpIOpBuilder::new(context)
-            .lhs(lhs)
-            .rhs(rhs)
-            .predicate(predicate)
+            .val(lhs)
+            .val(rhs)
+            .operand(predicate.to_expr(context, "builtin.int_pred"))
             .result_type(result_ty)
-            .at(body.end())
-            .build()
+            .build(body.end())
             .result()
     })
 }
@@ -1408,51 +1505,112 @@ fn lower_cast(
     result_ty: TypeId,
     layout: &Layout,
 ) -> ValueId {
-    macro_rules! append {
-        ($builder:expr) => {{ $builder.at(body.end()).build().result() }};
-    }
     match cast {
-        CastOp::SExt => append!(bops::extsi(context, input, result_ty)),
-        CastOp::ZExt => append!(bops::extui(context, input, result_ty)),
-        CastOp::Trunc => append!(bops::trunci(context, input, result_ty)),
+        CastOp::SExt => bops::extsi(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
+        CastOp::ZExt => bops::extui(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
+        CastOp::Trunc => bops::trunci(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
         // Both casts zero-extend or truncate between the integer and the
         // pointer-sized address, which `ptr.ptrdiff` and `ptr.ptradd` take.
         CastOp::PtrToInt => {
-            let null = append!(pops::null(context, PtrType::opaque(context)));
+            let null = pops::null(context)
+                .result_type(PtrType::opaque(context))
+                .build(body.end())
+                .result();
             let address_ty = IntegerType::new(context, u64::from(layout.pointer_width));
-            let address = append!(pops::ptrdiff(context, input, null, address_ty));
+            let address = pops::ptrdiff(context)
+                .val(input)
+                .val(null)
+                .result_type(address_ty)
+                .build(body.end())
+                .result();
             resize_unsigned(context, body, address, result_ty)
         }
         CastOp::IntToPtr => {
             let address_ty = IntegerType::new(context, u64::from(layout.pointer_width));
             let address = resize_unsigned(context, body, input, address_ty);
-            let null = append!(pops::null(context, PtrType::opaque(context)));
-            append!(pops::ptradd(context, null, address, result_ty))
+            let null = pops::null(context)
+                .result_type(PtrType::opaque(context))
+                .build(body.end())
+                .result();
+            pops::ptradd(context)
+                .val(null)
+                .val(address)
+                .result_type(result_ty)
+                .build(body.end())
+                .result()
         }
         CastOp::SIToFP | CastOp::UIToFP => {
             if cast == CastOp::SIToFP || non_negative {
-                append!(fp::from_si(context, input, result_ty))
+                fp::from_si(context)
+                    .val(input)
+                    .result_type(result_ty)
+                    .build(body.end())
+                    .result()
             } else if layout.pointer_width == 64
                 && IntegerType::view(context, context.view().get_value(input).ty())
                     .is_some_and(|ty| ty.width() < 64)
             {
-                let wide = append!(bops::extui(context, input, IntegerType::new(context, 64)));
-                append!(fp::from_si(context, wide, result_ty))
+                let wide = bops::extui(context)
+                    .val(input)
+                    .result_type(IntegerType::new(context, 64))
+                    .build(body.end())
+                    .result();
+                fp::from_si(context)
+                    .val(wide)
+                    .result_type(result_ty)
+                    .build(body.end())
+                    .result()
             } else {
-                append!(fp::from_ui(context, input, result_ty))
+                fp::from_ui(context)
+                    .val(input)
+                    .result_type(result_ty)
+                    .build(body.end())
+                    .result()
             }
         }
-        CastOp::FPToSI => append!(fp::to_si(context, input, result_ty)),
+        CastOp::FPToSI => fp::to_si(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
         CastOp::FPToUI
             if layout.pointer_width == 64
                 && IntegerType::view(context, result_ty).is_some_and(|ty| ty.width() < 64) =>
         {
             // Every defined narrow unsigned result fits in the signed wide conversion.
-            let wide = append!(fp::to_si(context, input, IntegerType::new(context, 64)));
-            append!(bops::trunci(context, wide, result_ty))
+            let wide = fp::to_si(context)
+                .val(input)
+                .result_type(IntegerType::new(context, 64))
+                .build(body.end())
+                .result();
+            bops::trunci(context)
+                .val(wide)
+                .result_type(result_ty)
+                .build(body.end())
+                .result()
         }
-        CastOp::FPToUI => append!(fp::to_ui(context, input, result_ty)),
-        CastOp::FPExt | CastOp::FPTrunc => append!(fp::convert(context, input, result_ty)),
+        CastOp::FPToUI => fp::to_ui(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
+        CastOp::FPExt | CastOp::FPTrunc => fp::convert(context)
+            .val(input)
+            .result_type(result_ty)
+            .build(body.end())
+            .result(),
     }
 }
 
@@ -1490,9 +1648,9 @@ fn phi_arguments(
                 ast::Operand::ConstInt(value) => integer_operand(context, body, *value, ty),
                 ast::Operand::ConstFloat(value) => float_constant(context, body, *value, ty),
                 ast::Operand::Null => {
-                    let op = pops::null(context, PtrType::opaque(context))
-                        .at(body.end())
-                        .build();
+                    let op = pops::null(context)
+                        .result_type(PtrType::opaque(context))
+                        .build(body.end());
                     let result = op.result();
                     Ok(result)
                 }
@@ -1565,15 +1723,21 @@ fn lower_gep(
             index
         } else {
             let scale = constant(context, body, scale as i64, offset_ty);
-            bops::muli(context, index, scale, offset_ty)
-                .at(body.end())
-                .build()
+            bops::muli(context)
+                .val(index)
+                .val(scale)
+                .result_type(offset_ty)
+                .build(body.end())
                 .result()
         };
         offset = Some(match offset {
-            Some(offset) => bops::addi(context, offset, term, offset_ty)
-                .at(body.end())
-                .build()
+            Some(offset) => bops::addi(context)
+                .val(offset)
+                .val(term)
+                .option(None)
+                .option(None)
+                .result_type(offset_ty)
+                .build(body.end())
                 .result(),
             None => term,
         });
@@ -1588,22 +1752,26 @@ fn lower_gep(
         && view.get_value(add.operands()[1]).ty() == offset_ty
         && let Some(definition) = view.get_value(add.operands()[1]).defining_op()
         && let Some(literal) = context.get_op(definition).as_op::<builtin::ConstantOp>()
-        && let Some(AttributeValue::Int(value)) = literal.attr("value")
+        && let Some(ExprView::Int(value)) = literal.handle().operand_view(0)
     {
         address = add.operands()[0];
         literal_offset = literal_offset.wrapping_add(value);
     }
     if let Some(offset) = offset {
-        address = pops::ptradd(context, address, offset, PtrType::opaque(context))
-            .at(body.end())
-            .build()
+        address = pops::ptradd(context)
+            .val(address)
+            .val(offset)
+            .result_type(PtrType::opaque(context))
+            .build(body.end())
             .result();
     }
     if literal_offset != 0 {
         let literal = constant(context, body, literal_offset, offset_ty);
-        address = pops::ptradd(context, address, literal, PtrType::opaque(context))
-            .at(body.end())
-            .build()
+        address = pops::ptradd(context)
+            .val(address)
+            .val(literal)
+            .result_type(PtrType::opaque(context))
+            .build(body.end())
             .result();
     }
     Ok(address)

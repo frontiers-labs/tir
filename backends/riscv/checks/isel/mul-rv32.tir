@@ -1,13 +1,15 @@
 // RUN: tir mc --march=rv32im --stage=isel %s | filecheck %s
 
-module {
-  %fn_mul32 = func.func @mul32(%0: !i32, %1: !i32) -> !i32 {
-    %2 = muli %0, %1 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_mul32 = func.func("mul32", !i32, {
+    ^bb0(%0: !i32, %1: !i32):
+    %2 = builtin.muli(%0, %1) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i32, !i32) -> !i32>
+  builtin.module_end
+})
 
 // RV32 has no word multiply instruction; plain mul is the 32-bit operation.
-// CHECK-LABEL: func.func @mul32(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32) -> !i32
-// CHECK: %[[V2:[0-9]+]] = riscv.mul %[[V0]], %[[V1]] : !riscv.GPR
+// CHECK-LABEL: func.func("mul32",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !i32, %[[V1:[0-9]+]]: !i32):
+// CHECK: %[[V2:[0-9]+]] = riscv.mul(%[[V0]], %[[V1]]) : !riscv.GPR

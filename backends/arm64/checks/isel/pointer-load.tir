@@ -1,12 +1,13 @@
 // RUN: tir mc --march=armv8 --stage=isel %s | filecheck %s
 
-module {
-  %fn_load_pointer = func.func @load_pointer(%0: !ptr.p<!ptr.p<!i32>>) -> !ptr.p<!i32> {
-    %1 = ptr.load %0 : !ptr.p<!i32>
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %fn_load_pointer = func.func("load_pointer", !ptr.p<!i32>, {
+    ^bb0(%0: !ptr.p<!ptr.p<!i32>>):
+    %1 = ptr.load(%0, false) : !ptr.p<!i32>
+    func.return(some(%1), [])
+  }) : !fn<(!ptr.p<!ptr.p<!i32>>) -> !ptr.p<!i32>>
+  builtin.module_end
+})
 
 // CHECK: arm64.load_doubleword
 // CHECK-NOT: ptr.load

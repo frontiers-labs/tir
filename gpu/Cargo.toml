@@ -13,8 +13,8 @@ tir.workspace = true
 tir-symbolic.workspace = true
 
 [build-dependencies]
+graphlog-lang.workspace = true
 tmdl.workspace = true
-tir-cdsl.workspace = true
 
 [lints]
 workspace = true

@@ -1,21 +1,23 @@
 // RUN: tir opt --pass restructure-nodes --verify %s | filecheck %s
 
-module {
-  %f = func.func @count(%n: !i32) -> !i32 {
-    %zero = constant {value = 0} : !i32
-    %one = constant {value = 1} : !i32
-    cfg.br ^body(%zero : !i32)
+builtin.module({
+  %f = func.func("count", !i32, {
+    ^bb0(%n: !i32):
+    %zero = builtin.constant(0) : !i32
+    %one = builtin.constant(1) : !i32
+    cfg.br(#cfg.target(^body, [%zero]))
   ^body(%i: !i32):
-    %next = addi %i, %one : !i32
-    %again = cmpi %next, %n {predicate = "slt"} : !i1
-    cfg.cond_br %again, ^body(%next : !i32), ^exit
+    %next = builtin.addi(%i, %one, none, none) : !i32
+    %again = builtin.cmpi(%next, %n, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%again, #cfg.target(^body, [%next]), #cfg.target(^exit, []))
   ^exit:
-    func.return %next
-  }
-  module_end
-}
+    func.return(some(%next), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @count
-// CHECK: scf.loop (%[[I:[0-9]+]] = %{{[0-9]+}}, %{{[0-9]+}} = %[[INIT:[0-9]+]]) {
-// CHECK: %[[NEXT:[0-9]+]] = addi %[[I]],
-// CHECK: -> %{{[0-9]+}}, %[[NEXT]], %[[INIT]], %[[I]], %[[NEXT]]
+// CHECK-LABEL: func.func("count",
+// CHECK: scf.loop(%{{[0-9]+}}, {
+// CHECK-NEXT: (%[[I:[0-9]+]]: !i32):
+// CHECK-NEXT: %[[NEXT:[0-9]+]] = builtin.addi(%[[I]],
+// CHECK: -> %{{[0-9]+}}, %[[NEXT]], %[[NEXT]], %[[NEXT]]

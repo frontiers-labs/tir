@@ -22,23 +22,23 @@ alu:
 	add r12, 42
 	imul r8, r9
 
-# CHECK:      asm.symbol {name = "alu"}
-# CHECK-NEXT: x86_64.add {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.sub {dst = rcx, src = rdx}
-# CHECK-NEXT: x86_64.and {dst = rsi, src = rdi}
-# CHECK-NEXT: x86_64.or {dst = rbp, src = rsp}
-# CHECK-NEXT: x86_64.xor {dst = rax, src = rax}
-# CHECK-NEXT: x86_64.mov {dst = rbx, src = rcx}
-# CHECK-NEXT: x86_64.add_imm {dst = rax, imm = 42}
-# CHECK-NEXT: x86_64.and_imm {dst = rcx, imm = 255}
-# CHECK-NEXT: x86_64.or_imm {dst = rdx, imm = 1}
-# CHECK-NEXT: x86_64.xor_imm {dst = rsi, imm = 7}
-# CHECK-NEXT: x86_64.mov_imm {dst = rdi, imm = 100}
-# CHECK-NEXT: x86_64.shl {dst = rax, imm = 3}
-# CHECK-NEXT: x86_64.shr {dst = rbx, imm = 1}
-# CHECK-NEXT: x86_64.sar {dst = rcx, imm = 63}
-# CHECK-NEXT: x86_64.imul {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.add {dst = r8, src = r9}
-# CHECK-NEXT: x86_64.mov {dst = r15, src = r10}
-# CHECK-NEXT: x86_64.add_imm {dst = r12, imm = 42}
-# CHECK-NEXT: x86_64.imul {dst = r8, src = r9}
+# CHECK:      asm.symbol("alu", {
+# CHECK-NEXT: x86_64.add(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.sub(#asm.phys_reg("x86_64", "GPR", 1), #asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.and(#asm.phys_reg("x86_64", "GPR", 6), #asm.phys_reg("x86_64", "GPR", 7))
+# CHECK-NEXT: x86_64.or(#asm.phys_reg("x86_64", "GPR", 5), #asm.phys_reg("x86_64", "GPR", 4))
+# CHECK-NEXT: x86_64.xor(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 0))
+# CHECK-NEXT: x86_64.mov(#asm.phys_reg("x86_64", "GPR", 3), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.add_imm(#asm.phys_reg("x86_64", "GPR", 0), 42)
+# CHECK-NEXT: x86_64.and_imm(#asm.phys_reg("x86_64", "GPR", 1), 255)
+# CHECK-NEXT: x86_64.or_imm(#asm.phys_reg("x86_64", "GPR", 2), 1)
+# CHECK-NEXT: x86_64.xor_imm(#asm.phys_reg("x86_64", "GPR", 6), 7)
+# CHECK-NEXT: x86_64.mov_imm(#asm.phys_reg("x86_64", "GPR", 7), 100)
+# CHECK-NEXT: x86_64.shl(#asm.phys_reg("x86_64", "GPR", 0), 3)
+# CHECK-NEXT: x86_64.shr(#asm.phys_reg("x86_64", "GPR", 3), 1)
+# CHECK-NEXT: x86_64.sar(#asm.phys_reg("x86_64", "GPR", 1), 63)
+# CHECK-NEXT: x86_64.imul(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.add(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 9))
+# CHECK-NEXT: x86_64.mov(#asm.phys_reg("x86_64", "GPR", 15), #asm.phys_reg("x86_64", "GPR", 10))
+# CHECK-NEXT: x86_64.add_imm(#asm.phys_reg("x86_64", "GPR", 12), 42)
+# CHECK-NEXT: x86_64.imul(#asm.phys_reg("x86_64", "GPR", 8), #asm.phys_reg("x86_64", "GPR", 9))

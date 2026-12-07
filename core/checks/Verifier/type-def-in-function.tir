@@ -4,12 +4,12 @@
 
 // Types belong to the module: a function cannot define one.
 
-module {
-  %fn_f = func.func @f() {
-    type.def !Node = !struct<{value: !i32}>
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    type.def("Node", none, none, some(!struct<{value: !i32}>))
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})
 
 // CHECK: failed typechecking: type definition outside module scope

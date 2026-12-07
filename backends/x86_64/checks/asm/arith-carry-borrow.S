@@ -8,11 +8,11 @@ carry_sequence:
 	sbb rdx, rsi
 	sbb r8, 4
 
-# CHECK:      asm.symbol {name = "carry_sequence"}
-# CHECK-NEXT: x86_64.adc {dst = rax, src = rbx}
-# CHECK-NEXT: x86_64.adc_imm {dst = rcx, imm = 4}
-# CHECK-NEXT: x86_64.sbb {dst = rdx, src = rsi}
-# CHECK-NEXT: x86_64.sbb_imm {dst = r8, imm = 4}
+# CHECK:      asm.symbol("carry_sequence", {
+# CHECK-NEXT: x86_64.adc(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 3))
+# CHECK-NEXT: x86_64.adc_imm(#asm.phys_reg("x86_64", "GPR", 1), 4)
+# CHECK-NEXT: x86_64.sbb(#asm.phys_reg("x86_64", "GPR", 2), #asm.phys_reg("x86_64", "GPR", 6))
+# CHECK-NEXT: x86_64.sbb_imm(#asm.phys_reg("x86_64", "GPR", 8), 4)
 
 # ENC:      [0x48, 0x11, 0xD8]
 # ENC:      [0x48, 0x83, 0xD1, 0x04]

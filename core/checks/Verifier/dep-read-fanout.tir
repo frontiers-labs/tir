@@ -3,20 +3,22 @@
 // Reads leave memory as they found it, so any number of them may observe one
 // dependency.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    %1, %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %3 = ptr.store %0, %1 state(%2)
-    %4, %5 = ptr.load %1 state(%3) : !i32
-    %6, %7 = ptr.load %1 state(%3) : !i32
-    %8 = addi %4, %6 : !i32
-    func.return %8
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    %1, %2 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %3 = ptr.store(%0, %1, false, %2) : !state<memory>
+    %4, %5 = ptr.load(%1, false, %3) : (!i32, !state<memory>)
+    %6, %7 = ptr.load(%1, false, %3) : (!i32, !state<memory>)
+    %8 = builtin.addi(%4, %6, none, none) : !i32
+    func.return(some(%8), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.func @f(%[[ARG:[0-9]+]]: !i32)
-// CHECK: %[[A:[0-9]+]], %[[S:[0-9]+]] = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-// CHECK-NEXT: %[[W:[0-9]+]] = ptr.store %[[ARG]], %[[A]] state(%[[S]])
-// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load %[[A]] state(%[[W]]) : !i32
-// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load %[[A]] state(%[[W]]) : !i32
+// CHECK: func.func("f",
+// CHECK-NEXT: ^bb0(%[[ARG:[0-9]+]]: !i32):
+// CHECK: %[[A:[0-9]+]], %[[S:[0-9]+]] = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+// CHECK-NEXT: %[[W:[0-9]+]] = ptr.store(%[[ARG]], %[[A]], false, %[[S]]) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load(%[[A]], false, %[[W]]) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load(%[[A]], false, %[[W]]) : (!i32, !state<memory>)

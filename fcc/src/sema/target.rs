@@ -60,8 +60,7 @@ impl TargetProfile {
     ) -> Result<Self, String> {
         let layout = machine
             .data_layout(context)
-            .as_ref()
-            .and_then(|layout| tir::DataLayout::from_value(context, layout))
+            .and_then(|layout| tir::DataLayout::from_expr(context, layout))
             .ok_or_else(|| format!("target '{march}' declares no data layout"))?;
         let pointer_width = layout
             .pointer_size()
@@ -110,19 +109,15 @@ impl TargetProfile {
         self,
         context: &tir::Context,
         machine: &dyn tir::backend::TargetMachine,
-    ) -> Option<tir::attributes::AttributeValue> {
-        let tir::attributes::AttributeValue::LayoutSpec(spec) = machine.data_layout(context)?
-        else {
-            return None;
-        };
-        let mut spec = (*spec).clone();
+    ) -> Option<tir::ExprId> {
+        let mut spec = LayoutSpec::from_expr(context, machine.data_layout(context)?)?;
         // AAPCS64 aligns a `_BitInt` wider than 64 bits to 16 bytes; every
         // other ABI here takes the x86-64 psABI's 8.
         let bit_int_align = if self.uses_aapcs64_abi() { 128 } else { 64 };
         spec.merge(&bit_int_rule(context, bit_int_align));
         let long_double = self.long_double(context);
         spec.merge(&LayoutSpec::new().with_type(long_double, 128, 128));
-        Some(tir::attributes::AttributeValue::LayoutSpec(spec.into()))
+        Some(spec.to_expr(context))
     }
 
     pub(super) fn pointer_sized_integer(self) -> IntegerKind {

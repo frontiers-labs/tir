@@ -1,136 +1,142 @@
-//! Data layout, target environment and scoped-attribute resolution.
+//! Data layout, target environment and scoped-metadata resolution.
 
 use tir::{
-    attributes::AttributeValue,
-    builtin::{ops, FloatType, IntegerType, ModuleOp, NamedType, UnitType},
-    func::ops as func_ops,
-    parse::ir::parse_ir,
+    builtin::{ops, FloatType, IntegerType, NamedType, UnitType},
+    func::FuncOpBuilder,
     ptr::PtrType,
-    scoped_dict, Context, DataLayout, Endianness, Operation, TargetEnv,
+    BlockHandle, Context, DataLayout, Endianness, ExprId, ExprView, InsertionPoint, Operation,
+    RegionHandle, TargetEnv, LAYOUT_SPEC, TARGET_ENV,
 };
 
-use super::fixtures;
+fn empty_module(context: &Context, meta: Option<(&str, ExprId)>) -> tir::builtin::ModuleOp {
+    let region = RegionHandle::create(context);
+    let block = BlockHandle::create(context, vec![]);
+    region.add_block(block.id());
+    let mut b = ops::module(context).region(region.id());
+    if let Some((k, v)) = meta {
+        b = b.meta(k, v);
+    }
+    let module = b.build(InsertionPoint::Root);
+    ops::module_end(context).build(block.end());
+    module
+}
+
+fn target_entry(context: &Context, key: &str, value: ExprId) -> ExprId {
+    let k = context.expr(ExprView::String(context.intern(key)));
+    context.expr(ExprView::Term {
+        name: context.intern("target.entry"),
+        args: Box::new([k, value]),
+    })
+}
+
+fn target_env_expr(context: &Context, entries: &[(&str, ExprId)]) -> ExprId {
+    let args: Box<[ExprId]> = entries
+        .iter()
+        .map(|&(k, v)| target_entry(context, k, v))
+        .collect();
+    context.expr(ExprView::Term {
+        name: context.intern("target.env"),
+        args,
+    })
+}
 
 #[test]
 fn aggregates_require_explicit_layout() {
-    let (context, module) = fixtures::parse(
-        r#"module {layout.spec = #layout.spec<!i32 = {size = 32, abi = 32}, !Declared = {size = 64, abi = 32}>} {
-  type.def !Alias = !i32
-  type.def !Declared = !struct<{tag: !i8, value: !i32}>
-  type.def !Undeclared = !struct<{tag: !i8, value: !i32}>
-  module_end
-}"#,
-    );
-    let layout = DataLayout::for_op(&context, module.id()).expect("layout in scope");
-    assert_eq!(
-        layout.size_in_bits(NamedType::new(&context, "Alias")),
-        Some(32)
-    );
-    assert_eq!(
-        layout.size_in_bits(NamedType::new(&context, "Declared")),
-        Some(64)
-    );
-    assert_eq!(
-        layout.size_in_bits(NamedType::new(&context, "Undeclared")),
-        None
-    );
-}
+    let context = Context::with_default_dialects();
+    let i32_ty = IntegerType::new(&context, 32);
+    let i8_ty = IntegerType::new(&context, 8);
+    let declared = NamedType::new(&context, "Declared");
+    let alias = NamedType::new(&context, "Alias");
+    let undeclared = NamedType::new(&context, "Undeclared");
+    let struct_ty = tir::builtin::AggregateType::get(
+        &context,
+        tir::builtin::AggregateKind::Struct,
+        &[
+            ("tag", tir::TypeArg::Type(i8_ty)),
+            ("value", tir::TypeArg::Type(i32_ty)),
+        ],
+    )
+    .expect("struct type");
 
-fn layout(context: &Context, spec: &str) -> DataLayout {
-    let src = format!("module {{layout.spec = {spec}}} {{\n  module_end\n}}");
-    let module = parse_ir::<ModuleOp>(context, &src).expect("parse module");
-    DataLayout::for_op(context, module.id()).expect("layout in scope")
+    let spec = tir::layout::LayoutSpec::new()
+        .with_type(i32_ty, 32, 32)
+        .with_type(declared, 64, 32)
+        .to_expr(&context);
+
+    let region = RegionHandle::create(&context);
+    let block = BlockHandle::create(&context, vec![]);
+    region.add_block(block.id());
+    let module = ops::module(&context)
+        .region(region.id())
+        .meta(LAYOUT_SPEC, spec)
+        .build(InsertionPoint::Root);
+    ops::type_def(&context, "Alias", Some(i32_ty)).build(block.end());
+    ops::type_def(&context, "Declared", Some(struct_ty)).build(block.end());
+    ops::type_def(&context, "Undeclared", Some(struct_ty)).build(block.end());
+    ops::module_end(&context).build(block.end());
+
+    let layout = DataLayout::for_op(&context, module.id()).expect("layout in scope");
+    assert_eq!(layout.size_in_bits(alias), Some(32));
+    assert_eq!(layout.size_in_bits(declared), Some(64));
+    assert_eq!(layout.size_in_bits(undeclared), None);
 }
 
 #[test]
 fn layout_accessors_read_the_declared_spec() {
-    type Probe = fn(&Context, &DataLayout);
+    let context = Context::with_default_dialects();
+    let little = context.expr(ExprView::String(context.intern("little")));
+    let big = context.expr(ExprView::String(context.intern("big")));
 
-    let cases: &[(&str, Probe)] = &[
-        (r#"#layout.spec<endianness = "little">"#, |_, layout| {
-            assert_eq!(layout.endianness(), Some(Endianness::Little));
-        }),
-        (r#"#layout.spec<endianness = "big">"#, |_, layout| {
-            assert_eq!(layout.endianness(), Some(Endianness::Big));
-        }),
-        ("#layout.spec<stack_align = 128>", |_, layout| {
-            assert_eq!(layout.stack_alignment(), Some(128));
-        }),
-        ("#layout.spec<!ptr.p = {size = 32, abi = 32}>", |_, layout| {
-            assert_eq!(layout.pointer_size(), Some(32));
-        }),
-        // A pattern key gives every width its layout; an exact key wins.
-        (
-            "#layout.spec<!i<W> = {size = !nat.align_to<W, 8>, abi = !nat.min<!nat.pow2_ceil<W>, 64>}, !i1 = {size = 8, abi = 8}>",
-            |context, layout| {
-                let i37 = IntegerType::new(context, 37);
-                assert_eq!(layout.size_in_bits(i37), Some(40));
-                assert_eq!(layout.abi_alignment(i37), Some(64));
-                let i1 = IntegerType::new(context, 1);
-                assert_eq!(layout.abi_alignment(i1), Some(8));
-            },
-        ),
-        ("#layout.spec<!i1 = {size = 8, abi = 8}>", |context, layout| {
-            let i1 = IntegerType::new(context, 1);
-            assert_eq!(layout.size_in_bits(i1), Some(8));
-        }),
-        // ABI alignment is read per type class...
-        (
-            "#layout.spec<!i16 = {size = 16, abi = 16}, !f64 = {size = 64, abi = 64}, !ptr.p = {size = 64, abi = 64}>",
-            |context, layout| {
-                let i16_ty = IntegerType::new(context, 16);
-                let f64_ty = FloatType::f64(context);
-                let pointer = PtrType::opaque(context);
-                assert_eq!(layout.abi_alignment(i16_ty), Some(16));
-                assert_eq!(layout.abi_alignment(f64_ty), Some(64));
-                assert_eq!(layout.abi_alignment(pointer), Some(64));
-            },
-        ),
-        // ... and an undeclared class has none.
-        ("#layout.spec<!i64 = {size = 64, abi = 64}>", |context, layout| {
-            let i128_ty = IntegerType::new(context, 128);
-            assert_eq!(layout.abi_alignment(i128_ty), None);
-        }),
-        // Preferred alignment defaults to the ABI one, and is read when given.
-        ("#layout.spec<!i16 = {size = 16, abi = 16}>", |context, layout| {
-            let i16_ty = IntegerType::new(context, 16);
-            assert_eq!(layout.preferred_alignment(i16_ty), Some(16));
-        }),
-        (
-            "#layout.spec<!i16 = {size = 16, abi = 16, preferred = 32}>",
-            |context, layout| {
-                let i16_ty = IntegerType::new(context, 16);
-                assert_eq!(layout.preferred_alignment(i16_ty), Some(32));
-            },
-        ),
-        // Entries outside the predefined set stay readable.
-        ("#layout.spec<address_spaces = {global = 1}>", |_, layout| {
-            assert!(layout.get("address_spaces").is_some());
-            assert!(layout.get("endianness").is_none());
-        }),
-    ];
+    let spec = tir::layout::LayoutSpec::new()
+        .with_option("endianness", little)
+        .with_option("stack_align", context.expr(ExprView::Int(128)))
+        .with_type(PtrType::opaque(&context), 32, 32)
+        .with_type(IntegerType::new(&context, 1), 8, 8)
+        .with_type(IntegerType::new(&context, 16), 16, 16)
+        .with_type(FloatType::f64(&context), 64, 64)
+        .to_expr(&context);
+    let layout = DataLayout::from_expr(&context, spec).expect("layout");
+    assert_eq!(layout.endianness(), Some(Endianness::Little));
+    assert_eq!(layout.stack_alignment(), Some(128));
+    assert_eq!(layout.pointer_size(), Some(32));
+    assert_eq!(layout.size_in_bits(IntegerType::new(&context, 1)), Some(8));
+    assert_eq!(
+        layout.abi_alignment(IntegerType::new(&context, 16)),
+        Some(16)
+    );
+    assert_eq!(
+        layout.preferred_alignment(IntegerType::new(&context, 16)),
+        Some(16)
+    );
+    assert_eq!(layout.abi_alignment(FloatType::f64(&context)), Some(64));
+    assert_eq!(layout.abi_alignment(IntegerType::new(&context, 128)), None);
 
-    for (spec, probe) in cases {
-        let context = Context::with_default_dialects();
-        probe(&context, &layout(&context, spec));
-    }
+    let big_spec = tir::layout::LayoutSpec::new()
+        .with_option("endianness", big)
+        .with_option("custom_opt", context.expr(ExprView::Int(1)))
+        .to_expr(&context);
+    let big_layout = DataLayout::from_expr(&context, big_spec).expect("big layout");
+    assert_eq!(big_layout.endianness(), Some(Endianness::Big));
+    assert!(big_layout.get("custom_opt").is_some());
+    assert!(big_layout.get("stack_align").is_none());
 }
 
 #[test]
 fn ir_entries_override_the_target_default_key_by_key() {
-    let (context, module) = fixtures::parse(
-        r#"module {layout.spec = #layout.spec<endianness = "little", !ptr.p = {size = 32, abi = 32}>} {
-  module_end
-}"#,
-    );
+    let context = Context::with_default_dialects();
+    let little = context.expr(ExprView::String(context.intern("little")));
+    let override_spec = tir::layout::LayoutSpec::new()
+        .with_option("endianness", little)
+        .with_type(PtrType::opaque(&context), 32, 32)
+        .to_expr(&context);
+    let module = empty_module(&context, Some((LAYOUT_SPEC, override_spec)));
+
     let types = [("i32", 32, 32), ("p", 64, 64)];
     let default = tir::data_layout_spec(&context, Endianness::Big, 128, &types);
 
-    let layout = DataLayout::for_op_with_default(&context, module.id(), Some(&default))
+    let layout = DataLayout::for_op_with_default(&context, module.id(), Some(default))
         .expect("target default applies");
 
-    // The module overrides byte order and the pointer entry; the i32 entry
-    // and the stack alignment it never mentions come from the target.
     assert_eq!(layout.endianness(), Some(Endianness::Little));
     assert_eq!(layout.pointer_size(), Some(32));
     assert_eq!(
@@ -142,10 +148,11 @@ fn ir_entries_override_the_target_default_key_by_key() {
 
 #[test]
 fn the_target_default_applies_where_the_ir_declares_nothing() {
-    let (context, module) = fixtures::parse("module {\n  module_end\n}");
+    let context = Context::with_default_dialects();
+    let module = empty_module(&context, None);
     let default = tir::data_layout_spec(&context, Endianness::Little, 64, &[("p", 64, 64)]);
 
-    let layout = DataLayout::for_op_with_default(&context, module.id(), Some(&default))
+    let layout = DataLayout::for_op_with_default(&context, module.id(), Some(default))
         .expect("target default applies");
 
     assert_eq!(layout.pointer_size(), Some(64));
@@ -153,158 +160,118 @@ fn the_target_default_applies_where_the_ir_declares_nothing() {
 
 #[test]
 fn a_target_default_needs_no_enclosing_scope() {
-    let spec = tir::layout::LayoutSpec::new()
-        .with_option("stack_align", AttributeValue::UInt(64))
-        .into();
-
     let context = Context::with_default_dialects();
-    let layout = DataLayout::from_value(&context, &spec).expect("a layout spec");
+    let spec = tir::layout::LayoutSpec::new()
+        .with_option("stack_align", context.expr(ExprView::Int(64)))
+        .to_expr(&context);
 
+    let layout = DataLayout::from_expr(&context, spec).expect("a layout spec");
     assert_eq!(layout.stack_alignment(), Some(64));
-    assert!(DataLayout::from_value(&context, &AttributeValue::UInt(64)).is_none());
-}
-
-fn target_env(context: &Context, spec: &str) -> TargetEnv {
-    let src = format!("module {{target_env = {spec}}} {{\n  module_end\n}}");
-    let module = parse_ir::<ModuleOp>(context, &src).expect("parse module");
-    TargetEnv::for_op(context, module.id()).expect("environment in scope")
+    let non_spec = context.expr(ExprView::Int(64));
+    assert!(DataLayout::from_expr(&context, non_spec).is_none());
 }
 
 #[test]
 fn target_env_accessors_read_the_declared_spec() {
-    type Probe = fn(&TargetEnv);
+    let context = Context::with_default_dialects();
+    let arch = context.expr(ExprView::String(context.intern("riscv64")));
+    let cpu = context.expr(ExprView::String(context.intern("sifive-u74")));
+    let feat_m = context.expr(ExprView::String(context.intern("m")));
+    let feat_c = context.expr(ExprView::String(context.intern("c")));
+    let features = context.expr(ExprView::List(Box::new([feat_m, feat_c])));
+    let smem = context.expr(ExprView::Int(65536));
 
-    let cases: &[(&str, Probe)] = &[
-        (r#"{arch = "riscv64", cpu = "sifive-u74"}"#, |env| {
-            assert_eq!(env.arch(), Some("riscv64"));
-            assert_eq!(env.cpu(), Some("sifive-u74"));
-        }),
-        (r#"{arch = "arm64"}"#, |env| assert_eq!(env.cpu(), None)),
-        (r#"{arch = "riscv64", features = ["m", "c"]}"#, |env| {
-            assert!(env.has_feature("m"));
-            assert!(env.has_feature("c"));
-            assert!(!env.has_feature("v"));
-        }),
-        (r#"{arch = "riscv64"}"#, |env| {
-            assert!(!env.has_feature("m"));
-        }),
-        // Entries outside the predefined set stay readable.
-        ("{shared_memory = 65536}", |env| {
-            assert_eq!(env.get("shared_memory"), Some(&AttributeValue::Int(65536)));
-        }),
-    ];
-
-    for (spec, probe) in cases {
-        let context = Context::with_default_dialects();
-        probe(&target_env(&context, spec));
-    }
+    let env_expr = target_env_expr(
+        &context,
+        &[
+            ("arch", arch),
+            ("cpu", cpu),
+            ("features", features),
+            ("shared_memory", smem),
+        ],
+    );
+    let module = empty_module(&context, Some((TARGET_ENV, env_expr)));
+    let env = TargetEnv::for_op(&context, module.id()).expect("environment in scope");
+    assert_eq!(env.arch().as_deref(), Some("riscv64"));
+    assert_eq!(env.cpu().as_deref(), Some("sifive-u74"));
+    assert!(env.has_feature("m"));
+    assert!(env.has_feature("c"));
+    assert!(!env.has_feature("v"));
+    assert_eq!(env.get("shared_memory"), Some(smem));
 }
 
 #[test]
 fn a_target_description_needs_no_enclosing_scope() {
-    let spec = AttributeValue::Dict(Box::new(
-        [(
-            "arch".to_string(),
-            AttributeValue::Str("arm64".to_string().into()),
-        )]
-        .into_iter()
-        .collect(),
-    ));
-
-    let env = TargetEnv::from_value(&spec).expect("spec is a dict");
-
-    assert_eq!(env.arch(), Some("arm64"));
-    assert!(TargetEnv::from_value(&AttributeValue::UInt(0)).is_none());
-}
-
-fn dict(entries: impl IntoIterator<Item = (&'static str, AttributeValue)>) -> AttributeValue {
-    AttributeValue::Dict(Box::new(
-        entries
-            .into_iter()
-            .map(|(name, value)| (name.to_string(), value))
-            .collect(),
-    ))
+    let context = Context::with_default_dialects();
+    let spec = tir::target_env_spec(&context, "arm64", &[]);
+    let env = TargetEnv::from_expr(&context, spec).expect("spec is a target.env");
+    assert_eq!(env.arch().as_deref(), Some("arm64"));
+    assert!(TargetEnv::from_expr(&context, context.expr(ExprView::Int(0))).is_none());
 }
 
 #[test]
-fn nothing_is_in_scope_without_the_attribute() {
+fn nothing_is_in_scope_without_the_metadata() {
     let context = Context::with_default_dialects();
-    let module = ops::module(&context, None).build();
-
-    assert!(scoped_dict(&context, module.id(), "layout.spec").is_none());
+    let module = empty_module(&context, None);
+    assert!(DataLayout::for_op(&context, module.id()).is_none());
+    assert!(TargetEnv::for_op(&context, module.id()).is_none());
 }
 
 #[test]
-fn a_nested_op_reads_the_enclosing_scope() {
+fn a_nested_op_reads_and_overrides_enclosing_scopes() {
     let context = Context::with_default_dialects();
-    let module = ops::module(&context, None)
-        .attr("layout.spec", dict([("endianness", "little".into())]))
-        .build();
-    let nested = ops::module_end(&context).at(module.body().end()).build();
+    let little = context.expr(ExprView::String(context.intern("little")));
+    let i32_ty = IntegerType::new(&context, 32);
+    let i64_ty = IntegerType::new(&context, 64);
+    let outer_layout = tir::layout::LayoutSpec::new()
+        .with_option("endianness", little)
+        .with_type(i32_ty, 32, 32)
+        .with_type(i64_ty, 64, 64)
+        .to_expr(&context);
+    let inner_layout = tir::layout::LayoutSpec::new()
+        .with_type(i32_ty, 32, 8)
+        .to_expr(&context);
 
-    let resolved = scoped_dict(&context, nested.id(), "layout.spec").expect("module scope");
+    let outer_env = tir::target_env_spec(&context, "riscv64", &["m".into(), "a".into()]);
+    let inner_env = tir::target_env_spec(&context, "riscv64", &["c".into()]);
 
-    assert_eq!(resolved.get("endianness"), Some(&"little".into()));
-}
+    let region = RegionHandle::create(&context);
+    let block = BlockHandle::create(&context, vec![]);
+    region.add_block(block.id());
+    let module = ops::module(&context)
+        .region(region.id())
+        .meta(LAYOUT_SPEC, outer_layout)
+        .meta(TARGET_ENV, outer_env)
+        .build(InsertionPoint::Root);
 
-#[test]
-fn an_inner_scope_overrides_one_nested_entry() {
-    let context = Context::with_default_dialects();
-    let module = ops::module(&context, None)
-        .attr(
-            "layout.spec",
-            dict([
-                ("endianness", "little".into()),
-                (
-                    "types",
-                    dict([
-                        ("i32", dict([("abi", 32.into())])),
-                        ("i64", dict([("abi", 64.into())])),
-                    ]),
-                ),
-            ]),
-        )
-        .build();
-    let func = func_ops::func(
-        &context,
-        "f",
-        UnitType::new(&context),
-        tir::builtin::FnType::new(&context, &[], UnitType::new(&context)),
-        None,
-    )
-    .attr(
-        "layout.spec",
-        dict([("types", dict([("i32", dict([("abi", 8.into())]))]))]),
-    )
-    .at(module.body().end())
-    .build();
+    let fn_region = RegionHandle::create(&context);
+    let fn_block = BlockHandle::create(&context, vec![]);
+    fn_region.add_block(fn_block.id());
+    let unit = UnitType::new(&context);
+    let func = FuncOpBuilder::new(&context)
+        .str("f")
+        .ty(unit)
+        .region(fn_region.id())
+        .result_type(tir::builtin::FnType::new(&context, &[], unit))
+        .meta(LAYOUT_SPEC, inner_layout)
+        .meta(TARGET_ENV, inner_env)
+        .build(block.end());
+    let end = ops::module_end(&context).build(block.end());
 
-    let resolved = scoped_dict(&context, func.id(), "layout.spec").expect("module scope");
+    // Sibling reads outer scope untouched.
+    let outer_dl = DataLayout::for_op(&context, end.id()).expect("outer layout");
+    assert_eq!(outer_dl.endianness(), Some(Endianness::Little));
+    assert_eq!(outer_dl.abi_alignment(i32_ty), Some(32));
 
-    let AttributeValue::Dict(types) = &resolved["types"] else {
-        panic!("types must stay a dict");
-    };
-    // The func overrides i32 only: i64 and the sibling endianness survive.
-    assert_eq!(types["i32"], dict([("abi", 8.into())]));
-    assert_eq!(types["i64"], dict([("abi", 64.into())]));
-    assert_eq!(resolved.get("endianness"), Some(&"little".into()));
-}
+    // Inner func overrides i32 alignment while keeping i64 and endianness.
+    let inner_dl = DataLayout::for_op(&context, func.id()).expect("inner layout");
+    assert_eq!(inner_dl.endianness(), Some(Endianness::Little));
+    assert_eq!(inner_dl.abi_alignment(i32_ty), Some(8));
+    assert_eq!(inner_dl.abi_alignment(i64_ty), Some(64));
 
-#[test]
-fn an_inner_scope_replaces_an_array_entry() {
-    let context = Context::with_default_dialects();
-    let module = ops::module(&context, None)
-        .attr(
-            "target_env",
-            dict([("features", vec!["m".into(), "a".into()].into())]),
-        )
-        .build();
-    let nested = ops::module_end(&context)
-        .attr("target_env", dict([("features", vec!["c".into()].into())]))
-        .at(module.body().end())
-        .build();
-
-    let resolved = scoped_dict(&context, nested.id(), "target_env").expect("module scope");
-
-    assert_eq!(resolved["features"], vec!["c".into()].into());
+    // Inner target env replaces the features list.
+    let resolved_env = TargetEnv::for_op(&context, func.id()).expect("inner env");
+    assert!(resolved_env.has_feature("c"));
+    assert!(!resolved_env.has_feature("m"));
+    assert_eq!(module.body().op_ids().len(), 2);
 }

@@ -1,18 +1,26 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_compare = func.func @compare(%0: !i32, %1: !f32, %2: !ptr.p) -> !i1 {
-    %3 = cmpi %0, %0 {predicate = "slt"} : !i1
-    %4 = fp.cmp %1, %1 {predicate = "olt"} : !i1
-    %5 = ptr.cmp %2, %2 {predicate = "ule"} : !i1
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_compare = func.func("compare", !i1, {
+    ^bb0(%0: !i32, %1: !f32, %2: !ptr.p):
+    %3 = builtin.cmpi(%0, %0, #builtin.int_pred("slt")) : !i1
+    %4 = fp.cmp(%1, %1, #fp.pred("olt")) : !i1
+    %5 = ptr.cmp(%2, %2, #ptr.pred("ule")) : !i1
+    func.return(some(%3), [])
+  }) : !fn<(!i32, !f32, !ptr.p) -> !i1>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK: %{{[0-9]+}} = func.func @compare(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !f32, %{{[0-9]+}}: !ptr.p) -> !i1 {
-// CHECK-NEXT: %{{[0-9]+}} = cmpi %{{[0-9]+}}, %{{[0-9]+}} {predicate = "slt"} : !i1
-// CHECK-NEXT: %{{[0-9]+}} = fp.cmp %{{[0-9]+}}, %{{[0-9]+}} {predicate = "olt"} : !i1
-// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp %{{[0-9]+}}, %{{[0-9]+}} {predicate = "ule"} : !i1
+// CHECK: #layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("compare", !i1, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32, %{{[0-9]+}}: !f32, %{{[0-9]+}}: !ptr.p):
+// CHECK-NEXT: %{{[0-9]+}} = builtin.cmpi(%{{[0-9]+}}, %{{[0-9]+}}, #builtin.int_pred("slt")) : !i1
+// CHECK-NEXT: %{{[0-9]+}} = fp.cmp(%{{[0-9]+}}, %{{[0-9]+}}, #fp.pred("olt")) : !i1
+// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp(%{{[0-9]+}}, %{{[0-9]+}}, #ptr.pred("ule")) : !i1
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32, !f32, !ptr.p) -> !i1>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: }) @{layout.spec = #layout_spec}

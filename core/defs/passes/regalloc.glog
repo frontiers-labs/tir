@@ -1,0 +1,46 @@
+// Declarative register allocation pass using Graphlog's native 1D sweep-line
+// interference solver (`std::graph::interval_overlap`) and bitmask PBQP/WCSP
+// solver (`std::wcsp::solve`).
+
+use std::{Nat, Int, Option, Pass};
+use std::graph::{PointMatch, interval_overlap};
+use std::wcsp::{ClassDomain, solve};
+
+pub type RegScope;
+pub type RegVar;
+pub type RegClass;
+pub type PhysReg;
+
+// Inputs seeded from live IR and target register architecture:
+pub let interval(scope: RegScope, id: RegVar, start: Nat, end: Nat): Prop;
+pub let clobber(scope: RegScope, pt: Nat, reg: PhysReg): Prop;
+pub let var_class(var: RegVar, cls: RegClass): Prop;
+pub let class_dom(cls: RegClass, reg: PhysReg, cost: Int): Prop;
+pub let extra_dom(var: RegVar, reg: PhysReg, cost: Int): Prop;
+pub let val_conflict(r1: PhysReg, r2: PhysReg): Prop;
+pub let tied_eq(a: RegVar, b: RegVar): Prop;
+pub let affinity(a: RegVar, b: RegVar, weight: Int): Prop;
+
+// Outputs materialized by the native Graphlog solvers:
+pub let conflict(a: RegVar, b: RegVar): Prop;
+pub let forbid(var: RegVar, reg: PhysReg): Prop;
+pub let sol(var: RegVar, reg: PhysReg): Prop;
+
+pub fn run() -> Pass<()> {
+    interval_overlap(
+        interval,
+        Option::Some(clobber),
+        PointMatch::StrictInside,
+        Option::Some(conflict),
+        Option::Some(forbid),
+    );
+    solve(
+        Option::Some(extra_dom),
+        Option::Some(ClassDomain::Spec(var_class, class_dom, Option::Some(forbid))),
+        conflict,
+        val_conflict,
+        Option::Some(tied_eq),
+        Option::Some(affinity),
+        sol,
+    )
+}

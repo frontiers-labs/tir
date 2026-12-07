@@ -4,9 +4,9 @@
 // CHECK: table:
 // CHECK: [0x00, 0x00, 0x00, 0x00, 0xFC, 0xFF, 0xFF, 0xFF, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
-module {
-  %before = global private @before align 4 section ".rodata" bytes [0, 0, 0, 0]
-  %table = global private @table align 4 section ".rodata" bytes [0, 0, 0, 0, 0, 0, 0, 0] symbol_differences [{offset = 0, symbol = "before", base = "table", width = 4}, {offset = 4, symbol = "after", base = "table", width = 4}]
-  %after = global private @after align 4 section ".rodata" bytes [0, 0, 0, 0]
-  module_end
-}
+builtin.module({
+  %before = builtin.global("before") : !ptr.p @{bytes = [0, 0, 0, 0], align = 4, sym_visibility = "private", section = ".rodata"}
+  %table = builtin.global("table") : !ptr.p @{bytes = [0, 0, 0, 0, 0, 0, 0, 0], align = 4, symbol_differences = [#builtin.sym_diff(0, "before", "table", 4), #builtin.sym_diff(4, "after", "table", 4)], sym_visibility = "private", section = ".rodata"}
+  %after = builtin.global("after") : !ptr.p @{bytes = [0, 0, 0, 0], align = 4, sym_visibility = "private", section = ".rodata"}
+  builtin.module_end
+})

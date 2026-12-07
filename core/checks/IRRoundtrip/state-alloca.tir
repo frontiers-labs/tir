@@ -1,12 +1,17 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_f = func.func @f() {
-    %0, %1 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !unit, {
+    %0, %1 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}}, %{{[0-9]+}} = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-// CHECK-NEXT: func.return
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !unit, {
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<() -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

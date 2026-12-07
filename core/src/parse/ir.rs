@@ -1,28 +1,24 @@
-use crate::BlockHandle;
-use crate::RegionHandle;
 use std::any::Any;
 use std::collections::HashSet;
 use tir_adt::IndexMap;
 
-use crate::attributes::{AttributeValue, NamedAttribute};
 use crate::block::BlockId;
+use crate::expr::{ExprId, ExprView, MetaEntry};
 use crate::value::{Value, ValueId};
-use crate::{Context, Error, OpId, Operation};
+use crate::{BlockHandle, Context, Error, InsertionPoint, NewOp, OpId, Operation, RegionHandle};
 
 use super::common::{Cursor, Span};
 use super::text::Parser as TextParser;
 
 type ParseResult<T> = Result<T, (Span, Error)>;
-/// An unordered body: its operations and its results.
 type NodesBody = (Vec<OpId>, Vec<ValueId>);
-type BlockLabel = (String, BlockArguments, Vec<NamedAttribute>);
-/// The `(%a: !ty, %s: !state<memory>)` argument list of a block label.
+type BlockLabel = (String, BlockArguments, Vec<MetaEntry>);
 type BlockArguments = Vec<(String, crate::TypeId)>;
 
 pub fn parse_ir<T: Operation>(context: &Context, src: &str) -> Result<T, (Span, Error)> {
     let mut parser = TextParser::new(src);
 
-    parse_attribute_aliases(&mut parser, context)?;
+    parse_expr_aliases(&mut parser, context)?;
     let op = parse_single_op(&mut parser, context)?;
     finish_parse(&mut parser, context)?;
     let any: Box<dyn Any> = op.into_any();
@@ -34,19 +30,122 @@ pub fn parse_ir<T: Operation>(context: &Context, src: &str) -> Result<T, (Span, 
     Ok(op)
 }
 
+/// Generic attribute-free operation parser invoked by `define_op!`:
+/// `dialect.op(expr0, expr1, ...) : !ty0 @{key = val, ...}`.
+#[inline]
+pub fn parse_generic_op<T: Operation>(
+    parser: &mut TextParser<'_>,
+    context: &Context,
+) -> Result<Box<dyn Operation>, (Span, Error)> {
+    parse_generic_op_erased(
+        parser,
+        context,
+        T::native_identity(),
+        T::from_op_instance_dyn,
+    )
+}
+
+#[doc(hidden)]
+#[inline(never)]
+pub fn parse_generic_op_erased(
+    parser: &mut TextParser<'_>,
+    context: &Context,
+    identity: crate::NativeIdentity,
+    construct: fn(crate::OpHandle) -> Box<dyn Operation>,
+) -> Result<Box<dyn Operation>, (Span, Error)> {
+    let is_type_def = identity == crate::builtin::TypeDefOp::native_identity();
+    let saved_type_params = if is_type_def {
+        Some(parser.type_params.clone())
+    } else {
+        None
+    };
+    let mut operand_index = 0usize;
+    let mut operands = parser
+        .parse_delimited("(", ")", |parser| {
+            let expr = parser
+                .parse_expr(context)?
+                .ok_or_else(|| (parser.span(), Error::ExpectedToken("operand expression")))?;
+            if is_type_def {
+                if operand_index == 0
+                    && let ExprView::String(sym) = context.view().expr(expr)
+                {
+                    parser.type_defs.insert(context.resolve(sym));
+                } else if operand_index == 1
+                    && let ExprView::Option(Some(list_id)) = context.view().expr(expr)
+                    && let ExprView::List(items) = context.view().expr(list_id)
+                {
+                    let view = context.view();
+                    for item in items {
+                        match view.expr(item) {
+                            ExprView::String(sym) => {
+                                let text = context.resolve(sym);
+                                let name = text.split(':').next().unwrap_or(&text).trim();
+                                parser.type_params.push(name.to_string());
+                            }
+                            ExprView::Term { args, .. } => {
+                                if let Some(&name_id) = args.first()
+                                    && let ExprView::String(sym) = view.expr(name_id)
+                                {
+                                    parser.type_params.push(context.resolve(sym));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            operand_index += 1;
+            Ok(expr)
+        })?
+        .unwrap_or_default();
+    if let Some(prev) = saved_type_params {
+        parser.type_params = prev;
+    }
+
+    if operands.is_empty()
+        && identity == crate::builtin::ModuleOp::native_identity()
+        && parser.peek_char() == Some('{')
+    {
+        let region = parser.parse_region(context)?;
+        operands.push(context.expr(ExprView::Region(region.id())));
+    }
+
+    let mut results = Vec::new();
+    if parser.parse_token(":") {
+        if let Some(tys) = parser.parse_delimited("(", ")", |parser| {
+            parser
+                .parse_type(context)?
+                .ok_or_else(|| (parser.span(), Error::ExpectedType))
+        })? {
+            for ty in tys {
+                results.push(context.builder().create_value(ty, None).id());
+            }
+        } else {
+            let ty = parser
+                .parse_type(context)?
+                .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
+            results.push(context.builder().create_value(ty, None).id());
+        }
+    }
+
+    let meta = parser.parse_meta_block(context)?;
+    let handle = NewOp::from_declaration(identity, operands, results, meta)
+        .insert(context, InsertionPoint::Root);
+    Ok(construct(handle))
+}
+
 /// Parse a `builtin.module`, merging the fallback layout spec returned by
-/// `resolve_default` with any `layout.spec` declared on the module before the
-/// module op is created.
+/// `resolve_default` with any `layout.spec` metadata declared on the module.
 pub fn parse_module_with_layout<F>(
     context: &Context,
     src: &str,
     resolve_default: F,
 ) -> Result<crate::builtin::ModuleOp, (Span, Error)>
 where
-    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<AttributeValue>, String>,
+    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<ExprId>, String>,
 {
     let mut parser = TextParser::new(src);
-    parse_attribute_aliases(&mut parser, context)?;
+    parse_expr_aliases(&mut parser, context)?;
     parser.skip_trivia();
     let origin = context.builder().set_origin(Some(parser.span()));
     let module = parse_module_op(&mut parser, context, resolve_default);
@@ -58,7 +157,6 @@ where
 
 fn finish_parse(parser: &mut TextParser<'_>, context: &Context) -> ParseResult<()> {
     bind_forward_references(parser, context)?;
-    // Core types such as `!array` are declared for every module.
     if let Some(core) = context.registry().core_type_names() {
         parser
             .type_defs
@@ -79,7 +177,7 @@ fn parse_module_op<F>(
     resolve_default: F,
 ) -> ParseResult<crate::builtin::ModuleOp>
 where
-    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<AttributeValue>, String>,
+    F: FnOnce(Option<&crate::TargetEnv>) -> Result<Option<ExprId>, String>,
 {
     let Some(first) = parser.parse_ident() else {
         return Err((parser.span(), Error::ExpectedOpName));
@@ -97,77 +195,51 @@ where
     }
     parser.skip_trivia();
 
-    let mark = parser.pos();
-    let mut parsed_attributes = Vec::new();
-    if parser.parse_token("{") && !parser.parse_token("}") {
-        let complete = loop {
-            let Some(attr_name) = parser.parse_attribute_name() else {
-                break false;
-            };
-            if !parser.parse_token("=") {
-                break false;
-            }
-            let Some(value) = parser.parse_attribute_value(context)? else {
-                break false;
-            };
-            parsed_attributes.push(context.named_attribute(&attr_name, value));
-            if parser.parse_token("}") {
-                break true;
-            }
-            if !parser.parse_token(",") {
-                break false;
-            }
-        };
-        if !complete {
-            parser.set_pos(mark);
-            parsed_attributes.clear();
-        }
-    }
+    let operands = if parser.peek_char() == Some('(') {
+        parser
+            .parse_delimited("(", ")", |parser| {
+                parser
+                    .parse_expr(context)?
+                    .ok_or_else(|| (parser.span(), Error::ExpectedToken("expression")))
+            })?
+            .unwrap_or_default()
+    } else {
+        let region = parser.parse_region(context)?;
+        vec![context.expr(ExprView::Region(region.id()))]
+    };
 
-    let env_sym = context.sym(crate::TARGET_ENV);
-    let target_env = env_sym.and_then(|sym| {
-        parsed_attributes
-            .iter()
-            .find(|attr| attr.name == sym)
-            .and_then(|attr| crate::TargetEnv::from_value(&attr.value))
-    });
+    let mut meta = parser.parse_meta_block(context)?;
+    let env_sym = context.intern(crate::TARGET_ENV);
+    let target_env = meta
+        .iter()
+        .find(|m| m.name == env_sym)
+        .and_then(|m| crate::TargetEnv::from_expr(context, m.value));
     let default_layout = resolve_default(target_env.as_ref())
         .map_err(|error| (parser.span(), Error::VerificationError(error)))?;
-    if let Some(AttributeValue::LayoutSpec(default_spec)) = default_layout {
+
+    if let Some(default_expr) = default_layout
+        && let Some(mut merged) = crate::layout::LayoutSpec::from_expr(context, default_expr)
+    {
         let layout_sym = context.intern(crate::LAYOUT_SPEC);
-        let mut merged = (*default_spec).clone();
-        if let Some(existing) = parsed_attributes
-            .iter_mut()
-            .find(|attr| attr.name == layout_sym)
-        {
-            if let AttributeValue::LayoutSpec(declared) = &existing.value {
-                merged.merge(declared);
+        if let Some(existing) = meta.iter_mut().find(|m| m.name == layout_sym) {
+            if let Some(declared) = crate::layout::LayoutSpec::from_expr(context, existing.value) {
+                merged.merge(&declared);
             }
-            existing.value = AttributeValue::LayoutSpec(std::sync::Arc::new(merged));
+            existing.value = merged.to_expr(context);
         } else {
-            parsed_attributes.push(NamedAttribute::new(
-                layout_sym,
-                AttributeValue::LayoutSpec(std::sync::Arc::new(merged)),
-            ));
+            meta.push(MetaEntry::new(layout_sym, merged.to_expr(context)));
         }
     }
 
-    let mut builder =
-        crate::builtin::ModuleOpBuilder::new(context).body(parser.parse_region(context)?.id());
-    for attribute in parsed_attributes {
-        builder = builder.attr_sym(attribute.name, attribute.value);
-    }
-    Ok(builder.build())
+    let handle = NewOp::new::<crate::builtin::ModuleOp>(operands, Vec::new(), meta)
+        .insert(context, InsertionPoint::Root);
+    Ok(crate::builtin::ModuleOp::from_op_instance(handle))
 }
 
-/// Parse a single operation from `src`, returning it detached from any block.
-/// Operand value references resolve by numeric id (e.g. `%5` is `ValueId(5)`),
-/// so callers can wire operands to existing values. The op is registered in the
-/// context; its results receive fresh value ids.
 pub fn parse_op(context: &Context, src: &str) -> Result<Box<dyn Operation>, (Span, Error)> {
     let mut parser = TextParser::new(src);
     parser.forbid_forward_references();
-    parse_attribute_aliases(&mut parser, context)?;
+    parse_expr_aliases(&mut parser, context)?;
     let op = parse_single_op(&mut parser, context)?;
     bind_forward_references(&mut parser, context)?;
     Ok(op)
@@ -184,23 +256,22 @@ fn bind_forward_references(parser: &mut TextParser<'_>, context: &Context) -> Pa
     Ok(())
 }
 
-fn parse_attribute_aliases<'src>(
-    parser: &mut TextParser<'src>,
-    context: &Context,
-) -> ParseResult<()> {
+fn parse_expr_aliases<'src>(parser: &mut TextParser<'src>, context: &Context) -> ParseResult<()> {
     parser.skip_trivia();
     while parser.peek_char() == Some('#') {
+        let mark = parser.pos();
         parser.parse_token("#");
-        let name = parser
-            .parse_ident()
-            .ok_or_else(|| (parser.span(), Error::ExpectedToken("alias name")))?
-            .to_string();
+        let Some(name) = parser.parse_ident().map(str::to_string) else {
+            parser.set_pos(mark);
+            break;
+        };
         if !parser.parse_token("=") {
-            return Err((parser.span(), Error::ExpectedToken("=")));
+            parser.set_pos(mark);
+            break;
         }
         let value = parser
-            .parse_attribute_value(context)?
-            .ok_or_else(|| (parser.span(), Error::ExpectedToken("attribute value")))?;
+            .parse_expr(context)?
+            .ok_or_else(|| (parser.span(), Error::ExpectedToken("expression")))?;
         parser.define_alias(&name, value);
     }
     Ok(())
@@ -211,7 +282,6 @@ pub(crate) fn parse_single_op<'src>(
     context: &Context,
 ) -> Result<Box<dyn Operation>, (Span, Error)> {
     parser.skip_trivia();
-    // Every op the op's parser adds, nested ones aside, is located at its text.
     let origin = context.builder().set_origin(Some(parser.span()));
     let op = parse_located_op(parser, context);
     context.builder().set_origin(origin);
@@ -222,14 +292,11 @@ fn parse_located_op<'src>(
     parser: &mut TextParser<'src>,
     context: &Context,
 ) -> Result<Box<dyn Operation>, (Span, Error)> {
-    // Optional result binding prefix: `%2 =` or `%2, %3 =`. The builder
-    // allocates the concrete ValueIds; the names are bound once the op exists
-    // so later operands resolve by name rather than by a literal id.
     let result_names = parse_result_prefix(parser)?;
 
     if let Some(first) = parser.parse_ident() {
         let (dialect, name) = if parser.parse_token(".") {
-            if let Some(op_name) = parser.parse_attribute_name() {
+            if let Some(op_name) = parser.parse_dotted_name() {
                 (first, op_name)
             } else {
                 return Err((parser.span(), Error::ExpectedOpName));
@@ -245,29 +312,8 @@ fn parse_located_op<'src>(
             .map_err(|e| (parser.span(), e))?;
 
         let op = op_parser(parser, context)?;
-        if context.get_op(op.id()).is::<crate::backend::SymbolOp>() {
-            let handle = context.get_op(op.id());
-            for attr_name in [
-                crate::backend::ASSIGNMENT_ATTR,
-                crate::backend::SPILL_SLOTS_ATTR,
-            ] {
-                if let Some(attr) = handle.attr(attr_name) {
-                    let resolved = parser.resolve_attribute_values(attr);
-                    context.builder().set_op_attr(op.id(), attr_name, resolved);
-                }
-            }
-        }
-        // A name past what the op's own parser produced binds a state the text
-        // says it leaves, at whatever count the text names.
-        let unit = crate::builtin::UnitType::new(context);
-        let hides_unit_result = context.get_op(op.id()).has_interface::<dyn crate::Apply>();
-        let results: Vec<ValueId> = context
-            .get_op(op.id())
-            .results()
-            .into_iter()
-            .filter(|&result| !hides_unit_result || context.view().get_value(result).ty() != unit)
-            .collect();
-        if !result_names.is_empty() && result_names.len() < results.len() {
+        let results: Vec<ValueId> = context.get_op(op.id()).results().into_vec();
+        if !result_names.is_empty() && result_names.len() != results.len() {
             return Err((
                 parser.span(),
                 Error::VerificationError(format!(
@@ -277,53 +323,7 @@ fn parse_located_op<'src>(
                 )),
             ));
         }
-        for (index, result_name) in result_names.iter().enumerate() {
-            let result = if let Some(result) = results.get(index).copied() {
-                result
-            } else {
-                let state_index = index - results.len();
-                let handle = context.get_op(op.id());
-                let mut resources: Vec<_> = handle
-                    .state_operands()
-                    .into_iter()
-                    .filter_map(|state| {
-                        crate::builtin::StateType::view(context.view().get_value(state).ty())
-                            .map(|s| s.resource())
-                    })
-                    .collect();
-                if let Some(effects) = handle.clone().as_interface::<dyn crate::ResourceEffects>() {
-                    for effect in effects.resource_effects() {
-                        if !resources.contains(&effect.resource) {
-                            resources.push(effect.resource);
-                        }
-                    }
-                }
-                if handle.has_interface::<dyn crate::PromotableAllocation>()
-                    && !resources.contains(&crate::builtin::StateResource::Memory)
-                {
-                    resources.push(crate::builtin::StateResource::Memory);
-                }
-                let repeated = resources
-                    .first()
-                    .copied()
-                    .filter(|resource| resources.iter().all(|candidate| candidate == resource));
-                let resource = resources
-                    .get(state_index)
-                    .copied()
-                    .or(repeated)
-                    .ok_or_else(|| {
-                        (
-                            parser.span(),
-                            Error::VerificationError(format!(
-                                "{dialect}.{name} cannot infer the type of state result {}",
-                                state_index + 1
-                            )),
-                        )
-                    })?;
-                context
-                    .builder()
-                    .append_result(op.id(), crate::builtin::StateType::new(context, resource))
-            };
+        for (result_name, result) in result_names.iter().zip(results) {
             parser.define_value(result_name, result);
         }
         Ok(op)
@@ -353,14 +353,6 @@ impl<'src> TextParser<'src> {
         self.parse_region_with_entry_args(context, vec![])
     }
 
-    /// Parse a region body, ordered or unordered.
-    ///
-    /// Which one it is, the text says: a `^label:` makes it a control-flow
-    /// graph, a trailing `-> %v, ...` line makes it a dependence graph, and a
-    /// body with neither is an ordered region of one implicit block. So the
-    /// entry block is created only once something needs it, and `entry_args`
-    /// become that block's arguments or, in an unordered body, the region's own
-    /// ports.
     pub fn parse_region_with_entry_args(
         &mut self,
         context: &Context,
@@ -409,13 +401,15 @@ impl<'src> TextParser<'src> {
             Some((mut ops, results)) => {
                 let results = transform(&state.arguments, &mut ops, results)
                     .map_err(|error| (self.span(), error))?;
+                let yield_exprs = results
+                    .into_iter()
+                    .map(|v| context.expr(ExprView::Val(v)))
+                    .collect();
                 context
                     .builder()
-                    .set_region_nodes(region.id(), state.arguments, ops, results);
+                    .set_region_nodes(region.id(), state.arguments, ops, yield_exprs);
             }
             None => {
-                // A body with no statements at all still owns the block its
-                // arguments belong to.
                 if state.entry.is_none() {
                     let block = crate::BlockHandle::create(context, state.arguments);
                     region.add_block(block.id());
@@ -439,6 +433,44 @@ impl<'src> TextParser<'src> {
                 return Ok(None);
             }
 
+            if current.is_none()
+                && loose.is_empty()
+                && self
+                    .region_parse
+                    .as_ref()
+                    .is_some_and(|s| s.arguments.is_empty())
+                && self.peek_char() == Some('(')
+            {
+                let mark = self.pos();
+                if let Ok(Some(params)) = self.parse_delimited("(", ")", |parser| {
+                    let name = parser
+                        .parse_value_ref()
+                        .ok_or_else(|| (parser.span(), Error::ExpectedValueRef))?
+                        .to_string();
+                    if !parser.parse_token(":") {
+                        return Err((parser.span(), Error::ExpectedToken(":")));
+                    }
+                    let ty = parser
+                        .parse_type(context)?
+                        .ok_or_else(|| (parser.span(), Error::ExpectedType))?;
+                    Ok((name, ty))
+                }) && self.parse_token(":")
+                {
+                    let mut ports = Vec::with_capacity(params.len());
+                    for (name, ty) in params {
+                        let val = context.builder().create_value(ty, None);
+                        self.define_value(&name, val.id());
+                        ports.push(val);
+                    }
+                    self.region_parse
+                        .as_mut()
+                        .expect("region parse scope")
+                        .arguments = ports;
+                    continue;
+                }
+                self.set_pos(mark);
+            }
+
             if let Some(results) = self.try_parse_region_results(context)? {
                 if current.is_some() || !region.block_ids().is_empty() {
                     return Err((
@@ -455,25 +487,43 @@ impl<'src> TextParser<'src> {
                 return Ok(Some((loose, results)));
             }
 
-            if let Some((label, block_args, attrs)) = self.try_parse_block_label(context)? {
+            if let Some((label, block_args, meta)) = self.try_parse_block_label(context)? {
                 self.flush_loose(context, region, &mut current, &loose);
                 loose.clear();
-                let entry = self.entry_block(context, region);
-                let state = self
-                    .region_parse
-                    .as_mut()
-                    .expect("block labels require an active region parse scope");
-                if current.is_none() && !state.labels.contains_key(&label) {
-                    state.labels.insert(label.clone(), entry);
-                    state.defined.insert(label.clone());
+                let is_first_entry = {
+                    let state = self
+                        .region_parse
+                        .as_ref()
+                        .expect("block labels require an active region parse scope");
+                    current.is_none()
+                        && state.entry.is_none()
+                        && state.arguments.is_empty()
+                        && !state.labels.contains_key(&label)
+                };
+                if !is_first_entry {
+                    let entry = self.entry_block(context, region);
+                    let state = self
+                        .region_parse
+                        .as_mut()
+                        .expect("block labels require an active region parse scope");
+                    if current.is_none() && !state.labels.contains_key(&label) {
+                        state.labels.insert(label.clone(), entry);
+                        state.defined.insert(label.clone());
+                    }
                 }
                 let block = self.block_at_label(context, region, &label, block_args)?;
-                for attr in attrs {
-                    context.builder().set_block_attr(
-                        block.id(),
-                        &context.resolve(attr.name),
-                        attr.value,
-                    );
+                if is_first_entry {
+                    let state = self
+                        .region_parse
+                        .as_mut()
+                        .expect("block labels require an active region parse scope");
+                    state.entry = Some(block.id());
+                }
+                for entry in meta {
+                    let key = context.resolve(entry.name);
+                    context
+                        .builder()
+                        .set_block_meta(block.id(), &key, entry.value);
                 }
                 current = Some(block);
                 continue;
@@ -542,8 +592,6 @@ impl<'src> TextParser<'src> {
         name: &str,
         block_arg_types: &[crate::TypeId],
     ) -> Result<BlockId, (Span, Error)> {
-        // The entry block is implicit and printed as `^bb0`, so a branch back to
-        // it is what brings it into being when nothing else has.
         if name == "bb0"
             && let Some(region) = self.region_parse.as_ref().map(|state| state.region)
         {
@@ -551,7 +599,6 @@ impl<'src> TextParser<'src> {
             self.entry_block(context, &region);
         }
         let Some(state) = &mut self.region_parse else {
-            // Detached parses (no region scope) address blocks by raw id.
             return name
                 .strip_prefix("bb")
                 .and_then(|n| n.parse::<u32>().ok())
@@ -601,60 +648,14 @@ impl<'src> TextParser<'src> {
             vec![]
         };
 
-        let attrs = if self.parse_token("{") {
-            self.parse_block_attribute_list(context)?
-        } else {
-            vec![]
-        };
+        let meta = self.parse_meta_block(context)?;
 
         if !self.parse_token(":") {
             self.set_pos(mark);
             return Ok(None);
         }
 
-        Ok(Some((label, block_args, attrs)))
-    }
-
-    fn parse_block_attribute_list(
-        &mut self,
-        context: &Context,
-    ) -> ParseResult<Vec<NamedAttribute>> {
-        let mut attrs = vec![];
-        loop {
-            if self.parse_token("}") {
-                return Ok(attrs);
-            }
-
-            let name = self
-                .parse_ident()
-                .ok_or_else(|| (self.span(), Error::ExpectedToken("attribute name")))?
-                .to_string();
-            if !self.parse_token("=") {
-                return Err((self.span(), Error::ExpectedToken("=")));
-            }
-
-            let value = if let Some(s) = self.parse_string() {
-                AttributeValue::Str(s.to_string().into())
-            } else if let Some(f) = self.parse_float() {
-                AttributeValue::F64(f)
-            } else if let Some(n) = self.parse_number() {
-                AttributeValue::Int(n)
-            } else {
-                match self.parse_ident() {
-                    Some("true") => AttributeValue::Bool(true),
-                    Some("false") => AttributeValue::Bool(false),
-                    _ => return Err((self.span(), Error::ExpectedToken("attribute value"))),
-                }
-            };
-            attrs.push(NamedAttribute::new(context.intern(&name), value));
-
-            if self.parse_token("}") {
-                return Ok(attrs);
-            }
-            if !self.parse_token(",") {
-                return Err((self.span(), Error::ExpectedToken(",")));
-            }
-        }
+        Ok(Some((label, block_args, meta)))
     }
 
     fn parse_block_argument_list(
@@ -703,16 +704,14 @@ impl<'src> TextParser<'src> {
             .as_ref()
             .expect("block labels require an active region parse scope");
 
-        // A forward branch may have allocated placeholders. The definition
-        // supplies their declared types.
         if let Some(id) = state.labels.get(label).copied() {
             let already_defined = state.defined.contains(label);
             let block = context.get_block(id);
             let arguments = block.arguments();
             if !named_args.is_empty() && arguments.is_empty() && !already_defined {
                 let builder = context.builder();
-                for (index, (name, ty)) in named_args.iter().enumerate() {
-                    let arg = builder.append_block_argument(id, index, *ty);
+                for (name, ty) in &named_args {
+                    let arg = builder.append_block_argument(id, *ty);
                     self.define_value(name, arg.id());
                 }
             } else {

@@ -1,9 +1,7 @@
-//! Dead code elimination pass executed in CDSL (`core/defs/passes/dce.cdsl`).
+//! Dead code elimination pass executed on Graphlog (`core/defs/passes/dce.glog`).
 
-use crate::{OpId, Pass, PassError};
-use tir_egglog::Executable;
+use crate::{CompiledPass, OpId, Pass, PassError};
 
-#[allow(dead_code)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/dce.rs"));
 }
@@ -24,9 +22,8 @@ impl Pass for DeadCodeEliminationPass {
         "dce"
     }
 
-    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
-        Ok(generated::run(generated::OperationId::from_raw(
-            root.number(),
-        )))
+    fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
+        Ok(CompiledPass::from_bitcode(generated::BITCODE, Vec::new())?
+            .with_extern_kinds(generated::extern_slots()))
     }
 }

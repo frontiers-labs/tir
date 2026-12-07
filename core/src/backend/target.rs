@@ -9,7 +9,7 @@
 //! [`select_target`].
 
 use linkme::distributed_slice;
-use tir::Context;
+use tir::{Context, ExprId, NativeIdentity};
 
 use crate::backend::AsmParser;
 use crate::backend::binary::ObjectFormatInfo;
@@ -28,38 +28,44 @@ pub struct ModelCheckTarget {
 }
 
 /// A native instruction with an immediate that carries a symbol relocation.
+#[derive(Clone)]
 pub struct SymbolInstruction {
-    pub kind: tir::NativeIdentity,
+    pub kind: NativeIdentity,
     pub symbol_operand: &'static str,
 }
 
 /// A physical instruction whose operands are fixed by the ABI.
+#[derive(Clone)]
 pub struct AbiInstruction {
-    pub kind: tir::NativeIdentity,
-    pub operands: Vec<(&'static str, crate::attributes::AttributeValue)>,
+    pub kind: NativeIdentity,
+    pub operands: Vec<(&'static str, ExprId)>,
 }
 
 /// A native register-to-register move for one register view.
+#[derive(Clone)]
 pub struct RegisterCopy {
-    pub kind: tir::NativeIdentity,
+    pub kind: NativeIdentity,
     pub source: &'static str,
     pub destination: &'static str,
 }
 
 /// A native indirect call and the ABI register used to hold its target.
+#[derive(Clone)]
 pub struct IndirectCallInstruction {
-    pub kind: tir::NativeIdentity,
+    pub kind: NativeIdentity,
     pub target_operand: &'static str,
     pub register: crate::backend::PhysReg,
 }
 
 /// The instruction that supplies the count of vector-register ABI arguments.
+#[derive(Clone)]
 pub struct VectorCountInstruction {
     pub instruction: AbiInstruction,
     pub count_operand: &'static str,
 }
 
 /// Target instructions for calls with register arguments.
+#[derive(Clone)]
 pub struct NativeCall {
     pub call: SymbolInstruction,
     pub indirect: IndirectCallInstruction,
@@ -71,10 +77,11 @@ pub struct NativeCall {
 }
 
 /// Full-register moves between a physical register file and a stack slot.
+#[derive(Clone)]
 pub struct StackCopyAccess {
     pub class: crate::backend::regalloc::RegClassId,
-    pub save: tir::NativeIdentity,
-    pub restore: tir::NativeIdentity,
+    pub save: NativeIdentity,
+    pub restore: NativeIdentity,
     pub source: &'static str,
     pub destination: &'static str,
     pub base: &'static str,
@@ -82,22 +89,25 @@ pub struct StackCopyAccess {
 }
 
 /// Native instructions for parallel copies with overlapping physical registers.
+#[derive(Clone)]
 pub struct ParallelCopyStack {
     pub slot_size: u32,
     pub accesses: Vec<StackCopyAccess>,
 }
 
 /// The native jump and boolean register class used to finalize CFG branches.
+#[derive(Clone)]
 pub struct NativeBranches {
     pub jump: SymbolInstruction,
     pub condition_class: crate::backend::regalloc::RegClassId,
 }
 
 /// The native address instruction used to form stack slot addresses.
+#[derive(Clone)]
 pub struct StackAddress {
-    pub store: tir::NativeIdentity,
-    pub load: tir::NativeIdentity,
-    pub kind: tir::NativeIdentity,
+    pub store: NativeIdentity,
+    pub load: NativeIdentity,
+    pub kind: NativeIdentity,
     pub destination: &'static str,
     pub base: &'static str,
     pub displacement: &'static str,
@@ -127,12 +137,12 @@ pub trait TargetMachine {
     fn isel_pass(&self, context: &Context) -> InstructionSelectPass;
 
     /// The native return instruction selected during ABI finalization.
-    fn native_return(&self) -> Option<tir::NativeIdentity> {
+    fn native_return(&self) -> Option<NativeIdentity> {
         None
     }
 
     /// Instructions for calls whose arguments all fit in registers.
-    fn native_call(&self) -> Option<NativeCall> {
+    fn native_call(&self, _context: &Context) -> Option<NativeCall> {
         None
     }
 
@@ -175,13 +185,13 @@ pub trait TargetMachine {
     /// where the IR itself declares no layout, so a module carrying its own
     /// [`layout.spec`](tir::LAYOUT_SPEC) always wins. `None` for a target that
     /// does not describe its layout yet.
-    fn data_layout(&self, _context: &tir::Context) -> Option<tir::attributes::AttributeValue> {
+    fn data_layout(&self, _context: &tir::Context) -> Option<ExprId> {
         None
     }
 
     /// This target's hardware description, as a [`tir::TARGET_ENV`] spec, with
     /// the same precedence as [`data_layout`](Self::data_layout).
-    fn target_env(&self) -> Option<tir::attributes::AttributeValue> {
+    fn target_env(&self, _context: &tir::Context) -> Option<ExprId> {
         None
     }
 

@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use tir::attributes::AttributeValue;
 use tir::builtin::{
     FloatType, IntegerType, ModuleEndOpBuilder as BuiltinModuleEndOpBuilder,
     ModuleOp as BuiltinModuleOp, ModuleOpBuilder as BuiltinModuleOpBuilder, UnitType,
 };
-use tir::cfg::{BranchOpBuilder, CondBranchOpBuilder};
+use tir::cfg::{BranchOpBuilder, CondBranchOpBuilder, target_expr};
 use tir::func::{FuncOp, FuncOpBuilder};
 use tir::vector::VectorType;
-use tir::{BlockHandle, Context, Operation, TypeId, ValueId};
+use tir::{
+    BlockHandle, Context, ExprId, ExprView, InsertionPoint, Operation, RegionHandle, TypeId,
+    ValueId,
+};
 
 use super::*;
 
@@ -84,33 +86,34 @@ impl<'a> Reader<'a> {
     fn read(mut self) -> Result<BuiltinModuleOp> {
         self.collect_metadata()?;
         self.collect_types()?;
-        let root = BuiltinModuleOpBuilder::new(self.context).build();
-        let region = tir::RegionHandle::create(self.context);
-        let block = tir::BlockHandle::create(self.context, vec![]);
+        let root_region = RegionHandle::create(self.context);
+        let root_block = BlockHandle::create(self.context, vec![]);
+        root_region.add_block(root_block.id());
+        let root = BuiltinModuleOpBuilder::new(self.context)
+            .region(root_region.id())
+            .build(InsertionPoint::Root);
+        let region = RegionHandle::create(self.context);
+        let block = BlockHandle::create(self.context, vec![]);
         region.add_block(block.id());
         ModuleOpBuilder::new(self.context)
-            .version(version_string(self.version))
-            .addressing_model(self.addressing_model()?)
-            .memory_model(self.memory_model()?)
-            .body(region.id())
-            .at(root.body().end())
-            .build();
+            .str(&version_string(self.version))
+            .str(&self.addressing_model()?)
+            .str(&self.memory_model()?)
+            .region(region.id())
+            .build(root.body().end());
         let body = block;
         for inst in self.instructions.clone() {
             if inst.opcode == 17 {
                 CapabilityOpBuilder::new(self.context)
-                    .name(capability_name(inst.operands[0])?)
-                    .at(body.end())
-                    .build();
+                    .str(capability_name(inst.operands[0])?)
+                    .build(body.end());
             }
         }
         self.read_globals(&body)?;
         self.read_entries(&body)?;
         self.read_functions(&body)?;
-        ModuleEndOpBuilder::new(self.context).at(body.end()).build();
-        BuiltinModuleEndOpBuilder::new(self.context)
-            .at(root.body().end())
-            .build();
+        ModuleEndOpBuilder::new(self.context).build(body.end());
+        BuiltinModuleEndOpBuilder::new(self.context).build(root.body().end());
         Ok(root)
     }
 
@@ -193,12 +196,11 @@ impl<'a> Reader<'a> {
             let storage = storage_class(o[2])?;
             let decorations = self.ir_decorations(id)?;
             let op = GlobalVariableOpBuilder::new(self.context)
-                .sym_name(name)
-                .storage_class(storage.name())
-                .attr("decorations", AttributeValue::Dict(Box::new(decorations)))
+                .str(&name)
+                .str(storage.name())
+                .list(decorations)
                 .result_type(ty)
-                .at(body.end())
-                .build();
+                .build(body.end());
             self.values.insert(id, op.result());
         }
         Ok(())
@@ -208,45 +210,38 @@ impl<'a> Reader<'a> {
         for inst in &self.instructions {
             if inst.opcode == 15 {
                 let (name, used) = decode_string_with_len(&inst.operands[2..])?;
-                let interfaces: Vec<AttributeValue> = inst.operands[2 + used..]
+                let interfaces: Vec<ExprId> = inst.operands[2 + used..]
                     .iter()
                     .map(|id| {
-                        AttributeValue::Str(
-                            self.names
-                                .get(id)
-                                .cloned()
-                                .unwrap_or_else(|| format!("global_{id}"))
-                                .into(),
-                        )
+                        let s = self
+                            .names
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("global_{id}"));
+                        let sym = self.context.intern(&s);
+                        self.context.expr(ExprView::String(sym))
                     })
                     .collect();
                 EntryPointOpBuilder::new(self.context)
-                    .execution_model(execution_model_name(inst.operands[0])?)
-                    .function(name)
-                    .attr("interfaces", AttributeValue::Array(interfaces.into()))
-                    .at(body.end())
-                    .build();
+                    .str(execution_model_name(inst.operands[0])?)
+                    .str(&name)
+                    .list(interfaces)
+                    .build(body.end());
             } else if inst.opcode == 16 {
                 let function = self
                     .names
                     .get(&inst.operands[0])
                     .cloned()
                     .unwrap_or_else(|| format!("function_{}", inst.operands[0]));
+                let values: Vec<ExprId> = inst.operands[2..]
+                    .iter()
+                    .map(|v| self.context.expr(ExprView::Int(i64::from(*v))))
+                    .collect();
                 ExecutionModeOpBuilder::new(self.context)
-                    .function(function)
-                    .mode(execution_mode_name(inst.operands[1])?)
-                    .attr(
-                        "values",
-                        AttributeValue::Array(
-                            inst.operands[2..]
-                                .iter()
-                                .map(|v| AttributeValue::UInt((*v).into()))
-                                .collect::<Vec<_>>()
-                                .into(),
-                        ),
-                    )
-                    .at(body.end())
-                    .build();
+                    .str(&function)
+                    .str(execution_mode_name(inst.operands[1])?)
+                    .list(values)
+                    .build(body.end());
             }
         }
         Ok(())
@@ -368,75 +363,58 @@ impl<'a> Reader<'a> {
                 43 => {
                     let ty = self.type_ref(o[0])?;
                     let op = ConstantOpBuilder::new(self.context)
-                        .attr("value", decode_constant(self.context, ty, &o[2..])?)
+                        .operand(decode_constant(self.context, ty, &o[2..])?)
                         .result_type(ty)
-                        .at(block.end())
-                        .build();
+                        .build(block.end());
                     (op.id(), Some((o[1], op.result())))
                 }
                 61 => {
                     let op = LoadOpBuilder::new(self.context)
-                        .pointer(self.value_ref(o[2])?)
+                        .val(self.value_ref(o[2])?)
                         .result_type(self.type_ref(o[0])?)
-                        .at(block.end())
-                        .build();
+                        .build(block.end());
                     (op.id(), Some((o[1], op.result())))
                 }
                 62 => {
                     let op = StoreOpBuilder::new(self.context)
-                        .pointer(self.value_ref(o[0])?)
-                        .value(self.value_ref(o[1])?)
-                        .at(block.end())
-                        .build();
+                        .val(self.value_ref(o[0])?)
+                        .val(self.value_ref(o[1])?)
+                        .build(block.end());
                     (op.id(), None)
                 }
                 65 => {
-                    let op = AccessChainOpBuilder::new(self.context)
-                        .base(self.value_ref(o[2])?)
-                        .indices(
-                            o[3..]
-                                .iter()
-                                .map(|id| self.value_ref(*id))
-                                .collect::<Result<Vec<_>>>()?,
-                        )
-                        .result_type(self.type_ref(o[0])?)
-                        .at(block.end())
-                        .build();
+                    let mut b = AccessChainOpBuilder::new(self.context).val(self.value_ref(o[2])?);
+                    for id in &o[3..] {
+                        b = b.val(self.value_ref(*id)?);
+                    }
+                    let op = b.result_type(self.type_ref(o[0])?).build(block.end());
                     (op.id(), Some((o[1], op.result())))
                 }
                 81 => {
+                    let indices: Vec<ExprId> = o[3..]
+                        .iter()
+                        .map(|v| self.context.expr(ExprView::Int(i64::from(*v))))
+                        .collect();
                     let op = CompositeExtractOpBuilder::new(self.context)
-                        .composite(self.value_ref(o[2])?)
-                        .attr(
-                            "indices",
-                            AttributeValue::Array(
-                                o[3..]
-                                    .iter()
-                                    .map(|v| AttributeValue::UInt((*v).into()))
-                                    .collect::<Vec<_>>()
-                                    .into(),
-                            ),
-                        )
+                        .val(self.value_ref(o[2])?)
+                        .list(indices)
                         .result_type(self.type_ref(o[0])?)
-                        .at(block.end())
-                        .build();
+                        .build(block.end());
                     (op.id(), Some((o[1], op.result())))
                 }
                 224 => {
                     let op = ControlBarrierOpBuilder::new(self.context)
-                        .execution_scope(self.value_ref(o[0])?)
-                        .memory_scope(self.value_ref(o[1])?)
-                        .memory_semantics(self.value_ref(o[2])?)
-                        .at(block.end())
-                        .build();
+                        .val(self.value_ref(o[0])?)
+                        .val(self.value_ref(o[1])?)
+                        .val(self.value_ref(o[2])?)
+                        .build(block.end());
                     (op.id(), None)
                 }
                 225 => {
                     let op = MemoryBarrierOpBuilder::new(self.context)
-                        .memory_scope(self.value_ref(o[0])?)
-                        .memory_semantics(self.value_ref(o[1])?)
-                        .at(block.end())
-                        .build();
+                        .val(self.value_ref(o[0])?)
+                        .val(self.value_ref(o[1])?)
+                        .build(block.end());
                     (op.id(), None)
                 }
                 249 => {
@@ -446,10 +424,8 @@ impl<'a> Reader<'a> {
                         .collect::<Result<Vec<_>>>()?;
                     (
                         BranchOpBuilder::new(self.context)
-                            .dest_args(args)
-                            .dest(blocks[&o[0]].id())
-                            .at(block.end())
-                            .build()
+                            .operand(target_expr(self.context, blocks[&o[0]].id(), &args))
+                            .build(block.end())
                             .id(),
                         None,
                     )
@@ -465,32 +441,31 @@ impl<'a> Reader<'a> {
                         .collect::<Result<Vec<_>>>()?;
                     (
                         CondBranchOpBuilder::new(self.context)
-                            .condition(self.value_ref(o[0])?)
-                            .true_args(true_args)
-                            .false_args(false_args)
-                            .true_dest(blocks[&o[1]].id())
-                            .false_dest(blocks[&o[2]].id())
-                            .at(block.end())
-                            .build()
+                            .val(self.value_ref(o[0])?)
+                            .operand(target_expr(self.context, blocks[&o[1]].id(), &true_args))
+                            .operand(target_expr(self.context, blocks[&o[2]].id(), &false_args))
+                            .build(block.end())
                             .id(),
                         None,
                     )
                 }
                 253 => (
                     ReturnOpBuilder::new(self.context)
-                        .at(block.end())
-                        .build()
+                        .option(None)
+                        .build(block.end())
                         .id(),
                     None,
                 ),
-                254 => (
-                    ReturnOpBuilder::new(self.context)
-                        .value(self.value_ref(o[0])?)
-                        .at(block.end())
-                        .build()
-                        .id(),
-                    None,
-                ),
+                254 => {
+                    let val = self.context.expr(ExprView::Val(self.value_ref(o[0])?));
+                    (
+                        ReturnOpBuilder::new(self.context)
+                            .option(Some(val))
+                            .build(block.end())
+                            .id(),
+                        None,
+                    )
+                }
                 // Merge instructions describe the structure the blocks
                 // already have; a caller asking for it restructures.
                 54 | 55 | 56 | 245 | 246 | 247 => continue,
@@ -518,16 +493,15 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(FuncOpBuilder::new(self.context)
-            .sym_name(name)
-            .ret_type(return_type)
+            .str(&name)
+            .ty(return_type)
+            .region(region.id())
             .result_type(tir::builtin::FnType::new(
                 self.context,
                 &parameter_types,
                 return_type,
             ))
-            .body(region.id())
-            .at(insertion)
-            .build())
+            .build(insertion))
     }
 
     fn type_ref(&self, id: u32) -> Result<TypeId> {
@@ -569,26 +543,40 @@ impl<'a> Reader<'a> {
             .operands[1];
         Ok(memory_model_name(value)?.into())
     }
-    fn ir_decorations(&self, id: u32) -> Result<BTreeMap<String, AttributeValue>> {
-        let mut result = BTreeMap::new();
+    fn ir_decorations(&self, id: u32) -> Result<Vec<ExprId>> {
+        let mut result = Vec::new();
+        let ctor = self.context.intern("spirv.decoration");
         for (decoration, operands) in self.decorations.get(&id).into_iter().flatten() {
-            match *decoration {
+            let entry = match *decoration {
                 11 => {
-                    result.insert(
-                        "builtin".into(),
-                        AttributeValue::Str(builtin_name(operands[0])?.into()),
-                    );
+                    let k = self.context.intern("builtin");
+                    let v = self.context.intern(builtin_name(operands[0])?);
+                    Some(vec![
+                        self.context.expr(ExprView::String(k)),
+                        self.context.expr(ExprView::String(v)),
+                    ])
                 }
                 33 => {
-                    result.insert("binding".into(), AttributeValue::UInt(operands[0].into()));
+                    let k = self.context.intern("binding");
+                    Some(vec![
+                        self.context.expr(ExprView::String(k)),
+                        self.context.expr(ExprView::Int(i64::from(operands[0]))),
+                    ])
                 }
                 34 => {
-                    result.insert(
-                        "descriptor_set".into(),
-                        AttributeValue::UInt(operands[0].into()),
-                    );
+                    let k = self.context.intern("descriptor_set");
+                    Some(vec![
+                        self.context.expr(ExprView::String(k)),
+                        self.context.expr(ExprView::Int(i64::from(operands[0]))),
+                    ])
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(args) = entry {
+                result.push(self.context.expr(ExprView::Term {
+                    name: ctor,
+                    args: args.into(),
+                }));
             }
         }
         Ok(result)
@@ -626,25 +614,32 @@ fn decode_string_with_len(words: &[u32]) -> Result<(String, usize)> {
         String::from_utf8(bytes[..end].to_vec()).map_err(|_| "invalid UTF-8 in SPIR-V string")?;
     Ok((value, (end + 1).div_ceil(4)))
 }
-fn decode_constant(context: &Context, ty: TypeId, words: &[u32]) -> Result<AttributeValue> {
-    if let Some(i) = IntegerType::view(context, ty) {
+fn decode_constant(context: &Context, ty: TypeId, words: &[u32]) -> Result<ExprId> {
+    let ctor = context.intern("spirv.const");
+    let inner = if let Some(i) = IntegerType::view(context, ty) {
         let bits = u64::from(words[0]) | words.get(1).map(|v| u64::from(*v) << 32).unwrap_or(0);
-        return Ok(if i.width() == 1 {
-            AttributeValue::Bool(bits != 0)
+        if i.width() == 1 {
+            context.expr(ExprView::Bool(bits != 0))
         } else {
-            AttributeValue::UInt(bits)
-        });
-    }
-    if let Some(f) = FloatType::view(context, ty) {
-        return Ok(if f.exp_width() == 8 {
-            AttributeValue::F32(f32::from_bits(words[0]))
+            context.expr(ExprView::Bits(tir::utils::APInt::new(i.width(), bits)))
+        }
+    } else if let Some(f) = FloatType::view(context, ty) {
+        if f.exp_width() == 8 {
+            context.expr(ExprView::Bits(tir::utils::APInt::new(
+                32,
+                u64::from(words[0]),
+            )))
         } else {
-            AttributeValue::F64(f64::from_bits(
-                u64::from(words[0]) | (u64::from(words[1]) << 32),
-            ))
-        });
-    }
-    Err("unsupported constant type".into())
+            let bits = u64::from(words[0]) | (u64::from(words[1]) << 32);
+            context.expr(ExprView::Bits(tir::utils::APInt::new(64, bits)))
+        }
+    } else {
+        return Err("unsupported constant type".into());
+    };
+    Ok(context.expr(ExprView::Term {
+        name: ctor,
+        args: vec![inner].into(),
+    }))
 }
 
 fn version_string(word: u32) -> String {

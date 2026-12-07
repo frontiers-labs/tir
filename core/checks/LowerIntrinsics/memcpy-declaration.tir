@@ -2,11 +2,12 @@
 // XFAIL: *
 // RUN: not tir opt --pass lower-intrinsics %s
 
-module {
-  %fn_memcpy = func.declare @memcpy(!ptr.p, !ptr.p, !i32) -> !ptr.p
-  %fn_copy = func.func @copy(%0: !ptr.p, %1: !ptr.p, %2: !i64) {
-    ptr.memcpy %0, %1, %2
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_memcpy = func.declare("memcpy") : !fn<(!ptr.p, !ptr.p, !i32) -> !ptr.p>
+  %fn_copy = func.func("copy", !unit, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p, %2: !i64):
+    ptr.memcpy(%0, %1, %2)
+    func.return(none, [])
+  }) : !fn<(!ptr.p, !ptr.p, !i64) -> !unit>
+  builtin.module_end
+})

@@ -3,11 +3,11 @@
 // A state carries no bits: naming one where an integer belongs fails the
 // operand's type constraint like any other mistyped value.
 
-module {
-  %fn_bad = func.func @bad() -> !i32 {
+builtin.module({
+  %fn_bad = func.func("bad", !i32, {
     %0 = state.entry_state : !state<memory>
-    %1 = addi %0, %0 : !i32
-    func.return %1
-  }
-  module_end
-}
+    %1 = builtin.addi(%0, %0, none, none) : !i32
+    func.return(some(%1), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

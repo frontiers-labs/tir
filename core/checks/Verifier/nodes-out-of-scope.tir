@@ -5,16 +5,18 @@
 // Nothing sequences an unordered region against a sibling, so a value defined
 // in one is not available in the other.
 
-module {
-  %fn_a = func.func @a(%0: !i32) -> !i32 {
-    %1 = addi %0, %0 : !i32
-    func.return %1
-  }
-  %fn_b = func.func @b(%2: !i32) -> !i32 {
-    %3 = addi %1, %2 : !i32
+builtin.module({
+  %fn_a = func.func("a", !i32, {
+    ^bb0(%0: !i32):
+    %1 = builtin.addi(%0, %0, none, none) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !i32>
+  %fn_b = func.func("b", !i32, {
+    (%2: !i32):
+    %3 = builtin.addi(%1, %2, none, none) : !i32
     -> %3
-  }
-  module_end
-}
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: failed typechecking: value outside its region scope

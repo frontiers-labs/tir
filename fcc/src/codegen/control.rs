@@ -9,12 +9,11 @@ use crate::cir;
 use crate::diagnostics::Diagnostic;
 use crate::sema::{QualType, TypeKind};
 use tir::NodeId;
-use tir::attributes::Predicate;
-use tir::builtin::{FloatType, IntegerType, UnitType, ops as b};
-use tir::cfg::ops as cb;
+use tir::builtin::{FloatType, IntegerType, Predicate, UnitType, ops as b};
+use tir::cfg::{ops as cb, target_expr};
 use tir::func::ops as func_ops;
 use tir::ptr::{PtrType, ops as p};
-use tir::{Operand, Operation, TypeId, ValueId};
+use tir::{ExprId, ExprView, Operation, TypeId, ValueId};
 
 impl FnCodegen<'_> {
     pub(super) fn lower_body(
@@ -64,11 +63,10 @@ impl FnCodegen<'_> {
                     .enumerate()
                     .map(|(index, piece)| {
                         b::TupleGetOpBuilder::new(self.context)
-                            .tuple(tuple)
-                            .index(index as u64)
+                            .val(tuple)
+                            .int(index as i64)
                             .result_type(piece.ty)
-                            .at(self.builder.end())
-                            .build()
+                            .build(self.builder.end())
                             .result()
                     })
                     .collect::<Vec<_>>()
@@ -79,9 +77,11 @@ impl FnCodegen<'_> {
             };
             for (piece, value) in abi_param.pieces.iter().zip(values) {
                 let address = self.offset_address(slot.ptr, piece.offset);
-                p::store(self.context, value, address)
-                    .at(self.builder.end())
-                    .build();
+                p::store(self.context)
+                    .val(value)
+                    .val(address)
+                    .bool(false)
+                    .build(self.builder.end());
             }
             self.locals.insert(node_entity(self.typed, param), slot);
         }
@@ -128,9 +128,11 @@ impl FnCodegen<'_> {
         self.context.get_region(self.region).add_block(exit.id());
         self.enter_block(exit);
         let operand = self.return_operand(result, returns_void);
-        func_ops::r#return(self.context, operand)
-            .at(self.builder.end())
-            .build();
+        let opt_val = operand.map(|v| self.context.expr(ExprView::Val(v)));
+        func_ops::r#return(self.context)
+            .option(opt_val)
+            .list([])
+            .build(self.builder.end());
         self.terminated = true;
         Ok(())
     }
@@ -187,9 +189,9 @@ impl FnCodegen<'_> {
         if self.terminated {
             return;
         }
-        cb::br(self.context, arguments, block.id())
-            .at(self.builder.end())
-            .build();
+        cb::br(self.context)
+            .operand(target_expr(self.context, block.id(), &arguments))
+            .build(self.builder.end());
         self.terminated = true;
     }
 
@@ -199,16 +201,11 @@ impl FnCodegen<'_> {
         if_true: &tir::BlockHandle,
         if_false: &tir::BlockHandle,
     ) {
-        cb::cond_br(
-            self.context,
-            condition,
-            vec![],
-            vec![],
-            if_true.id(),
-            if_false.id(),
-        )
-        .at(self.builder.end())
-        .build();
+        cb::cond_br(self.context)
+            .val(condition)
+            .operand(target_expr(self.context, if_true.id(), &[]))
+            .operand(target_expr(self.context, if_false.id(), &[]))
+            .build(self.builder.end());
         self.terminated = true;
     }
 
@@ -261,7 +258,7 @@ impl FnCodegen<'_> {
                 match self.break_targets.last().cloned().unwrap() {
                     ExitTarget::Block(block) => self.leave_block(&block),
                     ExitTarget::Loop => self.terminate_with(|context, insertion| {
-                        cir::ops::r#break(context).at(insertion).build()
+                        cir::ops::r#break(context).build(insertion)
                     }),
                 }
                 Ok(())
@@ -270,7 +267,7 @@ impl FnCodegen<'_> {
                 match self.continue_targets.last().cloned().unwrap() {
                     ExitTarget::Block(block) => self.leave_block(&block),
                     ExitTarget::Loop => self.terminate_with(|context, insertion| {
-                        cir::ops::r#continue(context).at(insertion).build()
+                        cir::ops::r#continue(context).build(insertion)
                     }),
                 }
                 Ok(())
@@ -309,10 +306,9 @@ impl FnCodegen<'_> {
                 let condition_region = self.lower_condition_region(condition, false)?;
                 let body_region = self.lower_body_region(body)?;
                 cir::WhileOpBuilder::new(self.context)
-                    .condition_region(condition_region)
-                    .body_region(body_region)
-                    .at(self.builder.end())
-                    .build();
+                    .region(condition_region)
+                    .region(body_region)
+                    .build(self.builder.end());
                 Ok(())
             }
             AstKind::DoWhile => {
@@ -325,10 +321,9 @@ impl FnCodegen<'_> {
                 let body_region = self.lower_body_region(body)?;
                 let condition_region = self.lower_condition_region(condition, false)?;
                 cir::DoOpBuilder::new(self.context)
-                    .body_region(body_region)
-                    .condition_region(condition_region)
-                    .at(self.builder.end())
-                    .build();
+                    .region(body_region)
+                    .region(condition_region)
+                    .build(self.builder.end());
                 Ok(())
             }
             AstKind::For => {
@@ -348,16 +343,15 @@ impl FnCodegen<'_> {
                 let step_region = self.lower_region(|cg| {
                     cg.lower_for_step(step)?;
                     cg.terminate_with(|context, insertion| {
-                        cir::ops::r#yield(context).at(insertion).build()
+                        cir::ops::r#yield(context).build(insertion)
                     });
                     Ok(())
                 })?;
                 cir::ForOpBuilder::new(self.context)
-                    .condition_region(condition_region)
-                    .step_region(step_region)
-                    .body_region(body_region)
-                    .at(self.builder.end())
-                    .build();
+                    .region(condition_region)
+                    .region(step_region)
+                    .region(body_region)
+                    .build(self.builder.end());
                 Ok(())
             }
             AstKind::Switch => self.lower_switch(stmt),
@@ -455,7 +449,7 @@ impl FnCodegen<'_> {
                 cg.lower_condition(condition)?
             };
             cg.terminate_with(|context, insertion| {
-                cir::ops::condition(context, value).at(insertion).build()
+                cir::ops::condition(context).val(value).build(insertion)
             });
             Ok(())
         })
@@ -469,9 +463,7 @@ impl FnCodegen<'_> {
             cg.continue_targets.pop();
             cg.break_targets.pop();
             lowered?;
-            cg.terminate_with(|context, insertion| {
-                cir::ops::r#yield(context).at(insertion).build()
-            });
+            cg.terminate_with(|context, insertion| cir::ops::r#yield(context).build(insertion));
             Ok(())
         })
     }
@@ -527,24 +519,32 @@ impl FnCodegen<'_> {
 
         let width = IntegerType::view(&self.context, value_ty)
             .map_or(64, |integer| integer.width().min(64) as u32);
-        let cases = items
+        let cases: Vec<(u64, tir::BlockId)> = items
             .iter()
             .zip(&arms)
             .filter_map(|(item, arm)| match (item, arm) {
-                (SwitchItem::Case(case), Some(arm)) => Some((
-                    tir::binding::truncate_bits(*case, width),
-                    (arm.id(), vec![]),
-                )),
+                (SwitchItem::Case(case), Some(arm)) => {
+                    Some((tir::binding::truncate_bits(*case, width), arm.id()))
+                }
                 _ => None,
             })
             .collect();
         let default = default.as_ref().unwrap_or(&exit).id();
         self.terminate_with(|context, insertion| {
+            let case_vals: Vec<ExprId> = cases
+                .iter()
+                .map(|(v, _)| context.expr(ExprView::Int(*v as i64)))
+                .collect();
+            let case_targets: Vec<ExprId> = cases
+                .iter()
+                .map(|(_, b)| target_expr(context, *b, &[]))
+                .collect();
             tir::cfg::SwitchOpBuilder::new(context)
-                .selector(value)
-                .successors(cases, (default, vec![]))
-                .at(insertion)
-                .build()
+                .val(value)
+                .operand(target_expr(context, default, &[]))
+                .list(case_vals)
+                .list(case_targets)
+                .build(insertion)
         });
 
         self.break_targets.push(ExitTarget::Block(exit.clone()));
@@ -600,46 +600,50 @@ impl FnCodegen<'_> {
         let Some(slot) = self.return_slot else {
             return;
         };
-        let zero = b::constant(self.context, 0, slot.elem)
-            .at(self.builder.end())
-            .build()
+        let zero = b::constant(self.context)
+            .int(0)
+            .result_type(slot.elem)
+            .build(self.builder.end())
             .result();
-        p::store(self.context, zero, slot.ptr)
-            .at(self.builder.end())
-            .build();
+        p::store(self.context)
+            .val(zero)
+            .val(slot.ptr)
+            .bool(false)
+            .build(self.builder.end());
     }
 
-    fn return_operand(&mut self, result: QualType, returns_void: bool) -> Operand {
+    fn return_operand(&mut self, result: QualType, returns_void: bool) -> Option<ValueId> {
         if returns_void {
-            return Operand::none();
+            return None;
         }
         if self.return_abi.indirect {
             return if self.return_abi.ty == UnitType::new(self.context) {
-                Operand::none()
+                None
             } else {
-                Operand::from(self.indirect_return.unwrap())
+                Some(self.indirect_return.unwrap())
             };
         }
         let slot = self.return_slot.unwrap();
         if self.return_abi.aggregate.is_some() {
-            return Operand::from(self.abi_return_value(slot.ptr, result));
+            return Some(self.abi_return_value(slot.ptr, result));
         }
-        Operand::from(
-            p::load(self.context, slot.ptr, slot.elem)
-                .at(self.builder.end())
-                .build()
+        Some(
+            p::load(self.context)
+                .val(slot.ptr)
+                .bool(false)
+                .result_type(slot.elem)
+                .build(self.builder.end())
                 .result(),
         )
     }
 
     fn lower_for_condition(&mut self, condition: NodeId) -> Result<ValueId, Diagnostic> {
         if self.ast.get_node(condition).kind == AstKind::Empty {
-            return Ok(
-                b::constant(self.context, 1, IntegerType::new(self.context, 1))
-                    .at(self.builder.end())
-                    .build()
-                    .result(),
-            );
+            return Ok(b::constant(self.context)
+                .int(1)
+                .result_type(IntegerType::new(self.context, 1))
+                .build(self.builder.end())
+                .result());
         }
         self.lower_condition(condition)
     }
@@ -765,9 +769,10 @@ impl FnCodegen<'_> {
         if self.context.view().get_value(value).ty() != IntegerType::new(self.context, 1) {
             return value;
         }
-        b::extui(self.context, value, target)
-            .at(self.builder.end())
-            .build()
+        b::extui(self.context)
+            .val(value)
+            .result_type(target)
+            .build(self.builder.end())
             .result()
     }
 
@@ -778,9 +783,11 @@ impl FnCodegen<'_> {
         target: TypeId,
     ) -> ValueId {
         let value = self.promote_boolean_result(value, target);
-        p::store(self.context, value, address)
-            .at(self.builder.end())
-            .build();
+        p::store(self.context)
+            .val(value)
+            .val(address)
+            .bool(false)
+            .build(self.builder.end());
         value
     }
 
@@ -800,9 +807,10 @@ impl FnCodegen<'_> {
         let (value, ty) = if narrow {
             let i32_ty = IntegerType::new(self.context, 32);
             (
-                b::extui(self.context, value, i32_ty)
-                    .at(self.builder.end())
-                    .build()
+                b::extui(self.context)
+                    .val(value)
+                    .result_type(i32_ty)
+                    .build(self.builder.end())
                     .result(),
                 i32_ty,
             )
@@ -813,17 +821,17 @@ impl FnCodegen<'_> {
             let null = self.null_pointer();
             return self.lower_pointer_compare(predicate, value, null);
         }
-        let zero = b::constant(self.context, 0, ty)
-            .at(self.builder.end())
-            .build()
+        let zero = b::constant(self.context)
+            .int(0)
+            .result_type(ty)
+            .build(self.builder.end())
             .result();
         b::CmpIOpBuilder::new(self.context)
-            .lhs(value)
-            .rhs(zero)
-            .predicate(predicate)
+            .val(value)
+            .val(zero)
+            .operand(predicate.to_expr(self.context, "builtin.int_pred"))
             .result_type(IntegerType::new(self.context, 1))
-            .at(self.builder.end())
-            .build()
+            .build(self.builder.end())
             .result()
     }
 }

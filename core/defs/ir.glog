@@ -1,0 +1,122 @@
+// Standard TIR live-IR types and relations exposed to declarative Graphlog passes.
+//
+// Any `.glog` pass may import a subset of these read/commit relations.
+// `Pass::run_on` inspects the compiled `Program`'s table schema, projects only
+// the read relations the pass declares, executes the compiled VM bitcode, and
+// applies any populated commit relations back to `Context`.
+
+use std::{Nat, Int, Bool, String};
+
+// ── Strongly-typed IR entity handles & structural enums ──────────────────────
+
+pub type OperationId;
+pub type RegionId;
+pub type BlockId;
+pub type ValueId;
+pub type TypeId;
+
+pub enum RegionMode {
+    Blocks,
+    Nodes,
+}
+
+pub enum CfgBlockRole {
+    Entry,
+    Continue,
+    Exit,
+}
+
+pub enum BranchSide {
+    True,
+    False,
+}
+
+// ── Read relations (projected from `Context` when declared in a pass) ────────
+
+pub let root(op: OperationId): Prop;
+pub let op(op: OperationId, kind: OperationKind): Prop;
+pub let is_terminator(op: OperationId): Prop;
+pub let is_symbol(op: OperationId): Prop;
+pub let is_apply(op: OperationId): Prop;
+pub let is_callable(op: OperationId): Prop;
+pub let is_counted_loop(op: OperationId): Prop;
+pub let has_resource_change(op: OperationId): Prop;
+pub let has_resource_effects(op: OperationId): Prop;
+pub let is_promotable_alloc(op: OperationId): Prop;
+pub let op_dep(user: OperationId, producer: OperationId): Prop;
+pub let op_region(op: OperationId, reg: RegionId): Prop;
+pub let op_block(op: OperationId, blk: BlockId): Prop;
+pub let operand_val(op: OperationId, slot: Nat, val: ValueId): Prop;
+pub let operand_bool(op: OperationId, slot: Nat, value: Bool): Prop;
+pub let operand_int(op: OperationId, slot: Nat, value: Int): Prop;
+pub let result(op: OperationId, slot: Nat, val: ValueId): Prop;
+pub let val_is_state(val: ValueId): Prop;
+pub let val_def(val: ValueId, op: OperationId, slot: Nat): Prop;
+pub let region(reg: RegionId, mode: RegionMode, owner: OperationId): Prop;
+pub let region_port(reg: RegionId, slot: Nat, val: ValueId): Prop;
+pub let region_yield(reg: RegionId, slot: Nat, val: ValueId): Prop;
+pub let block(blk: BlockId, reg: RegionId, pos: Int): Prop;
+pub let block_arg(blk: BlockId, slot: Nat, val: ValueId): Prop;
+pub let cfg_edge(src: BlockId, dst: BlockId): Prop;
+pub let rev_edge(dst: BlockId, src: BlockId): Prop;
+pub let var_gen(blk: BlockId, var: ValueId): Prop;
+pub let var_kill(blk: BlockId, var: ValueId): Prop;
+pub let entry_block(reg: RegionId, blk: BlockId): Prop;
+pub let return_block(reg: RegionId, blk: BlockId): Prop;
+pub let pred_count_one(blk: BlockId): Prop;
+pub let succ_count_one(blk: BlockId): Prop;
+pub let succ_count_multi(blk: BlockId): Prop;
+pub let branch_cond_blk(blk: BlockId, t_blk: BlockId, f_blk: BlockId): Prop;
+
+// Structured control-flow interface projections (`Theta`, `Gamma`):
+pub let theta(op: OperationId, body_reg: RegionId, pred_val: ValueId): Prop;
+pub let theta_continue(op: OperationId, slot: Nat, val: ValueId): Prop;
+pub let theta_exit(op: OperationId, slot: Nat, val: ValueId): Prop;
+pub let theta_init(op: OperationId, slot: Nat, val: ValueId): Prop;
+pub let gamma(op: OperationId, pred_val: ValueId): Prop;
+pub let gamma_arm(op: OperationId, arm_idx: Nat, arm_reg: RegionId): Prop;
+
+// ── Commit relations (applied generically to `Context` after VM execution) ───
+
+pub let pass_error(op: OperationId, msg: String): Prop;
+pub let erase_op(op: OperationId): Prop;
+pub let erase_block(blk: BlockId): Prop;
+pub let replace_val(old_val: ValueId, new_val: ValueId): Prop;
+
+// Generic CFG -> Nodes (RVSDG) reduction commit relations:
+pub let unify_returns(reg: RegionId): Prop;
+pub let fuse_block(src_blk: BlockId, dst_blk: BlockId): Prop;
+pub let fold_hammock(branch_blk: BlockId, merge_blk: BlockId): Prop;
+pub let fold_tail_loop(head_blk: BlockId, exit_blk: BlockId): Prop;
+pub let fold_head_loop(head_blk: BlockId, body_blk: BlockId, exit_blk: BlockId): Prop;
+pub let lower_ordered_for(op: OperationId): Prop;
+pub let convert_to_nodes(reg: RegionId, entry_blk: BlockId): Prop;
+
+// Generic CFG blueprint commit relations (keyed by `(CfgBlockRole, RegionId)`):
+pub let cfg_block(role: CfgBlockRole, reg: RegionId): Prop;
+pub let cfg_block_port(role: CfgBlockRole, reg: RegionId, slot: Nat, port_val: ValueId): Prop;
+pub let cfg_block_op(role: CfgBlockRole, reg: RegionId, op: OperationId, rank: Nat): Prop;
+pub let cfg_split_br(ctrl_op: OperationId, dst_role: CfgBlockRole, dst_reg: RegionId): Prop;
+pub let cfg_split_switch(ctrl_op: OperationId): Prop;
+pub let cfg_br_region(src_role: CfgBlockRole, src_reg: RegionId, dst_role: CfgBlockRole, dst_reg: RegionId): Prop;
+pub let cfg_br_after(src_role: CfgBlockRole, src_reg: RegionId, after_op: OperationId): Prop;
+pub let cfg_br_arg(src_role: CfgBlockRole, src_reg: RegionId, slot: Nat, val: ValueId): Prop;
+pub let cfg_cond_br_region(
+    src_role: CfgBlockRole,
+    src_reg: RegionId,
+    cond_val: ValueId,
+    t_role: CfgBlockRole,
+    t_reg: RegionId,
+    f_role: CfgBlockRole,
+    f_reg: RegionId,
+): Prop;
+pub let cfg_cond_br_after(
+    src_role: CfgBlockRole,
+    src_reg: RegionId,
+    cond_val: ValueId,
+    t_role: CfgBlockRole,
+    t_reg: RegionId,
+    f_after: OperationId,
+): Prop;
+pub let cfg_cond_arg(src_role: CfgBlockRole, src_reg: RegionId, side: BranchSide, slot: Nat, val: ValueId): Prop;
+pub let cfg_region_to_blocks(reg: RegionId, entry_role: CfgBlockRole, entry_reg: RegionId): Prop;

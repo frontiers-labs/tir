@@ -1,15 +1,15 @@
 // RUN: tir opt %s | filecheck %s
 
-module {
-  %fn_nop = func.func @nop() {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  %fn_nop = func.func("nop", !unit, {
+    func.return(none, [])
+  }) : !fn<() -> !unit>
+  builtin.module_end
+})
 
-// CHECK: module {
-// CHECK-NEXT: %{{[0-9]+}} = func.func @nop() {
-// CHECK-NEXT: func.return
-// CHECK-NEXT: }
-// CHECK-NEXT: module_end
-// CHECK-NEXT: }
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("nop", !unit, {
+// CHECK-NEXT: func.return(none, [])
+// CHECK-NEXT: }) : !fn<() -> !unit>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

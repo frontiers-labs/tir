@@ -21,11 +21,11 @@ harness = false
 interp = ["tir/interp"]
 
 [dev-dependencies]
-tir-cdsl.workspace = true
+graphlog-core.workspace = true
+graphlog-lang.workspace = true
 xtask = { path = "../xtask" }
 tir.workspace = true
 tir-adt.workspace = true
-tir-egglog.workspace = true
 tir-symbolic.workspace = true
 smallvec = "1.15.2"
 tir-verify = { path = "../verify" }
@@ -48,5 +48,5 @@ proptest.workspace = true
 workspace = true
 
 [build-dependencies]
-tir-cdsl.workspace = true
+graphlog-lang.workspace = true
 tmdl = { workspace = true, default-features = false }

@@ -7,106 +7,120 @@
 // identically on rv32 and rv64. Without the F extension selection fails
 // loudly instead of miscompiling through integer rules.
 
-module {
-  %fn_fp32 = func.func @fp32(%0: !f32, %1: !f32) -> !f32 {
-    %c0 = fp.capture %0 : !fp.computation<!f32, nearest_even, separate>
-    %c1 = fp.capture %1 : !fp.computation<!f32, nearest_even, separate>
-    %2 = fp.add %c0, %c1 : !fp.computation<!f32, nearest_even, separate>
-    %3 = fp.sub %2, %c1 : !fp.computation<!f32, nearest_even, separate>
-    %4 = fp.mul %3, %c0 : !fp.computation<!f32, nearest_even, separate>
-    %5 = fp.div %4, %c1 : !fp.computation<!f32, nearest_even, separate>
-    %6 = fp.materialize %5 : !f32
-    func.return %6
-  }
-  %fn_fp64 = func.func @fp64(%0: !f64, %1: !f64) -> !f64 {
-    %c0 = fp.capture %0 : !fp.computation<!f64, nearest_even, separate>
-    %c1 = fp.capture %1 : !fp.computation<!f64, nearest_even, separate>
-    %2 = fp.add %c0, %c1 : !fp.computation<!f64, nearest_even, separate>
-    %3 = fp.sub %2, %c1 : !fp.computation<!f64, nearest_even, separate>
-    %4 = fp.mul %3, %c0 : !fp.computation<!f64, nearest_even, separate>
-    %5 = fp.div %4, %c1 : !fp.computation<!f64, nearest_even, separate>
-    %6 = fp.materialize %5 : !f64
-    func.return %6
-  }
-  %fn_convert = func.func @convert(%0: !i32) -> !f64 {
-    %1 = fp.from_si %0 : !f64
-    func.return %1
-  }
-  %fn_convert_unsigned = func.func @convert_unsigned(%0: !i32) -> !f64 {
-    %1 = fp.from_ui %0 : !f64
-    func.return %1
-  }
-  %fn_convert_to_signed = func.func @convert_to_signed(%0: !f64) -> !i32 {
-    %1 = fp.to_si %0 : !i32
-    func.return %1
-  }
-  %fn_convert_to_unsigned = func.func @convert_to_unsigned(%0: !f64) -> !i32 {
-    %1 = fp.to_ui %0 : !i32
-    func.return %1
-  }
-  %fn_less = func.func @less(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "olt"} : !i1
-    func.return %2
-  }
-  %fn_less_equal = func.func @less_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ole"} : !i1
-    func.return %2
-  }
-  %fn_greater = func.func @greater(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "ogt"} : !i1
-    func.return %2
-  }
-  %fn_greater_equal = func.func @greater_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oge"} : !i1
-    func.return %2
-  }
-  %fn_equal = func.func @equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "oeq"} : !i1
-    func.return %2
-  }
-  %fn_not_equal = func.func @not_equal(%0: !f64, %1: !f64) -> !i1 {
-    %2 = fp.cmp %0, %1 {predicate = "une"} : !i1
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_fp32 = func.func("fp32", !f32, {
+    ^bb0(%0: !f32, %1: !f32):
+    %c0 = fp.capture(%0) : !fp.computation<!f32, nearest_even, separate>
+    %c1 = fp.capture(%1) : !fp.computation<!f32, nearest_even, separate>
+    %2 = fp.add(%c0, %c1) : !fp.computation<!f32, nearest_even, separate>
+    %3 = fp.sub(%2, %c1) : !fp.computation<!f32, nearest_even, separate>
+    %4 = fp.mul(%3, %c0) : !fp.computation<!f32, nearest_even, separate>
+    %5 = fp.div(%4, %c1) : !fp.computation<!f32, nearest_even, separate>
+    %6 = fp.materialize(%5) : !f32
+    func.return(some(%6), [])
+  }) : !fn<(!f32, !f32) -> !f32>
+  %fn_fp64 = func.func("fp64", !f64, {
+    ^bb0(%0: !f64, %1: !f64):
+    %c0 = fp.capture(%0) : !fp.computation<!f64, nearest_even, separate>
+    %c1 = fp.capture(%1) : !fp.computation<!f64, nearest_even, separate>
+    %2 = fp.add(%c0, %c1) : !fp.computation<!f64, nearest_even, separate>
+    %3 = fp.sub(%2, %c1) : !fp.computation<!f64, nearest_even, separate>
+    %4 = fp.mul(%3, %c0) : !fp.computation<!f64, nearest_even, separate>
+    %5 = fp.div(%4, %c1) : !fp.computation<!f64, nearest_even, separate>
+    %6 = fp.materialize(%5) : !f64
+    func.return(some(%6), [])
+  }) : !fn<(!f64, !f64) -> !f64>
+  %fn_convert = func.func("convert", !f64, {
+    ^bb0(%0: !i32):
+    %1 = fp.from_si(%0) : !f64
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !f64>
+  %fn_convert_unsigned = func.func("convert_unsigned", !f64, {
+    ^bb0(%0: !i32):
+    %1 = fp.from_ui(%0) : !f64
+    func.return(some(%1), [])
+  }) : !fn<(!i32) -> !f64>
+  %fn_convert_to_signed = func.func("convert_to_signed", !i32, {
+    ^bb0(%0: !f64):
+    %1 = fp.to_si(%0) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!f64) -> !i32>
+  %fn_convert_to_unsigned = func.func("convert_to_unsigned", !i32, {
+    ^bb0(%0: !f64):
+    %1 = fp.to_ui(%0) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!f64) -> !i32>
+  %fn_less = func.func("less", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("olt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  %fn_less_equal = func.func("less_equal", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("ole")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  %fn_greater = func.func("greater", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("ogt")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  %fn_greater_equal = func.func("greater_equal", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("oge")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  %fn_equal = func.func("equal", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("oeq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  %fn_not_equal = func.func("not_equal", !i1, {
+    ^bb0(%0: !f64, %1: !f64):
+    %2 = fp.cmp(%0, %1, #fp.pred("une")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!f64, !f64) -> !i1>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @fp32(%[[V0:[0-9]+]]: !f32, %[[V1:[0-9]+]]: !f32) -> !f32
-// CHECK: %[[V2:[0-9]+]] = riscv.fadd.s.rne %[[V0]], %[[V1]] : !riscv.FPR32
-// CHECK: %[[V3:[0-9]+]] = riscv.fsub.s.rne %[[V2]], %[[V1]] : !riscv.FPR32
-// CHECK: %[[V4:[0-9]+]] = riscv.fmul.s.rne %[[V3]], %[[V0]] : !riscv.FPR32
-// CHECK: %[[V5:[0-9]+]] = riscv.fdiv.s.rne %[[V4]], %[[V1]] : !riscv.FPR32
-// CHECK: func.return %[[V5]]
+// CHECK-LABEL: func.func("fp32",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !f32, %[[V1:[0-9]+]]: !f32):
+// CHECK: %[[V2:[0-9]+]] = riscv.fadd.s.rne(%[[V0]], %[[V1]]) : !riscv.FPR32
+// CHECK: %[[V3:[0-9]+]] = riscv.fsub.s.rne(%[[V2]], %[[V1]]) : !riscv.FPR32
+// CHECK: %[[V4:[0-9]+]] = riscv.fmul.s.rne(%[[V3]], %[[V0]]) : !riscv.FPR32
+// CHECK: %[[V5:[0-9]+]] = riscv.fdiv.s.rne(%[[V4]], %[[V1]]) : !riscv.FPR32
+// CHECK: func.return(some(%[[V5]]), [])
 
-// CHECK-LABEL: func.func @fp64(%[[D0:[0-9]+]]: !f64, %[[D1:[0-9]+]]: !f64) -> !f64
-// CHECK: riscv.fadd.d.rne %[[D0]], %[[D1]] : !riscv.FPR64
+// CHECK-LABEL: func.func("fp64",
+// CHECK-NEXT: ^bb0(%[[D0:[0-9]+]]: !f64, %[[D1:[0-9]+]]: !f64):
+// CHECK: riscv.fadd.d.rne(%[[D0]], %[[D1]]) : !riscv.FPR64
 // CHECK: riscv.fsub.d.rne
 // CHECK: riscv.fmul.d.rne
 // CHECK: riscv.fdiv.d.rne
 // CHECK: func.return
 
-// CHECK-LABEL: func.func @convert(
-// CHECK: riscv.fcvt.d.w.rne {{.*}} : !riscv.FPR64
+// CHECK-LABEL: func.func("convert",
+// CHECK: riscv.fcvt.d.w.rne({{.*}}) : !riscv.FPR64
 // CHECK: func.return
-// CHECK-LABEL: func.func @convert_unsigned(
-// CHECK: riscv.fcvt.d.wu.rne {{.*}} : !riscv.FPR64
+// CHECK-LABEL: func.func("convert_unsigned",
+// CHECK: riscv.fcvt.d.wu.rne({{.*}}) : !riscv.FPR64
 // CHECK: func.return
-// CHECK-LABEL: func.func @convert_to_signed(
-// CHECK: riscv.fcvt.w.d.rtz {{.*}} : !riscv.GPR
+// CHECK-LABEL: func.func("convert_to_signed",
+// CHECK: riscv.fcvt.w.d.rtz({{.*}}) : !riscv.GPR
 // CHECK: func.return
-// CHECK-LABEL: func.func @convert_to_unsigned(
-// CHECK: riscv.fcvt.wu.d.rtz {{.*}} : !riscv.GPR
+// CHECK-LABEL: func.func("convert_to_unsigned",
+// CHECK: riscv.fcvt.wu.d.rtz({{.*}}) : !riscv.GPR
 // CHECK: func.return
-// CHECK-LABEL: func.func @less(
+// CHECK-LABEL: func.func("less",
 // CHECK: riscv.flt.d
-// CHECK-LABEL: func.func @less_equal(
+// CHECK-LABEL: func.func("less_equal",
 // CHECK: riscv.f{{le|lt}}.d
-// CHECK-LABEL: func.func @greater(
+// CHECK-LABEL: func.func("greater",
 // CHECK: riscv.flt.d
-// CHECK-LABEL: func.func @greater_equal(
+// CHECK-LABEL: func.func("greater_equal",
 // CHECK: riscv.f{{le|lt}}.d
-// CHECK-LABEL: func.func @equal(
+// CHECK-LABEL: func.func("equal",
 // CHECK: riscv.feq.d
-// CHECK-LABEL: func.func @not_equal(
+// CHECK-LABEL: func.func("not_equal",
 // CHECK: riscv.f{{eq|le}}.d
 // CHECK: riscv.xori

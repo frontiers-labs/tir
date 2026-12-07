@@ -1,0 +1,13 @@
+
+pub let def = Operation {
+    name: "type.def",
+    operands: [
+        port("sym_name", ExprTy::String),
+        port("params", ExprTy::Option(ExprTy::List(ExprTy::String))),
+        port("layout", ExprTy::Option(ExprTy::Term("type.layout"))),
+        port("body", ExprTy::Option(ExprTy::Type)),
+    ],
+    results: [],
+    interfaces: [Interface::Symbol],
+    ..op
+};

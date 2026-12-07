@@ -53,36 +53,41 @@ define i64 @zero_extended(i8 %x) {
   ret i64 %w
 }
 
-; CHECK-LABEL: func.func @add_signed(%[[X:[0-9]+]]: !i32)
-; CHECK: %[[A:[0-9]+]] = extsi %[[X]] : !i64
-; CHECK: %[[B:[0-9]+]] = extsi %{{[0-9]+}} : !i64
-; CHECK: %[[SUM:[0-9]+]] = addi %[[A]], %[[B]] : !i64
-; CHECK: func.return %[[SUM]]
-; CHECK-LABEL: func.func @sub_left(%[[X:[0-9]+]]: !i16)
-; CHECK: %[[A:[0-9]+]] = extsi %{{[0-9]+}} : !i64
-; CHECK: %[[B:[0-9]+]] = extsi %[[X]] : !i64
-; CHECK: %[[DIFF:[0-9]+]] = subi %[[A]], %[[B]] : !i64
-; CHECK: func.return %[[DIFF]]
-; CHECK-LABEL: func.func @negative_constant(%[[X:[0-9]+]]: !i8)
-; CHECK: %[[C:[0-9]+]] = constant {value = 255} : !i8
-; CHECK: %[[A:[0-9]+]] = extsi %[[X]] : !i64
-; CHECK: %[[B:[0-9]+]] = extsi %{{[0-9]+}} : !i64
-; CHECK: addi %[[A]], %[[B]] : !i64
-; CHECK-LABEL: func.func @wrapping
-; CHECK: %[[N:[0-9]+]] = addi %{{[0-9]+}}, %{{[0-9]+}} : !i8
-; CHECK: extsi %[[N]] : !i64
-; CHECK-LABEL: func.func @unsigned_only
-; CHECK: %[[N:[0-9]+]] = addi %{{[0-9]+}}, %{{[0-9]+}} : !i8
-; CHECK: extsi %[[N]] : !i64
-; CHECK-LABEL: func.func @cross_block(%[[X:[0-9]+]]: !i32)
+; CHECK-LABEL: func.func("add_signed",
+; CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !i32):
+; CHECK: %[[A:[0-9]+]] = builtin.extsi(%[[X]]) : !i64
+; CHECK: %[[B:[0-9]+]] = builtin.extsi(%{{[0-9]+}}) : !i64
+; CHECK: %[[SUM:[0-9]+]] = builtin.addi(%[[A]], %[[B]], {{none|some\(true\)}}, {{none|some\(true\)}}) : !i64
+; CHECK: func.return(some(%[[SUM]]), [])
+; CHECK-LABEL: func.func("sub_left",
+; CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !i16):
+; CHECK: %[[A:[0-9]+]] = builtin.extsi(%{{[0-9]+}}) : !i64
+; CHECK: %[[B:[0-9]+]] = builtin.extsi(%[[X]]) : !i64
+; CHECK: %[[DIFF:[0-9]+]] = builtin.subi(%[[A]], %[[B]], {{none|some\(true\)}}, {{none|some\(true\)}}) : !i64
+; CHECK: func.return(some(%[[DIFF]]), [])
+; CHECK-LABEL: func.func("negative_constant",
+; CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !i8):
+; CHECK: %[[C:[0-9]+]] = builtin.constant(255) : !i8
+; CHECK: %[[A:[0-9]+]] = builtin.extsi(%[[X]]) : !i64
+; CHECK: %[[B:[0-9]+]] = builtin.extsi(%{{[0-9]+}}) : !i64
+; CHECK: builtin.addi(%[[A]], %[[B]], {{none|some\(true\)}}, {{none|some\(true\)}}) : !i64
+; CHECK-LABEL: func.func("wrapping",
+; CHECK: %[[N:[0-9]+]] = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i8
+; CHECK: builtin.extsi(%[[N]]) : !i64
+; CHECK-LABEL: func.func("unsigned_only",
+; CHECK: %[[N:[0-9]+]] = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i8
+; CHECK: builtin.extsi(%[[N]]) : !i64
+; CHECK-LABEL: func.func("cross_block",
+; CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !i32):
 ; CHECK: cfg.br
-; CHECK: extsi %[[X]] : !i64
-; CHECK: addi %{{[0-9]+}}, %{{[0-9]+}} : !i64
-; CHECK-LABEL: func.func @mixed_uses(%[[X:[0-9]+]]: !i32,
-; CHECK: %[[N:[0-9]+]] = addi %{{[0-9]+}}, %{{[0-9]+}} : !i32
-; CHECK: ptr.store %[[N]],
-; CHECK: extsi %[[X]] : !i64
-; CHECK: addi %{{[0-9]+}}, %{{[0-9]+}} : !i64
-; CHECK-LABEL: func.func @zero_extended
-; CHECK: %[[N:[0-9]+]] = addi %{{[0-9]+}}, %{{[0-9]+}} : !i8
-; CHECK: extui %[[N]] : !i64
+; CHECK: builtin.extsi(%[[X]]) : !i64
+; CHECK: builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i64
+; CHECK-LABEL: func.func("mixed_uses",
+; CHECK-NEXT: ^bb0(%[[X:[0-9]+]]: !i32, %{{[0-9]+}}: !ptr.p):
+; CHECK: %[[N:[0-9]+]] = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i32
+; CHECK: ptr.store(%[[N]],
+; CHECK: builtin.extsi(%[[X]]) : !i64
+; CHECK: builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i64
+; CHECK-LABEL: func.func("zero_extended",
+; CHECK: %[[N:[0-9]+]] = builtin.addi(%{{[0-9]+}}, %{{[0-9]+}}, {{none|some\(true\)}}, {{none|some\(true\)}}) : !i8
+; CHECK: builtin.extui(%[[N]]) : !i64

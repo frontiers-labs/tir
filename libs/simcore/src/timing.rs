@@ -172,15 +172,22 @@ pub fn fusion_operands(
     register_widths: &[(&'static str, u32)],
 ) -> Vec<FusionOperandFact> {
     let mut facts = Vec::new();
-    for attr in op.attributes() {
-        let tir::attributes::AttributeValue::Register(tir::attributes::RegisterAttr::Physical {
-            class,
-            index,
-        }) = attr.value
-        else {
+    let mut named_fields: Vec<(String, tir::ExprView)> = Vec::new();
+    if let Some(schema) = op.schema() {
+        for (idx, port) in schema.desc.operands.iter().enumerate() {
+            if let Some(view) = op.operand_view(idx) {
+                named_fields.push((port.name.to_owned(), view));
+            }
+        }
+    }
+    for entry in op.meta() {
+        let name = op.context.resolve(entry.name);
+        named_fields.push((name, op.context.view().expr(entry.value)));
+    }
+    for (name, view) in &named_fields {
+        let Some((class, index)) = tir::backend::decode_phys_view(&op.context, view) else {
             continue;
         };
-        let name = op.context.resolve(attr.name);
         let file = prf
             .and_then(|p| p.class_to_file.get(class.name()))
             .map(String::as_str)
@@ -213,7 +220,7 @@ pub fn fusion_operands(
                 Some((start, end))
             });
         facts.push(FusionOperandFact {
-            name: name.to_string(),
+            name: name.clone(),
             width_bits: class_width.and_then(|width| u16::try_from(width).ok()),
             value: FusionOperandValue::Register {
                 file,
@@ -222,26 +229,25 @@ pub fn fusion_operands(
             },
         });
     }
-    for attribute in op.attributes() {
-        let value = match attribute.value {
-            tir::attributes::AttributeValue::Int(value) => i128::from(value),
-            tir::attributes::AttributeValue::UInt(value) => i128::from(value),
+    for (name, view) in &named_fields {
+        let value = match view {
+            tir::ExprView::Int(value) => i128::from(*value),
+            tir::ExprView::Bits(bits) => i128::from(bits.to_u64()),
             _ => continue,
         };
-        let name = op.context.resolve(attribute.name);
         let width_bits = info.encode.and_then(|encoding| {
             let mut widths = encoding.shapes.iter().filter_map(|shape| {
                 shape
                     .fields
                     .iter()
-                    .find(|field| field.attr == name)
+                    .find(|field| field.attr == *name)
                     .map(|field| field.runs.iter().map(|run| run.width).sum::<u16>())
             });
             let width = widths.next()?;
             widths.all(|candidate| candidate == width).then_some(width)
         });
         facts.push(FusionOperandFact {
-            name,
+            name: name.clone(),
             width_bits,
             value: FusionOperandValue::Immediate(value),
         });

@@ -4,22 +4,24 @@
 // the eight the first wrote: the other four are still readable, so the wider
 // write is not dead.
 
-#layout_spec = #layout.spec<!i32 = {size = 32, abi = 32}, !i64 = {size = 64, abi = 64}, !ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!i32, [], 32, 32, none), #layout.entry(!i64, [], 64, 64, none), #layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_f = func.func @f(%0: !i64, %1: !i32) -> !i64 {
-    %2 = ptr.alloca {size = 8, align = 8} : !ptr.p<!i64>
-    ptr.store %0, %2
-    ptr.store %1, %2
-    %3 = ptr.load %2 : !i64
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i64, {
+    ^bb0(%0: !i64, %1: !i32):
+    %2 = ptr.alloca(8, 8) : !ptr.p<!i64>
+    ptr.store(%0, %2, false)
+    ptr.store(%1, %2, false)
+    %3 = ptr.load(%2, false) : !i64
+    func.return(some(%3), [])
+  }) : !fn<(!i64, !i32) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @f(%[[W:[0-9]+]]: !i64, %[[N:[0-9]+]]: !i32)
+// CHECK-LABEL: %{{[0-9]+}} = func.func("f",
+// CHECK-NEXT: ^bb0(%[[W:[0-9]+]]: !i64, %[[N:[0-9]+]]: !i32):
 // CHECK: %[[P:[0-9]+]] = ptr.alloca
-// CHECK-NEXT: ptr.store %[[W]], %[[P]]
-// CHECK-NEXT: ptr.store %[[N]], %[[P]]
-// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load %[[P]] : !i64
-// CHECK-NEXT: func.return %[[READ]]
+// CHECK-NEXT: ptr.store(%[[W]], %[[P]], false)
+// CHECK-NEXT: ptr.store(%[[N]], %[[P]], false)
+// CHECK-NEXT: %[[READ:[0-9]+]] = ptr.load(%[[P]], false) : !i64
+// CHECK-NEXT: func.return(some(%[[READ]]), [])

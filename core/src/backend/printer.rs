@@ -1,12 +1,12 @@
 use std::error::Error;
 use std::fmt::{self, Display};
 
-use tir::attributes::AttributeValue;
 use tir::builtin::ModuleOp;
+use tir::expr::ExprView;
 use tir::{Context, OpHandle, Operation};
 
 use crate::backend::{
-    AsmItem, DataRelocOp, LiteralOp, MachineInstruction, as_int_attr, as_string_attr,
+    AsmItem, DataRelocOp, LiteralOp, MachineInstruction, as_int_expr, as_string_expr,
     symbol_body_blocks,
 };
 
@@ -123,7 +123,8 @@ impl AsmPrinter {
         }
 
         if let AsmItem::Section(section) = item {
-            let name = as_string_attr(op.attr("name")).unwrap_or_else(|| ".text".to_string());
+            let name = as_string_expr(context, op.field_view("name"))
+                .unwrap_or_else(|| ".text".to_string());
             if name == ".text" {
                 out.push_str(".text\n");
             } else {
@@ -136,13 +137,17 @@ impl AsmPrinter {
         }
 
         if matches!(item, AsmItem::Symbol) {
-            let name = as_string_attr(op.attr("name")).ok_or(AsmPrintError::MissingSymbolName)?;
-            if as_string_attr(op.attr("binding")).as_deref() != Some("local") {
+            let name = as_string_expr(
+                context,
+                op.field_view("sym_name").or_else(|| op.field_view("name")),
+            )
+            .ok_or(AsmPrintError::MissingSymbolName)?;
+            if as_string_expr(context, op.field_view("binding")).as_deref() != Some("local") {
                 out.push_str(".global ");
                 out.push_str(&name);
                 out.push('\n');
             }
-            if let Some(align) = as_int_attr(op.attr("align"))
+            if let Some(align) = as_int_expr(op.field_view("align"))
                 && align > 1
             {
                 out.push_str("\t.balign ");
@@ -151,14 +156,12 @@ impl AsmPrinter {
             }
             out.push_str(&name);
             out.push_str(":\n");
-            // The symbol label above names the entry block, so only non-entry
-            // blocks emit their own label (branch targets must be defined).
             let blocks = symbol_body_blocks(context, op);
             for (index, &block_id) in blocks.iter().enumerate() {
                 let block = context.get_block(block_id);
                 if index > 0 {
-                    match block.attr("name") {
-                        Some(AttributeValue::Str(label)) => out.push_str(&label),
+                    match block.meta_view("name") {
+                        Some(ExprView::String(label)) => out.push_str(&context.resolve(label)),
                         _ => {
                             out.push_str(".L");
                             out.push_str(&block_id.number().to_string());
@@ -179,26 +182,30 @@ impl AsmPrinter {
         }
 
         if matches!(item, AsmItem::Literal) {
-            let kind = as_string_attr(op.attr("kind")).ok_or(AsmPrintError::UnsupportedOp {
-                op: LiteralOp::name(),
-            })?;
+            let kind = as_string_expr(context, op.field_view("kind")).ok_or(
+                AsmPrintError::UnsupportedOp {
+                    op: LiteralOp::name(),
+                },
+            )?;
             out.push_str("\t.");
             out.push_str(&kind);
             match kind.as_str() {
                 "byte" | "half" | "word" | "dword" | "space" => {
-                    let value =
-                        as_int_attr(op.attr("value")).ok_or(AsmPrintError::UnsupportedOp {
+                    let value = as_int_expr(op.field_view("value")).ok_or(
+                        AsmPrintError::UnsupportedOp {
                             op: LiteralOp::name(),
-                        })?;
+                        },
+                    )?;
                     out.push(' ');
                     out.push_str(&value.to_string());
                     out.push('\n');
                 }
                 _ => {
-                    let value =
-                        as_string_attr(op.attr("value")).ok_or(AsmPrintError::UnsupportedOp {
+                    let value = as_string_expr(context, op.field_view("value")).ok_or(
+                        AsmPrintError::UnsupportedOp {
                             op: LiteralOp::name(),
-                        })?;
+                        },
+                    )?;
                     out.push_str(" \"");
                     out.push_str(&escape_asm_string(&value));
                     out.push_str("\"\n");
@@ -211,13 +218,14 @@ impl AsmPrinter {
             let unsupported = || AsmPrintError::UnsupportedOp {
                 op: DataRelocOp::name(),
             };
-            let symbol = as_string_attr(op.attr("symbol")).ok_or_else(unsupported)?;
-            let directive = match as_int_attr(op.attr("width")) {
+            let symbol =
+                as_string_expr(context, op.field_view("symbol")).ok_or_else(unsupported)?;
+            let directive = match as_int_expr(op.field_view("width")) {
                 Some(4) => "word",
                 Some(8) => "quad",
                 _ => return Err(unsupported()),
             };
-            let addend = as_int_attr(op.attr("addend")).ok_or_else(unsupported)?;
+            let addend = as_int_expr(op.field_view("addend")).ok_or_else(unsupported)?;
             out.push_str("\t.");
             out.push_str(directive);
             out.push(' ');

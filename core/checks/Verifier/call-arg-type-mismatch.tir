@@ -3,13 +3,14 @@
 // Overloads resolve on exact argument types: an i64 argument does not select
 // the i32 overload.
 
-module {
-  %fn_f = func.declare @f(!i32) -> !i32
-  %fn_caller = func.func @caller(%0: !i64) -> !i32 {
-    %1 = func.call %fn_f(%0 : !i64) -> !i32
-    func.return %1
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.declare("f") : !fn<(!i32) -> !i32>
+  %fn_caller = func.func("caller", !i32, {
+    ^bb0(%0: !i64):
+    %1 = func.call(%fn_f, %0, []) : !i32
+    func.return(some(%1), [])
+  }) : !fn<(!i64) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: call argument mismatch

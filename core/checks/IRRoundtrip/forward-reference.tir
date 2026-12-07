@@ -3,21 +3,30 @@
 // The module is one region: a λ or δ is usable before its definition appears,
 // so a call needs no forward declaration of the function it names.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %0 = ptr.load %counter : !i32
-    %1 = func.call %fn_later(%0 : !i32) -> !i32
-    func.return %1
-  }
-  %fn_later = func.func @later(%2: !i32) -> !i32 {
-    func.return %2
-  }
-  %counter = global @counter align 4 bytes [0, 0, 0, 0]
-  module_end
-}
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %0 = ptr.load(%counter, false) : !i32
+    %1 = func.call(%fn_later, %0, []) : !i32
+    func.return(some(%1), [])
+  }) : !fn<() -> !i32>
+  %fn_later = func.func("later", !i32, {
+    ^bb0(%2: !i32):
+    func.return(some(%2), [])
+  }) : !fn<(!i32) -> !i32>
+  %counter = builtin.global("counter") : !ptr.p @{bytes = [0, 0, 0, 0], align = 4}
+  builtin.module_end
+})
 
-// CHECK: %{{[0-9]+}} = func.func @main() -> !i32 {
-// CHECK-NEXT: %{{[0-9]+}} = ptr.load %[[COUNTER:[0-9]+]] : !i32
-// CHECK-NEXT: %{{[0-9]+}} = func.call %[[LATER:[0-9]+]](%{{[0-9]+}} : !i32) -> !i32
-// CHECK: %[[LATER]] = func.func @later(%{{[0-9]+}}: !i32) -> !i32 {
-// CHECK: %[[COUNTER]] = global @counter align 4 bytes [0, 0, 0, 0]
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("main", !i32, {
+// CHECK-NEXT: %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false) : !i32
+// CHECK-NEXT: %{{[0-9]+}} = func.call(%{{[0-9]+}}, %{{[0-9]+}}, []) : !i32
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<() -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("later", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32):
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: %{{[0-9]+}} = builtin.global("counter") : !ptr.p @{bytes = [0, 0, 0, 0], align = 4}
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

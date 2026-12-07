@@ -3,18 +3,20 @@
 // The predicate depends on the write in both paths. The exit cannot export
 // the incoming state without accounting for that write.
 
-module {
-  %f = func.func @main(%p: !ptr.p<!i32>, %value: !i32) {
+builtin.module({
+  %f = func.func("main", !unit, {
+    (%p: !ptr.p<!i32>, %value: !i32):
     %initial = state.entry_state : !state<memory>
-    %exit = scf.loop (%memory = %initial) {
-      %next = ptr.store %value, %p state(%memory)
-      %observed, %read = ptr.load %p state(%next) : !i32
-      %again = cmpi %observed, %value {predicate = "slt"} : !i1
+    %exit = scf.loop(%initial, {
+      (%memory: !state<memory>):
+      %next = ptr.store(%value, %p, false, %memory) : !state<memory>
+      %observed, %read = ptr.load(%p, false, %next) : (!i32, !state<memory>)
+      %again = builtin.cmpi(%observed, %value, #builtin.int_pred("slt")) : !i1
       -> %again, %read, %memory
-    }
+    }) : !state<memory>
     -> %exit
-  }
-  module_end
-}
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !unit>
+  builtin.module_end
+})
 
 // CHECK: state %{{[0-9]+}} has incompatible concurrent uses

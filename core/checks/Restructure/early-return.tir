@@ -2,26 +2,26 @@
 
 // Two returns become one: each arm assigns the value the single exit reports.
 
-module {
-  %fn_early = func.func @early(%0: !i1, %1: !i32) -> !i32 {
-    cfg.cond_br %0, ^bb1, ^bb2
+builtin.module({
+  %fn_early = func.func("early", !i32, {
+    ^bb0(%0: !i1, %1: !i32):
+    cfg.cond_br(%0, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    func.return %1
+    func.return(some(%1), [])
   ^bb2:
-    %2 = addi %1, %1 : !i32
-    func.return %2
-  }
-  module_end
-}
+    %2 = builtin.addi(%1, %1, none, none) : !i32
+    func.return(some(%2), [])
+  }) : !fn<(!i1, !i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: %{{[0-9]+}} = func.func @early
+// CHECK-LABEL: %{{[0-9]+}} = func.func("early",
 // CHECK-NOT: br
-// CHECK: %[[R:[0-9]+]] = scf.switch %{{[0-9]+}} {
-// CHECK-NEXT: %[[E:[0-9]+]] = addi
+// CHECK: %[[R:[0-9]+]] = scf.switch(%{{[0-9]+}}, [], [{
+// CHECK-NEXT: %[[E:[0-9]+]] = builtin.addi
 // CHECK-NEXT: -> %[[E]]
-// CHECK-NEXT: }
-// CHECK-NEXT: {
+// CHECK-NEXT: }, {
 // CHECK-NEXT: -> %{{[0-9]+}}
-// CHECK-NEXT: }
+// CHECK-NEXT: }]) : !i32
 // CHECK-NEXT: -> %[[R]]
 // CHECK-NOT: func.return

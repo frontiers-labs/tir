@@ -1,25 +1,24 @@
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
-    panic::panic_any,
     rc::Rc,
     sync::{Arc, OnceLock},
 };
 
 use tir_adt::FxBuildHasher;
-use tir_egglog::NativeIdentity;
 
 use crate::{
-    Dialect, Error, OpHandle, Operation, OperationParser, TypeId as TirTypeId,
+    Dialect, Error, NativeIdentity, OpHandle, OperationParser, TypeId as TirTypeId,
     backend::regalloc::RegClassId,
+    expr::{ExprParser, ExprPrinter, ExprSpelling},
     ir_formatter::IRFormatter,
-    schema::{OP_SCHEMAS, OpSchema},
+    schema::{META_KEYS, OP_SCHEMAS, OpSchema},
     ty::{Name, Spellings, Terms, TypeArg, TypeParser, TypeSpelling},
 };
 
 type InterfaceConverter<I> = fn(OpHandle) -> Box<I>;
 
-fn convert_interface<Op, I>(instance: OpHandle) -> Box<I>
+pub fn convert_interface<Op, I>(instance: OpHandle) -> Box<I>
 where
     Op: crate::operation::ImplementsOpInterface<I>,
     I: ?Sized + 'static,
@@ -27,13 +26,17 @@ where
     Box::new(Op::from_op_instance(instance)).into_interface()
 }
 
-/// Dialect, operation-interface, register-class, and type-spelling registry.
+/// Dialect, operation-interface, register-class, type-spelling, and
+/// expression-spelling registry.
 pub struct Registry {
     dialects: HashMap<&'static str, Arc<dyn Dialect>>,
     reg_classes: HashMap<(Name, Name), RegClassId>,
     spellings: Spellings,
+    expr_parsers: HashMap<&'static str, ExprParser>,
+    expr_printers: HashMap<&'static str, ExprPrinter>,
     core_types: bool,
-    op_interfaces: HashMap<(NativeIdentity, TypeId), &'static dyn Any, FxBuildHasher>,
+    op_interfaces:
+        HashMap<(NativeIdentity, TypeId), &'static (dyn Any + Send + Sync), FxBuildHasher>,
 }
 
 impl AsRef<Terms> for Registry {
@@ -48,6 +51,8 @@ impl Registry {
             dialects: HashMap::new(),
             reg_classes: HashMap::new(),
             spellings: Spellings::new(terms),
+            expr_parsers: HashMap::new(),
+            expr_printers: HashMap::new(),
             core_types: false,
             op_interfaces: HashMap::default(),
         }
@@ -81,6 +86,19 @@ impl Registry {
             .get(dialect)
             .ok_or_else(|| Error::UnknownDialect(dialect.to_string()))?;
         dialect.get_parser(name)
+    }
+
+    pub fn register_expr_spelling(&mut self, spelling: ExprSpelling) {
+        self.expr_parsers.insert(spelling.name, spelling.parse);
+        self.expr_printers.insert(spelling.name, spelling.print);
+    }
+
+    pub fn expr_parser(&self, name: &str) -> Option<ExprParser> {
+        self.expr_parsers.get(name).copied()
+    }
+
+    pub fn expr_printer(&self, name: &str) -> Option<ExprPrinter> {
+        self.expr_printers.get(name).copied()
     }
 
     pub(crate) fn declare_core_types(&mut self) {
@@ -118,19 +136,25 @@ impl Registry {
     pub(crate) fn note_reg_class(&mut self, class: RegClassId) {
         let terms = self.terms();
         let key = (terms.name(class.dialect()), terms.name(class.name()));
-        self.reg_classes.entry(key).or_insert(class);
+        self.reg_classes.insert(key, class);
     }
 
-    pub fn resolve_reg_class(&self, name: &str) -> Option<RegClassId> {
-        self.reg_classes
-            .values()
-            .filter(|class| class.name() == name)
-            .min_by_key(|class| class.dialect())
-            .copied()
-    }
-
-    pub(crate) fn reg_class(&self, target: Name, class: Name) -> Option<RegClassId> {
-        self.reg_classes.get(&(target, class)).copied()
+    pub fn find_reg_class(&self, dialect: Name, name: Name) -> Option<RegClassId> {
+        if let Some(&class) = self.reg_classes.get(&(dialect, name)) {
+            return Some(class);
+        }
+        let terms = self.terms();
+        let dialect_str = terms.name_text(dialect);
+        let name_str = terms.name_text(name);
+        for table in crate::backend::regalloc::REG_CLASS_TABLES {
+            if let Some(class) = table
+                .iter()
+                .find(|c| c.dialect == dialect_str && c.name == name_str)
+            {
+                return Some(RegClassId::new(class));
+            }
+        }
+        None
     }
 
     pub fn register_type(&mut self, dialect: &'static str, spelling: &TypeSpelling) {
@@ -146,19 +170,8 @@ impl Registry {
         self.spellings.register_parser(dialect, key, parser);
     }
 
-    pub fn get_type_parser(&self, dialect: &str, name: &str) -> Result<TypeParser, Error> {
-        if let Some(parser) = self.spellings.parser(dialect, name) {
-            return Ok(parser);
-        }
-        if self.dialects.contains_key(dialect) {
-            Err(Error::UnknownType(dialect.to_string(), name.to_string()))
-        } else {
-            Err(Error::UnknownDialect(dialect.to_string()))
-        }
-    }
-
-    pub fn is_variadic_tail(&self, ty: TirTypeId) -> bool {
-        self.spellings.is_variadic_tail(ty)
+    pub fn type_parser(&self, dialect: &str, mnemonic: &str) -> Option<TypeParser> {
+        self.spellings.parser(dialect, mnemonic)
     }
 
     pub fn print_type(
@@ -172,87 +185,86 @@ impl Registry {
     pub fn type_to_string(&self, ty: TirTypeId) -> String {
         let mut out = String::new();
         let mut fmt = IRFormatter::new(&mut out);
-        self.print_type(ty, &mut fmt)
-            .expect("type print must succeed");
+        let _ = self.print_type(ty, &mut fmt);
         out
     }
 
-    pub fn type_arg_to_string(&self, arg: &TypeArg, names: &[String]) -> String {
-        let mut out = String::new();
-        let mut fmt = IRFormatter::new(&mut out);
-        fmt.set_type_params(names.to_vec());
-        self.spellings
-            .print_arg(arg, &mut fmt)
-            .expect("type print must succeed");
-        out
-    }
-
-    pub fn register_operation_interface<Op, I>(&mut self)
+    pub fn register_op_interface<Op, I>(&mut self)
     where
         Op: crate::operation::ImplementsOpInterface<I>,
         I: ?Sized + 'static,
     {
-        check_registered_operation::<Op>();
-        let kind = Op::native_identity();
-        let interface = TypeId::of::<I>();
-        self.op_interfaces
-            .entry((kind, interface))
-            .or_insert(const { &(convert_interface::<Op, I> as InterfaceConverter<I>) });
+        let key = (Op::native_identity(), TypeId::of::<I>());
+        let converter: &'static InterfaceConverter<I> = Box::leak(Box::new(
+            convert_interface::<Op, I> as InterfaceConverter<I>,
+        ));
+        self.op_interfaces.insert(key, converter);
     }
 
     pub(crate) fn find_op_interface<I: ?Sized + 'static>(
         &self,
-        kind: &NativeIdentity,
+        kind: NativeIdentity,
     ) -> Option<InterfaceConverter<I>> {
-        self.op_interfaces
-            .get(&(*kind, TypeId::of::<I>()))?
-            .downcast_ref()
-            .copied()
+        if let Some(converter) = self.op_interfaces.get(&(kind, TypeId::of::<I>())) {
+            return converter.downcast_ref::<InterfaceConverter<I>>().copied();
+        }
+        global_op_interfaces()
+            .get(&(kind, TypeId::of::<I>()))
+            .and_then(|converter| converter.downcast_ref::<InterfaceConverter<I>>().copied())
     }
 }
 
-fn schemas_by_kind() -> &'static HashMap<NativeIdentity, &'static OpSchema, FxBuildHasher> {
-    static INDEX: OnceLock<HashMap<NativeIdentity, &'static OpSchema, FxBuildHasher>> =
+/// Map from `(NativeIdentity, interface_type_id)` to a type-erased interface converter.
+pub type OpInterfaceMap =
+    HashMap<(NativeIdentity, TypeId), &'static (dyn Any + Send + Sync), FxBuildHasher>;
+
+/// Static link-time entry pairing an operation declaration with an interface converter.
+pub struct OpInterfaceRegistration {
+    pub declaration: fn() -> NativeIdentity,
+    pub interface_id: fn() -> TypeId,
+    pub converter: &'static (dyn Any + Send + Sync),
+}
+
+/// Link-time registry of operation interface bindings registered via [`crate::register_op_interface!`].
+#[linkme::distributed_slice]
+pub static OP_INTERFACE_REGISTRATIONS: [OpInterfaceRegistration];
+
+fn global_op_interfaces() -> &'static OpInterfaceMap {
+    static MAP: OnceLock<OpInterfaceMap> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity_and_hasher(
+            OP_INTERFACE_REGISTRATIONS.len(),
+            FxBuildHasher::default(),
+        );
+        for reg in OP_INTERFACE_REGISTRATIONS {
+            map.insert(((reg.declaration)(), (reg.interface_id)()), reg.converter);
+        }
+        map
+    })
+}
+
+/// Look up an operation's link-time schema by its unforgeable [`NativeIdentity`].
+pub fn schema_for_kind(kind: NativeIdentity) -> Option<&'static OpSchema> {
+    if let Some(schema) = kind.schema() {
+        return Some(schema);
+    }
+    static BY_KIND: OnceLock<HashMap<NativeIdentity, &'static OpSchema, FxBuildHasher>> =
         OnceLock::new();
-    INDEX.get_or_init(|| {
+    let map = BY_KIND.get_or_init(|| {
         let mut map = HashMap::with_capacity_and_hasher(OP_SCHEMAS.len(), FxBuildHasher::default());
         for schema in OP_SCHEMAS {
             map.entry((schema.declaration)()).or_insert(schema);
         }
         map
-    })
+    });
+    map.get(&kind).copied()
 }
 
-fn schemas_by_name() -> &'static HashMap<(&'static str, &'static str), NativeIdentity, FxBuildHasher>
-{
-    static INDEX: OnceLock<HashMap<(&'static str, &'static str), NativeIdentity, FxBuildHasher>> =
-        OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut map = HashMap::with_capacity_and_hasher(OP_SCHEMAS.len(), FxBuildHasher::default());
-        for schema in OP_SCHEMAS {
-            map.entry((schema.dialect, schema.name))
-                .or_insert_with(|| (schema.declaration)());
-        }
-        map
-    })
-}
-
-pub(crate) fn schema_for_kind(kind: NativeIdentity) -> Option<&'static OpSchema> {
-    schemas_by_kind().get(&kind).copied()
-}
-
-pub(crate) fn check_registered_operation<T: Operation>() {
-    if schema_for_kind(T::native_identity()).is_none() {
-        panic_any(Error::UnknownOperation(T::dialect().into(), T::name().into()).to_string());
-    }
-}
-
-pub(crate) fn resolve_native_operation(identity: (&str, &str)) -> Option<NativeIdentity> {
-    schemas_by_name().get(&identity).copied()
-}
-
-pub(crate) fn operation_factory(
-    kind: NativeIdentity,
-) -> Option<fn(OpHandle) -> Box<dyn Operation>> {
-    schema_for_kind(kind).map(|schema| schema.construct)
+/// Look up a declared typed metadata key descriptor by name.
+pub fn meta_key_for_name(name: &str) -> Option<&'static crate::ir_schema::MetaKeyDesc> {
+    static BY_NAME: OnceLock<
+        HashMap<&'static str, &'static crate::ir_schema::MetaKeyDesc, FxBuildHasher>,
+    > = OnceLock::new();
+    let map = BY_NAME.get_or_init(|| META_KEYS.iter().map(|&k| (k.name, k)).collect());
+    map.get(name).copied()
 }

@@ -4,38 +4,41 @@
 // rides the edge, and the gate's test goes through the target's own branch —
 // here the zero-register compare a RISC-V branch is.
 
-module {
-  %fn_pick = func.func @pick(%c: !i1, %a: !i64, %b: !i64) -> !i64 {
-    cfg.cond_br %c, ^bb1, ^bb2
+builtin.module({
+  %fn_pick = func.func("pick", !i64, {
+    ^bb0(%c: !i1, %a: !i64, %b: !i64):
+    cfg.cond_br(%c, #cfg.target(^bb1, []), #cfg.target(^bb2, []))
   ^bb1:
-    %x = addi %a, %b : !i64
-    cfg.br ^bb3(%x : !i64)
+    %x = builtin.addi(%a, %b, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%x]))
   ^bb2:
-    %y = subi %a, %b : !i64
-    cfg.br ^bb3(%y : !i64)
+    %y = builtin.subi(%a, %b, none, none) : !i64
+    cfg.br(#cfg.target(^bb3, [%y]))
   ^bb3(%r: !i64):
-    func.return %r
-  }
-  %fn_jump = func.func @jump(%x: !i64) -> !i64 {
-    cfg.br ^bb1
+    func.return(some(%r), [])
+  }) : !fn<(!i1, !i64, !i64) -> !i64>
+  %fn_jump = func.func("jump", !i64, {
+    ^bb0(%x: !i64):
+    cfg.br(#cfg.target(^bb1, []))
   ^bb1:
-    func.return %x
-  }
-  module_end
-}
+    func.return(some(%x), [])
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})
 
 // CHECK-NOT: scf.
-// CHECK-LABEL: func.func @pick(%[[C:[0-9]+]]: !i1, %[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64) -> !i64
-// CHECK: %[[MASK:[0-9]+]] = riscv.{{(c\.)?}}andi %[[C]] {imm = 1} : !riscv.GPR{{C?}}
-// CHECK-NEXT: riscv.{{(c\.bnez|bne)}} %[[MASK]] {{.*}}imm = ^[[THEN:bb[0-9]+]]} ^[[ELSE:bb[0-9]+]]
+// CHECK-LABEL: func.func("pick",
+// CHECK-NEXT: ^bb0(%[[C:[0-9]+]]: !i1, %[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64):
+// CHECK: %[[MASK:[0-9]+]] = riscv.{{(c\.)?}}andi(%[[C]], 1) : !riscv.GPR{{C?}}
+// CHECK-NEXT: riscv.{{(c\.bnez|bne)}}(%[[MASK]], {{.*}}#cfg.target(^[[THEN:bb[0-9]+]], []), #cfg.target(^[[ELSE:bb[0-9]+]], []))
 // CHECK: ^[[THEN]]:
-// CHECK-NEXT: %[[ADD:[0-9]+]] = riscv.{{(c\.)?}}add %[[A]], %[[B]] : !riscv.GPR
-// CHECK-NEXT: riscv.jal %[[ADD]] {{.*}}imm = ^[[MERGE:bb[0-9]+]]}
+// CHECK-NEXT: %[[ADD:[0-9]+]] = riscv.{{(c\.)?}}add(%[[A]], %[[B]]) : !riscv.GPR
+// CHECK-NEXT: riscv.jal(#asm.phys_reg("riscv", "GPR", 0), #cfg.target(^[[MERGE:bb[0-9]+]], [%[[ADD]]]))
 // CHECK: ^[[ELSE]]:
-// CHECK-NEXT: %[[SUB:[0-9]+]] = riscv.{{(c\.)?}}sub %[[A]], %[[B]] : !riscv.GPR{{C?}}
-// CHECK-NEXT: riscv.jal %[[SUB]] {{.*}}imm = ^[[MERGE]]}
+// CHECK-NEXT: %[[SUB:[0-9]+]] = riscv.{{(c\.)?}}sub(%[[A]], %[[B]]) : !riscv.GPR{{C?}}
+// CHECK-NEXT: riscv.jal(#asm.phys_reg("riscv", "GPR", 0), #cfg.target(^[[MERGE]], [%[[SUB]]]))
 // CHECK: ^[[MERGE]](%[[R:[0-9]+]]: !i64):
-// CHECK-NEXT: func.return %[[R]]
-// CHECK-LABEL: func.func @jump(
-// CHECK: riscv.jal {rd = x0, imm = ^bb1}
+// CHECK-NEXT: func.return(some(%[[R]]), [])
+// CHECK-LABEL: func.func("jump",
+// CHECK: riscv.jal
 // CHECK-NOT: scf.

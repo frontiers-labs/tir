@@ -4,95 +4,107 @@
 // the store observes the first load's output state and the second load observes
 // the store's output state, preserving every state SSA edge through selection.
 
-module {
-  %fn_f = func.func @f(%0: !ptr.p<!i32>, %1: !i32) -> !i32 {
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !i32):
     %s0 = state.entry_state : !state<memory>
-    %2, %s1 = ptr.load %0 state(%s0) : !i32
-    %s2 = ptr.store %1, %0 state(%s1)
-    %3, %s3 = ptr.load %0 state(%s2) : !i32
-    %4 = addi %2, %3 : !i32
-    func.return %4 state(%s3)
-  }
-  %fn_join = func.func @join_and_computed_store(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>) -> !i32 {
+    %2, %s1 = ptr.load(%0, false, %s0) : (!i32, !state<memory>)
+    %s2 = ptr.store(%1, %0, false, %s1) : !state<memory>
+    %3, %s3 = ptr.load(%0, false, %s2) : (!i32, !state<memory>)
+    %4 = builtin.addi(%2, %3, none, none) : !i32
+    func.return(some(%4), [%s3])
+  }) : !fn<(!ptr.p<!i32>, !i32) -> !i32>
+  %fn_join = func.func("join_and_computed_store", !i32, {
+    ^bb0(%0: !ptr.p<!i32>, %1: !ptr.p<!i32>):
     %s0 = state.entry_state : !state<memory>
-    %v1, %s1 = ptr.load %0 state(%s0) : !i32
-    %v2, %s2 = ptr.load %1 state(%s0) : !i32
-    %sum = addi %v1, %v2 : !i32
-    %s3 = ptr.store %sum, %0 state(%s1, %s2)
-    %v3, %s4 = ptr.load %0 state(%s3) : !i32
-    func.return %v3 state(%s4)
-  }
-  %fn_dead = func.func @dead_unselected_load_keeps_state(%0: !ptr.p<!i24>, %1: !ptr.p<!i32>, %2: !i32) -> !i32 {
+    %v1, %s1 = ptr.load(%0, false, %s0) : (!i32, !state<memory>)
+    %v2, %s2 = ptr.load(%1, false, %s0) : (!i32, !state<memory>)
+    %sum = builtin.addi(%v1, %v2, none, none) : !i32
+    %s3 = ptr.store(%sum, %0, false, %s1, %s2) : !state<memory>
+    %v3, %s4 = ptr.load(%0, false, %s3) : (!i32, !state<memory>)
+    func.return(some(%v3), [%s4])
+  }) : !fn<(!ptr.p<!i32>, !ptr.p<!i32>) -> !i32>
+  %fn_dead = func.func("dead_unselected_load_keeps_state", !i32, {
+    ^bb0(%0: !ptr.p<!i24>, %1: !ptr.p<!i32>, %2: !i32):
     %s0 = state.entry_state : !state<memory>
-    %dead, %s1 = ptr.load %0 state(%s0) : !i24
-    %s2 = ptr.store %2, %1 state(%s1)
-    func.return %2 state(%s2)
-  }
-  %fn_rf = func.func @load_refine_freeze_and_trunc(%0: !ptr.p<!i64>, %1: !ptr.p<!i24>, %2: !i1) -> !i64 {
+    %dead, %s1 = ptr.load(%0, false, %s0) : (!i24, !state<memory>)
+    %s2 = ptr.store(%2, %1, false, %s1) : !state<memory>
+    func.return(some(%2), [%s2])
+  }) : !fn<(!ptr.p<!i24>, !ptr.p<!i32>, !i32) -> !i32>
+  %fn_rf = func.func("load_refine_freeze_and_trunc", !i64, {
+    ^bb0(%0: !ptr.p<!i64>, %1: !ptr.p<!i24>, %2: !i1):
     %s0 = state.entry_state : !state<memory>
-    %v, %s1 = ptr.load %0 state(%s0) : !i64
-    %r = refine %v, %2 : !i64
-    %fr = freeze %r : !i64
-    %t = trunci %v : !i24
-    %s2 = ptr.store %t, %1 state(%s1)
-    func.return %fr state(%s2)
-  }
-  %fn_multi_st = func.func @multi_state_out_load(%0: !ptr.p<!i64>, %1: !ptr.p<!i64>) -> !i64 {
+    %v, %s1 = ptr.load(%0, false, %s0) : (!i64, !state<memory>)
+    %r = builtin.refine(%v, %2) : !i64
+    %fr = builtin.freeze(%r) : !i64
+    %t = builtin.trunci(%v) : !i24
+    %s2 = ptr.store(%t, %1, false, %s1) : !state<memory>
+    func.return(some(%fr), [%s2])
+  }) : !fn<(!ptr.p<!i64>, !ptr.p<!i24>, !i1) -> !i64>
+  %fn_multi_st = func.func("multi_state_out_load", !i64, {
+    ^bb0(%0: !ptr.p<!i64>, %1: !ptr.p<!i64>):
     %s0 = state.entry_state : !state<memory>
     %s0b = state.entry_state : !state<memory>
-    %v, %s1, %s1b = ptr.load %0 state(%s0, %s0b) : !i64
-    %s2 = ptr.store %v, %1 state(%s1b)
-    func.return %v state(%s1, %s2)
-  }
-  %fn_vol = func.func @unused_volatile_load(%0: !ptr.p<!i64>, %1: !i64) -> !i64 {
-    %p = ptr.ptradd %0, %1 : !ptr.p<!i64>
-    %dead = ptr.load %p {volatile = true} : !i64
-    func.return %1
-  }
-  module_end
-}
+    %v, %s1, %s1b = ptr.load(%0, false, %s0, %s0b) : (!i64, !state<memory>, !state<memory>)
+    %s2 = ptr.store(%v, %1, false, %s1b) : !state<memory>
+    func.return(some(%v), [%s1, %s2])
+  }) : !fn<(!ptr.p<!i64>, !ptr.p<!i64>) -> !i64>
+  %fn_vol = func.func("unused_volatile_load", !i64, {
+    ^bb0(%0: !ptr.p<!i64>, %1: !i64):
+    %p = ptr.ptradd(%0, %1) : !ptr.p<!i64>
+    %dead = ptr.load(%p, true) : !i64
+    func.return(some(%1), [])
+  }) : !fn<(!ptr.p<!i64>, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @f(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("f",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!i32>, %[[V:[0-9]+]]: !i32):
 // CHECK: %[[ENTRY:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[L1:[0-9]+]], %[[S1:[0-9]+]] = arm64.load_word_unsigned_w %[[P]] state(%[[ENTRY]]) {imm = 0} : !arm64.GPR32
-// CHECK-NEXT: %[[S2:[0-9]+]] = arm64.store_word_w %[[V]], %[[P]] state(%[[S1]]) {imm = 0}
-// CHECK-NEXT: %[[L2:[0-9]+]], %[[S3:[0-9]+]] = arm64.load_word_unsigned_w %[[P]] state(%[[S2]]) {imm = 0} : !arm64.GPR32
-// CHECK-NEXT: %[[SUM:[0-9]+]] = arm64.add_w %[[L1]], %[[L2]] : !arm64.GPR32
-// CHECK-NEXT: func.return %[[SUM]] state(%[[S3]])
+// CHECK-NEXT: %[[L1:[0-9]+]], %[[S1:[0-9]+]] = arm64.load_word_unsigned_w(%[[P]], 0, %[[ENTRY]]) : (!arm64.GPR32, !state<memory>)
+// CHECK-NEXT: %[[S2:[0-9]+]] = arm64.store_word_w(%[[V]], %[[P]], 0, %[[S1]]) : !state<memory>
+// CHECK-NEXT: %[[L2:[0-9]+]], %[[S3:[0-9]+]] = arm64.load_word_unsigned_w(%[[P]], 0, %[[S2]]) : (!arm64.GPR32, !state<memory>)
+// CHECK-NEXT: %[[SUM:[0-9]+]] = arm64.add_w(%[[L1]], %[[L2]]) : !arm64.GPR32
+// CHECK-NEXT: func.return(some(%[[SUM]]), [%[[S3]]])
 
-// CHECK-LABEL: func.func @join_and_computed_store(%[[JP0:[0-9]+]]: !ptr.p<!i32>, %[[JP1:[0-9]+]]: !ptr.p<!i32>) -> !i32
+// CHECK-LABEL: func.func("join_and_computed_store",
+// CHECK-NEXT: ^bb0(%[[JP0:[0-9]+]]: !ptr.p<!i32>, %[[JP1:[0-9]+]]: !ptr.p<!i32>):
 // CHECK-NOT: ptr.store
 // CHECK: %[[JE:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[JL1:[0-9]+]], %[[JS1:[0-9]+]] = arm64.load_word_unsigned_w %[[JP0]] state(%[[JE]]) {imm = 0} : !arm64.GPR32
-// CHECK-NEXT: %[[JL2:[0-9]+]], %[[JS2:[0-9]+]] = arm64.load_word_unsigned_w %[[JP1]] state(%[[JE]]) {imm = 0} : !arm64.GPR32
-// CHECK-NEXT: %[[JSUM:[0-9]+]] = arm64.add_w %[[JL1]], %[[JL2]] : !arm64.GPR32
-// CHECK-NEXT: %[[JS3:[0-9]+]] = arm64.store_word_w %[[JSUM]], %[[JP0]] state(%[[JS1]], %[[JS2]]) {imm = 0}
-// CHECK-NEXT: %[[JL3:[0-9]+]], %[[JS4:[0-9]+]] = arm64.load_word_unsigned_w %[[JP0]] state(%[[JS3]]) {imm = 0} : !arm64.GPR32
-// CHECK-NEXT: func.return %[[JL3]] state(%[[JS4]])
+// CHECK-NEXT: %[[JL1:[0-9]+]], %[[JS1:[0-9]+]] = arm64.load_word_unsigned_w(%[[JP0]], 0, %[[JE]]) : (!arm64.GPR32, !state<memory>)
+// CHECK-NEXT: %[[JL2:[0-9]+]], %[[JS2:[0-9]+]] = arm64.load_word_unsigned_w(%[[JP1]], 0, %[[JE]]) : (!arm64.GPR32, !state<memory>)
+// CHECK-NEXT: %[[JSUM:[0-9]+]] = arm64.add_w(%[[JL1]], %[[JL2]]) : !arm64.GPR32
+// CHECK-NEXT: %[[JS3:[0-9]+]] = arm64.store_word_w(%[[JSUM]], %[[JP0]], 0, %[[JS1]], %[[JS2]]) : !state<memory>
+// CHECK-NEXT: %[[JL3:[0-9]+]], %[[JS4:[0-9]+]] = arm64.load_word_unsigned_w(%[[JP0]], 0, %[[JS3]]) : (!arm64.GPR32, !state<memory>)
+// CHECK-NEXT: func.return(some(%[[JL3]]), [%[[JS4]]])
 
-// CHECK-LABEL: func.func @dead_unselected_load_keeps_state(%[[DP0:[0-9]+]]: !ptr.p<!i24>, %[[DP1:[0-9]+]]: !ptr.p<!i32>, %[[DV:[0-9]+]]: !i32) -> !i32
+// CHECK-LABEL: func.func("dead_unselected_load_keeps_state",
+// CHECK-NEXT: ^bb0(%[[DP0:[0-9]+]]: !ptr.p<!i24>, %[[DP1:[0-9]+]]: !ptr.p<!i32>, %[[DV:[0-9]+]]: !i32):
 // CHECK: %[[DE:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %{{[0-9]+}}, %[[DS1:[0-9]+]] = ptr.load %[[DP0]] state(%[[DE]]) : !i24
-// CHECK-NEXT: %[[DS2:[0-9]+]] = arm64.store_word_w %[[DV]], %[[DP1]] state(%[[DS1]]) {imm = 0}
-// CHECK-NEXT: func.return %[[DV]] state(%[[DS2]])
+// CHECK-NEXT: %{{[0-9]+}}, %[[DS1:[0-9]+]] = ptr.load(%[[DP0]], false, %[[DE]]) : (!i24, !state<memory>)
+// CHECK-NEXT: %[[DS2:[0-9]+]] = arm64.store_word_w(%[[DV]], %[[DP1]], 0, %[[DS1]]) : !state<memory>
+// CHECK-NEXT: func.return(some(%[[DV]]), [%[[DS2]]])
 
-// CHECK-LABEL: func.func @load_refine_freeze_and_trunc(%[[RP0:[0-9]+]]: !ptr.p<!i64>, %[[RP1:[0-9]+]]: !ptr.p<!i24>, %{{[0-9]+}}: !i1) -> !i64
+// CHECK-LABEL: func.func("load_refine_freeze_and_trunc",
+// CHECK-NEXT: ^bb0(%[[RP0:[0-9]+]]: !ptr.p<!i64>, %[[RP1:[0-9]+]]: !ptr.p<!i24>, %{{[0-9]+}}: !i1):
 // CHECK-NOT: arm64.load
 // CHECK: %[[RE:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[RV:[0-9]+]], %[[RS1:[0-9]+]] = ptr.load %[[RP0]] state(%[[RE]]) : !i64
-// CHECK-NEXT: %[[RFR:[0-9]+]] = freeze %[[RV]] : !i64
-// CHECK-NEXT: %[[RT:[0-9]+]] = trunci %[[RV]] : !i24
-// CHECK-NEXT: %[[RS2:[0-9]+]] = ptr.store %[[RT]], %[[RP1]] state(%[[RS1]])
-// CHECK-NEXT: func.return %[[RFR]] state(%[[RS2]])
+// CHECK-NEXT: %[[RV:[0-9]+]], %[[RS1:[0-9]+]] = ptr.load(%[[RP0]], false, %[[RE]]) : (!i64, !state<memory>)
+// CHECK-NEXT: %[[RFR:[0-9]+]] = builtin.freeze(%[[RV]]) : !i64
+// CHECK-NEXT: %[[RT:[0-9]+]] = builtin.trunci(%[[RV]]) : !i24
+// CHECK-NEXT: %[[RS2:[0-9]+]] = ptr.store(%[[RT]], %[[RP1]], false, %[[RS1]]) : !state<memory>
+// CHECK-NEXT: func.return(some(%[[RFR]]), [%[[RS2]]])
 
-// CHECK-LABEL: func.func @multi_state_out_load(%[[MP0:[0-9]+]]: !ptr.p<!i64>, %[[MP1:[0-9]+]]: !ptr.p<!i64>) -> !i64
+// CHECK-LABEL: func.func("multi_state_out_load",
+// CHECK-NEXT: ^bb0(%[[MP0:[0-9]+]]: !ptr.p<!i64>, %[[MP1:[0-9]+]]: !ptr.p<!i64>):
 // CHECK: %[[MS0:[0-9]+]] = state.entry_state : !state<memory>
 // CHECK-NEXT: %[[MS0B:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[MV:[0-9]+]], %[[MS1:[0-9]+]], %[[MS1B:[0-9]+]] = ptr.load %[[MP0]] state(%[[MS0]], %[[MS0B]]) : !i64
-// CHECK-NEXT: %[[MS2:[0-9]+]] = arm64.store_doubleword %[[MV]], %[[MP1]] state(%[[MS1B]]) {imm = 0}
-// CHECK-NEXT: func.return %[[MV]] state(%[[MS1]], %[[MS2]])
+// CHECK-NEXT: %[[MV:[0-9]+]], %[[MS1:[0-9]+]], %[[MS1B:[0-9]+]] = ptr.load(%[[MP0]], false, %[[MS0]], %[[MS0B]]) : (!i64, !state<memory>, !state<memory>)
+// CHECK-NEXT: %[[MS2:[0-9]+]] = arm64.store_doubleword(%[[MV]], %[[MP1]], 0, %[[MS1B]]) : !state<memory>
+// CHECK-NEXT: func.return(some(%[[MV]]), [%[[MS1]], %[[MS2]]])
 
-// CHECK-LABEL: func.func @unused_volatile_load(%[[VP:[0-9]+]]: !ptr.p<!i64>, %[[VO:[0-9]+]]: !i64) -> !i64
-// CHECK: %[[VQ:[0-9]+]] = ptr.ptradd %[[VP]], %[[VO]] : !ptr.p<!i64>
-// CHECK-NEXT: %{{[0-9]+}} = ptr.load %[[VQ]] {volatile = true} : !i64
-// CHECK-NEXT: func.return %[[VO]]
+// CHECK-LABEL: func.func("unused_volatile_load",
+// CHECK-NEXT: ^bb0(%[[VP:[0-9]+]]: !ptr.p<!i64>, %[[VO:[0-9]+]]: !i64):
+// CHECK: %[[VQ:[0-9]+]] = ptr.ptradd(%[[VP]], %[[VO]]) : !ptr.p<!i64>
+// CHECK-NEXT: %{{[0-9]+}} = ptr.load(%[[VQ]], true) : !i64
+// CHECK-NEXT: func.return(some(%[[VO]]), [])

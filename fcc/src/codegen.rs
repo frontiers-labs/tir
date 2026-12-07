@@ -15,13 +15,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tir::NodeId;
-use tir::attributes::AttributeValue;
 use tir::builtin::{
     FloatType, FnType, IntegerType, ModuleOp, NamedType, TupleType, UnitType, ops as b,
 };
 use tir::func::ops as func_ops;
 use tir::ptr::PtrType;
-use tir::{Context, Operation, TypeId, ValueId};
+use tir::{Context, ExprId, ExprView, Operation, TypeId, ValueId};
 
 use crate::ast::*;
 use crate::cir::VarArgsType;
@@ -116,9 +115,7 @@ impl Symbols {
         if let Some(&value) = self.by_name.get(name) {
             return value;
         }
-        let declaration = b::global_external(context, name)
-            .at(self.module_body.end())
-            .build();
+        let declaration = b::global_external(context, name).build(self.module_body.end());
         let value = declaration.address();
         self.by_name.insert(name.to_string(), value);
         value
@@ -133,10 +130,8 @@ impl Symbols {
             name,
             signature.ret.ty,
             &signature.argument_types(context),
+            self.module_body.end(),
         );
-        context
-            .builder()
-            .insert(self.module_body.end(), declaration.id());
         let value = declaration.fn_value();
         self.by_name.insert(name.to_string(), value);
         value
@@ -274,14 +269,15 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
     for (value, name) in &global_strings {
         let mut bytes = decode_c_escapes(value).into_bytes();
         bytes.push(0);
+        let private_sym = context.intern("private");
+        let rodata_sym = context.intern(".rodata");
         let global = b::global_bytes(context, name, bytes, 1)
-            .attr(
+            .meta(
                 "sym_visibility",
-                AttributeValue::Str("private".to_string().into()),
+                context.expr(ExprView::String(private_sym)),
             )
-            .attr("section", AttributeValue::Str(".rodata".to_string().into()))
-            .at(module.body().end())
-            .build();
+            .meta("section", context.expr(ExprView::String(rodata_sym)))
+            .build(module.body().end());
         symbols.define(name, global.address());
     }
 
@@ -300,11 +296,13 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                     continue;
                 }
                 let sig = signatures.get(&entity).unwrap();
-                let declaration =
-                    func_ops::declare_op(context, name, sig.ret.ty, &sig.argument_types(context));
-                context
-                    .builder()
-                    .insert(module.body().end(), declaration.id());
+                let declaration = func_ops::declare_op(
+                    context,
+                    name,
+                    sig.ret.ty,
+                    &sig.argument_types(context),
+                    module.body().end(),
+                );
                 symbols.define(name, declaration.fn_value());
             }
             AstKind::Function => {
@@ -338,9 +336,8 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                         && !defined_globals.contains(&entity)
                         && declared_globals.insert(entity)
                     {
-                        let op = b::global_external(context, &global.name)
-                            .at(module.body().end())
-                            .build();
+                        let op =
+                            b::global_external(context, &global.name).build(module.body().end());
                         symbols.define(&global.name, op.address());
                         continue;
                     }
@@ -349,12 +346,13 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                     if !is_extern && reserved_globals.insert(entity) {
                         let mut definition = b::global_zero(context, &global.name, size, align);
                         if internal_globals.contains(&entity) {
-                            definition = definition.attr(
+                            let private_sym = context.intern("private");
+                            definition = definition.meta(
                                 "sym_visibility",
-                                AttributeValue::Str("private".to_string().into()),
+                                context.expr(ExprView::String(private_sym)),
                             );
                         }
-                        let op = definition.at(module.body().end()).build();
+                        let op = definition.build(module.body().end());
                         symbols.define(&global.name, op.address());
                     }
                     continue;
@@ -374,43 +372,34 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
                 };
                 let mut definition = b::global_bytes(context, &global.name, data.bytes, align);
                 if !data.relocations.is_empty() {
-                    definition = definition.attr(
-                        "relocations",
-                        AttributeValue::Array(
-                            data.relocations
-                                .into_iter()
-                                .map(|relocation| {
-                                    AttributeValue::Dict(Box::new(BTreeMap::from([
-                                        (
-                                            "offset".to_string(),
-                                            AttributeValue::UInt(relocation.offset),
-                                        ),
-                                        (
-                                            "symbol".to_string(),
-                                            AttributeValue::Str(relocation.symbol.into()),
-                                        ),
-                                        (
-                                            "addend".to_string(),
-                                            AttributeValue::Int(relocation.addend),
-                                        ),
-                                        (
-                                            "width".to_string(),
-                                            AttributeValue::UInt(relocation.width),
-                                        ),
-                                    ])))
-                                })
-                                .collect::<Vec<_>>()
-                                .into(),
-                        ),
-                    );
+                    let reloc_ctor = context.intern("builtin.reloc");
+                    let relocs: Box<[ExprId]> = data
+                        .relocations
+                        .into_iter()
+                        .map(|relocation| {
+                            let sym = context.intern(&relocation.symbol);
+                            context.expr(ExprView::Term {
+                                name: reloc_ctor,
+                                args: Box::new([
+                                    context.expr(ExprView::Int(relocation.offset as i64)),
+                                    context.expr(ExprView::String(sym)),
+                                    context.expr(ExprView::Int(relocation.addend)),
+                                    context.expr(ExprView::Int(relocation.width as i64)),
+                                ]),
+                            })
+                        })
+                        .collect();
+                    definition =
+                        definition.meta("relocations", context.expr(ExprView::List(relocs)));
                 }
                 if internal_globals.contains(&entity) {
-                    definition = definition.attr(
+                    let private_sym = context.intern("private");
+                    definition = definition.meta(
                         "sym_visibility",
-                        AttributeValue::Str("private".to_string().into()),
+                        context.expr(ExprView::String(private_sym)),
                     );
                 }
-                let op = definition.at(module.body().end()).build();
+                let op = definition.build(module.body().end());
                 symbols.define(&global.name, op.address());
             }
             AstKind::RecordDecl | AstKind::EnumDecl | AstKind::Typedef | AstKind::Attribute => {}
@@ -431,7 +420,7 @@ pub fn codegen(context: &Context, typed: &TypedAst) -> Result<ModuleOp, Diagnost
             &mut symbols,
         )?;
     }
-    b::module_end(context).at(module.body().end()).build();
+    b::module_end(context).build(module.body().end());
     Ok(module)
 }
 
@@ -615,35 +604,42 @@ fn create_function_shell(
     let block = tir::BlockHandle::create(context, param_values);
     region.add_block(block.id());
 
-    let mut func_builder = func_ops::func(
-        context,
-        name,
-        signature.ret.ty,
-        FnType::new(
+    let mut func_builder = func_ops::FuncOpBuilder::new(context)
+        .str(name)
+        .ty(signature.ret.ty)
+        .region(region.id())
+        .result_type(FnType::new(
             context,
             &signature.argument_types(context),
             signature.ret.ty,
-        ),
-        Some(region.id()),
-    );
+        ));
     if is_private {
-        func_builder = func_builder.attr(
+        let private_sym = context.intern("private");
+        func_builder = func_builder.meta(
             "sym_visibility",
-            AttributeValue::Str("private".to_string().into()),
+            context.expr(ExprView::String(private_sym)),
         );
     }
     if signature.ret.indirect {
-        func_builder = func_builder.result_address();
+        func_builder = func_builder.meta("result_address", context.expr(ExprView::Bool(true)));
     }
     let argument_alignments = signature.argument_alignments();
     if argument_alignments.iter().any(|&alignment| alignment > 1) {
-        func_builder = func_builder.argument_alignments(&argument_alignments);
+        let vals: Box<[ExprId]> = argument_alignments
+            .iter()
+            .map(|&a| context.expr(ExprView::Int(a as i64)))
+            .collect();
+        func_builder = func_builder.meta("argument_alignments", context.expr(ExprView::List(vals)));
     }
     let noalias = signature.noalias_arguments();
     if !noalias.is_empty() {
-        func_builder = func_builder.noalias(&noalias);
+        let vals: Box<[ExprId]> = noalias
+            .iter()
+            .map(|&i| context.expr(ExprView::Int(i as i64)))
+            .collect();
+        func_builder = func_builder.meta("noalias", context.expr(ExprView::List(vals)));
     }
-    let func_op = func_builder.at(insertion).build();
+    let func_op = func_builder.build(insertion);
     (func_op, region.id(), param_ids)
 }
 

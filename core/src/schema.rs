@@ -1,72 +1,47 @@
-//! Link-time schema of every operation in [`OP_SCHEMAS`].
-//! Lets tools enumerate dialects, ops, their operands,
-//! results, attributes and interfaces without hand-written per-op code — for
-//! example to generate bindings for other languages.
+//! Link-time schema of every registered operation and metadata key.
 
 use std::fmt::Write;
 
 use linkme::distributed_slice;
 
+use crate::ir_schema::{ExprTyDesc, InterfaceDesc, MetaKeyDesc, OpDesc, TypeArgDesc, TypeDesc};
 use crate::ty::{Kind, Param, TypeArg};
-use crate::{Context, TypeId};
+use crate::{Context, OpHandle, Operation, TypeId};
 
-pub use crate::typecheck::contract::{
-    ContextualTyping, SignatureArity, SignatureKind, TypeNode, TypePort, TypeTest, TypingContract,
-};
-
-/// An operand or result: its name, its type in the op's scheme (`?` first
-/// for an optional one, `*` for a variadic segment), and whether it is a
-/// variadic segment.
-pub struct FieldSchema {
-    pub name: &'static str,
-    pub ty: &'static str,
-    pub variadic: bool,
-}
-
-/// A named attribute and its declared kind (e.g. `Int`, `Str`, `Type`).
+/// Link-time entry for one registered operation, driven directly by core's
+/// `Emit<Rust>` [`OpDesc`].
 #[derive(Clone, Copy)]
-pub struct AttrSchema {
-    pub name: &'static str,
-    pub ty: &'static str,
-    /// For a `Predicate` attribute, the comparisons the op accepts. Empty when
-    /// the kind has no vocabulary to restrict.
-    pub vocabulary: &'static [crate::attributes::Predicate],
-}
-
-/// The operands, results, and attributes of one operation form.
-pub struct OpLayout {
-    pub operands: &'static [FieldSchema],
-    pub results: &'static [FieldSchema],
-    pub attributes: &'static [AttrSchema],
-}
-
-/// The declarative shape of one operation.
 pub struct OpSchema {
-    pub declaration: fn() -> tir_egglog::NativeIdentity,
-    pub bind: fn(&mut tir_egglog::Database) -> Result<(), tir_egglog::Error>,
-    pub construct: fn(crate::OpHandle) -> Box<dyn crate::Operation>,
-    pub dialect: &'static str,
-    pub name: &'static str,
-    pub operands: &'static [FieldSchema],
-    pub results: &'static [FieldSchema],
-    pub attributes: &'static [AttrSchema],
-    pub interfaces: &'static [&'static str],
-    pub cost: u32,
-    pub regions: &'static [(crate::RegionKind, bool)],
-    pub binding_inputs: Option<(usize, usize)>,
-    pub counted_groups: Option<(usize, usize, usize)>,
-    /// The signature scheme the operands and results are checked against;
-    /// see [`tir_symbolic::scheme`].
-    pub scheme: &'static str,
-    /// Compiled relational instructions for the CDSL signature.
-    pub typing: &'static TypingContract,
-    /// The assembly form, when the fields above describe the pre-allocation form.
-    pub assembly: Option<OpLayout>,
+    pub declaration: fn() -> crate::NativeIdentity,
+    pub desc: &'static OpDesc,
+    pub construct: fn(OpHandle) -> Box<dyn Operation>,
 }
 
-/// Link-time registry of every operation schema reachable in the final binary.
+impl OpSchema {
+    /// Splits `desc.name` (`"dialect.op"`) into `("dialect", "op")`.
+    pub fn split_name(&self) -> (&'static str, &'static str) {
+        self.desc
+            .name
+            .split_once('.')
+            .unwrap_or(("builtin", self.desc.name))
+    }
+
+    pub fn dialect(&self) -> &'static str {
+        self.split_name().0
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.split_name().1
+    }
+}
+
+/// Link-time registry of every operation schema reachable in the binary.
 #[distributed_slice]
 pub static OP_SCHEMAS: [OpSchema];
+
+/// Link-time registry of every declared typed metadata key.
+#[distributed_slice]
+pub static META_KEYS: [&'static MetaKeyDesc];
 
 fn escape(s: &str, out: &mut String) {
     out.push('"');
@@ -86,40 +61,79 @@ fn escape(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn fields_json(fields: &[FieldSchema], out: &mut String) {
-    out.push('[');
-    for (i, f) in fields.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+fn format_type_arg(arg: &TypeArgDesc, out: &mut String) {
+    match arg {
+        TypeArgDesc::Nat(raw) => match TypeArgDesc::decode_nat(*raw) {
+            Ok(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Err(v) => {
+                let _ = write!(out, "${v}");
+            }
+        },
+        TypeArgDesc::Symbol(s) => out.push_str(s),
+        TypeArgDesc::Child(t) => format_type_desc(t, out),
+        TypeArgDesc::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_type_arg(item, out);
+            }
+            out.push(']');
         }
-        out.push_str("{\"name\":");
-        escape(f.name, out);
-        out.push_str(",\"type\":");
-        escape(f.ty, out);
-        out.push_str(",\"variadic\":");
-        out.push_str(if f.variadic { "true" } else { "false" });
-        out.push('}');
     }
-    out.push(']');
 }
 
-fn layout_json(layout: &OpLayout, out: &mut String) {
-    out.push_str("\"operands\":");
-    fields_json(layout.operands, out);
-    out.push_str(",\"results\":");
-    fields_json(layout.results, out);
-    out.push_str(",\"attributes\":[");
-    for (i, attr) in layout.attributes.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+fn format_type_desc(ty: &TypeDesc, out: &mut String) {
+    match ty {
+        TypeDesc::Named(name, args) => {
+            out.push_str(name);
+            if !args.is_empty() {
+                out.push('<');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    format_type_arg(arg, out);
+                }
+                out.push('>');
+            }
         }
-        out.push_str("{\"name\":");
-        escape(attr.name, out);
-        out.push_str(",\"type\":");
-        escape(attr.ty, out);
-        out.push('}');
+        TypeDesc::Var(v) => {
+            let _ = write!(out, "${v}");
+        }
+        TypeDesc::Variadic(v) => {
+            let _ = write!(out, "..${v}");
+        }
     }
-    out.push(']');
+}
+
+fn format_expr_ty(ty: &ExprTyDesc, out: &mut String) {
+    match ty {
+        ExprTyDesc::Ir(t) => format_type_desc(t, out),
+        ExprTyDesc::Int => out.push_str("Int"),
+        ExprTyDesc::Bits => out.push_str("Bits"),
+        ExprTyDesc::Bool => out.push_str("Bool"),
+        ExprTyDesc::String => out.push_str("String"),
+        ExprTyDesc::Type => out.push_str("Type"),
+        ExprTyDesc::Block => out.push_str("Block"),
+        ExprTyDesc::Region => out.push_str("Region"),
+        ExprTyDesc::Option(inner) => {
+            out.push_str("Option<");
+            format_expr_ty(inner, out);
+            out.push('>');
+        }
+        ExprTyDesc::List(inner) => {
+            out.push_str("List<");
+            format_expr_ty(inner, out);
+            out.push('>');
+        }
+        ExprTyDesc::Term(name) => {
+            let _ = write!(out, "#{name}");
+        }
+    }
 }
 
 /// Serialize all registered op schemas as a JSON array.
@@ -129,28 +143,43 @@ pub fn schema_json() -> String {
         if i > 0 {
             out.push(',');
         }
+        let (dialect, name) = op.split_name();
         out.push_str("{\"dialect\":");
-        escape(op.dialect, &mut out);
+        escape(dialect, &mut out);
         out.push_str(",\"name\":");
-        escape(op.name, &mut out);
-        let primary = OpLayout {
-            operands: op.operands,
-            results: op.results,
-            attributes: op.attributes,
-        };
-        out.push(',');
-        layout_json(&primary, &mut out);
-        if let Some(assembly) = &op.assembly {
-            out.push_str(",\"assembly\":{");
-            layout_json(assembly, &mut out);
-            out.push('}');
-        }
-        out.push_str(",\"interfaces\":[");
-        for (j, n) in op.interfaces.iter().enumerate() {
+        escape(name, &mut out);
+        out.push_str(",\"operands\":[");
+        for (j, port) in op.desc.operands.iter().enumerate() {
             if j > 0 {
                 out.push(',');
             }
-            escape(n, &mut out);
+            let mut ty_str = String::new();
+            format_expr_ty(&port.ty, &mut ty_str);
+            out.push_str("{\"name\":");
+            escape(port.name, &mut out);
+            out.push_str(",\"type\":");
+            escape(&ty_str, &mut out);
+            out.push('}');
+        }
+        out.push_str("],\"results\":[");
+        for (j, res) in op.desc.results.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let mut ty_str = String::new();
+            format_type_desc(res, &mut ty_str);
+            escape(&ty_str, &mut out);
+        }
+        out.push_str("],\"interfaces\":[");
+        for (j, iface) in op.desc.interfaces.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let label = match iface {
+                InterfaceDesc::OpCost(_) => "OpCost".to_string(),
+                other => format!("{other:?}"),
+            };
+            escape(&label, &mut out);
         }
         out.push_str("]}");
     }
@@ -158,9 +187,7 @@ pub fn schema_json() -> String {
     out
 }
 
-/// Build the type `dialect.name` from structured arguments, without any
-/// textual form. Returns an error if no such constructor is registered or the
-/// arguments do not fit it.
+/// Build the type `dialect.name` from structured arguments.
 pub fn build_type(
     context: &Context,
     dialect: &str,
@@ -182,8 +209,7 @@ fn param_kind_str(param: Param) -> Option<&'static str> {
     }
 }
 
-/// Serialize the constructors of the default dialects as a JSON array. A
-/// constructor with a parameter a binding cannot pass is left out.
+/// Serialize the constructors of the default dialects as a JSON array.
 pub fn type_schema_json() -> String {
     let context = Context::with_default_dialects();
     let mut out = String::from("[");

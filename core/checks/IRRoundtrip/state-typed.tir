@@ -3,32 +3,40 @@
 // Every state is an ordinary `!state<memory>` value; the text groups the states of
 // each list so the chains read apart from the values.
 
-module {
-  %fn_f = func.func @f(%one: !i32) -> !i32 {
-    %p, %s0 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %s1 = ptr.store %one, %p state(%s0)
-    %x, %s2 = ptr.load %p state(%s1) : !i32
-    %6, %7 = scf.loop (%8 = %x, %9 = %s2) {
-      %10 = ptr.store %8, %p state(%9)
-      %11 = constant {value = 0} : !i1
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%one: !i32):
+    %p, %s0 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %s1 = ptr.store(%one, %p, false, %s0) : !state<memory>
+    %x, %s2 = ptr.load(%p, false, %s1) : (!i32, !state<memory>)
+    %6, %7 = scf.loop(%x, %s2, {
+      (%8: !i32, %9: !state<memory>):
+      %10 = ptr.store(%8, %p, false, %9) : !state<memory>
+      %11 = builtin.constant(0) : !i1
       -> %11, %8, %8, %10, %9
-    }
+    }) : (!i32, !state<memory>)
     %e = state.entry_state : !state<memory>
-    %j = state.join state(%7, %e)
-    func.return %6 state(%j)
-  }
-  module_end
-}
+    %j = state.join([%7, %e]) : !state<memory>
+    func.return(some(%6), [%j])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.func @f(%[[INPUT:[0-9]+]]: !i32)
-// CHECK:      %[[P:[0-9]+]], %[[S0:[0-9]+]] = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-// CHECK-NEXT: %[[S1:[0-9]+]] = ptr.store %[[INPUT]], %[[P]] state(%[[S0]])
-// CHECK-NEXT: %[[X:[0-9]+]], %[[S2:[0-9]+]] = ptr.load %[[P]] state(%[[S1]]) : !i32
-// CHECK-NEXT: %[[R:[0-9]+]], %[[RS:[0-9]+]] = scf.loop (%[[C:[0-9]+]] = %[[X]], %[[CS:[0-9]+]] = %[[S2]]) {
-// CHECK-NEXT: %[[W:[0-9]+]] = ptr.store %[[C]], %[[P]] state(%[[CS]])
-// CHECK-NEXT: %[[Z:[0-9]+]] = constant {value = 0} : !i1
-// CHECK-NEXT: -> %[[Z]], %[[C]], %[[C]], %[[W]], %[[CS]]
-// CHECK-NEXT: }
-// CHECK-NEXT: %[[E:[0-9]+]] = state.entry_state : !state<memory>
-// CHECK-NEXT: %[[J:[0-9]+]] = state.join state(%[[RS]], %[[E]])
-// CHECK-NEXT: func.return %[[R]] state(%[[J]])
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("f", !i32, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !i32):
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}} = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %{{[0-9]+}}) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = ptr.load(%{{[0-9]+}}, false, %{{[0-9]+}}) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}}, %{{[0-9]+}} = scf.loop(%{{[0-9]+}}, %{{[0-9]+}}, {
+// CHECK-NEXT: (%{{[0-9]+}}: !i32, %{{[0-9]+}}: !state<memory>):
+// CHECK-NEXT: %{{[0-9]+}} = ptr.store(%{{[0-9]+}}, %{{[0-9]+}}, false, %{{[0-9]+}}) : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}} = builtin.constant(0) : !i1
+// CHECK-NEXT: -> %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}}
+// CHECK-NEXT: }) : (!i32, !state<memory>)
+// CHECK-NEXT: %{{[0-9]+}} = state.entry_state : !state<memory>
+// CHECK-NEXT: %{{[0-9]+}} = state.join([%{{[0-9]+}}, %{{[0-9]+}}]) : !state<memory>
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [%{{[0-9]+}}])
+// CHECK-NEXT: }) : !fn<(!i32) -> !i32>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: })

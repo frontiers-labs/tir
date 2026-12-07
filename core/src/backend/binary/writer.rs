@@ -15,7 +15,7 @@ use super::{
     FixupTarget, ObjReloc, ObjSection, ObjSymbol, ObjectFile, SectionKind, SymBinding, SymKind,
 };
 use crate::backend::{
-    AsmItem, DataRelocOp, InstrInfo, LiteralOp, MachineInstruction, as_int_attr, as_string_attr,
+    AsmItem, DataRelocOp, InstrInfo, LiteralOp, MachineInstruction, as_int_expr, as_string_expr,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +156,8 @@ impl BinaryWriter {
         match crate::backend::asm_item(op) {
             AsmItem::Skip => Ok(()),
             AsmItem::Section(section) => {
-                let name = as_string_attr(op.attr("name")).unwrap_or_else(|| ".text".to_string());
+                let name = as_string_expr(context, op.field_view("name"))
+                    .unwrap_or_else(|| ".text".to_string());
                 let enclosing = state.current_section;
                 state.current_section = Some(ensure_section(&mut state.obj, &name));
                 self.walk_block(context, section.body(), state, fmt)?;
@@ -177,15 +178,18 @@ impl BinaryWriter {
         state: &mut ObjectEmission,
         fmt: &ObjectFormatInfo,
     ) -> Result<(), BinaryEmitError> {
-        let name = as_string_attr(op.attr("name")).ok_or(BinaryEmitError::MissingSymbolName)?;
-        state.assignment =
-            crate::backend::RegAssignment::of_op(op, crate::backend::ASSIGNMENT_ATTR);
+        let name = as_string_expr(
+            context,
+            op.field_view("sym_name").or_else(|| op.field_view("name")),
+        )
+        .ok_or(BinaryEmitError::MissingSymbolName)?;
+        state.assignment = crate::backend::RegAssignment::of_op(op, crate::backend::ASSIGNMENT_KEY);
         let section = state
             .current_section
             .unwrap_or_else(|| ensure_section(&mut state.obj, ".text"));
         state.current_section = Some(section);
 
-        let align = as_int_attr(op.attr("align"))
+        let align = as_int_expr(op.field_view("align"))
             .and_then(|align| u64::try_from(align).ok())
             .unwrap_or(1)
             .max(1);
@@ -202,12 +206,14 @@ impl BinaryWriter {
             section: Some(section),
             value: start,
             size: end - start,
-            binding: if as_string_attr(op.attr("binding")).as_deref() == Some("local") {
+            binding: if as_string_expr(context, op.field_view("binding")).as_deref()
+                == Some("local")
+            {
                 SymBinding::Local
             } else {
                 SymBinding::Global
             },
-            kind: if as_string_attr(op.attr("kind")).as_deref() == Some("object") {
+            kind: if as_string_expr(context, op.field_view("kind")).as_deref() == Some("object") {
                 SymKind::Object
             } else {
                 SymKind::Func
@@ -448,10 +454,11 @@ fn emit_literal(op: &tir::OpHandle, state: &mut ObjectEmission) -> Result<(), Bi
     let unsupported = || BinaryEmitError::UnsupportedOp {
         op: LiteralOp::name().to_string(),
     };
-    let kind = as_string_attr(op.attr("kind")).ok_or_else(unsupported)?;
+    let ctx = &op.context;
+    let kind = as_string_expr(ctx, op.field_view("kind")).ok_or_else(unsupported)?;
     let bytes = match kind.as_str() {
         "asciz" | "string" | "ascii" => {
-            let value = as_string_attr(op.attr("value")).ok_or_else(unsupported)?;
+            let value = as_string_expr(ctx, op.field_view("value")).ok_or_else(unsupported)?;
             let mut bytes = value.as_bytes().to_vec();
             if kind != "ascii" {
                 bytes.push(0);
@@ -459,7 +466,7 @@ fn emit_literal(op: &tir::OpHandle, state: &mut ObjectEmission) -> Result<(), Bi
             bytes
         }
         "byte" | "half" | "word" | "dword" | "space" => {
-            let value = as_int_attr(op.attr("value")).ok_or_else(unsupported)?;
+            let value = as_int_expr(op.field_view("value")).ok_or_else(unsupported)?;
             match kind.as_str() {
                 "space" => vec![0u8; usize::try_from(value).map_err(|_| unsupported())?],
                 "dword" => value.to_le_bytes().to_vec(),
@@ -498,12 +505,13 @@ fn emit_data_reloc(
     let unsupported = || BinaryEmitError::UnsupportedOp {
         op: DataRelocOp::name().to_string(),
     };
-    let symbol = as_string_attr(op.attr("symbol")).ok_or_else(unsupported)?;
-    let width = as_int_attr(op.attr("width"))
+    let ctx = &op.context;
+    let symbol = as_string_expr(ctx, op.field_view("symbol")).ok_or_else(unsupported)?;
+    let width = as_int_expr(op.field_view("width"))
         .and_then(|width| u8::try_from(width).ok())
         .ok_or_else(unsupported)?;
     let r_type = (fmt.absolute_reloc)(width).ok_or_else(unsupported)?;
-    let addend = as_int_attr(op.attr("addend")).ok_or_else(unsupported)?;
+    let addend = as_int_expr(op.field_view("addend")).ok_or_else(unsupported)?;
     let section = state
         .current_section
         .unwrap_or_else(|| ensure_section(&mut state.obj, ".data"));

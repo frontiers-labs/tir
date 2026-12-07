@@ -4,11 +4,11 @@
 // rewrite of the instructions naming it: it is written, printed and parsed back
 // as one map from value to register.
 
-module {
-  asm.symbol {name = "placed", assignment = [%3:GPR[1], %7:GPR[2]]} {
+builtin.module({
+  asm.symbol("placed", {
     asm.symbol_end
-  }
-  module_end
-}
+  }) @{assignment = [#asm.reg_assign(%3, #asm.phys_reg("riscv", "GPR", 1)), #asm.reg_assign(%7, #asm.phys_reg("riscv", "GPR", 2))]}
+  builtin.module_end
+})
 
-// CHECK: asm.symbol {name = "placed", assignment = [%3:GPR[1], %7:GPR[2]]}
+// CHECK: assignment = [#asm.reg_assign(%0, #asm.phys_reg("riscv", "GPR", 1)), #asm.reg_assign(%1, #asm.phys_reg("riscv", "GPR", 2))]

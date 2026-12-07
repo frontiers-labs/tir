@@ -35,9 +35,11 @@ fn describes_addi_faithfully() {
         .expect("builtin.addi should be in the schema");
 
     let operands = addi["operands"].as_array().unwrap();
-    assert_eq!(operands.len(), 2);
+    assert_eq!(operands.len(), 4);
     assert_eq!(operands[0]["name"], "lhs");
     assert_eq!(operands[1]["name"], "rhs");
+    assert_eq!(operands[2]["name"], "nsw");
+    assert_eq!(operands[3]["name"], "nuw");
     assert_eq!(addi["results"].as_array().unwrap().len(), 1);
 
     let interfaces: Vec<&str> = addi["interfaces"]

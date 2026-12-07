@@ -5,17 +5,18 @@ use tir::{Apply, Callable, Global, Operation, ResourceAccess, ResourceEffects, S
 
 use super::fixtures::{self, module_ops};
 
-const MODULE: &str = r#"module {
-  %counter = global @counter align 4 bytes [1, 0, 0, 0]
-  %fn_puts = func.declare @puts(!i32) -> !i32
-  %fn_main = func.func @main(%0: !i32) -> !i32 {
-    %1 = func.call %fn_puts(%0 : !i32) -> !i32
-    %2 = addi %1, %0 : !i32
-    %3 = divsi %2, %0 : !i32
-    func.return %3
-  }
-  module_end
-}"#;
+const MODULE: &str = r#"builtin.module({
+  %counter = builtin.global("counter") : !ptr.p @{align = 4, bytes = [1, 0, 0, 0]}
+  %fn_puts = func.declare("puts") : !fn<(!i32) -> !i32>
+  %fn_main = func.func("main", !i32, {
+  ^bb0(%0: !i32):
+    %1 = func.call(%fn_puts, %0) : !i32
+    %2 = builtin.addi(%1, %0, none, none) : !i32
+    %3 = builtin.divsi(%2, %0) : !i32
+    func.return(some(%3), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})"#;
 
 #[test]
 fn a_function_and_a_declaration_are_callable() {
@@ -83,8 +84,12 @@ fn arithmetic_is_speculatable_and_division_is_not() {
 
 #[test]
 fn a_zero_filled_global_has_a_zero_image() {
-    let (context, module) =
-        fixtures::parse("module {\n  %s = global private @s size 3 align 1\n  module_end\n}");
+    let (context, module) = fixtures::parse(
+        r#"builtin.module({
+  %s = builtin.global("s") : !ptr.p @{visibility = "private", size = 3, align = 1}
+  builtin.module_end
+})"#,
+    );
     let ops = module_ops(&context, module.id());
 
     let global = context
@@ -94,15 +99,16 @@ fn a_zero_filled_global_has_a_zero_image() {
     assert_eq!(global.initializer(), Some(vec![0, 0, 0]));
 }
 
-const THREADED_CALL: &str = r#"module {
-  %fn_puts = func.declare @puts(!i32) -> !i32
-  %fn_main = func.func @main(%0: !i32) -> !i32 {
+const THREADED_CALL: &str = r#"builtin.module({
+  %fn_puts = func.declare("puts") : !fn<(!i32) -> !i32>
+  %fn_main = func.func("main", !i32, {
+  ^bb0(%0: !i32):
     %1 = state.entry_state : !state<memory>
-    %2, %3 = func.call %fn_puts(%0 : !i32) -> !i32 state(%1)
-    func.return %2 state(%3)
-  }
-  module_end
-}"#;
+    %2, %3 = func.call(%fn_puts, %0, [%1]) : (!i32, !state<memory>)
+    func.return(some(%2), [%3])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})"#;
 
 #[test]
 fn a_call_declares_conservative_resource_effects() {

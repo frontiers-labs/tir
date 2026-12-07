@@ -4,49 +4,57 @@
 // and the instruction's behavior produce the same map-over-lanes semantic DAG, so
 // instruction selection matches them structurally.
 
-module {
-  %fn_sink = func.declare @sink(!vector.vec<4xi32>) -> !vector.vec<4xi32>
-  %fn_vadd = func.func @vadd(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
-    %2 = vector.add %0, %1 : !vector.vec<4xi32>
-    func.return %2
-  }
-  %fn_at_vlmax = func.func @vadd_at_vlmax(%0: !vector.vec<32xi32>, %1: !vector.vec<32xi32>) -> !vector.vec<32xi32> {
-    %2 = vector.add %0, %1 : !vector.vec<32xi32>
-    func.return %2
-  }
-  %fn_over = func.func @vadd_over_vlmax(%0: !vector.vec<33xi32>, %1: !vector.vec<33xi32>) -> !vector.vec<33xi32> {
-    %2 = vector.add %0, %1 : !vector.vec<33xi32>
-    func.return %2
-  }
-  %fn_call = func.func @vadd_call_keeps_vec(%0: !vector.vec<4xi32>, %1: !vector.vec<4xi32>) -> !vector.vec<4xi32> {
-    %2 = vector.add %0, %1 : !vector.vec<4xi32>
-    %3 = func.call %fn_sink(%2 : !vector.vec<4xi32>) -> !vector.vec<4xi32>
-    func.return %3
-  }
-  module_end
-}
+builtin.module({
+  %fn_sink = func.declare("sink") : !fn<(!vector.v<4, !i32>) -> !vector.v<4, !i32>>
+  %fn_vadd = func.func("vadd", !vector.v<4, !i32>, {
+    ^bb0(%0: !vector.v<4, !i32>, %1: !vector.v<4, !i32>):
+    %2 = vector.add(%0, %1, none) : !vector.v<4, !i32>
+    func.return(some(%2), [])
+  }) : !fn<(!vector.v<4, !i32>, !vector.v<4, !i32>) -> !vector.v<4, !i32>>
+  %fn_at_vlmax = func.func("vadd_at_vlmax", !vector.v<32, !i32>, {
+    ^bb0(%0: !vector.v<32, !i32>, %1: !vector.v<32, !i32>):
+    %2 = vector.add(%0, %1, none) : !vector.v<32, !i32>
+    func.return(some(%2), [])
+  }) : !fn<(!vector.v<32, !i32>, !vector.v<32, !i32>) -> !vector.v<32, !i32>>
+  %fn_over = func.func("vadd_over_vlmax", !vector.v<33, !i32>, {
+    ^bb0(%0: !vector.v<33, !i32>, %1: !vector.v<33, !i32>):
+    %2 = vector.add(%0, %1, none) : !vector.v<33, !i32>
+    func.return(some(%2), [])
+  }) : !fn<(!vector.v<33, !i32>, !vector.v<33, !i32>) -> !vector.v<33, !i32>>
+  %fn_call = func.func("vadd_call_keeps_vec", !vector.v<4, !i32>, {
+    ^bb0(%0: !vector.v<4, !i32>, %1: !vector.v<4, !i32>):
+    %2 = vector.add(%0, %1, none) : !vector.v<4, !i32>
+    %3 = func.call(%fn_sink, %2, []) : !vector.v<4, !i32>
+    func.return(some(%3), [])
+  }) : !fn<(!vector.v<4, !i32>, !vector.v<4, !i32>) -> !vector.v<4, !i32>>
+  builtin.module_end
+})
 
 // The vector.add reads VCSR::vl and VCFG::sew implicitly; the reads bind to the
 // lane count and element width and surface as `vl`/`sew` demand attributes on
 // the selected op. The demands are satisfied later by vsetvli insertion (a
 // machine pass), not by selection itself -- like virtual registers awaiting
 // allocation.
-// CHECK-LABEL: func.func @vadd(%[[V0:[0-9]+]]: !vector.vec<4xi32>, %[[V1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
+// CHECK-LABEL: func.func("vadd",
+// CHECK-NEXT: ^bb0(%[[V0:[0-9]+]]: !vector.vec<4xi32>, %[[V1:[0-9]+]]: !vector.vec<4xi32>):
 // CHECK-NOT: riscv.vsetivli
-// CHECK: %[[V2:[0-9]+]] = riscv.vadd.vv %[[V0]], %[[V1]] {sew = 32, vl = 4} : !riscv.VR
-// CHECK-NEXT: func.return %[[V2]]
+// CHECK: %[[V2:[0-9]+]] = riscv.vadd.vv(%[[V0]], %[[V1]]) : !riscv.VR @{sew = 32, vl = 4}
+// CHECK-NEXT: func.return(some(%[[V2]]), [])
 
-// CHECK-LABEL: func.func @vadd_at_vlmax(%[[M0:[0-9]+]]: !vector.vec<32xi32>, %[[M1:[0-9]+]]: !vector.vec<32xi32>) -> !vector.vec<32xi32>
+// CHECK-LABEL: func.func("vadd_at_vlmax",
+// CHECK-NEXT: ^bb0(%[[M0:[0-9]+]]: !vector.vec<32xi32>, %[[M1:[0-9]+]]: !vector.vec<32xi32>):
 // CHECK-NOT: riscv.vsetivli
-// CHECK: %[[M2:[0-9]+]] = riscv.vadd.vv %[[M0]], %[[M1]] {sew = 32, vl = 32} : !riscv.VR
-// CHECK-NEXT: func.return %[[M2]]
+// CHECK: %[[M2:[0-9]+]] = riscv.vadd.vv(%[[M0]], %[[M1]]) : !riscv.VR @{sew = 32, vl = 32}
+// CHECK-NEXT: func.return(some(%[[M2]]), [])
 
-// CHECK-LABEL: func.func @vadd_over_vlmax(%[[O0:[0-9]+]]: !vector.vec<33xi32>, %[[O1:[0-9]+]]: !vector.vec<33xi32>) -> !vector.vec<33xi32>
+// CHECK-LABEL: func.func("vadd_over_vlmax",
+// CHECK-NEXT: ^bb0(%[[O0:[0-9]+]]: !vector.vec<33xi32>, %[[O1:[0-9]+]]: !vector.vec<33xi32>):
 // CHECK-NOT: riscv.vadd.vv
-// CHECK: %[[O2:[0-9]+]] = vector.add %[[O0]], %[[O1]] : !vector.vec<33xi32>
-// CHECK-NEXT: func.return %[[O2]]
+// CHECK: %[[O2:[0-9]+]] = vector.add(%[[O0]], %[[O1]], none) : !vector.vec<33xi32>
+// CHECK-NEXT: func.return(some(%[[O2]]), [])
 
-// CHECK-LABEL: func.func @vadd_call_keeps_vec(%[[C0:[0-9]+]]: !vector.vec<4xi32>, %[[C1:[0-9]+]]: !vector.vec<4xi32>) -> !vector.vec<4xi32>
-// CHECK: %[[C2:[0-9]+]] = riscv.vadd.vv %[[C0]], %[[C1]] {sew = 32, vl = 4} : !riscv.VR
-// CHECK-NEXT: %[[C3:[0-9]+]] = func.call %{{[0-9]+}}(%[[C2]] : !riscv.VR) -> !vector.vec<4xi32>
-// CHECK-NEXT: func.return %[[C3]]
+// CHECK-LABEL: func.func("vadd_call_keeps_vec",
+// CHECK-NEXT: ^bb0(%[[C0:[0-9]+]]: !vector.vec<4xi32>, %[[C1:[0-9]+]]: !vector.vec<4xi32>):
+// CHECK: %[[C2:[0-9]+]] = riscv.vadd.vv(%[[C0]], %[[C1]]) : !riscv.VR @{sew = 32, vl = 4}
+// CHECK-NEXT: %[[C3:[0-9]+]] = func.call(%{{[0-9]+}}, %[[C2]], []) : !vector.vec<4xi32>
+// CHECK-NEXT: func.return(some(%[[C3]]), [])

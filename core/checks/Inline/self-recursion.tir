@@ -3,13 +3,14 @@
 // A call to the function it sits in is never inlined. There is no depth limit
 // because there is no depth: the callee shares a component with the caller.
 
-module {
-  %fn_loop = func.func @loop(%x: !i32) -> !i32 {
-    %r = func.call %fn_loop(%x : !i32) -> !i32
-    func.return %r
-  }
-  module_end
-}
+builtin.module({
+  %fn_loop = func.func("loop", !i32, {
+    ^bb0(%x: !i32):
+    %r = func.call(%fn_loop, %x, []) : !i32
+    func.return(some(%r), [])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @loop
+// CHECK-LABEL: func.func("loop",
 // CHECK: func.call

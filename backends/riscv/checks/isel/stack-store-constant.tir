@@ -1,14 +1,15 @@
 // RUN: tir mc --march=rv64i --stage=isel %s | filecheck %s
 
-module {
-  %fn_f = func.func @f() -> !i32 {
-    %0 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %1 = constant {value = 0} : !i32
-    ptr.store %1, %0
-    %2 = ptr.load %0 : !i32
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0:
+    %0 = ptr.alloca(4, 4) : !ptr.p<!i32>
+    %1 = builtin.constant(0) : !i32
+    ptr.store(%1, %0, false)
+    %2 = ptr.load(%0, false) : !i32
+    func.return(some(%2), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})
 
 // CHECK: riscv.sw

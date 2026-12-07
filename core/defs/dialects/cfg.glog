@@ -1,0 +1,42 @@
+use std::Nat;
+
+pub let br = Operation {
+    name: "cfg.br",
+    operands: [port("target", ExprTy::Term("cfg.target"))],
+    results: [],
+    interfaces: [Interface::Terminator, Interface::BranchTerminator],
+    ..op
+};
+
+pub let cond_br = Operation {
+    name: "cfg.cond_br",
+    operands: [
+        port("condition", Integer<1>),
+        port("true_target", ExprTy::Term("cfg.target")),
+        port("false_target", ExprTy::Term("cfg.target")),
+    ],
+    results: [],
+    interfaces: [
+        Interface::Terminator,
+        Interface::BranchTerminator,
+        Interface::BranchGuard,
+    ],
+    ..op
+};
+
+pub let r#switch<w: Nat> = Operation {
+    name: "cfg.switch",
+    operands: [
+        port("selector", Integer<w>),
+        port("default_target", ExprTy::Term("cfg.target")),
+        port("cases", ExprTy::List(ExprTy::Int)),
+        port("case_targets", ExprTy::List(ExprTy::Term("cfg.target"))),
+    ],
+    results: [],
+    interfaces: [
+        Interface::Terminator,
+        Interface::BranchTerminator,
+        Interface::CaseGuard,
+    ],
+    ..op
+};

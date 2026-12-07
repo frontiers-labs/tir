@@ -8,11 +8,11 @@ counted_transfers:
 	loopne 24
 	jrcxz 28
 
-# CHECK:      asm.symbol {name = "counted_transfers"}
-# CHECK-NEXT: x86_64.loop {imm = 16}
-# CHECK-NEXT: x86_64.loope {imm = 20}
-# CHECK-NEXT: x86_64.loopne {imm = 24}
-# CHECK-NEXT: x86_64.jrcxz {imm = 28}
+# CHECK:      asm.symbol("counted_transfers", {
+# CHECK-NEXT: x86_64.loop(16)
+# CHECK-NEXT: x86_64.loope(20)
+# CHECK-NEXT: x86_64.loopne(24)
+# CHECK-NEXT: x86_64.jrcxz(28)
 
 # ENC:      [0xE2, 0x10]
 # ENC:      [0xE1, 0x14]

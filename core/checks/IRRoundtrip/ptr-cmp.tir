@@ -1,21 +1,33 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-#layout_spec = #layout.spec<!ptr.p = {size = 64, abi = 64}>
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
 
-module {layout.spec = #layout_spec} {
-  %fn_equal = func.func @equal(%0: !ptr.p, %1: !ptr.p) -> !i1 {
-    %2 = ptr.cmp %0, %1 {predicate = "eq"} : !i1
-    func.return %2
-  }
+builtin.module({
+  %fn_equal = func.func("equal", !i1, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p):
+    %2 = ptr.cmp(%0, %1, #ptr.pred("eq")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!ptr.p, !ptr.p) -> !i1>
 
-  %fn_below = func.func @below(%0: !ptr.p, %1: !ptr.p) -> !i1 {
-    %2 = ptr.cmp %0, %1 {predicate = "ult"} : !i1
-    func.return %2
-  }
-  module_end
-}
+  %fn_below = func.func("below", !i1, {
+    ^bb0(%0: !ptr.p, %1: !ptr.p):
+    %2 = ptr.cmp(%0, %1, #ptr.pred("ult")) : !i1
+    func.return(some(%2), [])
+  }) : !fn<(!ptr.p, !ptr.p) -> !i1>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
 
-// CHECK: %{{[0-9]+}} = func.func @equal(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !ptr.p) -> !i1 {
-// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp %{{[0-9]+}}, %{{[0-9]+}} {predicate = "eq"} : !i1
-// CHECK: %{{[0-9]+}} = func.func @below
-// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp %{{[0-9]+}}, %{{[0-9]+}} {predicate = "ult"} : !i1
+// CHECK: #layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
+// CHECK: builtin.module({
+// CHECK-NEXT: %{{[0-9]+}} = func.func("equal", !i1, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !ptr.p):
+// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp(%{{[0-9]+}}, %{{[0-9]+}}, #ptr.pred("eq")) : !i1
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !ptr.p) -> !i1>
+// CHECK-NEXT: %{{[0-9]+}} = func.func("below", !i1, {
+// CHECK-NEXT: ^bb0(%{{[0-9]+}}: !ptr.p, %{{[0-9]+}}: !ptr.p):
+// CHECK-NEXT: %{{[0-9]+}} = ptr.cmp(%{{[0-9]+}}, %{{[0-9]+}}, #ptr.pred("ult")) : !i1
+// CHECK-NEXT: func.return(some(%{{[0-9]+}}), [])
+// CHECK-NEXT: }) : !fn<(!ptr.p, !ptr.p) -> !i1>
+// CHECK-NEXT: builtin.module_end
+// CHECK-NEXT: }) @{layout.spec = #layout_spec}

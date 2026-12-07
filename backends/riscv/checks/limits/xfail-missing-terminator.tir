@@ -4,9 +4,10 @@
 
 // The mc pipeline verifies TIR before lowering and rejects missing terminators.
 
-module {
-  %fn_a = func.func @a(%0: !i64) -> !i64 {
-    %1 = addi %0, %0 : !i64
-  }
-  module_end
-}
+builtin.module({
+  %fn_a = func.func("a", !i64, {
+    ^bb0(%0: !i64):
+    %1 = builtin.addi(%0, %0, none, none) : !i64
+  }) : !fn<(!i64) -> !i64>
+  builtin.module_end
+})

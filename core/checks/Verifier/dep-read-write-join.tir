@@ -3,20 +3,22 @@
 // Two reads fork off one write; the next write takes the join of what they left,
 // which is the one edge ordering it after both.
 
-module {
-  %fn_f = func.func @f(%0: !i32) -> !i32 {
-    %1, %2 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %3, %4 = ptr.load %1 state(%2) : !i32
-    %5, %6 = ptr.load %1 state(%2) : !i32
-    %7 = state.join state(%4, %6)
-    %8 = ptr.store %0, %1 state(%7)
-    %9 = addi %3, %5 : !i32
-    func.return %9 state(%8)
-  }
-  module_end
-}
+builtin.module({
+  %fn_f = func.func("f", !i32, {
+    ^bb0(%0: !i32):
+    %1, %2 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %3, %4 = ptr.load(%1, false, %2) : (!i32, !state<memory>)
+    %5, %6 = ptr.load(%1, false, %2) : (!i32, !state<memory>)
+    %7 = state.join([%4, %6]) : !state<memory>
+    %8 = ptr.store(%0, %1, false, %7) : !state<memory>
+    %9 = builtin.addi(%3, %5, none, none) : !i32
+    func.return(some(%9), [%8])
+  }) : !fn<(!i32) -> !i32>
+  builtin.module_end
+})
 
-// CHECK: func.func @f(%[[ARG:[0-9]+]]: !i32)
-// CHECK: %[[J:[0-9]+]] = state.join state(%{{[0-9]+}}, %{{[0-9]+}})
-// CHECK-NEXT: %[[W:[0-9]+]] = ptr.store %[[ARG]], %{{[0-9]+}} state(%[[J]])
-// CHECK: func.return %{{[0-9]+}} state(%[[W]])
+// CHECK: func.func("f",
+// CHECK-NEXT: ^bb0(%[[ARG:[0-9]+]]: !i32):
+// CHECK: %[[J:[0-9]+]] = state.join([%{{[0-9]+}}, %{{[0-9]+}}]) : !state<memory>
+// CHECK-NEXT: %[[W:[0-9]+]] = ptr.store(%[[ARG]], %{{[0-9]+}}, false, %[[J]]) : !state<memory>
+// CHECK: func.return(some(%{{[0-9]+}}), [%[[W]]])

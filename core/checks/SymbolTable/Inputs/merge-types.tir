@@ -1,12 +1,13 @@
-module {
-  type.def !Pair = !struct<{a: !i32, b: !i32}>
-  type.def !B = !struct<{x: !i64}>
-  type.def !A = !struct<{p: !ptr.p<!B>}>
-  type.def !Node = !struct<{v: !i32}>
-  type.def !Leaf
-  type.def !Env = !struct<{v: !i32}>
-  %fn_g = func.func @g(%0: !ptr.p<!A>, %1: !ptr.p<!Pair>, %2: !ptr.p<!Env>) {
-    func.return
-  }
-  module_end
-}
+builtin.module({
+  type.def("Pair", none, none, some(!struct<{a: !i32, b: !i32}>))
+  type.def("B", none, none, some(!struct<{x: !i64}>))
+  type.def("A", none, none, some(!struct<{p: !ptr.p<!B>}>))
+  type.def("Node", none, none, some(!struct<{v: !i32}>))
+  type.def("Leaf", none, none, none)
+  type.def("Env", none, none, some(!struct<{v: !i32}>))
+  %fn_g = func.func("g", !unit, {
+    ^bb0(%0: !ptr.p<!A>, %1: !ptr.p<!Pair>, %2: !ptr.p<!Env>):
+    func.return(none, [])
+  }) : !fn<(!ptr.p<!A>, !ptr.p<!Pair>, !ptr.p<!Env>) -> !unit>
+  builtin.module_end
+})

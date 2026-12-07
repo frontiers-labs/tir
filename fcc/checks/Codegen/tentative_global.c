@@ -6,5 +6,5 @@
 int x;
 int x = 5;
 
-// CHECK-COUNT-1: global @x align 4 bytes [5, 0, 0, 0]
+// CHECK-COUNT-1: builtin.global("x") : !ptr.p @{{.*}}bytes = [5, 0, 0, 0]{{.*}}align = 4
 // CHECK-NOT: @x

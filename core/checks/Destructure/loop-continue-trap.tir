@@ -5,26 +5,28 @@
 // reads it, it runs, and what it reads is poison: the loop's decision on it
 // is undefined.
 
-module {
-  %fn_main = func.func @main() -> !i32 {
-    %0 = constant {value = 7} : !i32
-    %1 = constant {value = 0} : !i1
-    %2, %3 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %4, %5 = scf.loop (%6 = %0, %7 = %3) {
-      %8 = ptr.load %2 state(%7) : !i32
+builtin.module({
+  %fn_main = func.func("main", !i32, {
+    %0 = builtin.constant(7) : !i32
+    %1 = builtin.constant(0) : !i1
+    %2, %3 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %4, %5 = scf.loop(%0, %3, {
+      (%6: !i32, %7: !state<memory>):
+      %8 = ptr.load(%2, false, %7) : !i32
       -> %1, %8, %6, %7, %7
-    }
-    func.return %4
-  }
-  %fn_trapped = func.func @trapped() -> !i32 {
-    %0 = constant {value = 7} : !i32
-    %2, %3 = ptr.alloca {size = 4, align = 4} : !ptr.p<!i32>
-    %4, %5 = scf.loop (%6 = %0, %7 = %3) {
-      %8 = ptr.load %2 state(%7) : !i32
-      %9 = cmpi %8, %0 {predicate = "eq"} : !i1
+    }) : (!i32, !state<memory>)
+    func.return(some(%4), [])
+  }) : !fn<() -> !i32>
+  %fn_trapped = func.func("trapped", !i32, {
+    %0 = builtin.constant(7) : !i32
+    %2, %3 = ptr.alloca(4, 4) : (!ptr.p<!i32>, !state<memory>)
+    %4, %5 = scf.loop(%0, %3, {
+      (%6: !i32, %7: !state<memory>):
+      %8 = ptr.load(%2, false, %7) : !i32
+      %9 = builtin.cmpi(%8, %0, #builtin.int_pred("eq")) : !i1
       -> %9, %8, %6, %7, %7
-    }
-    func.return %4
-  }
-  module_end
-}
+    }) : (!i32, !state<memory>)
+    func.return(some(%4), [])
+  }) : !fn<() -> !i32>
+  builtin.module_end
+})

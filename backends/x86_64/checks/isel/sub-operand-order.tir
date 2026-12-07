@@ -4,17 +4,19 @@
 // are two rows over the same classes. Each tree reads its own operands in
 // its own order: only a row whose label commutes matches exchanged.
 
-module {
-  %fn_both = func.func @both(%a: !i64, %b: !i64) -> !i64 {
-    %0 = subi %a, %b : !i64
-    %1 = subi %b, %a : !i64
-    %2 = muli %0, %1 : !i64
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_both = func.func("both", !i64, {
+    ^bb0(%a: !i64, %b: !i64):
+    %0 = builtin.subi(%a, %b, none, none) : !i64
+    %1 = builtin.subi(%b, %a, none, none) : !i64
+    %2 = builtin.muli(%0, %1) : !i64
+    func.return(some(%2), [])
+  }) : !fn<(!i64, !i64) -> !i64>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @both(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64) -> !i64
-// CHECK-DAG: %{{[0-9]+}} = x86_64.sub %[[A]], %[[B]] : !x86_64.GPR
-// CHECK-DAG: %{{[0-9]+}} = x86_64.sub %[[B]], %[[A]] : !x86_64.GPR
+// CHECK-LABEL: func.func("both",
+// CHECK-NEXT: ^bb0(%[[A:[0-9]+]]: !i64, %[[B:[0-9]+]]: !i64):
+// CHECK-DAG: %{{[0-9]+}} = x86_64.sub(%[[A]], %[[B]]) : !x86_64.GPR
+// CHECK-DAG: %{{[0-9]+}} = x86_64.sub(%[[B]], %[[A]]) : !x86_64.GPR
 // CHECK: x86_64.imul

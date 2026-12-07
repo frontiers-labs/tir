@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use crate::attributes::AttributeValue;
+use crate::expr::{ExprId, ExprView};
 use crate::parse::Span;
 use crate::parse::common::Cursor;
 use crate::parse::text::Parser;
@@ -20,64 +20,39 @@ use crate::{
     Binding, Context, Error, IRFormatter, OpHandle, RegionId, TypeId, ValueId, region_format,
 };
 
-/// The value-operand range of each declared operand group, read off the
-/// segment sizes a variadic op records; a fixed-arity op has one operand per
-/// group.
-pub fn operand_segments(op: &OpHandle, groups: usize) -> Vec<Range<usize>> {
-    let sizes: Vec<usize> = match op.attr("operand_segment_sizes") {
-        Some(AttributeValue::Array(items)) => items
-            .iter()
-            .map(|item| match item {
-                AttributeValue::UInt(size) => *size as usize,
-                _ => 0,
-            })
-            .collect(),
-        _ => vec![1; groups],
-    };
-    let mut start = 0;
-    sizes
-        .iter()
-        .map(|&size| {
-            let range = start..start + size;
-            start += size;
-            range
-        })
-        .collect()
-}
-
-/// The attribute a gamma names its cases in; see [`crate::Gamma::cases`].
-pub const GAMMA_CASES: &str = "cases";
-
-/// A gamma's cases: the ones it names, else the arm indices.
+/// Read gamma cases from operand slot 1 (`cases: List<Int>`), falling back to
+/// arm indices `0..arms-1`.
 pub fn gamma_cases(op: &OpHandle, arms: usize) -> Vec<u64> {
-    match op.attr(GAMMA_CASES) {
-        Some(AttributeValue::Array(items)) => items
+    if let Some(ExprView::List(items)) = op.operand_view(1)
+        && !items.is_empty()
+    {
+        return items
             .iter()
-            .map(|item| match item {
-                AttributeValue::UInt(bits) => *bits,
+            .map(|&item| match op.context.view().expr(item) {
+                ExprView::Int(bits) => bits as u64,
+                ExprView::Bits(bits) => bits.to_u64(),
                 _ => u64::MAX,
             })
-            .collect(),
-        _ => (0..arms.saturating_sub(1) as u64).collect(),
+            .collect();
     }
+    (0..arms.saturating_sub(1) as u64).collect()
 }
 
-/// The attribute naming `cases`, or `None` where they are the arm indices a
-/// gamma has without one.
-pub fn gamma_cases_attribute(cases: &[u64]) -> Option<AttributeValue> {
-    let indexes = cases
+/// Returns `true` when `cases` differs from default arm indices `0, 1, ...`.
+pub fn has_explicit_gamma_cases(cases: &[u64]) -> bool {
+    !cases
         .iter()
         .enumerate()
-        .all(|(index, &case)| case == index as u64);
-    (!indexes).then(|| {
-        AttributeValue::Array(
-            cases
-                .iter()
-                .map(|&case| AttributeValue::UInt(case))
-                .collect::<Vec<_>>()
-                .into(),
-        )
-    })
+        .all(|(index, &case)| case == index as u64)
+}
+
+/// Build the typed `List<Int>` expression for `cases`.
+pub fn gamma_cases_expr(context: &Context, cases: &[u64]) -> ExprId {
+    let items: Box<[ExprId]> = cases
+        .iter()
+        .map(|&case| context.expr(ExprView::Int(case as i64)))
+        .collect();
+    context.expr(ExprView::List(items))
 }
 
 fn predicate_width(context: &Context, predicate: ValueId) -> u32 {
@@ -217,7 +192,7 @@ pub fn print_gamma(
         fmt.write(")")?;
     }
     let cases = gamma_cases(op, arms.len());
-    let labelled = gamma_cases_attribute(&cases).is_some();
+    let labelled = has_explicit_gamma_cases(&cases);
     let width = predicate_width(&context, predicate);
     for (index, &arm) in arms.iter().enumerate() {
         if labelled {
@@ -256,8 +231,7 @@ pub struct ParsedGamma {
     pub inputs: Vec<ValueId>,
     pub arms: Vec<RegionId>,
     pub result_types: Vec<TypeId>,
-    /// The [`GAMMA_CASES`] attribute, where the arms are labelled.
-    pub cases: Option<AttributeValue>,
+    pub cases: Vec<u64>,
 }
 
 type ParseResult<T> = Result<T, (Span, Error)>;
@@ -413,21 +387,20 @@ pub fn parse_gamma(parser: &mut Parser, context: &Context) -> ParseResult<Parsed
         return Err((parser.span(), Error::ExpectedToken("{")));
     };
     let cases = if labels.iter().all(Option::is_none) {
-        None
+        Vec::new()
     } else {
         let (default, cases) = labels.split_last().expect("an arm was parsed");
         if *default != Some(None) {
             return Err((parser.span(), Error::ExpectedToken("default")));
         }
         let width = predicate_width(context, predicate);
-        let cases = cases
+        cases
             .iter()
             .map(|label| match label {
                 Some(Some(case)) => Ok(truncate_bits(*case, width)),
                 _ => Err((parser.span(), Error::ExpectedToken("case"))),
             })
-            .collect::<ParseResult<Vec<_>>>()?;
-        gamma_cases_attribute(&cases)
+            .collect::<ParseResult<Vec<_>>>()?
     };
     let first = context.get_region(first);
     Ok(ParsedGamma {

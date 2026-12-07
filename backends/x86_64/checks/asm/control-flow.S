@@ -14,15 +14,15 @@ cf:
 	jae 16
 	ret
 
-# CHECK:      asm.symbol {name = "cf"}
-# CHECK-NEXT: x86_64.jmp {imm = 16}
-# CHECK-NEXT: x86_64.call {imm = 256}
-# CHECK-NEXT: x86_64.cmp {dst = rax, src = rcx}
-# CHECK-NEXT: x86_64.test {dst = rdx, src = rdx}
-# CHECK-NEXT: x86_64.je {imm = 16}
-# CHECK-NEXT: x86_64.jne {imm = 16}
-# CHECK-NEXT: x86_64.jl {imm = 16}
-# CHECK-NEXT: x86_64.jge {imm = 16}
-# CHECK-NEXT: x86_64.jb {imm = 16}
-# CHECK-NEXT: x86_64.jae {imm = 16}
+# CHECK:      asm.symbol("cf", {
+# CHECK-NEXT: x86_64.jmp(16)
+# CHECK-NEXT: x86_64.call(256)
+# CHECK-NEXT: x86_64.cmp(#asm.phys_reg("x86_64", "GPR", 0), #asm.phys_reg("x86_64", "GPR", 1))
+# CHECK-NEXT: x86_64.test(#asm.phys_reg("x86_64", "GPR", 2), #asm.phys_reg("x86_64", "GPR", 2))
+# CHECK-NEXT: x86_64.je(16)
+# CHECK-NEXT: x86_64.jne(16)
+# CHECK-NEXT: x86_64.jl(16)
+# CHECK-NEXT: x86_64.jge(16)
+# CHECK-NEXT: x86_64.jb(16)
+# CHECK-NEXT: x86_64.jae(16)
 # CHECK-NEXT: x86_64.ret

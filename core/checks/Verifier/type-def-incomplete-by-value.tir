@@ -2,10 +2,10 @@
 
 // A definition with no body is incomplete: only a pointer can reach it.
 
-module {
-  type.def !Opaque
-  type.def !Holder = !struct<{o: !Opaque}>
-  module_end
-}
+builtin.module({
+  type.def("Opaque", none, none, none)
+  type.def("Holder", none, none, some(!struct<{o: !Opaque}>))
+  builtin.module_end
+})
 
 // CHECK: type `!Holder` holds the incomplete type `!Opaque` by value

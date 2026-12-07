@@ -1,20 +1,23 @@
 // RUN: tir mc --march=x86_64 --stage=isel %s | filecheck %s
 
-module {
-  %fn_load_pointer = func.func @load_pointer(%0: !ptr.p<!ptr.p<!i32>>) -> !ptr.p<!i32> {
-    %1 = ptr.load %0 : !ptr.p<!i32>
-    func.return %1
-  }
-  %fn_ptradd_var = func.func @ptradd_var(%0: !ptr.p<!i64>, %1: !i64) -> !ptr.p<!i64> {
-    %2 = ptr.ptradd %0, %1 : !ptr.p<!i64>
-    func.return %2
-  }
-  module_end
-}
+builtin.module({
+  %fn_load_pointer = func.func("load_pointer", !ptr.p<!i32>, {
+    ^bb0(%0: !ptr.p<!ptr.p<!i32>>):
+    %1 = ptr.load(%0, false) : !ptr.p<!i32>
+    func.return(some(%1), [])
+  }) : !fn<(!ptr.p<!ptr.p<!i32>>) -> !ptr.p<!i32>>
+  %fn_ptradd_var = func.func("ptradd_var", !ptr.p<!i64>, {
+    ^bb0(%0: !ptr.p<!i64>, %1: !i64):
+    %2 = ptr.ptradd(%0, %1) : !ptr.p<!i64>
+    func.return(some(%2), [])
+  }) : !fn<(!ptr.p<!i64>, !i64) -> !ptr.p<!i64>>
+  builtin.module_end
+})
 
-// CHECK-LABEL: func.func @load_pointer(
+// CHECK-LABEL: func.func("load_pointer",
 // CHECK: x86_64.mov_load
 // CHECK-NOT: ptr.load
-// CHECK-LABEL: func.func @ptradd_var(%[[P:[0-9]+]]: !ptr.p<!i64>, %[[OFF:[0-9]+]]: !i64) -> !ptr.p<!i64>
+// CHECK-LABEL: func.func("ptradd_var",
+// CHECK-NEXT: ^bb0(%[[P:[0-9]+]]: !ptr.p<!i64>, %[[OFF:[0-9]+]]: !i64):
 // CHECK-NOT: x86_64.add32
-// CHECK: x86_64.add %[[P]], %[[OFF]] : !x86_64.GPR
+// CHECK: x86_64.add(%[[P]], %[[OFF]]) : !x86_64.GPR

@@ -1,12 +1,13 @@
 // RUN: tir opt --verify %s | filecheck %s
 
-module {
-  %f = func.func @main(%p: !ptr.p<!i32>) -> !i32 {
+builtin.module({
+  %f = func.func("main", !i32, {
+    (%p: !ptr.p<!i32>):
     %memory = state.entry_state : !state<memory>
-    %value = ptr.load %p state(%memory) : !i32
+    %value = ptr.load(%p, false, %memory) : !i32
     -> %value, %memory
-  }
-  module_end
-}
+  }) : !fn<(!ptr.p<!i32>) -> !i32>
+  builtin.module_end
+})
 
 // CHECK: ptr.load

@@ -1,0 +1,414 @@
+use std::{
+    String, Nat, Int, Bool, List, Option, Bits, State, Any, Pass,
+    map, append,
+};
+use std::target::{Target, Rust, Lean, RustExpr, rust, lean};
+
+// ── 1. Traits ────────────────────────────────────────────────────────────────
+
+pub trait HashCons {
+    type Key: Set;
+    fn key(self) -> Self::Key;
+    fn merge(old: Self, _new: Self) -> Self { old }
+}
+
+pub trait Emit<T: Target> {
+    fn emit_def() -> T::TypeDecl;
+    fn emit_inst(self) -> T::Expr;
+}
+
+// ── 2. Core IR Types ─────────────────────────────────────────────────────────
+
+pub enum TypeArg {
+    Nat(Nat),
+    Symbol(String),
+    Child(Type),
+    List(List<TypeArg>),
+}
+
+pub type Type {
+    name: String,
+    args: List<TypeArg>,
+}
+
+// Built-in core IR type constructors.
+pub let Integer<w: Nat> = Type { name: "builtin.i", args: [TypeArg::Nat(w)] };
+pub let Index = Type { name: "builtin.index", args: [] };
+pub let Unit = Type { name: "builtin.unit", args: [] };
+pub let Tuple<ts: List<Type>> = Type {
+    name: "builtin.tuple",
+    args: map(|t| TypeArg::Child(t), ts),
+};
+pub let StateTy<r: String> = Type { name: "builtin.state", args: [TypeArg::Symbol(r)] };
+pub let Memory = StateTy<"memory">;
+pub let FpEnv = StateTy<"fp_env">;
+pub let Ptr = Type { name: "ptr.p", args: [] };
+pub let TypedPtr<t: Type> = Type { name: "ptr.p", args: [TypeArg::Child(t)] };
+pub let Function<ins: List<Type>, out: Type> = Type {
+    name: "builtin.fn",
+    args: [TypeArg::List(map(|t| TypeArg::Child(t), ins)), TypeArg::Child(out)],
+};
+
+// ── 3. Attribute-Free IR Graph ───────────────────────────────────────────────
+
+pub type Block {
+    args: List<Type>,
+    ops: List<OpNode>,
+    terminator: OpNode,
+}
+
+pub enum Region {
+    Nodes { ports: List<Type>, results: List<DynExpr> },
+    Blocks { blocks: List<Block> },
+}
+
+pub type Meta {
+    name: String,
+    value: DynExpr,
+}
+
+pub type OpNode {
+    op: String,
+    operands: List<DynExpr>,
+    results: List<Type>,
+    meta: List<Meta>,
+}
+
+impl HashCons for OpNode {
+    type Key = (String, List<DynExpr>, List<Type>);
+    fn key(self) -> Self::Key { (self.op, self.operands, self.results) }
+}
+
+pub enum Operand<t: Type> {
+    Result { op: OpNode, index: Nat },
+    RegionPort { depth: Nat, index: Nat },
+    BlockArg { block: Nat, index: Nat },
+}
+
+// Open, dialect-extensible typed expression universe.
+// Core IR atoms plus `Term { name, args }` for dialect-defined expression values.
+pub enum DynExpr {
+    Val { ty: Type, val: Operand<ty> },
+    Int(Int),
+    Bool(Bool),
+    String(String),
+    Type(Type),
+    Block(Block),
+    Region(Region),
+    Option(Option<DynExpr>),
+    List(List<DynExpr>),
+    Term { name: String, args: List<DynExpr> },
+}
+
+// ── 4. Operation and Metadata Schemas ────────────────────────────────────────
+
+pub enum ExprTy {
+    Ir(Type),
+    Int,
+    Bits,
+    Bool,
+    String,
+    Type,
+    Block,
+    Region,
+    Option(ExprTy),
+    List(ExprTy),
+    Term(String),
+}
+
+pub fn sem(e: ExprTy) -> Set {
+    match e {
+        ExprTy::Ir(Type { name: "builtin.i", args: [TypeArg::Nat(w)] }) => Bits<w>,
+        ExprTy::Ir(Type { name: "builtin.state", args: _ }) => State,
+        ExprTy::Ir(_) => Any,
+        ExprTy::Int => Int,
+        ExprTy::Bits => Any,
+        ExprTy::Bool => Bool,
+        ExprTy::String => String,
+        ExprTy::Type => Type,
+        ExprTy::Block => Block,
+        ExprTy::Region => Region,
+        ExprTy::Option(inner) => Option<sem(inner)>,
+        ExprTy::List(inner) => List<sem(inner)>,
+        ExprTy::Term(_) => Any,
+    }
+}
+
+pub type Port {
+    name: String,
+    ty: ExprTy,
+}
+
+pub type MetaKey {
+    name: String,
+    ty: ExprTy,
+}
+
+pub enum Interface {
+    Additive,
+    Apply,
+    BranchGuard,
+    BranchTerminator,
+    Callable,
+    CaseGuard,
+    Commutative,
+    Congruent,
+    ConstantLike,
+    CountedLoop,
+    ExitScope,
+    Gamma,
+    Global,
+    IntegerArithmetic,
+    MemoryRead,
+    MemoryWrite,
+    NonLocalExit,
+    OpCost(Nat),
+    PromotableAllocation,
+    PureInterface,
+    ResourceEffects,
+    SameOperandAndResultType,
+    Speculatable,
+    Subtractive,
+    Symbol,
+    Terminator,
+    Theta,
+}
+
+pub fn result_sem(outs: List<Type>) -> Set {
+    match outs {
+        List::Nil => (),
+        List::Cons(t, List::Nil) => sem(t),
+        List::Cons(t, rest) => (sem(t), result_sem(rest)),
+    }
+}
+
+pub fn sem_fn(ins: List<Port>, ret: Set) -> Set {
+    match ins {
+        List::Nil => ret,
+        List::Cons(p, rest) => sem(p.ty) -> sem_fn(rest, ret),
+    }
+}
+
+pub type Operation {
+    name: String,
+    operands: List<Port>,
+    results: List<Type>,
+    interfaces: List<Interface>,
+    exec: Option<sem_fn(operands, result_sem(results))>,
+}
+
+pub let op = Operation {
+    name: "",
+    operands: [],
+    results: [],
+    interfaces: [],
+    exec: Option::None,
+};
+
+pub let port = |name: String, ty: ExprTy| Port { name, ty };
+pub let ports = |name: String, ts: List<Type>| map(|t| Port { name, ty: t }, ts);
+pub let meta_key = |name: String, ty: ExprTy| MetaKey { name, ty };
+
+pub type OperationKind {
+    op: Operation,
+}
+
+pub fn kind_of(o: Operation) -> OperationKind {
+    OperationKind { op: o }
+}
+
+// ── 5. Rewrite Rules ─────────────────────────────────────────────────────────
+
+pub enum Rewrite {
+    Forall<A: Set>(A -> Rewrite),
+    Uncond<t: Type>(lhs: t, rhs: t),
+    Cond<t: Type>(guard: Prop, lhs: t, rhs: t),
+    Infer<t: Type>(pattern: t, fact: Prop),
+    InferCond(guard: Prop, fact: Prop),
+    Fold(op: Operation),
+}
+
+// ── 6. Single Core Rust Lowering (`Emit<Rust>`) ──────────────────────────────
+
+impl Emit<Rust> for String {
+    fn emit_def() -> Rust::TypeDecl { rust::path("&'static str") }
+    fn emit_inst(self) -> Rust::Expr { RustExpr::LitStr(self) }
+}
+
+impl Emit<Rust> for Int {
+    fn emit_def() -> Rust::TypeDecl { rust::path("i64") }
+    fn emit_inst(self) -> Rust::Expr { RustExpr::LitInt(self) }
+}
+
+impl Emit<Rust> for Nat {
+    fn emit_def() -> Rust::TypeDecl { rust::path("u64") }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::nat", [])
+    }
+}
+
+impl Emit<Rust> for Bool {
+    fn emit_def() -> Rust::TypeDecl { rust::path("bool") }
+    fn emit_inst(self) -> Rust::Expr { RustExpr::LitBool(self) }
+}
+
+impl<A: Set> Emit<Rust> for List<A> {
+    fn emit_def() -> Rust::TypeDecl { rust::path("&'static [_]") }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::slice!", map(|x| Emit::<Rust>::emit_inst(x), self))
+    }
+    fn emit_var(idx: Int) -> Rust::Expr {
+        rust::call("::tir::ir_schema::slice!", [
+            rust::call("::tir::ir_schema::TypeDesc::Variadic", [RustExpr::LitInt(idx)]),
+        ])
+    }
+    fn emit_elem_var(idx: Int) -> Rust::Expr {
+        rust::call("::tir::ir_schema::TypeDesc::Variadic", [RustExpr::LitInt(idx)])
+    }
+}
+
+impl<A: Set> Emit<Rust> for Option<A> {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::core::option::Option<_>") }
+    fn emit_inst(self) -> Rust::Expr {
+        match self {
+            Option::None => rust::call("::core::option::Option::None", []),
+            Option::Some(v) => rust::call("::core::option::Option::Some", [Emit::<Rust>::emit_inst(v)]),
+        }
+    }
+}
+
+impl Emit<Rust> for TypeArg {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::ir_schema::TypeArgDesc") }
+    fn emit_inst(self) -> Rust::Expr {
+        match self {
+            TypeArg::Nat(n) => rust::call("::tir::ir_schema::TypeArgDesc::Nat", [Emit::<Rust>::emit_inst(n)]),
+            TypeArg::Symbol(s) => rust::call("::tir::ir_schema::TypeArgDesc::Symbol", [Emit::<Rust>::emit_inst(s)]),
+            TypeArg::Child(t) => rust::call("::tir::ir_schema::child_arg!", [Emit::<Rust>::emit_inst(t)]),
+            TypeArg::List(xs) => rust::call("::tir::ir_schema::TypeArgDesc::List", [Emit::<Rust>::emit_inst(xs)]),
+        }
+    }
+}
+
+impl Emit<Rust> for Type {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::ir_schema::TypeDesc") }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::TypeDesc::Named", [
+            Emit::<Rust>::emit_inst(self.name),
+            Emit::<Rust>::emit_inst(self.args),
+        ])
+    }
+    fn emit_var(idx: Int) -> Rust::Expr {
+        rust::call("::tir::ir_schema::TypeDesc::Var", [RustExpr::LitInt(idx)])
+    }
+}
+
+impl Emit<Rust> for ExprTy {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::ir_schema::ExprTyDesc") }
+    fn emit_inst(self) -> Rust::Expr {
+        match self {
+            ExprTy::Ir(t) => rust::call("::tir::ir_schema::ExprTyDesc::Ir", [Emit::<Rust>::emit_inst(t)]),
+            ExprTy::Int => rust::call("::tir::ir_schema::ExprTyDesc::Int", []),
+            ExprTy::Bits => rust::call("::tir::ir_schema::ExprTyDesc::Bits", []),
+            ExprTy::Bool => rust::call("::tir::ir_schema::ExprTyDesc::Bool", []),
+            ExprTy::String => rust::call("::tir::ir_schema::ExprTyDesc::String", []),
+            ExprTy::Type => rust::call("::tir::ir_schema::ExprTyDesc::Type", []),
+            ExprTy::Block => rust::call("::tir::ir_schema::ExprTyDesc::Block", []),
+            ExprTy::Region => rust::call("::tir::ir_schema::ExprTyDesc::Region", []),
+            ExprTy::Option(inner) => rust::call("::tir::ir_schema::opt_ty!", [Emit::<Rust>::emit_inst(inner)]),
+            ExprTy::List(inner) => rust::call("::tir::ir_schema::list_ty!", [Emit::<Rust>::emit_inst(inner)]),
+            ExprTy::Term(name) => rust::call("::tir::ir_schema::ExprTyDesc::Term", [Emit::<Rust>::emit_inst(name)]),
+        }
+    }
+}
+
+impl Emit<Rust> for Port {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::ir_schema::PortDesc") }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::PortDesc::new", [
+            Emit::<Rust>::emit_inst(self.name),
+            Emit::<Rust>::emit_inst(self.ty),
+        ])
+    }
+}
+
+impl Emit<Rust> for MetaKey {
+    fn emit_def() -> Rust::TypeDecl {
+        rust::annotated("::tir::ir_schema::MetaKeyDesc", "::tir::register_meta_key")
+    }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::MetaKeyDesc::new", [
+            Emit::<Rust>::emit_inst(self.name),
+            Emit::<Rust>::emit_inst(self.ty),
+        ])
+    }
+}
+
+impl Emit<Rust> for Interface {
+    fn emit_def() -> Rust::TypeDecl { rust::path("::tir::ir_schema::InterfaceDesc") }
+    fn emit_inst(self) -> Rust::Expr {
+        match self {
+            Interface::Additive => rust::call("::tir::ir_schema::InterfaceDesc::Additive", []),
+            Interface::Apply => rust::call("::tir::ir_schema::InterfaceDesc::Apply", []),
+            Interface::BranchGuard => rust::call("::tir::ir_schema::InterfaceDesc::BranchGuard", []),
+            Interface::BranchTerminator => rust::call("::tir::ir_schema::InterfaceDesc::BranchTerminator", []),
+            Interface::Callable => rust::call("::tir::ir_schema::InterfaceDesc::Callable", []),
+            Interface::CaseGuard => rust::call("::tir::ir_schema::InterfaceDesc::CaseGuard", []),
+            Interface::Commutative => rust::call("::tir::ir_schema::InterfaceDesc::Commutative", []),
+            Interface::Congruent => rust::call("::tir::ir_schema::InterfaceDesc::Congruent", []),
+            Interface::ConstantLike => rust::call("::tir::ir_schema::InterfaceDesc::ConstantLike", []),
+            Interface::CountedLoop => rust::call("::tir::ir_schema::InterfaceDesc::CountedLoop", []),
+            Interface::ExitScope => rust::call("::tir::ir_schema::InterfaceDesc::ExitScope", []),
+            Interface::Gamma => rust::call("::tir::ir_schema::InterfaceDesc::Gamma", []),
+            Interface::Global => rust::call("::tir::ir_schema::InterfaceDesc::Global", []),
+            Interface::IntegerArithmetic => rust::call("::tir::ir_schema::InterfaceDesc::IntegerArithmetic", []),
+            Interface::MemoryRead => rust::call("::tir::ir_schema::InterfaceDesc::MemoryRead", []),
+            Interface::MemoryWrite => rust::call("::tir::ir_schema::InterfaceDesc::MemoryWrite", []),
+            Interface::NonLocalExit => rust::call("::tir::ir_schema::InterfaceDesc::NonLocalExit", []),
+            Interface::OpCost(c) => rust::call("::tir::ir_schema::InterfaceDesc::OpCost", [Emit::<Rust>::emit_inst(c)]),
+            Interface::PromotableAllocation => rust::call("::tir::ir_schema::InterfaceDesc::PromotableAllocation", []),
+            Interface::PureInterface => rust::call("::tir::ir_schema::InterfaceDesc::PureInterface", []),
+            Interface::ResourceEffects => rust::call("::tir::ir_schema::InterfaceDesc::ResourceEffects", []),
+            Interface::SameOperandAndResultType => rust::call("::tir::ir_schema::InterfaceDesc::SameOperandAndResultType", []),
+            Interface::Speculatable => rust::call("::tir::ir_schema::InterfaceDesc::Speculatable", []),
+            Interface::Subtractive => rust::call("::tir::ir_schema::InterfaceDesc::Subtractive", []),
+            Interface::Symbol => rust::call("::tir::ir_schema::InterfaceDesc::Symbol", []),
+            Interface::Terminator => rust::call("::tir::ir_schema::InterfaceDesc::Terminator", []),
+            Interface::Theta => rust::call("::tir::ir_schema::InterfaceDesc::Theta", []),
+        }
+    }
+}
+
+impl Emit<Rust> for Operation {
+    fn emit_def() -> Rust::TypeDecl {
+        rust::annotated("::tir::ir_schema::OpDesc", "::tir::define_op_desc")
+    }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call("::tir::ir_schema::OpDesc::new", [
+            Emit::<Rust>::emit_inst(self.name),
+            Emit::<Rust>::emit_inst(self.operands),
+            Emit::<Rust>::emit_inst(self.results),
+            Emit::<Rust>::emit_inst(self.interfaces),
+        ])
+    }
+}
+
+impl Emit<Rust> for OperationKind {
+    fn emit_def() -> Rust::TypeDecl {
+        rust::path("::tir::NativeIdentity")
+    }
+    fn emit_inst(self) -> Rust::Expr {
+        rust::call(
+            rust::pascal_path("::tir::dialects", self.op.name, "Op::native_identity()"),
+            [],
+        )
+    }
+}
+
+// ── 7. Core IR Relations, Metadata, Dialects & Passes ────────────────────────
+
+pub mod ir;
+pub mod isel;
+pub mod meta;
+pub mod dialects;
+pub mod eqsat;
+pub mod passes;

@@ -72,10 +72,10 @@ pub(super) fn implicit_register_items(
         let class_id = reg_class_id(&path.0);
         let index_lit = proc_macro2::Literal::u16_unsuffixed(*index as u16);
         items.push(quote! {
-            tir::attributes::ImplicitReg {
+            tir::backend::ImplicitReg {
                 class: #class_id,
                 index: #index_lit,
-                role: tir::attributes::AttributeRole::#role,
+                role: tir::backend::RegRole::#role,
             }
         });
     }

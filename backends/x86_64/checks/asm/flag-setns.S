@@ -16,8 +16,8 @@ _start:
     test rax, rax
     setns r9b
 
-# IR: x86_64.setns {dst = sil}
-# IR: x86_64.setns {dst = r9b}
+# IR: x86_64.setns(#asm.phys_reg("x86_64", "GPR8", 6))
+# IR: x86_64.setns(#asm.phys_reg("x86_64", "GPR8", 9))
 # ENC: [0x40, 0x0F, 0x99, 0xC6]
 # ENC: [0x41, 0x0F, 0x99, 0xC1]
 # EXEC: final registers:

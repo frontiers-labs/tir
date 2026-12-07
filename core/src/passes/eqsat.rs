@@ -1,12 +1,12 @@
-use crate::{OpId, Pass, PassError};
-use tir_egglog::Executable;
+//! Equality saturation pass executed on Graphlog (`core/defs/eqsat/mod.glog`).
 
-#[allow(dead_code)]
+use crate::{CompiledPass, OpId, Pass, PassError};
+
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/eqsat.rs"));
 }
 
-/// Saturate the checked CDSL equations and extract into live IR.
+/// Saturate algebraic, bitwise, and memory equations via Graphlog `GLOG` v1 bitcode.
 #[derive(Default)]
 pub struct EqSatPass;
 
@@ -23,9 +23,7 @@ impl Pass for EqSatPass {
         "eqsat"
     }
 
-    fn schedule(&self, root: OpId) -> Result<Executable, PassError> {
-        Ok(generated::run(generated::OperationId::from_raw(
-            root.number(),
-        )))
+    fn schedule(&self, root: OpId) -> Result<CompiledPass, PassError> {
+        CompiledPass::from_bitcode(generated::BITCODE, vec![root.number()])
     }
 }
