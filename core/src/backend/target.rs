@@ -136,6 +136,16 @@ pub trait TargetMachine {
     /// The instruction-selection pass, nested under each function.
     fn isel_pass(&self, context: &Context) -> InstructionSelectPass;
 
+    /// Build-time SMT-verified complementary conditional branch pairs `(op_a, op_b)`.
+    fn branch_inverses(&self) -> &'static [crate::backend::isel::BranchInversePair] {
+        &[]
+    }
+
+    /// Behavior-synthesized target helper instructions derived from TMDL.
+    fn target_helpers(&self) -> Option<&'static crate::backend::isel::TargetHelpers> {
+        None
+    }
+
     /// The native return instruction selected during ABI finalization.
     fn native_return(&self) -> Option<NativeIdentity> {
         None

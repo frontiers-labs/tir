@@ -265,6 +265,9 @@ pub enum InsertionPoint {
         block: crate::BlockId,
         position: usize,
     },
+    BlockEnd(crate::BlockId),
+    Before(OpId),
+    After(OpId),
 }
 
 /// An operation description handed to [`NewOp::insert`] to create a live op.
@@ -559,14 +562,7 @@ impl OpId {
 /// `%r0 = dialect.op(operand0, operand1) : !ty0 @{meta_k = meta_v}`.
 pub fn print_generic_op(op: &OpHandle, fmt: &mut IRFormatter<'_>) -> Result<(), std::fmt::Error> {
     let ctx = &op.context;
-    let Some((kind, results, operands, meta)) = ctx.view().with_op(op.id, |rec| {
-        (
-            rec.kind,
-            rec.results.clone(),
-            rec.operands.clone(),
-            rec.meta.clone(),
-        )
-    }) else {
+    let Some((kind, results, operands, meta)) = ctx.view().op_print_parts(op.id) else {
         return Ok(());
     };
     if !results.is_empty() {
@@ -782,7 +778,120 @@ macro_rules! define_op {
         $desc_const:ident,
         $dialect:literal,
         $op:literal,
+        true
+    ) => {
+        $crate::define_op!(
+            @machine
+            $struct_name,
+            $builder_name,
+            $fn_name,
+            $desc_const,
+            $dialect,
+            $op,
+            true
+        );
+    };
+    (
+        $struct_name:ident,
+        $builder_name:ident,
+        $fn_name:ident,
+        $desc_const:ident,
+        $dialect:literal,
+        $op:literal,
+        false
+    ) => {
+        $crate::define_op!(
+            @machine
+            $struct_name,
+            $builder_name,
+            $fn_name,
+            $desc_const,
+            $dialect,
+            $op,
+            false
+        );
+    };
+    (
+        $struct_name:ident,
+        $builder_name:ident,
+        $fn_name:ident,
+        $desc_const:ident,
+        $dialect:literal,
+        $op:literal,
         $_full:literal
+    ) => {
+        $crate::define_op!(
+            @inner
+            $struct_name,
+            $builder_name,
+            $fn_name,
+            $desc_const,
+            $dialect,
+            $op,
+            None,
+            None,
+            None
+        );
+    };
+    (
+        @machine
+        $struct_name:ident,
+        $builder_name:ident,
+        $fn_name:ident,
+        $desc_const:ident,
+        $dialect:literal,
+        $op:literal,
+        $is_terminator:ident
+    ) => {
+        impl $crate::ImplementsOpInterface<dyn $crate::backend::MachineInstruction> for $struct_name {
+            fn into_interface(self: Box<Self>) -> Box<dyn $crate::backend::MachineInstruction> {
+                self
+            }
+        }
+        impl $crate::ImplementsOpInterface<dyn $crate::ResourceEffects> for $struct_name {
+            fn into_interface(self: Box<Self>) -> Box<dyn $crate::ResourceEffects> {
+                self
+            }
+        }
+        $crate::define_op!(@machine_term $struct_name, $is_terminator);
+        $crate::define_op!(
+            @inner
+            $struct_name,
+            $builder_name,
+            $fn_name,
+            $desc_const,
+            $dialect,
+            $op,
+            Some($crate::registry::convert_interface::<$struct_name, dyn $crate::backend::MachineInstruction>),
+            Some($crate::registry::convert_interface::<$struct_name, dyn $crate::ResourceEffects>),
+            $crate::define_op!(@machine_term_fn $struct_name, $is_terminator)
+        );
+    };
+    (@machine_term $struct_name:ident, true) => {
+        impl $crate::ImplementsOpInterface<dyn $crate::Terminator> for $struct_name {
+            fn into_interface(self: Box<Self>) -> Box<dyn $crate::Terminator> {
+                self
+            }
+        }
+    };
+    (@machine_term $struct_name:ident, false) => {};
+    (@machine_term_fn $struct_name:ident, true) => {
+        Some($crate::registry::convert_interface::<$struct_name, dyn $crate::Terminator>)
+    };
+    (@machine_term_fn $struct_name:ident, false) => {
+        None
+    };
+    (
+        @inner
+        $struct_name:ident,
+        $builder_name:ident,
+        $fn_name:ident,
+        $desc_const:ident,
+        $dialect:expr,
+        $op:expr,
+        $mi_fn:expr,
+        $re_fn:expr,
+        $term_fn:expr
     ) => {
         #[derive(Clone, Debug)]
         pub struct $struct_name(pub $crate::OpHandle);
@@ -803,6 +912,9 @@ macro_rules! define_op {
                 declaration: <$struct_name as $crate::Operation>::native_identity,
                 desc: &$desc_const,
                 construct: <$struct_name as $crate::Operation>::from_op_instance_dyn,
+                machine_instruction: $mi_fn,
+                resource_effects: $re_fn,
+                terminator: $term_fn,
             };
 
             #[allow(dead_code)]

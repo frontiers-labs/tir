@@ -1,0 +1,668 @@
+// Declarative MILP-based instruction scheduling pass (Pre-RA and Post-RA).
+//
+// Operates directly over standard `ir.glog` live-IR relations and static TMDL
+// `MachineModel` seeds: partitions barrier-free block windows, builds the exact
+// dependence DAG (SSA def-use, in-place physical register and block-parameter
+// RAW/WAR/WAW, Post-RA memory ordering, and TMDL bypass-forward latencies),
+// computes critical-path bounds (`est`, `height`, `min_mk`, `horizon`, `lst`),
+// solves per-window MILPs via `std::opt::solve_milp`, and commits reordered
+// operations via `ir::order_block_ops`.
+
+use std::{Nat, Int, String, Merge, Pass, merge_policy, run_once, saturate};
+use std::opt::{VarKind, Sense, solve_milp};
+use ir::{
+    OperationId, BlockId, ValueId,
+    op_uid, op_pos, is_terminator, operand_val, result, block_arg,
+    op_is_machine, op_mi_name, op_has_ctrl_flow, op_has_regions, op_is_mem_state,
+    op_mem_read, op_mem_write, op_phys_def, op_phys_use, op_is_self_reg_idiom,
+    op_ord,
+};
+
+// ── Static target TMDL seeds (populated by `InstructionSchedulePass::schedule`) ─
+
+// Mode (`0 = PreRa`, `1 = PostRa`).
+pub let sched_mode(mode: Nat): Prop;
+// Global parameters: `(pressure_weight, slack_cap)`.
+pub let sched_params(pressure_w: Int, slack: Int): Prop;
+// Stack-pointer physical register unit (seeded in Post-RA so SP updates stay barriers).
+pub let sched_sp(file: String, idx: Nat): Prop;
+// TMDL per-opcode latency (`> 1` and not eliminated), zero-idiom eligibility,
+// functional-unit usage, bypass forwards, and 2-step macro-fusion patterns.
+pub let mi_lat(name: String, lat: Int): Prop;
+pub let mi_zero_idiom(name: String): Prop;
+pub let mi_unit(name: String, pu: Nat): Prop;
+pub let fwd_lat(pu1: Nat, pu2: Nat, lat: Int): Prop;
+pub let fusion_step0(pat: Nat, name: String): Prop;
+pub let fusion_step1(pat: Nat, name: String): Prop;
+
+// ── Derived barrier partitioning & per-op effective latency ─────────────────────
+
+pub let is_barrier(blk: BlockId, o: OperationId, pos: Int): Prop;
+pub let barrier_at(blk: BlockId, pos: Int): Prop;
+pub let seg_start(blk: BlockId, o: OperationId): Int;
+pub let op_seg(blk: BlockId, o: OperationId, pos: Int, seg: Int): Prop;
+pub let seg_count(blk: BlockId, seg: Int): Nat;
+pub let sched_seg(blk: BlockId, seg: Int): Prop;
+pub let seg_first_oid(blk: BlockId, seg: Int): Int;
+pub let seg_has_op(blk: BlockId): Prop;
+
+pub let op_zero_eff(o: OperationId): Prop;
+pub let op_has_hi_lat(o: OperationId): Prop;
+pub let op_eff_lat(o: OperationId): Int;
+
+// ── Derived dependence DAG & critical-path analysis ─────────────────────────────
+
+pub let is_block_param(val: ValueId): Prop;
+pub let s_def(blk: BlockId, seg: Int, o: OperationId, pos: Int, file: String, idx: Nat): Prop;
+pub let s_use(blk: BlockId, seg: Int, o: OperationId, pos: Int, file: String, idx: Nat): Prop;
+pub let s_acc(blk: BlockId, seg: Int, o: OperationId, pos: Int, file: String, idx: Nat): Prop;
+pub let last_def_pos(blk: BlockId, seg: Int, file: String, idx: Nat, v: OperationId): Int;
+pub let has_last_def(blk: BlockId, seg: Int, file: String, idx: Nat, v: OperationId): Prop;
+
+pub let bp_def(blk: BlockId, seg: Int, o: OperationId, pos: Int, val: ValueId): Prop;
+pub let bp_use(blk: BlockId, seg: Int, o: OperationId, pos: Int, val: ValueId): Prop;
+pub let bp_acc(blk: BlockId, seg: Int, o: OperationId, pos: Int, val: ValueId): Prop;
+pub let bp_last_def(blk: BlockId, seg: Int, val: ValueId, v: OperationId): Int;
+pub let bp_has_last_def(blk: BlockId, seg: Int, val: ValueId, v: OperationId): Prop;
+
+pub let reg_raw(u: OperationId, v: OperationId): Prop;
+pub let raw_ssa(u: OperationId, v: OperationId): Prop;
+pub let bypass_lat(u: OperationId, v: OperationId): Int;
+pub let has_bypass(u: OperationId, v: OperationId): Prop;
+pub let dep_lat(u: OperationId, v: OperationId): Int;
+
+pub let est(o: OperationId): Int;
+pub let height(o: OperationId): Int;
+pub let seg_min_mk(blk: BlockId, seg: Int): Int;
+pub let seg_horizon(blk: BlockId, seg: Int): Int;
+pub let lst(o: OperationId): Int;
+
+// ── MILP tables solved by `std::opt::solve_milp` ────────────────────────────────
+
+pub let milp_var(v: Int, lb: Int, ub: Int, kind: VarKind): Prop;
+pub let op_start_var(o: OperationId, v: Int): Prop;
+pub let milp_obj(v: Int): Int;
+pub let milp_row(r: Int, sense: Sense, rhs: Int): Prop;
+pub let milp_coeff(r: Int, v: Int, coeff: Int): Prop;
+pub let milp_sol(v: Int): Int;
+
+// ── Phase 1: Barrier detection & 64-op window partitioning ──────────────────────
+
+pub let mark_barrier_term = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(op_pos(blk, o, pos) && is_terminator(o), is_barrier(blk, o, pos))
+};
+
+pub let mark_barrier_reg = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(op_pos(blk, o, pos) && op_has_regions(o), is_barrier(blk, o, pos))
+};
+
+pub let mark_barrier_non_mi = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && !op_is_machine(o) && !op_is_mem_state(o),
+        is_barrier(blk, o, pos),
+    )
+};
+
+pub let mark_barrier_cf = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(op_pos(blk, o, pos) && op_has_ctrl_flow(o), is_barrier(blk, o, pos))
+};
+
+pub let mark_barrier_sp = |blk: BlockId, o: OperationId, pos: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && sched_mode(1) && op_phys_def(o, f, idx) && sched_sp(f, idx),
+        is_barrier(blk, o, pos),
+    )
+};
+
+// In Pre-RA mode, ops with implicit physical register defs/uses (e.g. cmp/jcc
+// flags, xor edx/cdq + div, shl cl) must stay barriers so Pre-RA does not
+// stretch implicit physical-register live ranges across unallocated virtuals.
+pub let mark_barrier_phys_pre_def = |blk: BlockId, o: OperationId, pos: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && sched_mode(0) && op_phys_def(o, f, idx),
+        is_barrier(blk, o, pos),
+    )
+};
+
+pub let mark_barrier_phys_pre_use = |blk: BlockId, o: OperationId, pos: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && sched_mode(0) && op_phys_use(o, f, idx),
+        is_barrier(blk, o, pos),
+    )
+};
+
+pub let proj_barrier_at = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(is_barrier(blk, o, pos), barrier_at(blk, pos))
+};
+
+pub let init_seg_start = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(op_pos(blk, o, pos) && !is_barrier(blk, o, pos), seg_start(blk, o) == 0)
+};
+
+pub let prop_seg_start = |blk: BlockId, o: OperationId, pos: Int, b: Int| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && !is_barrier(blk, o, pos) && barrier_at(blk, b) && b < pos,
+        seg_start(blk, o) == b + 1,
+    )
+};
+
+// Chunk barrier-free runs into 64-op scheduling windows.
+pub let assign_op_seg = |blk: BlockId, o: OperationId, pos: Int, s: Int| {
+    Rewrite::InferCond(
+        op_pos(blk, o, pos) && seg_start(blk, o) == s,
+        op_seg(blk, o, pos, s + ((pos - s) / 64) * 64),
+    )
+};
+
+pub let count_seg_ops = |blk: BlockId, o: OperationId, pos: Int, seg: Int| {
+    Rewrite::InferCond(op_seg(blk, o, pos, seg), seg_count(blk, seg) == 1)
+};
+
+pub let mark_sched_seg = |blk: BlockId, seg: Int, n: Nat| {
+    Rewrite::InferCond(
+        seg_count(blk, seg) == n && n >= 2,
+        sched_seg(blk, seg) && seg_has_op(blk),
+    )
+};
+
+pub let find_seg_first_oid = |blk: BlockId, o: OperationId, pos: Int, seg: Int, uid: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_uid(o, uid),
+        seg_first_oid(blk, seg) == uid,
+    )
+};
+
+// ── Phase 2: Effective latency & dependence DAG ─────────────────────────────────
+
+pub let mark_zero_eff = |o: OperationId, name: String| {
+    Rewrite::InferCond(
+        op_mi_name(o, name) && mi_zero_idiom(name) && op_is_self_reg_idiom(o),
+        op_zero_eff(o),
+    )
+};
+
+pub let mark_hi_lat = |blk: BlockId, o: OperationId, pos: Int, seg: Int, name: String, lat: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg)
+            && sched_seg(blk, seg)
+            && op_mi_name(o, name)
+            && mi_lat(name, lat)
+            && !op_zero_eff(o),
+        op_has_hi_lat(o) && op_eff_lat(o) == lat,
+    )
+};
+
+pub let mark_default_lat = |blk: BlockId, o: OperationId, pos: Int, seg: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && !op_has_hi_lat(o),
+        op_eff_lat(o) == 1,
+    )
+};
+
+pub let mark_block_param = |blk: BlockId, sl: Nat, val: ValueId| {
+    Rewrite::InferCond(block_arg(blk, sl, val), is_block_param(val))
+};
+
+// In-place physical register & Post-RA memory accesses within each scheduled window.
+pub let seed_phys_def = |blk: BlockId, o: OperationId, pos: Int, seg: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_phys_def(o, f, idx),
+        s_def(blk, seg, o, pos, f, idx) && s_acc(blk, seg, o, pos, f, idx),
+    )
+};
+
+pub let seed_phys_use = |blk: BlockId, o: OperationId, pos: Int, seg: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_phys_use(o, f, idx),
+        s_use(blk, seg, o, pos, f, idx) && s_acc(blk, seg, o, pos, f, idx),
+    )
+};
+
+pub let seed_mem_def = |blk: BlockId, o: OperationId, pos: Int, seg: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_mem_write(o),
+        s_def(blk, seg, o, pos, "__mem", 0) && s_acc(blk, seg, o, pos, "__mem", 0),
+    )
+};
+
+pub let seed_mem_use = |blk: BlockId, o: OperationId, pos: Int, seg: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_mem_read(o),
+        s_use(blk, seg, o, pos, "__mem", 0) && s_acc(blk, seg, o, pos, "__mem", 0),
+    )
+};
+
+pub let find_last_def = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        s_def(blk, seg, u, pu, f, idx) && s_acc(blk, seg, v, pv, f, idx) && pu < pv,
+        last_def_pos(blk, seg, f, idx, v) == pu,
+    )
+};
+
+pub let mark_has_last_def = |blk: BlockId, seg: Int, f: String, idx: Nat, v: OperationId, pu: Int| {
+    Rewrite::InferCond(
+        last_def_pos(blk, seg, f, idx, v) == pu,
+        has_last_def(blk, seg, f, idx, v),
+    )
+};
+
+// Block-parameter in-place accesses (live-in parameters written on loop back-edges).
+pub let seed_bp_def = |blk: BlockId, o: OperationId, pos: Int, seg: Int, sl: Nat, val: ValueId| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && result(o, sl, val) && is_block_param(val),
+        bp_def(blk, seg, o, pos, val) && bp_acc(blk, seg, o, pos, val),
+    )
+};
+
+pub let seed_bp_use = |blk: BlockId, o: OperationId, pos: Int, seg: Int, sl: Nat, val: ValueId| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && operand_val(o, sl, val) && is_block_param(val),
+        bp_use(blk, seg, o, pos, val) && bp_acc(blk, seg, o, pos, val),
+    )
+};
+
+pub let find_bp_last_def = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, val: ValueId| {
+    Rewrite::InferCond(
+        bp_def(blk, seg, u, pu, val) && bp_acc(blk, seg, v, pv, val) && pu < pv,
+        bp_last_def(blk, seg, val, v) == pu,
+    )
+};
+
+pub let mark_bp_has_last = |blk: BlockId, seg: Int, val: ValueId, v: OperationId, pu: Int| {
+    Rewrite::InferCond(bp_last_def(blk, seg, val, v) == pu, bp_has_last_def(blk, seg, val, v))
+};
+
+// SSA & register RAW edges.
+pub let ssa_raw = |blk: BlockId, u: OperationId, pu: Int, v: OperationId, pv: Int, seg: Int, s1: Nat, s2: Nat, val: ValueId| {
+    Rewrite::InferCond(
+        op_seg(blk, u, pu, seg)
+            && sched_seg(blk, seg)
+            && result(u, s1, val)
+            && !is_block_param(val)
+            && operand_val(v, s2, val)
+            && op_seg(blk, v, pv, seg)
+            && pu < pv,
+        reg_raw(u, v) && raw_ssa(u, v),
+    )
+};
+
+pub let phys_raw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        s_use(blk, seg, v, pv, f, idx)
+            && last_def_pos(blk, seg, f, idx, v) == pu
+            && op_seg(blk, u, pu, seg)
+            && f != "__mem",
+        reg_raw(u, v),
+    )
+};
+
+pub let mem_raw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, lat: Int| {
+    Rewrite::InferCond(
+        s_use(blk, seg, v, pv, "__mem", 0)
+            && last_def_pos(blk, seg, "__mem", 0, v) == pu
+            && op_seg(blk, u, pu, seg)
+            && op_eff_lat(u) == lat,
+        dep_lat(u, v) == lat,
+    )
+};
+
+pub let phys_waw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        s_def(blk, seg, v, pv, f, idx)
+            && last_def_pos(blk, seg, f, idx, v) == pu
+            && op_seg(blk, u, pu, seg)
+            && f != "__mem",
+        dep_lat(u, v) == 0,
+    )
+};
+
+pub let phys_war_after = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, pw: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        s_use(blk, seg, u, pu, f, idx)
+            && s_def(blk, seg, v, pv, f, idx)
+            && pu < pv
+            && last_def_pos(blk, seg, f, idx, v) == pw
+            && pw <= pu
+            && f != "__mem",
+        dep_lat(u, v) == 0,
+    )
+};
+
+pub let phys_war_first = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, f: String, idx: Nat| {
+    Rewrite::InferCond(
+        s_use(blk, seg, u, pu, f, idx)
+            && s_def(blk, seg, v, pv, f, idx)
+            && pu < pv
+            && !has_last_def(blk, seg, f, idx, v)
+            && f != "__mem",
+        dep_lat(u, v) == 0,
+    )
+};
+
+pub let mem_waw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int| {
+    Rewrite::InferCond(
+        s_def(blk, seg, v, pv, "__mem", 0)
+            && last_def_pos(blk, seg, "__mem", 0, v) == pu
+            && op_seg(blk, u, pu, seg),
+        dep_lat(u, v) == 1,
+    )
+};
+
+pub let mem_war_after = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, pw: Int| {
+    Rewrite::InferCond(
+        s_use(blk, seg, u, pu, "__mem", 0)
+            && s_def(blk, seg, v, pv, "__mem", 0)
+            && pu < pv
+            && last_def_pos(blk, seg, "__mem", 0, v) == pw
+            && pw <= pu,
+        dep_lat(u, v) == 1,
+    )
+};
+
+pub let mem_war_first = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int| {
+    Rewrite::InferCond(
+        s_use(blk, seg, u, pu, "__mem", 0)
+            && s_def(blk, seg, v, pv, "__mem", 0)
+            && pu < pv
+            && !has_last_def(blk, seg, "__mem", 0, v),
+        dep_lat(u, v) == 1,
+    )
+};
+
+pub let bp_raw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, val: ValueId| {
+    Rewrite::InferCond(
+        bp_use(blk, seg, v, pv, val)
+            && bp_last_def(blk, seg, val, v) == pu
+            && op_seg(blk, u, pu, seg),
+        reg_raw(u, v),
+    )
+};
+
+pub let bp_waw = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, val: ValueId| {
+    Rewrite::InferCond(
+        bp_def(blk, seg, v, pv, val)
+            && bp_last_def(blk, seg, val, v) == pu
+            && op_seg(blk, u, pu, seg),
+        dep_lat(u, v) == 0,
+    )
+};
+
+pub let bp_war_after = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, pw: Int, val: ValueId| {
+    Rewrite::InferCond(
+        bp_use(blk, seg, u, pu, val)
+            && bp_def(blk, seg, v, pv, val)
+            && pu < pv
+            && bp_last_def(blk, seg, val, v) == pw
+            && pw <= pu,
+        dep_lat(u, v) == 0,
+    )
+};
+
+pub let bp_war_first = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, val: ValueId| {
+    Rewrite::InferCond(
+        bp_use(blk, seg, u, pu, val)
+            && bp_def(blk, seg, v, pv, val)
+            && pu < pv
+            && !bp_has_last_def(blk, seg, val, v),
+        dep_lat(u, v) == 0,
+    )
+};
+
+// TMDL bypass-forward latency override (minimum across matching producer/consumer units).
+pub let calc_bypass = |u: OperationId, v: OperationId, nu: String, nv: String, p1: Nat, p2: Nat, fl: Int| {
+    Rewrite::InferCond(
+        reg_raw(u, v)
+            && !op_zero_eff(u)
+            && op_mi_name(u, nu)
+            && op_mi_name(v, nv)
+            && mi_unit(nu, p1)
+            && mi_unit(nv, p2)
+            && fwd_lat(p1, p2, fl),
+        bypass_lat(u, v) == fl,
+    )
+};
+
+pub let mark_has_bypass = |u: OperationId, v: OperationId, fl: Int| {
+    Rewrite::InferCond(bypass_lat(u, v) == fl, has_bypass(u, v))
+};
+
+pub let raw_lat_bypass = |u: OperationId, v: OperationId, fl: Int| {
+    Rewrite::InferCond(reg_raw(u, v) && bypass_lat(u, v) == fl, dep_lat(u, v) == fl)
+};
+
+pub let raw_lat_base = |u: OperationId, v: OperationId, lat: Int| {
+    Rewrite::InferCond(
+        reg_raw(u, v) && !has_bypass(u, v) && op_eff_lat(u) == lat,
+        dep_lat(u, v) == lat,
+    )
+};
+
+// ── Phase 3: Critical-path ASAP / height / ALAP bounds ──────────────────────────
+
+pub let init_est_height = |blk: BlockId, o: OperationId, pos: Int, seg: Int, dur: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && op_eff_lat(o) == dur,
+        est(o) == 0 && height(o) == dur,
+    )
+};
+
+pub let prop_est = |u: OperationId, v: OperationId, eu: Int, lat: Int| {
+    Rewrite::InferCond(est(u) == eu && dep_lat(u, v) == lat, est(v) == eu + lat)
+};
+
+pub let prop_height = |u: OperationId, v: OperationId, hv: Int, lat: Int| {
+    Rewrite::InferCond(dep_lat(u, v) == lat && height(v) == hv, height(u) == lat + hv)
+};
+
+pub let calc_min_mk = |blk: BlockId, o: OperationId, pos: Int, seg: Int, ei: Int, dur: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg) && sched_seg(blk, seg) && est(o) == ei && op_eff_lat(o) == dur,
+        seg_min_mk(blk, seg) == ei + dur,
+    )
+};
+
+pub let calc_horizon = |blk: BlockId, seg: Int, mm: Int, pw: Int, sl: Int| {
+    Rewrite::InferCond(
+        seg_min_mk(blk, seg) == mm && sched_params(pw, sl),
+        seg_horizon(blk, seg) == mm + sl,
+    )
+};
+
+pub let init_lst = |blk: BlockId, o: OperationId, pos: Int, seg: Int, dur: Int, h: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg)
+            && sched_seg(blk, seg)
+            && op_eff_lat(o) == dur
+            && seg_horizon(blk, seg) == h,
+        lst(o) == h - dur,
+    )
+};
+
+pub let prop_lst = |u: OperationId, v: OperationId, lv: Int, lat: Int| {
+    Rewrite::InferCond(dep_lat(u, v) == lat && lst(v) == lv, lst(u) == lv - lat)
+};
+
+// ── Phase 4: Declarative per-window scheduling MILP & IR rank commit ────────────
+//
+// Variable IDs (globally unique `Int`s across the entire module):
+//   even `oid * 2`:        start cycle `t_o` for op `o`
+//   odd `first_oid * 2+1`: makespan `M` for window `(blk, seg)`
+//
+// Row IDs (globally unique `Int`s across the entire module):
+//   `u_oid * 64 + (pv - pu)`: precedence `t_v - t_u >= lat` (`1 <= pv - pu < 64`)
+//   `oid * 64`:               makespan `M - t_o >= dur`
+
+pub let decl_start_vars = |blk: BlockId, o: OperationId, pos: Int, seg: Int, oid: Int, lo: Int, hi: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg)
+            && sched_seg(blk, seg)
+            && op_uid(o, oid)
+            && est(o) == lo
+            && lst(o) == hi,
+        milp_var(oid * 2, lo, hi, VarKind::Integer)
+            && op_start_var(o, oid * 2)
+            && milp_obj(oid * 2) == 1,
+    )
+};
+
+pub let decl_makespan_var = |blk: BlockId, seg: Int, foid: Int, lo: Int, hi: Int| {
+    Rewrite::InferCond(
+        sched_seg(blk, seg)
+            && seg_first_oid(blk, seg) == foid
+            && seg_min_mk(blk, seg) == lo
+            && seg_horizon(blk, seg) == hi,
+        milp_var(foid * 2 + 1, lo, hi, VarKind::Integer) && milp_obj(foid * 2 + 1) == 6400,
+    )
+};
+
+pub let add_dep_rows = |blk: BlockId, seg: Int, u: OperationId, pu: Int, v: OperationId, pv: Int, uoid: Int, void_: Int, lat: Int| {
+    Rewrite::InferCond(
+        dep_lat(u, v) == lat
+            && op_seg(blk, u, pu, seg)
+            && op_seg(blk, v, pv, seg)
+            && op_uid(u, uoid)
+            && op_uid(v, void_),
+        milp_row(uoid * 64 + (pv - pu), Sense::Ge, lat)
+            && milp_coeff(uoid * 64 + (pv - pu), void_ * 2, 1)
+            && milp_coeff(uoid * 64 + (pv - pu), uoid * 2, -1),
+    )
+};
+
+pub let add_makespan_rows = |blk: BlockId, o: OperationId, pos: Int, seg: Int, oid: Int, foid: Int, dur: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg)
+            && sched_seg(blk, seg)
+            && op_uid(o, oid)
+            && seg_first_oid(blk, seg) == foid
+            && op_eff_lat(o) == dur,
+        milp_row(oid * 64, Sense::Ge, dur)
+            && milp_coeff(oid * 64, foid * 2 + 1, 1)
+            && milp_coeff(oid * 64, oid * 2, -1),
+    )
+};
+
+pub let add_prera_span = |pw: Int, sl: Int, u: OperationId, v: OperationId, uoid: Int, void_: Int| {
+    Rewrite::InferCond(
+        sched_mode(0)
+            && sched_params(pw, sl)
+            && raw_ssa(u, v)
+            && op_uid(u, uoid)
+            && op_uid(v, void_),
+        milp_obj(void_ * 2) == pw && milp_obj(uoid * 2) == -pw,
+    )
+};
+
+pub let add_postra_fusion = |p: Nat, u: OperationId, v: OperationId, nu: String, nv: String, uoid: Int, void_: Int, lat: Int| {
+    Rewrite::InferCond(
+        sched_mode(1)
+            && dep_lat(u, v) == lat
+            && op_mi_name(u, nu)
+            && fusion_step0(p, nu)
+            && op_mi_name(v, nv)
+            && fusion_step1(p, nv)
+            && op_uid(u, uoid)
+            && op_uid(v, void_),
+        milp_obj(void_ * 2) == 20 && milp_obj(uoid * 2) == -20,
+    )
+};
+
+// Update live `ir::op_ord` directly for every op in blocks with >= 1 scheduled window.
+// Lexicographic 64-bit `Int` rank spaced by 262144 so downstream passes insert in O(1):
+//   barriers:       `pos * 100000000000000`
+//   singleton segs: `seg * 100000000000000 + pos * 262144`
+//   scheduled ops:  `seg * 100000000000000 + ((sol * 2048 + (2048 - height)) * 128 + (pos - seg)) * 262144`
+pub let emit_rank_barrier = |blk: BlockId, o: OperationId, pos: Int| {
+    Rewrite::InferCond(
+        seg_has_op(blk) && is_barrier(blk, o, pos),
+        op_ord(o) == pos * 100000000000000,
+    )
+};
+
+pub let emit_rank_singleton = |blk: BlockId, o: OperationId, pos: Int, seg: Int| {
+    Rewrite::InferCond(
+        seg_has_op(blk) && op_seg(blk, o, pos, seg) && !sched_seg(blk, seg),
+        op_ord(o) == seg * 100000000000000 + pos * 262144,
+    )
+};
+
+pub let emit_rank_sched = |blk: BlockId, o: OperationId, pos: Int, seg: Int, v: Int, s: Int, h: Int| {
+    Rewrite::InferCond(
+        op_seg(blk, o, pos, seg)
+            && sched_seg(blk, seg)
+            && op_start_var(o, v)
+            && milp_sol(v) == s
+            && height(o) == h,
+        op_ord(o) == seg * 100000000000000 + ((s * 2048 + (2048 - h)) * 128 + (pos - seg)) * 262144,
+    )
+};
+
+pub fn run() -> Pass<()> {
+    merge_policy(seg_start, Merge::Max);
+    merge_policy(seg_count, Merge::Sum);
+    merge_policy(seg_first_oid, Merge::Min);
+    merge_policy(last_def_pos, Merge::Max);
+    merge_policy(bp_last_def, Merge::Max);
+    merge_policy(bypass_lat, Merge::Min);
+    merge_policy(dep_lat, Merge::Max);
+    merge_policy(est, Merge::Max);
+    merge_policy(height, Merge::Max);
+    merge_policy(seg_min_mk, Merge::Max);
+    merge_policy(lst, Merge::Min);
+    merge_policy(milp_obj, Merge::Sum);
+
+    // Phase 1: barriers & 64-op windows.
+    run_once([
+        mark_barrier_term,
+        mark_barrier_reg,
+        mark_barrier_non_mi,
+        mark_barrier_cf,
+        mark_barrier_sp,
+        mark_barrier_phys_pre_def,
+        mark_barrier_phys_pre_use,
+    ]);
+    run_once([proj_barrier_at]);
+    run_once([init_seg_start]);
+    run_once([prop_seg_start]);
+    run_once([assign_op_seg]);
+    run_once([count_seg_ops]);
+    run_once([mark_sched_seg]);
+    run_once([find_seg_first_oid]);
+
+    // Phase 2: effective latencies & exact dependence DAG.
+    run_once([mark_zero_eff]);
+    run_once([mark_hi_lat]);
+    run_once([mark_default_lat]);
+    run_once([mark_block_param]);
+    run_once([seed_phys_def, seed_phys_use, seed_mem_def, seed_mem_use, seed_bp_def, seed_bp_use]);
+    run_once([find_last_def, find_bp_last_def]);
+    run_once([mark_has_last_def, mark_bp_has_last]);
+    run_once([
+        ssa_raw, phys_raw, mem_raw,
+        phys_waw, phys_war_after, phys_war_first,
+        mem_waw, mem_war_after, mem_war_first,
+        bp_raw, bp_waw, bp_war_after, bp_war_first,
+    ]);
+    run_once([calc_bypass]);
+    run_once([mark_has_bypass]);
+    run_once([raw_lat_bypass, raw_lat_base]);
+
+    // Phase 3: critical-path bounds.
+    run_once([init_est_height]);
+    saturate([prop_est, prop_height]);
+    run_once([calc_min_mk]);
+    run_once([calc_horizon]);
+    run_once([init_lst]);
+    saturate([prop_lst]);
+
+    // Phase 4: build and solve MILP (auto-decomposed per window), commit ranks.
+    run_once([
+        decl_start_vars,
+        decl_makespan_var,
+        add_dep_rows,
+        add_makespan_rows,
+        add_prera_span,
+        add_postra_fusion,
+    ]);
+    solve_milp(milp_var, milp_obj, milp_row, milp_coeff, 64, milp_sol);
+    run_once([emit_rank_barrier, emit_rank_singleton, emit_rank_sched])
+}

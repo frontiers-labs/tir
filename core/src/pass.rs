@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use graphlog_core::{ExternRegistry, Program, vm};
 use linkme::distributed_slice;
 
@@ -252,42 +255,128 @@ impl PassTarget {
     }
 }
 
+/// Static scalar value seeded into a pass's Graphlog input relations by
+/// [`Pass::schedule`], without touching live IR [`Context`].
+#[derive(Clone, Debug)]
+pub enum SeedVal {
+    Nat(u32),
+    Int(i64),
+    Bool(bool),
+    Kind(NativeIdentity),
+    Str(&'static str),
+}
+
+/// Static input row seeded into a pass's Graphlog table before execution.
+#[derive(Clone, Debug)]
+pub struct SeedRow {
+    pub ctor_suffix: &'static str,
+    pub keys: Vec<SeedVal>,
+    pub out: Option<SeedVal>,
+}
+
+impl SeedRow {
+    pub fn rel(ctor_suffix: &'static str, keys: Vec<SeedVal>) -> Self {
+        Self {
+            ctor_suffix,
+            keys,
+            out: None,
+        }
+    }
+}
+
 /// A compiled Graphlog pass ready for [`PassManager`] execution.
 pub struct CompiledPass {
-    program: Option<Program>,
+    bitcode: Option<&'static [u8]>,
+    program: Option<Arc<Program>>,
     args: Vec<u32>,
-    externs: ExternRegistry,
+    externs: Option<ExternRegistry>,
     extern_kinds: Vec<NativeIdentity>,
-    backend: Option<std::sync::Arc<crate::backend_commit::BackendPassConfig>>,
+    seeds: Vec<SeedRow>,
+    pre_stages: Vec<CompiledPass>,
+    requires_nodes_regions: bool,
+    requires_op_kind: Option<NativeIdentity>,
+    single_round: bool,
+}
+
+type BoundBitcodeCache = Mutex<HashMap<(usize, usize, Vec<u32>), Arc<Program>>>;
+
+fn cached_bound_bitcode(bytes: &'static [u8], slots: &[u32]) -> Result<Arc<Program>, PassError> {
+    static CACHE: OnceLock<BoundBitcodeCache> = OnceLock::new();
+    let key = (bytes.as_ptr() as usize, bytes.len(), slots.to_vec());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(prog) = cache.lock().unwrap().get(&key).cloned() {
+        return Ok(prog);
+    }
+    let mut prog = Program::from_bytes_unchecked(bytes)
+        .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+    if !slots.is_empty() {
+        prog.bind_extern_slots(slots)
+            .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+    }
+    let arc = Arc::new(prog);
+    cache.lock().unwrap().insert(key, Arc::clone(&arc));
+    Ok(arc)
 }
 
 impl CompiledPass {
     /// No-op pass.
     pub fn empty() -> Self {
         Self {
+            bitcode: None,
             program: None,
             args: Vec::new(),
-            externs: ExternRegistry::new(),
+            externs: None,
             extern_kinds: Vec::new(),
-            backend: None,
+            seeds: Vec::new(),
+            pre_stages: Vec::new(),
+            requires_nodes_regions: false,
+            requires_op_kind: None,
+            single_round: false,
         }
     }
 
-    /// Build from decoded `GLOG` v1 bitcode with default builtin exec externs.
-    pub fn from_bitcode(bytes: &[u8], args: Vec<u32>) -> Result<Self, PassError> {
-        let program =
-            Program::from_bytes(bytes).map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+    /// Build from static compile-time `GLOG` v1 bitcode with default builtin exec externs.
+    pub fn from_bitcode(bytes: &'static [u8], args: Vec<u32>) -> Result<Self, PassError> {
         Ok(Self {
-            program: Some(program),
+            bitcode: Some(bytes),
+            program: None,
             args,
-            externs: default_builtin_externs(),
+            externs: None,
             extern_kinds: Vec::new(),
-            backend: None,
+            seeds: Vec::new(),
+            pre_stages: Vec::new(),
+            requires_nodes_regions: false,
+            requires_op_kind: None,
+            single_round: false,
         })
     }
 
+    /// Skip decoding and executing this pass when `Context` has no `Nodes`-mode regions.
+    pub fn requires_nodes_regions(mut self) -> Self {
+        self.requires_nodes_regions = true;
+        self
+    }
+
+    /// Skip decoding and executing this pass when `Context` has no live operations of `kind`.
+    pub fn requires_op_kind(mut self, kind: NativeIdentity) -> Self {
+        self.requires_op_kind = Some(kind);
+        self
+    }
+
+    /// Restrict relational execution to a single round even if iterative commit relations fire.
+    pub fn single_round(mut self) -> Self {
+        self.single_round = true;
+        self
+    }
+
+    /// Attach a declarative pre-stage to execute before this program.
+    pub fn with_pre_stage(mut self, stage: CompiledPass) -> Self {
+        self.pre_stages.push(stage);
+        self
+    }
+
     pub fn with_externs(mut self, externs: ExternRegistry) -> Self {
-        self.externs = externs;
+        self.externs = Some(externs);
         self
     }
 
@@ -298,50 +387,135 @@ impl CompiledPass {
         self
     }
 
+    /// Append a static input row for a pass-declared relation (`ctor_suffix`).
+    pub fn seed(mut self, ctor_suffix: &'static str, keys: impl Into<Vec<SeedVal>>) -> Self {
+        self.seeds.push(SeedRow {
+            ctor_suffix,
+            keys: keys.into(),
+            out: None,
+        });
+        self
+    }
+
+    /// Append a static input row for a pass-declared functional relation.
+    pub fn seed_fn(
+        mut self,
+        ctor_suffix: &'static str,
+        keys: impl Into<Vec<SeedVal>>,
+        out: SeedVal,
+    ) -> Self {
+        self.seeds.push(SeedRow {
+            ctor_suffix,
+            keys: keys.into(),
+            out: Some(out),
+        });
+        self
+    }
+
+    /// Append static input rows for pass-declared relations.
+    pub fn with_seeds(mut self, mut seeds: Vec<SeedRow>) -> Self {
+        self.seeds.append(&mut seeds);
+        self
+    }
+
+    pub fn seeds(&self) -> &[SeedRow] {
+        &self.seeds
+    }
+
     pub(crate) fn bind_kinds(&mut self, context: &Context) -> Result<(), PassError> {
-        if !self.extern_kinds.is_empty()
-            && let Some(prog) = self.program.as_mut()
+        if let Some(bytes) = self.bitcode
+            && self.program.is_none()
         {
             let slots: Vec<u32> = self
                 .extern_kinds
                 .iter()
                 .map(|&k| context.intern_kind(k))
                 .collect();
-            prog.bind_extern_slots(&slots)
-                .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
+            self.program = Some(cached_bound_bitcode(bytes, &slots)?);
         }
         Ok(())
     }
 
-    pub(crate) fn with_backend(
-        mut self,
-        backend: std::sync::Arc<crate::backend_commit::BackendPassConfig>,
-    ) -> Self {
-        self.backend = Some(backend);
-        self
+    pub fn program(&self) -> Option<&Program> {
+        self.program.as_deref()
     }
 
-    pub fn program(&self) -> Option<&Program> {
+    pub(crate) fn program_arc(&self) -> Option<&Arc<Program>> {
         self.program.as_ref()
     }
 
     pub fn externs(&self) -> &ExternRegistry {
-        &self.externs
+        match &self.externs {
+            Some(e) => e,
+            None => default_builtin_externs(),
+        }
     }
 
     /// Execute this compiled Graphlog program on an instantiated database.
     pub fn execute_isolated(
         &self,
     ) -> Result<Option<(graphlog_core::Database, vm::VmResult)>, PassError> {
-        let Some(prog) = &self.program else {
+        let decoded;
+        let prog = if let Some(p) = self.program() {
+            p
+        } else if let Some(bytes) = self.bitcode {
+            decoded = cached_bound_bitcode(bytes, &[])?;
+            &decoded
+        } else {
             return Ok(None);
         };
-        let mut db = vm::instantiate(prog, &self.externs)
+        let mut db = vm::instantiate(prog, self.externs())
             .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
         let res = vm::execute(&mut db, prog, &self.args)
             .map_err(|e| PassError::InvalidRuleSet(e.to_string()))?;
         Ok(Some((db, res)))
     }
+}
+
+fn execute_compiled_pass(
+    context: &Context,
+    root: OpId,
+    compiled: &mut CompiledPass,
+) -> Result<(), PassError> {
+    if compiled.requires_nodes_regions && !context.view().has_nodes_regions() {
+        return Ok(());
+    }
+    if let Some(kind) = compiled.requires_op_kind
+        && !context.has_op_of_kind(kind)
+    {
+        return Ok(());
+    }
+    for pre in &mut compiled.pre_stages {
+        execute_compiled_pass(context, root, pre)?;
+    }
+    if let Some(bytes) = compiled.bitcode
+        && compiled.program.is_none()
+    {
+        crate::vm_exec::execute_bitcode_program(
+            context,
+            root,
+            bytes,
+            &compiled.extern_kinds,
+            &compiled.args,
+            compiled.externs(),
+            &compiled.seeds,
+            compiled.single_round,
+        )?;
+    } else {
+        compiled.bind_kinds(context)?;
+        if let Some(prog) = compiled.program_arc() {
+            crate::vm_exec::execute_program(
+                context,
+                root,
+                prog,
+                &compiled.args,
+                compiled.externs(),
+                &compiled.seeds,
+                compiled.single_round,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub trait Pass: Send {
@@ -354,26 +528,6 @@ pub trait Pass: Send {
     /// Build the compiled Graphlog program for `root`, or return `CompiledPass::empty()`.
     fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
         Ok(CompiledPass::empty())
-    }
-
-    /// Execute this pass against `context` rooted at `root`.
-    ///
-    /// Default implementation schedules the pass into a compiled Graphlog
-    /// program and executes it through the pass-agnostic VM runtime.
-    fn run_on(&self, context: &Context, root: OpId) -> Result<(), PassError> {
-        let mut compiled = self.schedule(root)?;
-        compiled.bind_kinds(context)?;
-        let Some(prog) = compiled.program() else {
-            return Ok(());
-        };
-        crate::vm_exec::execute_program(
-            context,
-            root,
-            prog,
-            &compiled.args,
-            &compiled.externs,
-            compiled.backend.as_deref(),
-        )
     }
 }
 
@@ -454,7 +608,17 @@ impl PassManager {
                             });
                         }
                     }
-                    pass.run_on(context, root)?;
+                    let trace = std::env::var_os("TIR_TRACE_PASSES").is_some();
+                    let t0 = trace.then(std::time::Instant::now);
+                    let mut compiled = pass.schedule(root)?;
+                    execute_compiled_pass(context, root, &mut compiled)?;
+                    if let Some(t0) = t0 {
+                        eprintln!(
+                            "  pass {:24} {:7.3} ms",
+                            pass.name(),
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
                 }
                 PipelineStep::Nest(target_kind, pipeline) => {
                     for id in crate::analysis::subtree_ops(context, &[root]) {
@@ -484,70 +648,72 @@ impl PassManager {
 
 pub fn report_pass_timing(_wall: std::time::Duration) {}
 
-fn default_builtin_externs() -> ExternRegistry {
-    use std::sync::Arc;
-    let mut externs = ExternRegistry::new();
-    externs.register(
-        "builtin.constant::exec",
-        Arc::new(|_tbl, args| args.first().copied()),
-    );
-    externs.register(
-        "builtin.addi::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a.wrapping_add(b))
-        }),
-    );
-    externs.register(
-        "builtin.subi::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a.wrapping_sub(b))
-        }),
-    );
-    externs.register(
-        "builtin.muli::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a.wrapping_mul(b))
-        }),
-    );
-    externs.register(
-        "builtin.andi::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a & b)
-        }),
-    );
-    externs.register(
-        "builtin.ori::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a | b)
-        }),
-    );
-    externs.register(
-        "builtin.xori::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a ^ b)
-        }),
-    );
-    externs.register(
-        "builtin.shli::exec",
-        Arc::new(|tbl, args| {
-            let a = tbl.resolve_int(*args.first()?)?;
-            let b = tbl.resolve_int(*args.get(1)?)?;
-            tbl.lookup_int(a.wrapping_shl(b as u32))
-        }),
-    );
-    externs.register("ptr.load::exec", Arc::new(|_tbl, _args| None));
-    externs.register("ptr.store::exec", Arc::new(|_tbl, _args| None));
-    externs
+fn default_builtin_externs() -> &'static ExternRegistry {
+    static EXTERNS: OnceLock<ExternRegistry> = OnceLock::new();
+    EXTERNS.get_or_init(|| {
+        let mut externs = ExternRegistry::new();
+        externs.register(
+            "builtin.constant::exec",
+            Arc::new(|_tbl, args| args.first().copied()),
+        );
+        externs.register(
+            "builtin.addi::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a.wrapping_add(b))
+            }),
+        );
+        externs.register(
+            "builtin.subi::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a.wrapping_sub(b))
+            }),
+        );
+        externs.register(
+            "builtin.muli::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a.wrapping_mul(b))
+            }),
+        );
+        externs.register(
+            "builtin.andi::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a & b)
+            }),
+        );
+        externs.register(
+            "builtin.ori::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a | b)
+            }),
+        );
+        externs.register(
+            "builtin.xori::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a ^ b)
+            }),
+        );
+        externs.register(
+            "builtin.shli::exec",
+            Arc::new(|tbl, args| {
+                let a = tbl.resolve_int(*args.first()?)?;
+                let b = tbl.resolve_int(*args.get(1)?)?;
+                tbl.lookup_int(a.wrapping_shl(b as u32))
+            }),
+        );
+        externs.register("ptr.load::exec", Arc::new(|_tbl, _args| None));
+        externs.register("ptr.store::exec", Arc::new(|_tbl, _args| None));
+        externs
+    })
 }

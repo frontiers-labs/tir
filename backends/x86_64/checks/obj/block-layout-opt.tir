@@ -1,0 +1,35 @@
+// RUN: tir mc --march=x86_64 -O2 --filetype=asm %s | filecheck %s
+
+// At -O2, MachineBlockLayoutPass places the loop body directly before the
+// header so the backedge falls through and the loop contains a single
+// conditional branch with fallthrough to the exit block.
+
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
+
+builtin.module({
+  %fn_count = func.func("count", !i64, {
+    ^bb0(%lb: !i64, %ub: !i64, %st: !i64, %init: !i64):
+    %c = builtin.constant(5) : !i64
+    cfg.br(#cfg.target(^bb1, [%lb, %init]))
+  ^bb1(%i: !i64, %acc: !i64):
+    %cond = builtin.cmpi(%i, %ub, #builtin.int_pred("slt")) : !i1
+    cfg.cond_br(%cond, #cfg.target(^bb2, []), #cfg.target(^bb3, []))
+  ^bb2:
+    %n = builtin.addi(%acc, %c, none, none) : !i64
+    %ni = builtin.addi(%i, %st, none, none) : !i64
+    cfg.br(#cfg.target(^bb1, [%ni, %n]))
+  ^bb3:
+    func.return(some(%acc), [])
+  }) : !fn<(!i64, !i64, !i64, !i64) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
+
+// CHECK-LABEL: count:
+// CHECK: jmp .L[[HEAD:[0-9]+]]
+// CHECK-NEXT: .L[[BODY:[0-9]+]]:
+// CHECK-NOT: jmp
+// CHECK: .L[[HEAD]]:
+// CHECK-NEXT: cmp {{.*}}, {{.*}}
+// CHECK-NEXT: jl .L[[BODY]]
+// CHECK-NEXT: .L[[EXIT:[0-9]+]]:
+// CHECK: ret

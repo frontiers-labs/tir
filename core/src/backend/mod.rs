@@ -2,6 +2,7 @@ use tir::expr::ExprView;
 use tir::helpers::dialect;
 
 pub mod abi;
+mod abi_stack_pass;
 pub mod asm_desc;
 pub mod asm_syntax;
 pub mod binary;
@@ -10,7 +11,6 @@ pub mod dependence;
 pub mod exec;
 pub mod isel;
 mod lexer;
-pub mod lower;
 pub mod operand;
 mod operations;
 mod parser;
@@ -20,6 +20,7 @@ mod printer;
 pub mod regalloc;
 mod registers;
 pub mod sched;
+mod sched_pass;
 pub mod shuffle_order;
 pub mod target;
 mod target_boilerplate;
@@ -32,6 +33,7 @@ pub use target::{
 };
 pub use target_boilerplate::{apply_mattr, normalize_name};
 
+pub(crate) use registers::execution_phys_regs_into;
 pub use registers::{
     ASSIGNMENT_KEY, CLOBBERS_KEY, ImplicitReg, OpRegs, PHYS_REG_TERM, PINS_KEY, PhysReg,
     REG_ASSIGN_TERM, RegAssignment, RegClassType, RegRole, SLOT_PIN_TERM, SPILL_SLOT_TERM,
@@ -40,8 +42,10 @@ pub use registers::{
     value_class,
 };
 
+pub use abi_stack_pass::{AbiLowerPass, StackLowerPass};
 pub use block_layout::MachineBlockLayoutPass;
 pub use dependence::{Dependences, verify_block_order};
+pub use sched_pass::{InstructionSchedulePass, SchedMode};
 pub use shuffle_order::ShuffleMachineOrderPass;
 pub use verify::verify_machine_ir;
 
@@ -547,9 +551,10 @@ pub fn parse_machine_op<T: tir::Operation>(
 /// chain, a merge of several, or the re-naming of a merge. They carry the
 /// mid-end's memory order into machine IR and assemble to nothing.
 pub fn names_memory_state(op: &tir::OpHandle) -> bool {
-    op.is::<tir::state::EntryStateOp>()
-        || op.is::<tir::state::JoinOp>()
-        || op.is::<tir::state::SplitOp>()
+    let kind = op.kind();
+    kind == <tir::state::EntryStateOp as tir::Operation>::native_identity()
+        || kind == <tir::state::JoinOp as tir::Operation>::native_identity()
+        || kind == <tir::state::SplitOp as tir::Operation>::native_identity()
 }
 
 /// Print a virtual branch/terminator op for debugging.
@@ -600,16 +605,29 @@ pub(crate) fn fallthrough_branch(
     block: tir::BlockId,
     next: tir::BlockId,
 ) -> Option<tir::OpId> {
-    for op_id in context.get_block(block).op_ids().into_iter().rev() {
+    let op_ids = context.get_block(block).op_ids();
+    fallthrough_branch_in(context, &op_ids, next)
+}
+
+pub(crate) fn fallthrough_branch_in(
+    context: &tir::Context,
+    op_ids: &[tir::OpId],
+    next: tir::BlockId,
+) -> Option<tir::OpId> {
+    for &op_id in op_ids.iter().rev() {
         let op = context.get_op(op_id);
         match asm_item(&op) {
             AsmItem::Skip => continue,
             AsmItem::Instruction => {
                 let instruction = op.clone().as_interface::<dyn MachineInstruction>()?;
+                let info = instruction.info();
+                if info.control_flow != ControlFlow::Unconditional
+                    || info.effects != MemoryEffects::NONE
+                {
+                    return None;
+                }
                 let registers = execution_regs(&op);
-                return (instruction.info().control_flow == ControlFlow::Unconditional
-                    && instruction.info().effects == MemoryEffects::NONE
-                    && registers.defs.is_empty()
+                return (registers.defs.is_empty()
                     && registers.phys_defs.is_empty()
                     && branch_successors(op.as_dyn_op().as_ref()) == [next])
                 .then_some(op_id);
@@ -652,30 +670,43 @@ pub enum AsmItem {
 }
 
 pub fn asm_item(op: &tir::OpHandle) -> AsmItem {
-    if op.is::<crate::builtin::ModuleEndOp>()
-        || op.is::<SectionEndOp>()
-        || op.is::<SymbolEndOp>()
-        || op.is::<BlockEndOp>()
-        || names_memory_state(op)
-        || op.is::<crate::func::DeclareOp>()
-        || op.is::<crate::builtin::TypeDefOp>()
-        || op
-            .clone()
-            .as_op::<crate::builtin::GlobalOp>()
-            .is_some_and(|global| global.is_external())
+    let kind = op.kind();
+    if kind == <crate::builtin::ModuleEndOp as tir::Operation>::native_identity()
+        || kind == <SectionEndOp as tir::Operation>::native_identity()
+        || kind == <SymbolEndOp as tir::Operation>::native_identity()
+        || kind == <BlockEndOp as tir::Operation>::native_identity()
+        || kind == <tir::state::EntryStateOp as tir::Operation>::native_identity()
+        || kind == <tir::state::JoinOp as tir::Operation>::native_identity()
+        || kind == <tir::state::SplitOp as tir::Operation>::native_identity()
+        || kind == <crate::func::DeclareOp as tir::Operation>::native_identity()
+        || kind == <crate::builtin::TypeDefOp as tir::Operation>::native_identity()
     {
         return AsmItem::Skip;
     }
-    if let Some(section) = op.clone().as_op::<SectionOp>() {
+    if kind == <crate::builtin::GlobalOp as tir::Operation>::native_identity() {
+        if op
+            .clone()
+            .as_op::<crate::builtin::GlobalOp>()
+            .is_some_and(|global| global.is_external())
+        {
+            return AsmItem::Skip;
+        }
+        return AsmItem::Instruction;
+    }
+    if kind == <SectionOp as tir::Operation>::native_identity()
+        && let Some(section) = op.clone().as_op::<SectionOp>()
+    {
         return AsmItem::Section(section);
     }
-    if op.is::<SymbolOp>() {
+    if kind == <SymbolOp as tir::Operation>::native_identity()
+        || kind == <crate::func::FuncOp as tir::Operation>::native_identity()
+    {
         return AsmItem::Symbol;
     }
-    if op.is::<LiteralOp>() {
+    if kind == <LiteralOp as tir::Operation>::native_identity() {
         return AsmItem::Literal;
     }
-    if op.is::<DataRelocOp>() {
+    if kind == <DataRelocOp as tir::Operation>::native_identity() {
         return AsmItem::DataReloc;
     }
     AsmItem::Instruction

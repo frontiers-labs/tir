@@ -103,15 +103,36 @@ impl TermCtors {
 }
 
 /// Companion O(1) Rust lookup caches synchronized with the `Table` partitions.
-#[derive(Default)]
 pub(super) struct TermCache {
-    pub ctors_by_name: HashMap<(&'static str, &'static str), TypeCtorId>,
+    pub ctors_by_name: HashMap<(&'static str, &'static str), TypeCtorId, tir_adt::FxBuildHasher>,
     pub declarations: Vec<Declaration>,
     pub term_rows: Vec<(TypeCtorId, u32)>,
-    pub sym_by_text: HashMap<String, Sym>,
+    pub sym_by_text: HashMap<String, Sym, tir_adt::FxBuildHasher>,
     pub sym_texts: Vec<String>,
-    pub sym_by_entity: HashMap<Name, Sym>,
-    pub arg_decode: HashMap<u32, TypeArg>,
+    pub sym_by_entity: HashMap<Name, Sym, tir_adt::FxBuildHasher>,
+    pub arg_decode: HashMap<u32, TypeArg, tir_adt::FxBuildHasher>,
+    pub ints: [Option<TypeId>; 129],
+    pub f32_ty: Option<TypeId>,
+    pub f64_ty: Option<TypeId>,
+    pub nullary_by_ctor: HashMap<TypeCtorId, TypeId, tir_adt::FxBuildHasher>,
+}
+
+impl Default for TermCache {
+    fn default() -> Self {
+        Self {
+            ctors_by_name: HashMap::default(),
+            declarations: Vec::new(),
+            term_rows: Vec::new(),
+            sym_by_text: HashMap::default(),
+            sym_texts: Vec::new(),
+            sym_by_entity: HashMap::default(),
+            arg_decode: HashMap::default(),
+            ints: [None; 129],
+            f32_ty: None,
+            f64_ty: None,
+            nullary_by_ctor: HashMap::default(),
+        }
+    }
 }
 
 impl TermCtors {

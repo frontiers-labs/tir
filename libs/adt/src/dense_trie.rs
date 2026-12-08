@@ -322,6 +322,13 @@ impl DenseTrie {
     }
 
     /// [`DenseTrie::rebuild`] after the table grew by the rows from `appended`
+    /// The last sorted column (for row-id-tagged tries, the row IDs).
+    #[inline]
+    pub fn last_column(&self) -> &[u32] {
+        &self.columns[self.columns.len() - 1][..self.rows]
+    }
+
+    /// Update the trie after rows starting at `appended` were tacked
     /// on and some of its rows died, merging the new rows in instead of
     /// sorting every row again when they are few. Each row's last cell must be its row id, its
     /// index in `columns`, as the rows already in the trie are checked
@@ -332,7 +339,22 @@ impl DenseTrie {
     /// If `columns` is not as many columns as the trie's, of one length at
     /// least `appended`, or an appended row's last cell is not its row id.
     pub fn merge(&mut self, columns: &[&[u32]], appended: usize, live: impl Fn(usize) -> bool) {
+        self.merge_with_dead_hint(columns, appended, true, live);
+    }
+
+    /// Like [`DenseTrie::merge`], but skips the dead-row compaction pass when `has_dead` is false.
+    pub fn merge_with_dead_hint(
+        &mut self,
+        columns: &[&[u32]],
+        appended: usize,
+        has_dead: bool,
+        live: impl Fn(usize) -> bool,
+    ) {
         assert_eq!(columns.len(), self.columns.len(), "the trie's columns");
+        let total_len = columns[0].len();
+        if !has_dead && total_len == appended {
+            return;
+        }
         let ids = columns.last().expect("a trie has a first column");
         assert!(
             ids[appended..]
@@ -344,34 +366,48 @@ impl DenseTrie {
         // Merging moves every old row once more, which pays only while the
         // new rows are few: past an eighth of the old ones, the egglog
         // benches ran faster rebuilding.
-        if columns[0].len() - appended > appended / 8 {
+        if total_len - appended > appended / 8 {
             return self.rebuild(columns, live);
         }
-        let added: Vec<&[u32]> = columns.iter().map(|column| &column[appended..]).collect();
-        let added = Self::build(&added, |row| live(appended + row));
-        let kept = dispatch!(Level::new(), simd => self.drop_dead(simd, &live));
-        // From the back, each new row goes after the old rows not above it,
-        // and the old rows past it move up by the new rows still to place.
+        let kept = if has_dead {
+            dispatch!(Level::new(), simd => self.drop_dead(simd, &live))
+        } else {
+            self.rows
+        };
+        let added_raw = total_len - appended;
+        if added_raw == 0 {
+            for column in &mut self.columns {
+                column.resize(kept + WINDOW, 0);
+                column[kept..].fill(0);
+            }
+            self.rows = kept;
+            self.index_first();
+            return;
+        }
+        let added_slices: Vec<&[u32]> = columns.iter().map(|column| &column[appended..]).collect();
+        let added = Self::build(&added_slices, |row| live(appended + row));
         let rows = kept + added.rows;
         for column in &mut self.columns {
             column.resize(rows + WINDOW, 0);
         }
-        let mut end = kept;
-        for new in (0..added.rows).rev() {
-            let (mut at, mut above) = (0, end);
-            while at < above {
-                let old = (at + above) / 2;
-                if key(&self.columns, old).le(key(&added.columns, new)) {
-                    at = old + 1;
+        if added.rows > 0 {
+            let mut i = kept;
+            let mut j = added.rows;
+            let mut dst = rows;
+            while j > 0 {
+                dst -= 1;
+                if i > 0 && key(&added.columns, j - 1).lt(key(&self.columns, i - 1)) {
+                    i -= 1;
+                    for column in &mut self.columns {
+                        column[dst] = column[i];
+                    }
                 } else {
-                    above = old;
+                    j -= 1;
+                    for (column, add_col) in self.columns.iter_mut().zip(&added.columns) {
+                        column[dst] = add_col[j];
+                    }
                 }
             }
-            for (column, added) in self.columns.iter_mut().zip(&added.columns) {
-                column.copy_within(at..end, at + new + 1);
-                column[at + new] = added[new];
-            }
-            end = at;
         }
         for column in &mut self.columns {
             column[rows..].fill(0);
@@ -463,6 +499,32 @@ impl DenseTrie {
             [first] => {
                 for (range, &value) in out.iter_mut().zip(*first) {
                     *range = self.sparse_range(value);
+                }
+            }
+            _ if out.len() <= 8 => {
+                let first = prefixes[0];
+                let rest = &prefixes[1..];
+                for (i, range) in out.iter_mut().enumerate() {
+                    let mut r = if self.values.is_empty() {
+                        self.dense_range(first[i])
+                    } else {
+                        self.sparse_range(first[i])
+                    };
+                    for (lvl, pcol) in rest.iter().enumerate() {
+                        if r.start >= r.end {
+                            break;
+                        }
+                        let col = &self.columns[lvl + 1][r.start as usize..r.end as usize];
+                        let target = pcol[i];
+                        let lo = col.partition_point(|&x| x < target);
+                        let mut hi = lo;
+                        while hi < col.len() && col[hi] == target {
+                            hi += 1;
+                        }
+                        let base = r.start;
+                        r = (base + lo as u32)..(base + hi as u32);
+                    }
+                    *range = r;
                 }
             }
             _ => {

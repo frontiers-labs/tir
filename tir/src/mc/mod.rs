@@ -5,7 +5,10 @@ use std::{error::Error, ffi::OsString};
 
 use clap::{Args, ValueEnum};
 use tir::backend::binary::{ObjectEmission, render_ascii, write_elf};
-use tir::backend::pipeline::{Oracles, StopAfter, build_pipeline, lower_and_emit, structure};
+use tir::backend::pipeline::{
+    BackendOptLevel, Oracles, StopAfter, build_pipeline_with_opt, lower_and_emit_with_opt,
+    structure,
+};
 use tir::{Context, IRFormatter, Operation};
 
 use crate::common::{InputKind, TargetArgs, parse_module, read_input, resolve_kind};
@@ -30,6 +33,9 @@ pub struct ToolArgs {
     /// behavior is a dependence the machine form does not carry.
     #[arg(long)]
     shuffle_machine_order: bool,
+    /// Backend optimization level (0 = off, 1 = post-RA sched + layout, 2 = pre-RA + post-RA + layout)
+    #[arg(short = 'O', long = "opt-level", default_value_t = 0)]
+    opt_level: u8,
     /// Output path; `-` writes to stdout.
     #[arg(short = 'o', default_value = "-")]
     output: OsString,
@@ -120,6 +126,11 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
     let oracles = Oracles {
         shuffle_machine_order: args.shuffle_machine_order,
     };
+    let backend_opt = match args.opt_level {
+        0 => BackendOptLevel::O0,
+        1 => BackendOptLevel::O1,
+        _ => BackendOptLevel::O2,
+    };
     let stop_after = match (args.stage, args.filetype) {
         (Some(Stage::ISel), _) => StopAfter::ISel,
         (Some(Stage::RegAlloc), _) | (None, None) => StopAfter::RegAlloc,
@@ -147,7 +158,8 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
         };
 
     if needs_lowering && !per_symbol {
-        let mut pm = build_pipeline(target.as_ref(), &context, stop_after, oracles);
+        let mut pm =
+            build_pipeline_with_opt(target.as_ref(), &context, stop_after, backend_opt, oracles);
         pm.run(&context, module.id())
             .map_err(|e| format!("pass pipeline failed: {e}"))?;
     }
@@ -157,11 +169,12 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
         Some(FileType::Asm) if per_symbol => {
             let printer = tir::backend::AsmPrinter::new();
             let mut rendered = String::new();
-            lower_and_emit(
+            lower_and_emit_with_opt(
                 target.as_ref(),
                 &context,
                 &module,
                 select_for_emission(),
+                backend_opt,
                 oracles,
                 |context, op| {
                     printer
@@ -190,11 +203,12 @@ pub fn run(args: ToolArgs) -> Result<(), Box<dyn Error>> {
             let writer = tir::backend::binary::BinaryWriter::new();
             let obj = if per_symbol {
                 let mut emission = ObjectEmission::default();
-                lower_and_emit(
+                lower_and_emit_with_opt(
                     target.as_ref(),
                     &context,
                     &module,
                     select_for_emission(),
+                    backend_opt,
                     oracles,
                     |context, op| {
                         writer

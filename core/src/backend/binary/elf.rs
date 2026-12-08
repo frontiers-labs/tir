@@ -66,14 +66,14 @@ struct Section {
 
 struct StrTab {
     data: Vec<u8>,
-    offsets: HashMap<String, u32>,
+    offsets: HashMap<String, u32, tir_adt::FxBuildHasher>,
 }
 
 impl StrTab {
     fn new() -> Self {
         Self {
             data: vec![0],
-            offsets: HashMap::new(),
+            offsets: HashMap::default(),
         }
     }
 
@@ -147,12 +147,12 @@ pub fn write_elf(obj: &ObjectFile, fmt: &ObjectFormatInfo) -> Vec<u8> {
     let mut sym_order: Vec<&ObjSymbol> = obj.symbols.iter().collect();
     sym_order.sort_by_key(|s| matches!(s.binding, SymBinding::Global));
     let undefined: Vec<ObjSymbol> = {
-        let mut seen: Vec<&str> = sym_order.iter().map(|s| s.name.as_str()).collect();
+        let mut seen: std::collections::HashSet<&str, tir_adt::FxBuildHasher> =
+            sym_order.iter().map(|s| s.name.as_str()).collect();
         let mut undef = Vec::new();
         for section in &obj.sections {
             for reloc in &section.relocs {
-                if !seen.contains(&reloc.symbol.as_str()) {
-                    seen.push(&reloc.symbol);
+                if seen.insert(reloc.symbol.as_str()) {
                     undef.push(ObjSymbol {
                         name: reloc.symbol.clone(),
                         section: None,
@@ -173,7 +173,7 @@ pub fn write_elf(obj: &ObjectFile, fmt: &ObjectFormatInfo) -> Vec<u8> {
         .count() as u32;
 
     let all_syms: Vec<&ObjSymbol> = sym_order.iter().copied().chain(undefined.iter()).collect();
-    let mut sym_index: HashMap<&str, u32> = HashMap::new();
+    let mut sym_index: HashMap<&str, u32, tir_adt::FxBuildHasher> = HashMap::default();
     let mut symtab_data = Vec::new();
     {
         let mut enc = Enc {

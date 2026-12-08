@@ -14,6 +14,7 @@ tir-adt.workspace = true
 xshell = "0.2.7"
 libtest-mimic = "0.8"
 tir-lit.workspace = true
+tir-autotune.workspace = true
 tir-symbolic.workspace = true
 tir-verify = { path = "../verify" }
 tmdl.workspace = true

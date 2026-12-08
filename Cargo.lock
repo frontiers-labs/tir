@@ -2051,6 +2051,10 @@ name = "tir-arrange"
 version = "0.1.0"
 
 [[package]]
+name = "tir-autotune"
+version = "0.1.0"
+
+[[package]]
 name = "tir-bench"
 version = "0.1.0"
 dependencies = [
@@ -2162,6 +2166,7 @@ version = "0.1.0"
 dependencies = [
  "logos",
  "tir",
+ "tir-adt",
 ]
 
 [[package]]
@@ -2591,6 +2596,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tir-adt",
+ "tir-autotune",
  "tir-lit",
  "tir-symbolic",
  "tir-verify",

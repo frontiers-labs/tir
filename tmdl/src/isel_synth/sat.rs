@@ -26,6 +26,8 @@ struct FixedPair {
     use_idx: usize,
     out_cls: String,
     out_dom: Domain,
+    in_reg_idx: u16,
+    out_reg_idx: u16,
     sem: Sem,
     cost: u64,
     features: Vec<Vec<String>>,
@@ -216,7 +218,7 @@ fn synthesize_for_source(
     let src_op = format!("{d}.{n}");
     let pred = attr.as_ref().map(|(_, v)| v.clone());
     let src_width = match src_op.as_str() {
-        "builtin.cmpi" | "fp.cmp" => args.first().and_then(|a| a.res_dom().bit_width()),
+        "builtin.cmpi" | "ptr.cmp" | "fp.cmp" => args.first().and_then(|a| a.res_dom().bit_width()),
         "cfg.br" | "cfg.cond_br" | "vector.add" | "vector.sub" | "vector.mul" => None,
         _ => res_dom.bit_width(),
     };
@@ -228,9 +230,8 @@ fn synthesize_for_source(
         _ => None,
     };
     let src_domain = match src_op.as_str() {
-        "ptr.load" | "ptr.store" | "vector.add" | "vector.sub" | "vector.mul" => {
-            domain_for_rule(*res_dom)
-        }
+        "ptr.load" | "ptr.store" | "builtin.bitcast" | "vector.add" | "vector.sub"
+        | "vector.mul" => domain_for_rule(*res_dom),
         _ => None,
     };
     let ctx = SynthCtx {
@@ -246,12 +247,16 @@ fn synthesize_for_source(
 
     match &src.sem {
         Sem::ConstParam(w) => synth_constant(&ctx, *w, out),
+        Sem::Const(0, w) => synth_constant(&ctx, *w, out),
         Sem::Load(_, bytes, dom) => synth_load(&ctx, *bytes, *dom, out),
         Sem::Store(_, bytes, _) => synth_store(&ctx, *bytes, *res_dom, out),
         Sem::Jump => synth_jump(&ctx, out),
         Sem::Branch(cond) => synth_branch(&ctx, cond, args, flag_pairs, out),
         Sem::Op(sk, sargs) if matches!(sk.as_str(), "SExt" | "ZExt" | "Trunc") => {
             synth_ext_trunc(&ctx, sk, sargs, *res_dom, out);
+        }
+        Sem::Op(sk, sargs) if sk == "Bitcast" => {
+            synth_bitcast(&ctx, sargs, *res_dom, out);
         }
         Sem::Op(sk, _)
             if matches!(
@@ -313,6 +318,7 @@ fn synth_constant(ctx: &SynthCtx<'_>, w: u32, out: &mut Vec<SynthesizedRule>) {
         }
         let eff = instr.eff_bits.or_else(|| res_dom.bit_width());
         let width_ok = eff == Some(w)
+            || (w == 1 && eff == Some(8))
             || (eff == Some(64)
                 && w <= 64
                 && ctx.isa.dialect == "riscv"
@@ -449,6 +455,8 @@ fn synth_int_binop(
             ext_rust: ctx.isa.instrs[fp.def_idx].rust_name.clone(),
             div_rust: ctx.isa.instrs[fp.use_idx].rust_name.clone(),
             res_class: fp.out_cls.clone(),
+            in_reg_idx: fp.in_reg_idx,
+            out_reg_idx: fp.out_reg_idx,
         };
         emit_for_clauses(out, fp.features.clone(), |features| {
             ctx.rule(features, fp.cost, action.clone())
@@ -667,6 +675,29 @@ fn synth_ext_trunc(
         if instr.uses.len() != 1 || !instr.imms.is_empty() || contains_load(sem) {
             continue;
         }
+        // Register-to-register narrowing move (`dst = src` on a narrower subview class,
+        // e.g. x86_64 `mov8`/`mov16`/`mov32`) implements `Trunc(src, dw)`.
+        if sk == "Trunc" && matches!(sem, Sem::Param(0, _)) {
+            let tgt_out_w = instr.eff_bits.or_else(|| tgt_dom.bit_width());
+            let want_w = if src_out_w == Some(1) {
+                Some(8)
+            } else {
+                src_out_w
+            };
+            if matches!(tgt_dom, Domain::Bits(_)) && tgt_out_w == want_w {
+                let action = RuleAction::Single {
+                    target_rust: instr.rust_name.clone(),
+                    res_class: Some(rc.clone()),
+                    swap: false,
+                    mask_narrow_const: false,
+                    vec_demands_max_bits: None,
+                };
+                emit_for_clauses(out, feature_clauses(instr), |features| {
+                    ctx.rule(features, instr.cost, action.clone())
+                });
+            }
+            continue;
+        }
         let Sem::Op(tk, targs) = sem else {
             continue;
         };
@@ -738,6 +769,56 @@ fn synth_ext_trunc(
             };
             emit_for_clauses(out, clauses, |features| {
                 ctx.rule(features, mc + ec, action.clone())
+            });
+        }
+    }
+}
+
+fn synth_bitcast(
+    ctx: &SynthCtx<'_>,
+    sargs: &[Sem],
+    res_dom: Domain,
+    out: &mut Vec<SynthesizedRule>,
+) {
+    let src_in_dom = match sargs.first() {
+        Some(Sem::Param(_, d)) => *d,
+        _ => return,
+    };
+    let want_fp_in = matches!(src_in_dom, Domain::Float(_));
+    let want_fp_out = matches!(res_dom, Domain::Float(_));
+    let want_w = res_dom.bit_width();
+    for instr in &ctx.isa.instrs {
+        let InstrEffect::Value(rc, tgt_dom, sem) = &instr.effect else {
+            continue;
+        };
+        if instr.uses.len() != 1 || !instr.imms.is_empty() || contains_load(sem) {
+            continue;
+        }
+        let Sem::Op(tk, targs) = unwrap_fp_wrap(sem) else {
+            continue;
+        };
+        if tk != "Bitcast" || targs.len() != 1 || extract_param_idx(&targs[0]).is_none() {
+            continue;
+        }
+        let tgt_in_dom = instr.uses[0].2;
+        let tgt_in_fp = matches!(tgt_in_dom, Domain::Float(_));
+        let tgt_out_fp = matches!(tgt_dom, Domain::Float(_));
+        let tgt_in_w = tgt_in_dom.bit_width();
+        let tgt_out_w = instr.eff_bits.or_else(|| tgt_dom.bit_width());
+        if tgt_in_fp == want_fp_in
+            && tgt_out_fp == want_fp_out
+            && tgt_in_w == want_w
+            && tgt_out_w == want_w
+        {
+            let action = RuleAction::Single {
+                target_rust: instr.rust_name.clone(),
+                res_class: Some(rc.clone()),
+                swap: false,
+                mask_narrow_const: false,
+                vec_demands_max_bits: None,
+            };
+            emit_for_clauses(out, feature_clauses(instr), |features| {
+                ctx.rule(features, instr.cost, action.clone())
             });
         }
     }
@@ -1810,7 +1891,18 @@ fn sem_matches_fixed_divrem(sk: &str, sem: &Sem) -> bool {
     false
 }
 
+fn sem_is_const_zero(sem: &Sem) -> bool {
+    match sem {
+        Sem::Const(0, _) => true,
+        Sem::Op(k, a) if matches!(k.as_str(), "ZExt" | "SExt" | "Trunc") && !a.is_empty() => {
+            sem_is_const_zero(&a[0])
+        }
+        _ => false,
+    }
+}
+
 fn compose_fixed_pairs(isa: &TargetIsa) -> Vec<FixedPair> {
+    let is_gpr = |cls: &str| -> bool { isa.rcs.get(cls).is_some_and(|rc| rc.is_gpr) };
     let mut out = Vec::new();
     for (di, d) in isa.instrs.iter().enumerate() {
         let InstrEffect::FixedDef(dcls, didx, dsem) = &d.effect else {
@@ -1819,25 +1911,45 @@ fn compose_fixed_pairs(isa: &TargetIsa) -> Vec<FixedPair> {
         if !d.imms.is_empty() {
             continue;
         }
+        let d_is_zero = sem_is_const_zero(dsem);
+        let d_gpr = is_gpr(dcls);
         let d_clauses = feature_clauses(d);
         for (ui, u) in isa.instrs.iter().enumerate() {
             let InstrEffect::GuardedFixedDef {
                 guard_reg,
                 guard_slot,
+                guard_rhs,
                 outputs,
-                ..
             } = &u.effect
             else {
                 continue;
             };
-            if dcls != &guard_reg.0 || *didx != guard_reg.1 || !u.imms.is_empty() {
+            if !u.imms.is_empty() || *didx != guard_reg.1 {
+                continue;
+            }
+            let same_class_or_file =
+                dcls == &guard_reg.0 || (d_is_zero && d_gpr && is_gpr(&guard_reg.0));
+            if !same_class_or_file {
+                continue;
+            }
+            // Match the guard condition: zero-fill pairs only with zero-guarded ops (divui/remui),
+            // sign-extension pairs only with sign-extended ops (divsi/remsi).
+            let guard_wants_zero = sem_is_const_zero(guard_rhs);
+            if d_is_zero != guard_wants_zero {
                 continue;
             }
             let features = intersect_feature_clauses(&d_clauses, &feature_clauses(u));
             if features.is_empty() {
                 continue;
             }
-            for (ocls, _oidx, odom, osem) in outputs {
+            // Find the non-guard fixed input register index (e.g. rax/eax = 0 on x86_64).
+            let in_reg_idx = u
+                .pin_uses
+                .iter()
+                .find(|(_, _, _, idx)| *idx != guard_reg.1)
+                .map(|(_, _, _, idx)| *idx)
+                .unwrap_or(0);
+            for (ocls, oidx, odom, osem) in outputs {
                 // Substitute the guarded slot with the FixedDef's semantic tree.
                 let subst = osem.subst_param(*guard_slot, dsem);
                 out.push(FixedPair {
@@ -1845,6 +1957,8 @@ fn compose_fixed_pairs(isa: &TargetIsa) -> Vec<FixedPair> {
                     use_idx: ui,
                     out_cls: ocls.clone(),
                     out_dom: *odom,
+                    in_reg_idx,
+                    out_reg_idx: *oidx,
                     sem: subst,
                     cost: d.cost + u.cost,
                     features: features.clone(),

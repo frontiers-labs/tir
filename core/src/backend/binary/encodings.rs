@@ -164,24 +164,81 @@ enum Operand {
 #[derive(Clone, Copy)]
 enum OperandSource<'a> {
     Op(&'a OpHandle),
+    OpFast {
+        op: &'a OpHandle,
+        ports: &'static [crate::ir_schema::PortDesc],
+        exprs: &'a [ExprId],
+    },
     Named(&'a Context, &'a [(&'static str, ExprId)]),
 }
 
 impl OperandSource<'_> {
     fn context(&self) -> &Context {
         match self {
-            Self::Op(op) => &op.context,
+            Self::Op(op) | Self::OpFast { op, .. } => &op.context,
             Self::Named(context, _) => context,
         }
     }
 
-    fn get(&self, name: &str) -> Option<ExprView> {
+    fn resolve_operand(&self, name: &str) -> Operand {
+        let ctx = self.context();
         match self {
-            Self::Op(op) => op.field_view(name),
-            Self::Named(context, operands) => operands
-                .iter()
-                .find(|(field, _)| *field == name)
-                .map(|(_, expr)| context.view().expr(*expr)),
+            Self::OpFast { op, ports, exprs } => {
+                if let Some(idx) = ports.iter().position(|p| p.name == name)
+                    && let Some(&expr) = exprs.get(idx)
+                {
+                    return operand_from_expr(ctx, expr);
+                }
+                match op.meta_view(name) {
+                    Some(ref view) => operand_from_view(ctx, view),
+                    None => Operand::Missing,
+                }
+            }
+            Self::Op(op) => match op.field_view(name) {
+                Some(ref view) => operand_from_view(ctx, view),
+                None => Operand::Missing,
+            },
+            Self::Named(_, operands) => match operands.iter().find(|(field, _)| *field == name) {
+                Some(&(_, expr)) => operand_from_expr(ctx, expr),
+                None => Operand::Missing,
+            },
+        }
+    }
+}
+
+fn operand_from_expr(ctx: &Context, expr: ExprId) -> Operand {
+    let ir = ctx.view();
+    if let Some((_, _, idx)) = ir.decode_phys_term_parts(expr, crate::backend::PHYS_REG_TERM)
+        && let Ok(index) = u16::try_from(idx)
+    {
+        return Operand::Known {
+            bits: u128::from(index),
+            signed: i128::from(index),
+        };
+    }
+    let view = ir.expr(expr);
+    operand_from_view(ctx, &view)
+}
+
+fn operand_from_view(ctx: &Context, view: &ExprView) -> Operand {
+    if let Some((_, index)) = decode_phys_view(ctx, view) {
+        Operand::Known {
+            bits: u128::from(index),
+            signed: i128::from(index),
+        }
+    } else {
+        match view {
+            ExprView::Int(v) => Operand::Known {
+                bits: *v as u128,
+                signed: i128::from(*v),
+            },
+            ExprView::Bits(b) => Operand::Known {
+                bits: u128::from(b.to_u64()),
+                signed: i128::from(b.to_u64()),
+            },
+            ExprView::String(s) => Operand::Fixup(FixupTarget::Symbol(ctx.resolve(*s))),
+            ExprView::Block(b) => Operand::Fixup(FixupTarget::Block(*b)),
+            _ => Operand::Missing,
         }
     }
 }
@@ -190,42 +247,26 @@ impl OperandSource<'_> {
 /// guards that select a shape and the fields that spell it.
 struct Operands<'a> {
     source: OperandSource<'a>,
-    resolved: Vec<(&'static str, Operand)>,
+    resolved: smallvec::SmallVec<[(&'static str, Operand); 6]>,
 }
 
 impl<'a> Operands<'a> {
     fn new(source: OperandSource<'a>) -> Self {
         Operands {
             source,
-            resolved: Vec::new(),
+            resolved: smallvec::SmallVec::new(),
         }
     }
 
     fn get(&mut self, name: &'static str) -> &Operand {
-        if let Some(index) = self.resolved.iter().position(|(held, _)| *held == name) {
+        if let Some(index) = self
+            .resolved
+            .iter()
+            .position(|(held, _)| std::ptr::eq(*held, name) || *held == name)
+        {
             return &self.resolved[index].1;
         }
-        let ctx = self.source.context();
-        let value = match self.source.get(name) {
-            Some(ref view) if decode_phys_view(ctx, view).is_some() => {
-                let (_, index) = decode_phys_view(ctx, view).unwrap();
-                Operand::Known {
-                    bits: u128::from(index),
-                    signed: i128::from(index),
-                }
-            }
-            Some(ExprView::Int(v)) => Operand::Known {
-                bits: v as u128,
-                signed: i128::from(v),
-            },
-            Some(ExprView::Bits(b)) => Operand::Known {
-                bits: u128::from(b.to_u64()),
-                signed: i128::from(b.to_u64()),
-            },
-            Some(ExprView::String(s)) => Operand::Fixup(FixupTarget::Symbol(ctx.resolve(s))),
-            Some(ExprView::Block(b)) => Operand::Fixup(FixupTarget::Block(b)),
-            _ => Operand::Missing,
-        };
+        let value = self.source.resolve_operand(name);
         self.resolved.push((name, value));
         &self.resolved.last().expect("just pushed").1
     }
@@ -261,29 +302,38 @@ impl Guard {
         match self {
             Guard::True => Truth::Yes,
             Guard::Not(guard) => guard.holds(operands).not(),
-            Guard::And(guards) => guards.iter().fold(Truth::Yes, |acc, guard| {
-                match (acc, guard.holds(operands)) {
-                    (Truth::No, _) | (_, Truth::No) => Truth::No,
-                    (Truth::Undecided, _) | (_, Truth::Undecided) => Truth::Undecided,
-                    _ => Truth::Yes,
+            Guard::And(guards) => {
+                let mut acc = Truth::Yes;
+                for guard in *guards {
+                    match guard.holds(operands) {
+                        Truth::No => return Truth::No,
+                        Truth::Undecided => acc = Truth::Undecided,
+                        Truth::Yes => {}
+                    }
                 }
-            }),
-            Guard::Or(guards) => {
-                guards
-                    .iter()
-                    .fold(Truth::No, |acc, guard| match (acc, guard.holds(operands)) {
-                        (Truth::Yes, _) | (_, Truth::Yes) => Truth::Yes,
-                        (Truth::Undecided, _) | (_, Truth::Undecided) => Truth::Undecided,
-                        _ => Truth::No,
-                    })
+                acc
             }
-            Guard::Bit { op, bit } => match operands.pattern(op, bit + 1) {
-                Some(pattern) => Truth::of(pattern >> u32::from(*bit) & 1 == 1),
-                None => Truth::Undecided,
+            Guard::Or(guards) => {
+                let mut acc = Truth::No;
+                for guard in *guards {
+                    match guard.holds(operands) {
+                        Truth::Yes => return Truth::Yes,
+                        Truth::Undecided => acc = Truth::Undecided,
+                        Truth::No => {}
+                    }
+                }
+                acc
+            }
+            Guard::Bit { op, bit } => match operands.get(op) {
+                Operand::Known { bits, .. } => Truth::of((*bits >> u32::from(*bit)) & 1 == 1),
+                _ => Truth::Undecided,
             },
-            Guard::SliceEq { op, lo, hi, value } => match operands.pattern(op, hi + 1) {
-                Some(pattern) => Truth::of((pattern >> u32::from(*lo)) == *value),
-                None => Truth::Undecided,
+            Guard::SliceEq { op, lo, hi, value } => match operands.get(op) {
+                Operand::Known { bits, .. } => {
+                    let w = *hi - *lo + 1;
+                    Truth::of(((*bits >> u32::from(*lo)) & run_mask(w)) == *value)
+                }
+                _ => Truth::Undecided,
             },
             Guard::SignedFits { op, width, bits } => match operands.pattern(op, *width) {
                 Some(pattern) => {
@@ -392,16 +442,41 @@ pub fn encode_with(
     spec: &EncodeSpec,
     _assignment: &RegAssignment,
 ) -> Result<EncodedInst, BinaryEmitError> {
+    let mut bytes = Vec::new();
+    let mut fixups = Vec::new();
+    let _ = encode_into(op, spec, &mut bytes, &mut fixups)?;
+    Ok(EncodedInst { bytes, fixups })
+}
+
+pub(crate) fn encode_into(
+    op: &OpHandle,
+    spec: &EncodeSpec,
+    out_bytes: &mut Vec<u8>,
+    out_fixups: &mut Vec<EncodedFixup>,
+) -> Result<u8, BinaryEmitError> {
     let cannot_encode = || BinaryEmitError::CannotEncode {
         op: format!("{} {:?}", op.name(), op.expr_operands()),
     };
-    if !op.operands().is_empty()
-        || !op.results().is_empty()
-        || op.context.view().parent_nodes_region(op.id).is_some()
-    {
+    let Some((kind, exprs)) = op
+        .context
+        .view()
+        .physical_encode_operands(op.id, crate::backend::PHYS_REG_TERM)
+    else {
         return Err(cannot_encode());
-    }
-    encode_assembly(OperandSource::Op(op), spec).ok_or_else(cannot_encode)
+    };
+    let source = if let Some(schema) = crate::registry::schema_for_kind(kind) {
+        OperandSource::OpFast {
+            op,
+            ports: schema.desc.operands,
+            exprs: &exprs,
+        }
+    } else {
+        OperandSource::Op(op)
+    };
+    let (word, width) =
+        encode_assembly_word(source, spec, out_fixups).ok_or_else(cannot_encode)?;
+    out_bytes.extend_from_slice(&word.to_le_bytes()[..usize::from(width)]);
+    Ok(width)
 }
 
 // Whether `operands` satisfy at least one encoding shape of `spec`.
@@ -410,46 +485,56 @@ pub(crate) fn can_encode_operands(
     operands: &[(&'static str, ExprId)],
     spec: &EncodeSpec,
 ) -> bool {
-    encode_assembly(OperandSource::Named(context, operands), spec).is_some()
+    let mut fixups = Vec::new();
+    encode_assembly_word(OperandSource::Named(context, operands), spec, &mut fixups).is_some()
 }
 
-fn encode_assembly(source: OperandSource<'_>, spec: &EncodeSpec) -> Option<EncodedInst> {
+fn encode_assembly_word(
+    source: OperandSource<'_>,
+    spec: &EncodeSpec,
+    fixups: &mut Vec<EncodedFixup>,
+) -> Option<(u128, u8)> {
     let mut operands = Operands::new(source);
     let shape = select(&mut operands, spec)?;
     let mut word = shape.const_word;
-    let mut fixups = Vec::new();
+    let start_fixups = fixups.len();
     for field in shape.fields {
         // Immediates written in assembly may be spelled signed or unsigned
         // (`-1` vs `0xFFF`), so accept either fit within the declared width.
         let (bits, signed) = match operands.get(field.attr) {
             Operand::Known { bits, signed } => (*bits, *signed),
             Operand::Fixup(target) => {
-                let patch = shape.patch.iter().find(|p| p.attr == field.attr)?;
+                let Some(patch) = shape.patch.iter().find(|p| p.attr == field.attr) else {
+                    fixups.truncate(start_fixups);
+                    return None;
+                };
                 fixups.push(EncodedFixup {
                     target: target.clone(),
                     patch,
                 });
                 continue;
             }
-            Operand::Missing => return None,
+            Operand::Missing => {
+                fixups.truncate(start_fixups);
+                return None;
+            }
         };
         if let Some((min, max, umax)) = field.int_range
             && !(i128::from(min)..i128::from(max)).contains(&signed)
             && bits >= u128::from(umax)
         {
+            fixups.truncate(start_fixups);
             return None;
         }
         // A value the operand's declared constraints exclude is not encodable:
         // the scatter would drop the bits `#[align]` promises are zero.
         if bits & field.align_mask != 0 || (field.nonzero && bits == 0) {
+            fixups.truncate(start_fixups);
             return None;
         }
         scatter(&mut word, bits, field.runs);
     }
-    Some(EncodedInst {
-        bytes: word.to_le_bytes()[..usize::from(shape.width_bytes)].to_vec(),
-        fixups,
-    })
+    Some((word, shape.width_bytes))
 }
 
 /// How many bytes `op` encodes to: the width of the shape its operands select,

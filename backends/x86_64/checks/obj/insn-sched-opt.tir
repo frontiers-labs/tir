@@ -1,0 +1,28 @@
+// RUN: tir mc --march=x86_64 -O2 --filetype=asm %s | filecheck %s
+
+// At -O2, InstructionSchedulePass hoists the multi-cycle `imul` ahead of
+// independent ALU instructions so its TMDL latency is hidden.
+
+#layout_spec = #layout.spec(#layout.entry(!ptr.p, [], 64, 64, none))
+
+builtin.module({
+  %fn_sched = func.func("hide_mul_latency", !i64, {
+    ^bb0(%a: !i64, %b: !i64, %c: !i64, %d: !i64):
+    %k1 = builtin.constant(7) : !i64
+    %k2 = builtin.constant(3) : !i64
+    %k3 = builtin.constant(5) : !i64
+    %r = builtin.addi(%c, %k2, none, none) : !i64
+    %s = builtin.addi(%d, %k3, none, none) : !i64
+    %p = builtin.muli(%a, %b) : !i64
+    %q = builtin.addi(%p, %k1, none, none) : !i64
+    %t = builtin.addi(%r, %s, none, none) : !i64
+    %out = builtin.addi(%q, %t, none, none) : !i64
+    func.return(some(%out), [])
+  }) : !fn<(!i64, !i64, !i64, !i64) -> !i64>
+  builtin.module_end
+}) @{layout.spec = #layout_spec}
+
+// CHECK-LABEL: hide_mul_latency:
+// CHECK-NEXT: imul
+// CHECK: lea
+// CHECK: ret

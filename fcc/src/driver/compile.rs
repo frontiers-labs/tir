@@ -145,7 +145,7 @@ pub(super) fn emit_machine_code(
 ) -> Vec<u8> {
     use tir::Operation;
     use tir::backend::binary::ObjectEmission;
-    use tir::backend::pipeline::{Oracles, lower_and_emit};
+    use tir::backend::pipeline::{BackendOptLevel, Oracles, lower_and_emit_with_opt};
 
     let started = std::time::Instant::now();
     let Some(march) = opts.march.as_deref() else {
@@ -201,15 +201,21 @@ pub(super) fn emit_machine_code(
     let oracles = Oracles {
         shuffle_machine_order: opts.shuffle_machine_order,
     };
+    let backend_opt = match opts.opt_level {
+        super::actions::OptLevel::O0 => BackendOptLevel::O0,
+        super::actions::OptLevel::O1 => BackendOptLevel::O1,
+        super::actions::OptLevel::O2 | super::actions::OptLevel::O3 => BackendOptLevel::O2,
+    };
 
     if emit_assembly {
         let printer = tir::backend::AsmPrinter::new();
         let mut rendered = String::new();
-        lower_and_emit(
+        lower_and_emit_with_opt(
             target.as_ref(),
             &context,
             &module,
             isel,
+            backend_opt,
             oracles,
             |context, op| {
                 printer
@@ -228,11 +234,12 @@ pub(super) fn emit_machine_code(
     };
     let writer = tir::backend::binary::BinaryWriter::new();
     let mut emission = ObjectEmission::default();
-    lower_and_emit(
+    lower_and_emit_with_opt(
         target.as_ref(),
         &context,
         &module,
         isel,
+        backend_opt,
         oracles,
         |context, op| {
             writer

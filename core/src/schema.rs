@@ -15,6 +15,9 @@ pub struct OpSchema {
     pub declaration: fn() -> crate::NativeIdentity,
     pub desc: &'static OpDesc,
     pub construct: fn(OpHandle) -> Box<dyn Operation>,
+    pub machine_instruction: Option<fn(OpHandle) -> Box<dyn crate::backend::MachineInstruction>>,
+    pub resource_effects: Option<fn(OpHandle) -> Box<dyn crate::ResourceEffects>>,
+    pub terminator: Option<fn(OpHandle) -> Box<dyn crate::Terminator>>,
 }
 
 impl OpSchema {

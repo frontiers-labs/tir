@@ -117,6 +117,13 @@ impl AsmPrinter {
         op: &OpHandle,
         out: &mut String,
     ) -> Result<(), AsmPrintError> {
+        if let Some(global) = op.clone().as_op::<crate::builtin::GlobalOp>() {
+            if global.is_external() {
+                return Ok(());
+            }
+            return print_global(&global, out);
+        }
+
         let item = crate::backend::asm_item(op);
         if matches!(item, AsmItem::Skip) {
             return Ok(());
@@ -137,12 +144,21 @@ impl AsmPrinter {
         }
 
         if matches!(item, AsmItem::Symbol) {
+            let is_func = op.clone().as_op::<crate::func::FuncOp>();
+            if is_func.is_some() {
+                out.push_str(".text\n");
+            }
             let name = as_string_expr(
                 context,
                 op.field_view("sym_name").or_else(|| op.field_view("name")),
             )
             .ok_or(AsmPrintError::MissingSymbolName)?;
-            if as_string_expr(context, op.field_view("binding")).as_deref() != Some("local") {
+            let is_local = as_string_expr(context, op.field_view("binding")).as_deref()
+                == Some("local")
+                || is_func.as_ref().is_some_and(|f| {
+                    crate::symbol_table::visibility_of(f) == crate::Visibility::Private
+                });
+            if !is_local {
                 out.push_str(".global ");
                 out.push_str(&name);
                 out.push('\n');
@@ -251,6 +267,85 @@ impl AsmPrinter {
             op: op.name().as_str(),
         })
     }
+}
+
+fn print_global(global: &crate::builtin::GlobalOp, out: &mut String) -> Result<(), AsmPrintError> {
+    let sym_name = global.sym_name();
+    let align = global.align().unwrap_or(1);
+    let is_local = crate::symbol_table::visibility_of(global) == crate::Visibility::Private;
+    let is_bss = global.bytes().is_none() && global.size().is_some();
+    let sec_name = global.section().unwrap_or_else(|| {
+        if is_bss {
+            ".bss".to_string()
+        } else {
+            ".data".to_string()
+        }
+    });
+    if sec_name == ".text" {
+        out.push_str(".text\n");
+    } else {
+        out.push_str(".section ");
+        out.push_str(&sec_name);
+        out.push('\n');
+    }
+    if !is_local {
+        out.push_str(".global ");
+        out.push_str(&sym_name);
+        out.push('\n');
+    }
+    if align > 1 {
+        out.push_str("\t.balign ");
+        out.push_str(&align.to_string());
+        out.push('\n');
+    }
+    out.push_str(&sym_name);
+    out.push_str(":\n");
+    if let Some(bytes) = global.bytes() {
+        let mut relocs = global.relocations();
+        relocs.sort_by_key(|&(off, _, _, _)| off);
+        let mut cursor = 0usize;
+        for (off, target_sym, addend, width) in relocs {
+            let off_u = off as usize;
+            while cursor < off_u && cursor < bytes.len() {
+                out.push_str("\t.byte ");
+                out.push_str(&bytes[cursor].to_string());
+                out.push('\n');
+                cursor += 1;
+            }
+            let directive = match width {
+                4 => "word",
+                8 => "quad",
+                _ => {
+                    return Err(AsmPrintError::UnsupportedOp {
+                        op: DataRelocOp::name(),
+                    });
+                }
+            };
+            out.push_str("\t.");
+            out.push_str(directive);
+            out.push(' ');
+            out.push_str(&target_sym);
+            if addend > 0 {
+                out.push('+');
+                out.push_str(&addend.to_string());
+            } else if addend < 0 {
+                out.push_str(&addend.to_string());
+            }
+            out.push('\n');
+            cursor = (off_u + width as usize).min(bytes.len());
+        }
+        while cursor < bytes.len() {
+            out.push_str("\t.byte ");
+            out.push_str(&bytes[cursor].to_string());
+            out.push('\n');
+            cursor += 1;
+        }
+    } else if let Some(sz) = global.size() {
+        out.push_str("\t.space ");
+        out.push_str(&sz.to_string());
+        out.push('\n');
+    }
+    Ok(())
 }
 
 fn escape_asm_string(value: &str) -> String {

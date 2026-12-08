@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 tir.workspace = true
+tir-adt.workspace = true
 logos.workspace = true
 
 [lints]

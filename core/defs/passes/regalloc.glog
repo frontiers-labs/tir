@@ -1,32 +1,1095 @@
-// Declarative register allocation pass using Graphlog's native 1D sweep-line
+// Declarative register allocation and physical materialization pass over
+// live TIR `ir.glog` relations, using Graphlog's native 1D sweep-line
 // interference solver (`std::graph::interval_overlap`) and bitmask PBQP/WCSP
 // solver (`std::wcsp::solve`).
 
-use std::{Nat, Int, Option, Pass};
+use std::{Nat, Int, String, Option, Pass, Merge, merge_policy, run_once, saturate};
 use std::graph::{PointMatch, interval_overlap};
 use std::wcsp::{ClassDomain, solve};
+use ir_mutate::{apply_regalloc_edits, im_mat_op, im_mat_phys, im_mat_copy};
+use ir::{
+    OperationId, RegionId, BlockId, ValueId, RegionMode,
+    op_uid, val_reg_class, val_scalar_type, blk_entry_pt, op_pt,
+    op_val_operand, is_callable, op_block, op_pos, result, region,
+    block, entry_block, block_arg, op_is_machine, op_is_mem_state, op_phys_def,
+    op_branch_succ, op_branch_arg, op_is_pcopy, op_spill_store, op_spill_reload,
+    op_is_vret, op_is_return, op_is_vcall,
+    op_is_vcall_indirect, op_is_branch, op_has_tied_rw,
+    op_slot_pin, func_arg_pin, func_frame_size, func_spilled_val, func_remat_done, func_regalloc_done, vret_pin,
+    vcall_callee, vcall_arg_pin, op_is_remat_const, op_mat_def_slot,
+    op_mat_use_slot, op_mat_copy_slot, op_mat_fallthrough,
+    erase_op, remat_const, spill_val,
+    set_func_assign, set_op_meta_int, clear_block_args, new_op, new_op_phys_arg, new_op_int_arg,
+    new_op_block_arg, new_op_sym_arg, emit_reg_pcopy,
+};
 
-pub type RegScope;
-pub type RegVar;
 pub type RegClass;
 pub type PhysReg;
 
-// Inputs seeded from live IR and target register architecture:
-pub let interval(scope: RegScope, id: RegVar, start: Nat, end: Nat): Prop;
-pub let clobber(scope: RegScope, pt: Nat, reg: PhysReg): Prop;
-pub let var_class(var: RegVar, cls: RegClass): Prop;
-pub let class_dom(cls: RegClass, reg: PhysReg, cost: Int): Prop;
-pub let extra_dom(var: RegVar, reg: PhysReg, cost: Int): Prop;
-pub let val_conflict(r1: PhysReg, r2: PhysReg): Prop;
-pub let tied_eq(a: RegVar, b: RegVar): Prop;
-pub let affinity(a: RegVar, b: RegVar, weight: Int): Prop;
+// ── Static target metadata seeded by `RegisterAllocationPass::schedule` ──────
 
-// Outputs materialized by the native Graphlog solvers:
-pub let conflict(a: RegVar, b: RegVar): Prop;
-pub let forbid(var: RegVar, reg: PhysReg): Prop;
-pub let sol(var: RegVar, reg: PhysReg): Prop;
+pub let regalloc_mode(mode: Nat): Prop;
+pub let spill_sentinel(reg: PhysReg): Prop;
+pub let slot_int(slot: Nat, i: Int): Prop;
+pub let cls_by_name(name: String, cid: RegClass): Prop;
+pub let cls_name_of(cid: RegClass, name: String): Prop;
+pub let scalar_cls(is_fp: Nat, bits: Nat, cid: RegClass): Prop;
+pub let class_dom(cls: RegClass, reg: PhysReg, cost: Int): Prop;
+pub let val_conflict(r1: PhysReg, r2: PhysReg): Prop;
+pub let preg_file_idx(reg: PhysReg, file: String, idx: Nat): Prop;
+pub let alloc_file(file: String): Prop;
+pub let cls_has_reg(cls: RegClass, file: String, idx: Nat, reg: PhysReg): Prop;
+pub let preg_lookup(cls_name: String, idx: Nat, reg: PhysReg): Prop;
+pub let preg_info(cls: RegClass, reg: PhysReg, dialect: String, cls_name: String, file: String, idx: Nat): Prop;
+pub let cls_copy(cls_name: String, kind: OperationKind, dst_slot: Nat, src_slot: Nat): Prop;
+
+pub let abi_stack_alloc(kind: OperationKind): Prop;
+pub let abi_stack_alloc_sp_slot(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_stack_alloc_delta_slot(slot: Nat): Prop;
+pub let abi_stack_restore(kind: OperationKind): Prop;
+pub let abi_stack_restore_sp_slot(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_stack_restore_delta_slot(slot: Nat): Prop;
+
+pub let abi_ret(kind: OperationKind): Prop;
+pub let abi_ret_phys_arg(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_ret_int_arg(slot: Nat, val: Int): Prop;
+pub let abi_jump(kind: OperationKind, target_slot: Nat): Prop;
+pub let abi_call(kind: OperationKind, callee_slot: Nat): Prop;
+pub let abi_icall(
+    kind: OperationKind,
+    target_slot: Nat,
+    dialect: String,
+    cls: String,
+    file: String,
+    idx: Nat,
+    reg: PhysReg,
+): Prop;
+pub let abi_call_vcount(kind: OperationKind): Prop;
+pub let abi_call_vcount_phys_arg(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_call_vcount_int_arg(slot: Nat, val: Int): Prop;
+pub let abi_call_align(kind: OperationKind): Prop;
+pub let abi_call_align_phys_arg(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_call_align_int_arg(slot: Nat, val: Int): Prop;
+pub let abi_call_restore(kind: OperationKind): Prop;
+pub let abi_call_restore_phys_arg(slot: Nat, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_call_restore_int_arg(slot: Nat, val: Int): Prop;
+pub let abi_stack_align(align: Int): Prop;
+pub let abi_slot_size(sz: Int): Prop;
+pub let abi_sp(dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_callee_saved(ord: Nat, reg: PhysReg, dialect: String, cls: String, idx: Nat): Prop;
+pub let abi_stack_store(kind: OperationKind, base_slot: Nat, disp_slot: Nat, src_slot: Nat): Prop;
+pub let abi_stack_load(kind: OperationKind, dst_slot: Nat, base_slot: Nat, disp_slot: Nat): Prop;
+pub let abi_file_store(
+    file: String,
+    dialect: String,
+    cls: String,
+    kind: OperationKind,
+    base_slot: Nat,
+    disp_slot: Nat,
+    src_slot: Nat,
+): Prop;
+pub let abi_file_load(
+    file: String,
+    dialect: String,
+    cls: String,
+    kind: OperationKind,
+    dst_slot: Nat,
+    base_slot: Nat,
+    disp_slot: Nat,
+): Prop;
+
+// ── Derived analysis & solver relations ──────────────────────────────────────
+
+let fn_body(fn_op: OperationId, reg: RegionId): Prop;
+let fn_op_in(op: OperationId, fn_op: OperationId): Prop;
+let op_alloc_phys_def(op: OperationId, file: String, idx: Nat): Prop;
+let br_succ_pt(reg: RegionId, opt: Nat, dst: BlockId): Prop;
+let remat_const_use(fn_op: OperationId, c_op: OperationId, r: ValueId, b1: BlockId, u_op: OperationId, b2: BlockId): Prop;
+let is_vcall_any(op: OperationId): Prop;
+let is_ret_any(op: OperationId): Prop;
+let is_real_machine(op: OperationId): Prop;
+let fn_spill_count(fn_op: OperationId): Int;
+let spill_cap_hit(fn_op: OperationId): Prop;
+let val_cls(val: ValueId, cid: RegClass): Prop;
+let active_var(fn_op: OperationId, reg: RegionId, val: ValueId): Prop;
+let def_pt(reg: RegionId, val: ValueId): Nat;
+let has_def_pt(reg: RegionId, val: ValueId): Prop;
+let last_use_pt(reg: RegionId, val: ValueId): Nat;
+let backedge_max_tail(reg: RegionId, hdr_pt: Nat): Nat;
+let hard_pin_reg(val: ValueId, reg: PhysReg): Prop;
+let fn_entry_first(fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int): Prop;
+
+// Callee-saved register preservation and total stack frame size:
+let fn_uses_cs(fn_op: OperationId, ord: Nat, dialect: String, cls: String, idx: Nat): Prop;
+let fn_cs_count(fn_op: OperationId): Int;
+let fn_cs_rank(fn_op: OperationId, ord: Nat): Int;
+let fn_local_fs(fn_op: OperationId): Int;
+let fn_total_fs(fn_op: OperationId): Int;
+
+// Solver input/output relations:
+pub let interval(scope: RegionId, id: ValueId, start: Nat, end: Nat): Prop;
+pub let clobber(scope: RegionId, pt: Nat, reg: PhysReg): Prop;
+pub let var_class(var: ValueId, cls: RegClass): Prop;
+pub let extra_dom(var: ValueId, reg: PhysReg, cost: Int): Prop;
+pub let tied_eq(a: ValueId, b: ValueId): Prop;
+pub let affinity(a: ValueId, b: ValueId, weight: Int): Prop;
+pub let conflict(a: ValueId, b: ValueId): Prop;
+pub let forbid(var: ValueId, reg: PhysReg): Prop;
+pub let sol(var: ValueId, reg: PhysReg): Prop;
+
+// Spill / rematerialization decision relations:
+let has_real_sol(val: ValueId): Prop;
+let is_spill_reload_val(val: ValueId): Prop;
+let var_sol(val: ValueId, dialect: String, cls_name: String, file: String, idx: Nat): Prop;
+let uncolored_val(fn_op: OperationId, val: ValueId): Prop;
+let fn_has_uncolored(fn_op: OperationId): Prop;
+let remat_cand(fn_op: OperationId, c_op: OperationId): Prop;
+let remat_cand_val(fn_op: OperationId, val: ValueId): Prop;
+let max_uncolored_span(fn_op: OperationId): Nat;
+
+// ── Phase 1: Function discovery, value classes, spill counts, crit-edge split ─
+
+let r_fn_body = |fn_op: OperationId, reg: RegionId, eb: BlockId|
+    Rewrite::InferCond(
+        is_callable(fn_op)
+            && !func_regalloc_done(fn_op)
+            && region(reg, RegionMode::Blocks, fn_op)
+            && entry_block(reg, eb),
+        fn_body(fn_op, reg),
+    );
+
+let r_vcall_d = |o: OperationId| Rewrite::InferCond(op_is_vcall(o), is_vcall_any(o));
+let r_vcall_i = |o: OperationId| Rewrite::InferCond(op_is_vcall_indirect(o), is_vcall_any(o));
+let r_ret_v = |o: OperationId| Rewrite::InferCond(op_is_vret(o), is_ret_any(o));
+let r_ret_r = |o: OperationId| Rewrite::InferCond(op_is_return(o), is_ret_any(o));
+
+let r_real_machine = |o: OperationId|
+    Rewrite::InferCond(
+        op_is_machine(o)
+            && !op_is_vret(o)
+            && !op_is_return(o)
+            && !op_is_branch(o)
+            && !op_is_pcopy(o)
+            && !op_is_vcall(o)
+            && !op_is_vcall_indirect(o)
+            && !op_is_mem_state(o),
+        is_real_machine(o),
+    );
+
+let r_val_cls_explicit = |v: ValueId, cname: String, cid: RegClass|
+    Rewrite::InferCond(
+        val_reg_class(v, cname) && cls_by_name(cname, cid),
+        val_cls(v, cid),
+    );
+
+let r_val_cls_scalar = |v: ValueId, is_fp: Nat, bits: Nat, cid: RegClass|
+    Rewrite::InferCond(
+        val_scalar_type(v, is_fp, bits) && scalar_cls(is_fp, bits, cid),
+        val_cls(v, cid),
+    );
+
+let r_spill_count = |fn_op: OperationId, v: ValueId|
+    Rewrite::InferCond(
+        func_spilled_val(fn_op, v),
+        fn_spill_count(fn_op) == 1,
+    );
+
+// ── Phase 2: Spill cap & fn_op_in ────────────────────────────────────────────
+
+let r_fn_op = |fn_op: OperationId, reg: RegionId, o: OperationId, pt: Nat|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg) && op_pt(reg, o, pt),
+        fn_op_in(o, fn_op),
+    );
+
+let r_alloc_phys_def = |o: OperationId, file: String, idx: Nat|
+    Rewrite::InferCond(
+        op_phys_def(o, file, idx) && alloc_file(file),
+        op_alloc_phys_def(o, file, idx),
+    );
+
+let r_spill_cap = |fn_op: OperationId, cnt: Int|
+    Rewrite::InferCond(
+        (fn_spill_count(fn_op) == cnt) && (cnt >= 64),
+        spill_cap_hit(fn_op),
+    );
+
+// ── Phase 3: Active variables, live points, and clobbers ─────────────────────
+
+let r_var_block_arg = |fn_op: OperationId, reg: RegionId, b: BlockId, pt: Nat, aslot: Nat, v: ValueId, cid: RegClass|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && blk_entry_pt(reg, b, pt)
+            && block_arg(b, aslot, v)
+            && val_cls(v, cid),
+        active_var(fn_op, reg, v)
+            && (def_pt(reg, v) == pt)
+            && has_def_pt(reg, v)
+            && (last_use_pt(reg, v) == pt + 1),
+    );
+
+let r_var_op_def = |fn_op: OperationId, reg: RegionId, o: OperationId, pt: Nat, rslot: Nat, v: ValueId, cid: RegClass|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && op_pt(reg, o, pt)
+            && result(o, rslot, v)
+            && val_cls(v, cid),
+        active_var(fn_op, reg, v)
+            && (def_pt(reg, v) == pt)
+            && has_def_pt(reg, v)
+            && (last_use_pt(reg, v) == pt + 1),
+    );
+
+let r_var_op_use = |fn_op: OperationId, reg: RegionId, o: OperationId, pt: Nat, uslot: Nat, v: ValueId, cid: RegClass|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && op_pt(reg, o, pt)
+            && op_val_operand(o, uslot, v)
+            && val_cls(v, cid),
+        active_var(fn_op, reg, v) && (last_use_pt(reg, v) == pt),
+    );
+
+let r_var_branch_arg_use = |fn_op: OperationId, reg: RegionId, o: OperationId, pt: Nat, dst: BlockId, aslot: Nat, v: ValueId, cid: RegClass|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && op_pt(reg, o, pt)
+            && op_branch_arg(o, dst, aslot, v)
+            && val_cls(v, cid),
+        active_var(fn_op, reg, v) && (last_use_pt(reg, v) == pt),
+    );
+
+let r_clobber = |fn_op: OperationId, reg: RegionId, o: OperationId, pt: Nat, file: String, idx: Nat, pid: PhysReg|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && op_pt(reg, o, pt)
+            && op_alloc_phys_def(o, file, idx)
+            && preg_file_idx(pid, file, idx),
+        clobber(reg, pt, pid),
+    );
+
+// ── Phase 4: Default entry point for outer-defined values & var_class ────────
+
+let r_default_def_pt = |fn_op: OperationId, reg: RegionId, v: ValueId|
+    Rewrite::InferCond(
+        active_var(fn_op, reg, v) && !has_def_pt(reg, v),
+        (def_pt(reg, v) == 0) && (last_use_pt(reg, v) == 1),
+    );
+
+let r_var_class = |fn_op: OperationId, reg: RegionId, v: ValueId, cid: RegClass|
+    Rewrite::InferCond(
+        active_var(fn_op, reg, v) && val_cls(v, cid),
+        var_class(v, cid),
+    );
+
+let r_br_succ_pt = |reg: RegionId, o: OperationId, opt: Nat, slot: Nat, dst: BlockId|
+    Rewrite::InferCond(
+        op_branch_succ(o, slot, dst)
+            && op_pt(reg, o, opt),
+        br_succ_pt(reg, opt, dst),
+    );
+
+let r_find_backedge = |reg: RegionId, opt: Nat, dst: BlockId, dpt: Nat|
+    Rewrite::InferCond(
+        br_succ_pt(reg, opt, dst)
+            && blk_entry_pt(reg, dst, dpt)
+            && (dpt <= opt),
+        backedge_max_tail(reg, dpt) == opt,
+    );
+
+let r_extend_loop_live = |reg: RegionId, v: ValueId, d: Nat, u: Nat, hdr_pt: Nat, tail_pt: Nat|
+    Rewrite::InferCond(
+        (backedge_max_tail(reg, hdr_pt) == tail_pt)
+            && (def_pt(reg, v) == d)
+            && (d < hdr_pt)
+            && (last_use_pt(reg, v) == u)
+            && (u >= hdr_pt)
+            && (u < tail_pt),
+        last_use_pt(reg, v) == tail_pt,
+    );
+
+// ── Phase 5: Intervals, pins, tied equalities, and copy affinities ───────────
+
+let r_interval = |reg: RegionId, v: ValueId, s: Nat, e: Nat|
+    Rewrite::InferCond(
+        (def_pt(reg, v) == s)
+            && (last_use_pt(reg, v) == e)
+            && (e > s),
+        interval(reg, v, s, e),
+    );
+
+let r_interval_min = |reg: RegionId, v: ValueId, s: Nat, e: Nat|
+    Rewrite::InferCond(
+        (def_pt(reg, v) == s)
+            && (last_use_pt(reg, v) == e)
+            && (e <= s),
+        interval(reg, v, s, s + 1),
+    );
+
+let r_hard_pin = |o: OperationId, v: ValueId, cid: RegClass, pcls: String, pf: String, pi: Nat, pid: PhysReg|
+    Rewrite::InferCond(
+        op_slot_pin(o, v, pcls, pf, pi)
+            && var_class(v, cid)
+            && cls_has_reg(cid, pf, pi, pid),
+        hard_pin_reg(v, pid),
+    );
+
+let r_func_arg_soft_pin = |fn_op: OperationId, reg: RegionId, eb: BlockId, arg_i: Nat, v: ValueId, cid: RegClass, pcls: String, pf: String, pi: Nat, pid: PhysReg|
+    Rewrite::InferCond(
+        func_arg_pin(fn_op, arg_i, pcls, pf, pi)
+            && fn_body(fn_op, reg)
+            && entry_block(reg, eb)
+            && block_arg(eb, arg_i, v)
+            && var_class(v, cid)
+            && cls_has_reg(cid, pf, pi, pid),
+        extra_dom(v, pid, -500),
+    );
+
+let r_vret_soft_pin = |o: OperationId, v: ValueId, cid: RegClass, pcls: String, pf: String, pi: Nat, pid: PhysReg|
+    Rewrite::InferCond(
+        vret_pin(o, v, pcls, pf, pi)
+            && var_class(v, cid)
+            && cls_has_reg(cid, pf, pi, pid),
+        extra_dom(v, pid, -50),
+    );
+
+let r_tied_eq = |o: OperationId, d: ValueId, s: ValueId, cid1: RegClass, cid2: RegClass|
+    Rewrite::InferCond(
+        op_has_tied_rw(o)
+            && result(o, 0, d)
+            && op_val_operand(o, 0, s)
+            && var_class(d, cid1)
+            && var_class(s, cid2),
+        tied_eq(d, s),
+    );
+
+let r_pcopy_affinity = |o: OperationId, slot: Nat, s: ValueId, d: ValueId, cid1: RegClass, cid2: RegClass|
+    Rewrite::InferCond(
+        op_is_pcopy(o)
+            && op_val_operand(o, slot, s)
+            && result(o, slot, d)
+            && var_class(s, cid1)
+            && var_class(d, cid2),
+        affinity(s, d, 5),
+    );
+
+// ── Phase 6: Materialize hard-pin domain bonus and forbidden alternatives ────
+
+let r_hard_pin_bonus = |v: ValueId, pid: PhysReg|
+    Rewrite::InferCond(
+        hard_pin_reg(v, pid),
+        extra_dom(v, pid, -500),
+    );
+
+let r_hard_pin_forbid = |v: ValueId, cid: RegClass, pid: PhysReg, other: PhysReg, oc: Int|
+    Rewrite::InferCond(
+        hard_pin_reg(v, pid)
+            && var_class(v, cid)
+            && class_dom(cid, other, oc)
+            && (other != pid)
+            && !spill_sentinel(other),
+        forbid(v, other),
+    );
+
+// Forbid any non-pinned explicit operand of a machine op from colliding with
+// an implicit physical register written/read by that same op (e.g. `div`'s
+// divisor must not be allocated to `eax`/`edx`).
+let r_forbid_implicit_use_clash = |o: OperationId, slot: Nat, v: ValueId, cid: RegClass, file: String, idx: Nat, pid: PhysReg|
+    Rewrite::InferCond(
+        op_alloc_phys_def(o, file, idx)
+            && is_real_machine(o)
+            && !op_has_tied_rw(o)
+            && op_val_operand(o, slot, v)
+            && var_class(v, cid)
+            && cls_has_reg(cid, file, idx, pid)
+            && !hard_pin_reg(v, pid),
+        forbid(v, pid),
+    );
+
+// Strongly penalize spilling a reload temporary so WCSP always prefers spilling
+// a longer-lived value over an already-spilled reload.
+let r_spill_reload_cost = |o: OperationId, v: ValueId, off: Int, sp: PhysReg|
+    Rewrite::InferCond(
+        op_spill_reload(o, v, off) && spill_sentinel(sp),
+        forbid(v, sp) && extra_dom(v, sp, 10000000) && is_spill_reload_val(v),
+    );
+
+// ── Phase 8-12: Spill / rematerialization selection on uncolored values ──────
+
+let r_has_real_sol = |v: ValueId, pid: PhysReg|
+    Rewrite::InferCond(
+        sol(v, pid) && !spill_sentinel(pid),
+        has_real_sol(v),
+    );
+
+let r_uncolored = |fn_op: OperationId, reg: RegionId, v: ValueId|
+    Rewrite::InferCond(
+        active_var(fn_op, reg, v) && !has_real_sol(v) && !spill_cap_hit(fn_op),
+        uncolored_val(fn_op, v) && fn_has_uncolored(fn_op),
+    );
+
+let r_remat_const_use = |fn_op: OperationId, b1: BlockId, b2: BlockId, c_op: OperationId, u_op: OperationId, uslot: Nat, r: ValueId|
+    Rewrite::InferCond(
+        fn_has_uncolored(fn_op)
+            && !func_remat_done(fn_op)
+            && fn_op_in(c_op, fn_op)
+            && op_is_remat_const(c_op, r)
+            && op_block(c_op, b1)
+            && op_val_operand(u_op, uslot, r)
+            && op_block(u_op, b2),
+        remat_const_use(fn_op, c_op, r, b1, u_op, b2),
+    );
+
+let r_remat_cross_blk = |fn_op: OperationId, b1: BlockId, b2: BlockId, c_op: OperationId, r: ValueId, u_op: OperationId|
+    Rewrite::InferCond(
+        remat_const_use(fn_op, c_op, r, b1, u_op, b2) && (b1 != b2),
+        remat_cand(fn_op, c_op) && remat_cand_val(fn_op, r),
+    );
+
+let r_remat_same_blk = |fn_op: OperationId, b: BlockId, c_op: OperationId, r: ValueId, u_op: OperationId, cpos: Int, upos: Int|
+    Rewrite::InferCond(
+        remat_const_use(fn_op, c_op, r, b, u_op, b)
+            && op_pos(b, c_op, cpos)
+            && op_pos(b, u_op, upos)
+            && (upos > cpos + 2),
+        remat_cand(fn_op, c_op) && remat_cand_val(fn_op, r),
+    );
+
+let r_max_uncolored_span = |fn_op: OperationId, reg: RegionId, v: ValueId, s: Nat, e: Nat|
+    Rewrite::InferCond(
+        uncolored_val(fn_op, v)
+            && !is_spill_reload_val(v)
+            && !remat_cand_val(fn_op, v)
+            && interval(reg, v, s, e),
+        max_uncolored_span(fn_op) == (e - s),
+    );
+
+let r_emit_remat = |fn_op: OperationId, c_op: OperationId|
+    Rewrite::InferCond(
+        remat_cand(fn_op, c_op),
+        remat_const(fn_op, c_op),
+    );
+
+let r_emit_spill = |fn_op: OperationId, reg: RegionId, v: ValueId, s: Nat, e: Nat, ms: Nat|
+    Rewrite::InferCond(
+        uncolored_val(fn_op, v)
+            && !is_spill_reload_val(v)
+            && !func_spilled_val(fn_op, v)
+            && !remat_cand_val(fn_op, v)
+            && interval(reg, v, s, e)
+            && (max_uncolored_span(fn_op) == ms)
+            && ((e - s) * 2 >= ms),
+        spill_val(fn_op, v),
+    );
+
+// ── Phase 13: Callee-saved analysis, assignment metadata & physical materialization ───
+
+let r_fn_entry_first = |fn_op: OperationId, reg: RegionId, eb: BlockId, first_op: OperationId, foid: Int|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && entry_block(reg, eb)
+            && op_pos(eb, first_op, 0)
+            && op_uid(first_op, foid),
+        fn_entry_first(fn_op, eb, first_op, foid),
+    );
+
+let r_mark_fn_done = |fn_op: OperationId, reg: RegionId|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg) && !fn_has_uncolored(fn_op),
+        set_op_meta_int(fn_op, "__regalloc_done", 1),
+    );
+
+let r_fn_cs_init = |fn_op: OperationId, reg: RegionId|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1),
+        (fn_cs_count(fn_op) == 0) && (fn_local_fs(fn_op) == 0),
+    );
+
+let r_fn_local_fs = |fn_op: OperationId, reg: RegionId, fs: Int|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && func_frame_size(fn_op, fs),
+        fn_local_fs(fn_op) == fs,
+    );
+
+let r_fn_uses_cs = |fn_op: OperationId, reg: RegionId, v: ValueId, pid: PhysReg, ord: Nat, cs_pid: PhysReg, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        regalloc_mode(1)
+            && active_var(fn_op, reg, v)
+            && !fn_has_uncolored(fn_op)
+            && sol(v, pid)
+            && !spill_sentinel(pid)
+            && val_conflict(pid, cs_pid)
+            && abi_callee_saved(ord, cs_pid, d, c, idx),
+        fn_uses_cs(fn_op, ord, d, c, idx),
+    );
+
+let r_fn_cs_count_and_rank0 = |fn_op: OperationId, ord: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        fn_uses_cs(fn_op, ord, d, c, idx),
+        (fn_cs_count(fn_op) == 1) && (fn_cs_rank(fn_op, ord) == 0),
+    );
+
+let r_fn_cs_rank_lt = |fn_op: OperationId, ord: Nat, d: String, c: String, idx: Nat, ord2: Nat, d2: String, c2: String, idx2: Nat|
+    Rewrite::InferCond(
+        fn_uses_cs(fn_op, ord, d, c, idx)
+            && fn_uses_cs(fn_op, ord2, d2, c2, idx2)
+            && (ord2 < ord),
+        fn_cs_rank(fn_op, ord) == 1,
+    );
+
+let r_fn_total_fs = |fn_op: OperationId, lfs: Int, cnt: Int, ss: Int, sa: Int|
+    Rewrite::InferCond(
+        (fn_local_fs(fn_op) == lfs)
+            && (fn_cs_count(fn_op) == cnt)
+            && abi_slot_size(ss)
+            && abi_stack_align(sa),
+        fn_total_fs(fn_op) == ((lfs + cnt * ss + sa - 1) / sa) * sa,
+    );
+
+let r_var_sol = |fn_op: OperationId, reg: RegionId, v: ValueId, cid: RegClass, pid: PhysReg, dialect: String, cname: String, pfile: String, idx: Nat|
+    Rewrite::InferCond(
+        active_var(fn_op, reg, v)
+            && !fn_has_uncolored(fn_op)
+            && sol(v, pid)
+            && !spill_sentinel(pid)
+            && var_class(v, cid)
+            && preg_info(cid, pid, dialect, cname, pfile, idx),
+        var_sol(v, dialect, cname, pfile, idx),
+    );
+
+let r_commit_assign = |fn_op: OperationId, reg: RegionId, v: ValueId, dialect: String, cname: String, pfile: String, idx: Nat|
+    Rewrite::InferCond(
+        regalloc_mode(0)
+            && active_var(fn_op, reg, v)
+            && !fn_has_uncolored(fn_op)
+            && var_sol(v, dialect, cname, pfile, idx),
+        set_func_assign(fn_op, v, dialect, cname, idx),
+    );
+
+// Entry-block stack allocation (`fn_total_fs > 0`):
+let r_mat_entry_stack_alloc = |fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int, fs: Int, akind: OperationKind|
+    Rewrite::InferCond(
+        fn_entry_first(fn_op, eb, first_op, foid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_alloc(akind),
+        new_op(foid * 1000 + 1, first_op, 1, akind),
+    );
+
+let r_mat_entry_stack_alloc_sp = |fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int, fs: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        fn_entry_first(fn_op, eb, first_op, foid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_alloc_sp_slot(slot, d, c, idx),
+        new_op_phys_arg(foid * 1000 + 1, slot, d, c, idx),
+    );
+
+let r_mat_entry_stack_alloc_delta = |fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int, fs: Int, slot: Nat|
+    Rewrite::InferCond(
+        fn_entry_first(fn_op, eb, first_op, foid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_alloc_delta_slot(slot),
+        new_op_int_arg(foid * 1000 + 1, slot, fs),
+    );
+
+// Entry-block callee-saved saves (after stack allocation, before entry arg copies):
+let r_mat_entry_cs_save = |fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int, lfs: Int, ord: Nat, rnk: Int, ss: Int, d: String, c: String, idx: Nat, skind: OperationKind, bslot: Nat, dslot: Nat, sslot: Nat, spd: String, spc: String, spi: Nat|
+    Rewrite::InferCond(
+        fn_entry_first(fn_op, eb, first_op, foid)
+            && (fn_local_fs(fn_op) == lfs)
+            && fn_uses_cs(fn_op, ord, d, c, idx)
+            && (fn_cs_rank(fn_op, ord) == rnk)
+            && abi_slot_size(ss)
+            && abi_stack_store(skind, bslot, dslot, sslot)
+            && abi_sp(spd, spc, spi),
+        new_op(foid * 1000 + 10 + rnk, first_op, 1, skind)
+            && new_op_phys_arg(foid * 1000 + 10 + rnk, bslot, spd, spc, spi)
+            && new_op_int_arg(foid * 1000 + 10 + rnk, dslot, lfs + rnk * ss)
+            && new_op_phys_arg(foid * 1000 + 10 + rnk, sslot, d, c, idx),
+    );
+
+// Entry-block incoming ABI argument copies (when regalloc placed an entry arg outside its ABI reg):
+let r_mat_entry_arg_copy = |fn_op: OperationId, eb: BlockId, first_op: OperationId, foid: Int, arg_i: Nat, av: ValueId, pcls: String, pf: String, pi: Nat, dd: String, dc: String, df: String, di: Nat, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        fn_entry_first(fn_op, eb, first_op, foid)
+            && block_arg(eb, arg_i, av)
+            && func_arg_pin(fn_op, arg_i, pcls, pf, pi)
+            && var_sol(av, dd, dc, df, di)
+            && (di != pi)
+            && cls_copy(dc, ckind, dst_slot, src_slot),
+        emit_reg_pcopy(foid * 1000 + 50, first_op, 1, ckind, dst_slot, src_slot, dd, dc, di, dd, dc, pi),
+    );
+
+// Erase every non-real-machine original op (`pcopy`/`vcall`/`vret`/`return`/`br`) in the function body;
+// real machine ops are materialized in-place via `im_mat_op`:
+let r_mat_erase_all = |fn_op: OperationId, o: OperationId|
+    Rewrite::InferCond(
+        fn_op_in(o, fn_op)
+            && !is_real_machine(o)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1),
+        erase_op(o),
+    );
+
+// Spill store / reload PcopyOp materialization:
+let r_mat_spill_store = |fn_op: OperationId, o: OperationId, oid: Int, v: ValueId, off: Int, sd: String, sc: String, sf: String, si: Nat, fd: String, fc: String, skind: OperationKind, bslot: Nat, dslot: Nat, sslot: Nat, spd: String, spc: String, spi: Nat|
+    Rewrite::InferCond(
+        op_spill_store(o, v, off)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && var_sol(v, sd, sc, sf, si)
+            && abi_file_store(sf, fd, fc, skind, bslot, dslot, sslot)
+            && abi_sp(spd, spc, spi),
+        new_op(oid * 1000 + 100, o, 1, skind)
+            && new_op_phys_arg(oid * 1000 + 100, bslot, spd, spc, spi)
+            && new_op_int_arg(oid * 1000 + 100, dslot, off)
+            && new_op_phys_arg(oid * 1000 + 100, sslot, fd, fc, si),
+    );
+
+let r_mat_spill_reload = |fn_op: OperationId, o: OperationId, oid: Int, v: ValueId, off: Int, dd: String, dc: String, df: String, di: Nat, fd: String, fc: String, lkind: OperationKind, dst_slot: Nat, bslot: Nat, dslot: Nat, spd: String, spc: String, spi: Nat|
+    Rewrite::InferCond(
+        op_spill_reload(o, v, off)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && var_sol(v, dd, dc, df, di)
+            && abi_file_load(df, fd, fc, lkind, dst_slot, bslot, dslot)
+            && abi_sp(spd, spc, spi),
+        new_op(oid * 1000 + 100, o, 1, lkind)
+            && new_op_phys_arg(oid * 1000 + 100, dst_slot, fd, fc, di)
+            && new_op_phys_arg(oid * 1000 + 100, bslot, spd, spc, spi)
+            && new_op_int_arg(oid * 1000 + 100, dslot, off),
+    );
+
+// PcopyOp -> conflict-free parallel register copies:
+let r_mat_pcopy_copy = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, s: ValueId, d: ValueId, sd: String, sc: String, sf: String, si: Nat, dd: String, dc: String, df: String, di: Nat, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        op_is_pcopy(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && op_val_operand(o, slot, s)
+            && result(o, slot, d)
+            && var_sol(s, sd, sc, sf, si)
+            && var_sol(d, dd, dc, df, di)
+            && (si != di)
+            && cls_copy(dc, ckind, dst_slot, src_slot),
+        emit_reg_pcopy(oid * 1000 + 100, o, 1, ckind, dst_slot, src_slot, dd, dc, di, dd, dc, si),
+    );
+
+// VcallOp / VcallIndirectOp materialization:
+let r_mat_icall_callee_copy = |fn_op: OperationId, o: OperationId, oid: Int, cv: ValueId, sd: String, sc: String, sf: String, si: Nat, ikind: OperationKind, tslot: Nat, td: String, tc: String, tf: String, ti: Nat, tpid: PhysReg, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        op_is_vcall_indirect(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && op_val_operand(o, 0, cv)
+            && var_sol(cv, sd, sc, sf, si)
+            && abi_icall(ikind, tslot, td, tc, tf, ti, tpid)
+            && (si != ti)
+            && cls_copy(tc, ckind, dst_slot, src_slot),
+        emit_reg_pcopy(oid * 1000 + 100, o, 1, ckind, dst_slot, src_slot, td, tc, ti, td, tc, si),
+    );
+
+let r_mat_vcall_arg_copy = |fn_op: OperationId, o: OperationId, oid: Int, aslot: Nat, av: ValueId, pcls: String, pfile: String, pidx: Nat, dcid: RegClass, dst_pid: PhysReg, sd: String, sc: String, sf: String, si: Nat, dd: String, dc: String, df: String, di: Nat, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        vcall_arg_pin(o, aslot, av, pcls, pfile, pidx)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && var_sol(av, sd, sc, sf, si)
+            && cls_by_name(pcls, dcid)
+            && preg_lookup(pcls, pidx, dst_pid)
+            && preg_info(dcid, dst_pid, dd, dc, df, di)
+            && (si != di)
+            && cls_copy(dc, ckind, dst_slot, src_slot),
+        emit_reg_pcopy(oid * 1000 + 100, o, 1, ckind, dst_slot, src_slot, dd, dc, di, dd, dc, si),
+    );
+
+let r_mat_vcall_vcount = |fn_op: OperationId, o: OperationId, oid: Int, kind: OperationKind|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_vcount(kind),
+        new_op(oid * 1000 + 200, o, 1, kind),
+    );
+
+let r_mat_vcall_vcount_phys = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_vcount_phys_arg(slot, d, c, idx),
+        new_op_phys_arg(oid * 1000 + 200, slot, d, c, idx),
+    );
+
+let r_mat_vcall_vcount_int = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, val: Int|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_vcount_int_arg(slot, val),
+        new_op_int_arg(oid * 1000 + 200, slot, val),
+    );
+
+let r_mat_vcall_align = |fn_op: OperationId, o: OperationId, oid: Int, kind: OperationKind|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_align(kind),
+        new_op(oid * 1000 + 210, o, 1, kind),
+    );
+
+let r_mat_vcall_align_phys = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_align_phys_arg(slot, d, c, idx),
+        new_op_phys_arg(oid * 1000 + 210, slot, d, c, idx),
+    );
+
+let r_mat_vcall_align_int = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, val: Int|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_align_int_arg(slot, val),
+        new_op_int_arg(oid * 1000 + 210, slot, val),
+    );
+
+let r_mat_vcall_direct = |fn_op: OperationId, o: OperationId, oid: Int, cname: String, ckind: OperationKind, cslot: Nat|
+    Rewrite::InferCond(
+        op_is_vcall(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && vcall_callee(o, cname)
+            && op_uid(o, oid)
+            && abi_call(ckind, cslot),
+        new_op(oid * 1000 + 220, o, 1, ckind)
+            && new_op_sym_arg(oid * 1000 + 220, cslot, cname),
+    );
+
+let r_mat_vcall_indirect = |fn_op: OperationId, o: OperationId, oid: Int, ikind: OperationKind, tslot: Nat, td: String, tc: String, tf: String, ti: Nat, tpid: PhysReg|
+    Rewrite::InferCond(
+        op_is_vcall_indirect(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_icall(ikind, tslot, td, tc, tf, ti, tpid),
+        new_op(oid * 1000 + 220, o, 1, ikind)
+            && new_op_phys_arg(oid * 1000 + 220, tslot, td, tc, ti),
+    );
+
+let r_mat_vcall_restore = |fn_op: OperationId, o: OperationId, oid: Int, kind: OperationKind|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_restore(kind),
+        new_op(oid * 1000 + 230, o, 1, kind),
+    );
+
+let r_mat_vcall_restore_phys = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_restore_phys_arg(slot, d, c, idx),
+        new_op_phys_arg(oid * 1000 + 230, slot, d, c, idx),
+    );
+
+let r_mat_vcall_restore_int = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, val: Int|
+    Rewrite::InferCond(
+        is_vcall_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_call_restore_int_arg(slot, val),
+        new_op_int_arg(oid * 1000 + 230, slot, val),
+    );
+
+// VretOp / ReturnOp materialization:
+let r_mat_vret_copy = |fn_op: OperationId, o: OperationId, oid: Int, rv: ValueId, pcls: String, pfile: String, pidx: Nat, sd: String, sc: String, sf: String, si: Nat, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        vret_pin(o, rv, pcls, pfile, pidx)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_is_vret(o)
+            && op_uid(o, oid)
+            && var_sol(rv, sd, sc, sf, si)
+            && (si != pidx)
+            && cls_copy(sc, ckind, dst_slot, src_slot),
+        new_op(oid * 1000 + 100, o, 1, ckind)
+            && new_op_phys_arg(oid * 1000 + 100, dst_slot, sd, sc, pidx)
+            && new_op_phys_arg(oid * 1000 + 100, src_slot, sd, sc, si),
+    );
+
+let r_mat_ret_cs_restore = |fn_op: OperationId, o: OperationId, oid: Int, lfs: Int, ord: Nat, rnk: Int, ss: Int, d: String, c: String, idx: Nat, lkind: OperationKind, dst_slot: Nat, bslot: Nat, dslot: Nat, spd: String, spc: String, spi: Nat|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && (fn_local_fs(fn_op) == lfs)
+            && fn_uses_cs(fn_op, ord, d, c, idx)
+            && (fn_cs_rank(fn_op, ord) == rnk)
+            && abi_slot_size(ss)
+            && abi_stack_load(lkind, dst_slot, bslot, dslot)
+            && abi_sp(spd, spc, spi),
+        new_op(oid * 1000 + 150 + rnk, o, 1, lkind)
+            && new_op_phys_arg(oid * 1000 + 150 + rnk, dst_slot, d, c, idx)
+            && new_op_phys_arg(oid * 1000 + 150 + rnk, bslot, spd, spc, spi)
+            && new_op_int_arg(oid * 1000 + 150 + rnk, dslot, lfs + rnk * ss),
+    );
+
+let r_mat_ret_stack_restore = |fn_op: OperationId, o: OperationId, oid: Int, fs: Int, rkind: OperationKind|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_restore(rkind),
+        new_op(oid * 1000 + 200, o, 1, rkind),
+    );
+
+let r_mat_ret_stack_restore_sp = |fn_op: OperationId, o: OperationId, oid: Int, fs: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_restore_sp_slot(slot, d, c, idx),
+        new_op_phys_arg(oid * 1000 + 200, slot, d, c, idx),
+    );
+
+let r_mat_ret_stack_restore_delta = |fn_op: OperationId, o: OperationId, oid: Int, fs: Int, slot: Nat|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && (fn_total_fs(fn_op) == fs)
+            && (fs > 0)
+            && abi_stack_restore_delta_slot(slot),
+        new_op_int_arg(oid * 1000 + 200, slot, fs),
+    );
+
+let r_mat_ret_op = |fn_op: OperationId, o: OperationId, oid: Int, rkind: OperationKind|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_ret(rkind),
+        new_op(oid * 1000 + 210, o, 1, rkind),
+    );
+
+let r_mat_ret_phys = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, d: String, c: String, idx: Nat|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_ret_phys_arg(slot, d, c, idx),
+        new_op_phys_arg(oid * 1000 + 210, slot, d, c, idx),
+    );
+
+let r_mat_ret_int = |fn_op: OperationId, o: OperationId, oid: Int, slot: Nat, val: Int|
+    Rewrite::InferCond(
+        is_ret_any(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_ret_int_arg(slot, val),
+        new_op_int_arg(oid * 1000 + 210, slot, val),
+    );
+
+// Branch block-argument parallel copies (for BranchOp, VbrOp, and machine jmps):
+let r_mat_branch_arg_copy = |fn_op: OperationId, o: OperationId, oid: Int, dst: BlockId, aslot: Nat, s: ValueId, d: ValueId, sd: String, sc: String, sf: String, si: Nat, dd: String, dc: String, df: String, di: Nat, ckind: OperationKind, dst_slot: Nat, src_slot: Nat|
+    Rewrite::InferCond(
+        op_branch_arg(o, dst, aslot, s)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && block_arg(dst, aslot, d)
+            && var_sol(s, sd, sc, sf, si)
+            && var_sol(d, dd, dc, df, di)
+            && (si != di)
+            && cls_copy(dc, ckind, dst_slot, src_slot),
+        emit_reg_pcopy(oid * 1000 + 80, o, 1, ckind, dst_slot, src_slot, dd, dc, di, dd, dc, si),
+    );
+
+// BranchOp / VbrOp -> native unconditional jump:
+let r_mat_branch = |fn_op: OperationId, o: OperationId, oid: Int, dst: BlockId, jkind: OperationKind, tslot: Nat|
+    Rewrite::InferCond(
+        op_is_branch(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && op_branch_succ(o, 0, dst)
+            && abi_jump(jkind, tslot),
+        new_op(oid * 1000 + 100, o, 1, jkind)
+            && new_op_block_arg(oid * 1000 + 100, tslot, dst),
+    );
+
+// MachineInstruction in-place materialization + fallthrough jump:
+let r_mat_machine_op = |fn_op: OperationId, o: OperationId|
+    Rewrite::InferCond(
+        is_real_machine(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1),
+        im_mat_op(o),
+    );
+
+let r_mat_machine_def = |fn_op: OperationId, o: OperationId, slot: Nat, rv: ValueId, d: String, c: String, f: String, idx: Nat|
+    Rewrite::InferCond(
+        is_real_machine(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_mat_def_slot(o, slot, rv)
+            && var_sol(rv, d, c, f, idx),
+        im_mat_phys(o, slot, d, c, idx),
+    );
+
+let r_mat_machine_use = |fn_op: OperationId, o: OperationId, slot: Nat, uv: ValueId, d: String, c: String, f: String, idx: Nat|
+    Rewrite::InferCond(
+        is_real_machine(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_mat_use_slot(o, slot, uv)
+            && var_sol(uv, d, c, f, idx),
+        im_mat_phys(o, slot, d, c, idx),
+    );
+
+let r_mat_machine_copy = |fn_op: OperationId, o: OperationId, slot: Nat, orig_slot: Nat|
+    Rewrite::InferCond(
+        is_real_machine(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_mat_copy_slot(o, slot, orig_slot),
+        im_mat_copy(o, slot, orig_slot),
+    );
+
+let r_mat_machine_fallthrough = |fn_op: OperationId, o: OperationId, oid: Int, fblk: BlockId, jkind: OperationKind, tslot: Nat|
+    Rewrite::InferCond(
+        op_mat_fallthrough(o, fblk)
+            && is_real_machine(o)
+            && fn_op_in(o, fn_op)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && op_uid(o, oid)
+            && abi_jump(jkind, tslot),
+        new_op(oid * 1000 + 200, o, 0, jkind)
+            && new_op_block_arg(oid * 1000 + 200, tslot, fblk),
+    );
+
+let r_mat_clear_blk_args = |fn_op: OperationId, reg: RegionId, b: BlockId, bp: Int|
+    Rewrite::InferCond(
+        fn_body(fn_op, reg)
+            && !fn_has_uncolored(fn_op)
+            && regalloc_mode(1)
+            && block(b, reg, bp),
+        clear_block_args(b),
+    );
+
+// ── Pass schedule ────────────────────────────────────────────────────────────
 
 pub fn run() -> Pass<()> {
+    merge_policy(fn_spill_count, Merge::Sum);
+    merge_policy(def_pt, Merge::Min);
+    merge_policy(last_use_pt, Merge::Max);
+    merge_policy(backedge_max_tail, Merge::Max);
+    merge_policy(max_uncolored_span, Merge::Max);
+    merge_policy(fn_cs_count, Merge::Sum);
+    merge_policy(fn_cs_rank, Merge::Sum);
+    merge_policy(fn_local_fs, Merge::Max);
+
+    run_once([
+        r_fn_body,
+        r_vcall_d,
+        r_vcall_i,
+        r_ret_v,
+        r_ret_r,
+        r_real_machine,
+        r_val_cls_explicit,
+        r_val_cls_scalar,
+        r_spill_count,
+    ]);
+    run_once([r_fn_op, r_alloc_phys_def, r_spill_cap]);
+    run_once([r_var_block_arg, r_var_op_def, r_var_op_use, r_var_branch_arg_use, r_clobber, r_br_succ_pt]);
+    run_once([r_default_def_pt, r_var_class, r_find_backedge]);
+    saturate([r_extend_loop_live]);
+    run_once([
+        r_interval,
+        r_interval_min,
+        r_hard_pin,
+        r_func_arg_soft_pin,
+        r_vret_soft_pin,
+        r_tied_eq,
+        r_pcopy_affinity,
+    ]);
+    run_once([
+        r_hard_pin_bonus,
+        r_hard_pin_forbid,
+        r_forbid_implicit_use_clash,
+        r_spill_reload_cost,
+    ]);
+
     interval_overlap(
         interval,
         Option::Some(clobber),
@@ -42,5 +1105,59 @@ pub fn run() -> Pass<()> {
         Option::Some(tied_eq),
         Option::Some(affinity),
         sol,
-    )
+    );
+
+    run_once([r_has_real_sol]);
+    run_once([r_uncolored]);
+    run_once([r_remat_const_use]);
+    run_once([r_remat_cross_blk, r_remat_same_blk]);
+    run_once([r_max_uncolored_span]);
+    run_once([r_emit_remat, r_emit_spill]);
+
+    run_once([r_var_sol, r_fn_entry_first, r_mark_fn_done, r_fn_cs_init, r_fn_local_fs, r_fn_uses_cs]);
+    run_once([r_fn_cs_count_and_rank0, r_fn_cs_rank_lt]);
+    run_once([r_fn_total_fs]);
+
+    run_once([
+        r_commit_assign,
+        r_mat_entry_stack_alloc,
+        r_mat_entry_stack_alloc_sp,
+        r_mat_entry_stack_alloc_delta,
+        r_mat_entry_cs_save,
+        r_mat_entry_arg_copy,
+        r_mat_erase_all,
+        r_mat_spill_store,
+        r_mat_spill_reload,
+        r_mat_pcopy_copy,
+        r_mat_icall_callee_copy,
+        r_mat_vcall_arg_copy,
+        r_mat_vcall_vcount,
+        r_mat_vcall_vcount_phys,
+        r_mat_vcall_vcount_int,
+        r_mat_vcall_align,
+        r_mat_vcall_align_phys,
+        r_mat_vcall_align_int,
+        r_mat_vcall_direct,
+        r_mat_vcall_indirect,
+        r_mat_vcall_restore,
+        r_mat_vcall_restore_phys,
+        r_mat_vcall_restore_int,
+        r_mat_vret_copy,
+        r_mat_ret_cs_restore,
+        r_mat_ret_stack_restore,
+        r_mat_ret_stack_restore_sp,
+        r_mat_ret_stack_restore_delta,
+        r_mat_ret_op,
+        r_mat_ret_phys,
+        r_mat_ret_int,
+        r_mat_branch_arg_copy,
+        r_mat_branch,
+        r_mat_machine_op,
+        r_mat_machine_def,
+        r_mat_machine_use,
+        r_mat_machine_copy,
+        r_mat_machine_fallthrough,
+        r_mat_clear_blk_args,
+    ]);
+    apply_regalloc_edits()
 }

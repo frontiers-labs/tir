@@ -93,12 +93,12 @@ pub struct BinaryWriter;
 pub struct ObjectEmission {
     obj: ObjectFile,
     current_section: Option<usize>,
-    /// Where register allocation put the current symbol's values; the encoder
-    /// resolves a register slot holding a value through it.
-    assignment: crate::backend::RegAssignment,
-    block_starts: HashMap<BlockId, u64>,
+    block_starts: HashMap<BlockId, u64, tir_adt::FxBuildHasher>,
     fixups: Vec<PendingFixup>,
     symbol_differences: Vec<(usize, SymbolDifference)>,
+    instr_info_cache:
+        HashMap<crate::NativeIdentity, Option<&'static InstrInfo>, tir_adt::FxBuildHasher>,
+    scratch_fixups: Vec<super::EncodedFixup>,
 }
 
 impl BinaryWriter {
@@ -178,15 +178,20 @@ impl BinaryWriter {
         state: &mut ObjectEmission,
         fmt: &ObjectFormatInfo,
     ) -> Result<(), BinaryEmitError> {
+        let func_op = op.clone().as_op::<crate::func::FuncOp>();
         let name = as_string_expr(
             context,
             op.field_view("sym_name").or_else(|| op.field_view("name")),
         )
         .ok_or(BinaryEmitError::MissingSymbolName)?;
-        state.assignment = crate::backend::RegAssignment::of_op(op, crate::backend::ASSIGNMENT_KEY);
-        let section = state
-            .current_section
-            .unwrap_or_else(|| ensure_section(&mut state.obj, ".text"));
+        let section = if func_op.is_some() {
+            ensure_section(&mut state.obj, ".text")
+        } else {
+            state
+                .current_section
+                .unwrap_or_else(|| ensure_section(&mut state.obj, ".text"))
+        };
+        let prev_section = state.current_section;
         state.current_section = Some(section);
 
         let align = as_int_expr(op.field_view("align"))
@@ -200,15 +205,19 @@ impl BinaryWriter {
         let blocks = crate::backend::symbol_body_blocks(context, op);
         self.write_blocks(context, &blocks, section, state, fmt)?;
         let end = state.obj.sections[section].data.len() as u64;
+        state.current_section = prev_section;
 
+        let is_local = as_string_expr(context, op.field_view("binding")).as_deref()
+            == Some("local")
+            || func_op.as_ref().is_some_and(|f| {
+                crate::symbol_table::visibility_of(f) == crate::Visibility::Private
+            });
         state.obj.symbols.push(ObjSymbol {
             name,
             section: Some(section),
             value: start,
             size: end - start,
-            binding: if as_string_expr(context, op.field_view("binding")).as_deref()
-                == Some("local")
-            {
+            binding: if is_local {
                 SymBinding::Local
             } else {
                 SymBinding::Global
@@ -234,10 +243,11 @@ impl BinaryWriter {
             state
                 .block_starts
                 .insert(block, state.obj.sections[section].data.len() as u64);
+            let op_ids = context.get_block(block).op_ids();
             let omitted = blocks
                 .get(index + 1)
-                .and_then(|&next| crate::backend::fallthrough_branch(context, block, next));
-            for op_id in context.get_block(block).op_ids() {
+                .and_then(|&next| crate::backend::fallthrough_branch_in(context, &op_ids, next));
+            for op_id in op_ids {
                 if Some(op_id) != omitted {
                     self.write_op(context, &context.get_op(op_id), state, fmt)?;
                 }
@@ -251,18 +261,22 @@ impl BinaryWriter {
         op: &tir::OpHandle,
         state: &mut ObjectEmission,
     ) -> Result<(), BinaryEmitError> {
-        let Some(mi) = op.clone().as_interface::<dyn MachineInstruction>() else {
+        let kind = op.kind();
+        let info = *state.instr_info_cache.entry(kind).or_insert_with(|| {
+            op.clone()
+                .as_interface::<dyn MachineInstruction>()
+                .map(|mi| mi.info())
+        });
+        let Some(info) = info else {
             return Err(BinaryEmitError::UnsupportedOp {
                 op: op.name().to_string(),
             });
         };
-        let info = mi.info();
         let Some(spec) = info.encode else {
             return Err(BinaryEmitError::MissingEncoder {
                 op: op.name().to_string(),
             });
         };
-        let encoded = super::encode_with(op, spec, &state.assignment)?;
 
         let section = state
             .current_section
@@ -270,11 +284,11 @@ impl BinaryWriter {
         state.current_section = Some(section);
         let data = &mut state.obj.sections[section].data;
         let offset = data.len() as u64;
-        let len = encoded.bytes.len() as u8;
-        data.extend_from_slice(&encoded.bytes);
+        state.scratch_fixups.clear();
+        let len = super::encode_into(op, spec, data, &mut state.scratch_fixups)?;
         state.obj.sections[section].insn_spans.push((offset, len));
 
-        for fixup in encoded.fixups {
+        for fixup in state.scratch_fixups.drain(..) {
             state.fixups.push(PendingFixup {
                 section,
                 offset,
@@ -344,7 +358,7 @@ impl BinaryWriter {
 }
 
 fn resolve_symbol_differences(state: &mut ObjectEmission) -> Result<(), BinaryEmitError> {
-    let symbols: HashMap<_, _> = state
+    let symbols: HashMap<_, _, tir_adt::FxBuildHasher> = state
         .obj
         .symbols
         .iter()

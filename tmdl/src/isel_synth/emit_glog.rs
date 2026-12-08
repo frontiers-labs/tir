@@ -6,88 +6,80 @@ use std::fmt::Write as _;
 
 use crate::error::TMDLError;
 
+use super::helpers::SynthesizedHelpers;
 use super::{ImmSpec, RuleAction, RuleDomain, SourceCatalog, SynthesizedRule, TargetIsa};
 
-const SRC_OP_GLOG: &[(&str, &str)] = &[
-    ("builtin.addi", "kind_of(builtin::addi<64>)"),
-    ("builtin.subi", "kind_of(builtin::subi<64>)"),
-    ("builtin.muli", "kind_of(builtin::muli<64>)"),
-    ("builtin.andi", "kind_of(builtin::andi<64>)"),
-    ("builtin.ori", "kind_of(builtin::ori<64>)"),
-    ("builtin.xori", "kind_of(builtin::xori<64>)"),
-    ("builtin.shli", "kind_of(builtin::shli<64>)"),
-    ("builtin.shrui", "kind_of(builtin::shrui<64>)"),
-    ("builtin.shrsi", "kind_of(builtin::shrsi<64>)"),
-    ("builtin.divsi", "kind_of(builtin::divsi<64>)"),
-    ("builtin.divui", "kind_of(builtin::divui<64>)"),
-    ("builtin.remsi", "kind_of(builtin::remsi<64>)"),
-    ("builtin.remui", "kind_of(builtin::remui<64>)"),
-    ("builtin.constant", "kind_of(builtin::constant<64>)"),
-    ("builtin.extsi", "kind_of(builtin::extsi<32, 64>)"),
-    ("builtin.extui", "kind_of(builtin::extui<32, 64>)"),
-    ("builtin.trunci", "kind_of(builtin::trunci<64, 32>)"),
-    ("builtin.cmpi", "kind_of(builtin::cmpi<64>)"),
-    ("cfg.br", "kind_of(cfg::br)"),
-    ("cfg.cond_br", "kind_of(cfg::cond_br)"),
-    ("ptr.load", "kind_of(ptr::load<Integer<64>>)"),
-    ("ptr.store", "kind_of(ptr::store<Integer<64>>)"),
-    ("ptr.ptradd", "kind_of(ptr::ptradd<64>)"),
-    ("ptr.ptrdiff", "kind_of(ptr::ptrdiff<64>)"),
-    (
-        "fp.add",
-        "kind_of(fp::add<8, 23, \"nearest_even\", \"ignore\">)",
-    ),
-    (
-        "fp.sub",
-        "kind_of(fp::sub<8, 23, \"nearest_even\", \"ignore\">)",
-    ),
-    (
-        "fp.mul",
-        "kind_of(fp::mul<8, 23, \"nearest_even\", \"ignore\">)",
-    ),
-    (
-        "fp.div",
-        "kind_of(fp::div<8, 23, \"nearest_even\", \"ignore\">)",
-    ),
-    ("fp.from_si", "kind_of(fp::from_si<8, 23, 64>)"),
-    ("fp.from_ui", "kind_of(fp::from_ui<8, 23, 64>)"),
-    ("fp.to_si", "kind_of(fp::to_si<8, 23, 64>)"),
-    ("fp.to_ui", "kind_of(fp::to_ui<8, 23, 64>)"),
-    ("fp.convert", "kind_of(fp::convert<8, 23, 11, 52>)"),
-    ("fp.cmp", "kind_of(fp::cmp<8, 23>)"),
-    ("vector.add", "kind_of(vector::add<4, Integer<32>>)"),
-    ("vector.sub", "kind_of(vector::sub<4, Integer<32>>)"),
-    ("vector.mul", "kind_of(vector::mul<4, Integer<32>>)"),
+const SRC_OP_RUST: &[(&str, &str)] = &[
+    ("builtin.addi", "::tir::builtin::AddIOp"),
+    ("builtin.subi", "::tir::builtin::SubIOp"),
+    ("builtin.muli", "::tir::builtin::MulIOp"),
+    ("builtin.andi", "::tir::builtin::AndIOp"),
+    ("builtin.ori", "::tir::builtin::OrIOp"),
+    ("builtin.xori", "::tir::builtin::XOrIOp"),
+    ("builtin.shli", "::tir::builtin::ShlIOp"),
+    ("builtin.shrui", "::tir::builtin::ShrUIOp"),
+    ("builtin.shrsi", "::tir::builtin::ShrSIOp"),
+    ("builtin.divsi", "::tir::builtin::DivSIOp"),
+    ("builtin.divui", "::tir::builtin::DivUIOp"),
+    ("builtin.remsi", "::tir::builtin::RemSIOp"),
+    ("builtin.remui", "::tir::builtin::RemUIOp"),
+    ("builtin.constant", "::tir::builtin::ConstantOp"),
+    ("builtin.extsi", "::tir::builtin::ExtSIOp"),
+    ("builtin.extui", "::tir::builtin::ExtUIOp"),
+    ("builtin.trunci", "::tir::builtin::TruncIOp"),
+    ("builtin.bitcast", "::tir::builtin::BitcastOp"),
+    ("builtin.cmpi", "::tir::builtin::CmpIOp"),
+    ("cfg.br", "::tir::cfg::BranchOp"),
+    ("cfg.cond_br", "::tir::cfg::CondBranchOp"),
+    ("ptr.null", "::tir::ptr::NullOp"),
+    ("ptr.cmp", "::tir::ptr::CmpOp"),
+    ("ptr.load", "::tir::ptr::LoadOp"),
+    ("ptr.store", "::tir::ptr::StoreOp"),
+    ("ptr.ptradd", "::tir::ptr::PtrAddOp"),
+    ("ptr.ptrdiff", "::tir::ptr::PtrDiffOp"),
+    ("fp.add", "::tir::fp::AddOp"),
+    ("fp.sub", "::tir::fp::SubOp"),
+    ("fp.mul", "::tir::fp::MulOp"),
+    ("fp.div", "::tir::fp::DivOp"),
+    ("fp.from_si", "::tir::fp::FromSiOp"),
+    ("fp.from_ui", "::tir::fp::FromUiOp"),
+    ("fp.to_si", "::tir::fp::ToSiOp"),
+    ("fp.to_ui", "::tir::fp::ToUiOp"),
+    ("fp.convert", "::tir::fp::ConvertOp"),
+    ("fp.cmp", "::tir::fp::CmpOp"),
+    ("vector.add", "::tir::vector::AddOp"),
+    ("vector.sub", "::tir::vector::SubOp"),
+    ("vector.mul", "::tir::vector::MulOp"),
 ];
 
-const PRED_GLOG: &[(&str, &str)] = &[
-    ("eq", "CmpPred::Eq"),
-    ("ne", "CmpPred::Ne"),
-    ("slt", "CmpPred::Slt"),
-    ("sle", "CmpPred::Sle"),
-    ("sgt", "CmpPred::Sgt"),
-    ("sge", "CmpPred::Sge"),
-    ("ult", "CmpPred::Ult"),
-    ("ule", "CmpPred::Ule"),
-    ("ugt", "CmpPred::Ugt"),
-    ("uge", "CmpPred::Uge"),
-    ("oeq", "CmpPred::Oeq"),
-    ("une", "CmpPred::Une"),
-    ("olt", "CmpPred::Olt"),
-    ("ole", "CmpPred::Ole"),
-    ("ogt", "CmpPred::Ogt"),
-    ("oge", "CmpPred::Oge"),
+const PRED_RUST: &[(&str, &str)] = &[
+    ("eq", "::tir::backend::isel::CmpPred::Eq"),
+    ("ne", "::tir::backend::isel::CmpPred::Ne"),
+    ("slt", "::tir::backend::isel::CmpPred::Slt"),
+    ("sle", "::tir::backend::isel::CmpPred::Sle"),
+    ("sgt", "::tir::backend::isel::CmpPred::Sgt"),
+    ("sge", "::tir::backend::isel::CmpPred::Sge"),
+    ("ult", "::tir::backend::isel::CmpPred::Ult"),
+    ("ule", "::tir::backend::isel::CmpPred::Ule"),
+    ("ugt", "::tir::backend::isel::CmpPred::Ugt"),
+    ("uge", "::tir::backend::isel::CmpPred::Uge"),
+    ("oeq", "::tir::backend::isel::CmpPred::Oeq"),
+    ("une", "::tir::backend::isel::CmpPred::Une"),
+    ("olt", "::tir::backend::isel::CmpPred::Olt"),
+    ("ole", "::tir::backend::isel::CmpPred::Ole"),
+    ("ogt", "::tir::backend::isel::CmpPred::Ogt"),
+    ("oge", "::tir::backend::isel::CmpPred::Oge"),
 ];
 
-const RM_GLOG: &[(&str, &str)] = &[
-    ("nearest_even", "RoundMode::NearestEven"),
-    ("toward_zero", "RoundMode::TowardZero"),
-    ("toward_negative", "RoundMode::TowardNegative"),
-    ("toward_positive", "RoundMode::TowardPositive"),
-    ("nearest_away", "RoundMode::NearestAway"),
+const RM_RUST: &[(&str, &str)] = &[
+    ("nearest_even", "::tir::backend::isel::RoundMode::NearestEven"),
+    ("toward_zero", "::tir::backend::isel::RoundMode::TowardZero"),
+    ("toward_negative", "::tir::backend::isel::RoundMode::TowardNegative"),
+    ("toward_positive", "::tir::backend::isel::RoundMode::TowardPositive"),
+    ("nearest_away", "::tir::backend::isel::RoundMode::NearestAway"),
 ];
 
-fn lookup_glog(
+fn lookup_str(
     table: &'static [(&'static str, &'static str)],
     key: &str,
     label: &str,
@@ -99,15 +91,23 @@ fn lookup_glog(
         .ok_or_else(|| TMDLError::Codegen(format!("unsupported ISel {label} `{key}`")))
 }
 
-fn domain_glog_args(dom: RuleDomain) -> String {
+fn domain_rust_args(dom: RuleDomain) -> String {
     match dom {
-        RuleDomain::Int => "ValueDomain::Int, 0, 0".to_owned(),
-        RuleDomain::Float => "ValueDomain::Float, 0, 0".to_owned(),
-        RuleDomain::Ptr => "ValueDomain::Ptr, 0, 0".to_owned(),
-        RuleDomain::FixedVecInt(n, eb) => format!("ValueDomain::FixedVecInt, {n}, {eb}"),
-        RuleDomain::FixedVecFloat(n, eb) => format!("ValueDomain::FixedVecFloat, {n}, {eb}"),
-        RuleDomain::ScalableVecInt(eb) => format!("ValueDomain::ScalableVecInt, 0, {eb}"),
-        RuleDomain::ScalableVecFloat(eb) => format!("ValueDomain::ScalableVecFloat, 0, {eb}"),
+        RuleDomain::Int => "::tir::backend::isel::ValueDomain::Int, 0, 0".to_owned(),
+        RuleDomain::Float => "::tir::backend::isel::ValueDomain::Float, 0, 0".to_owned(),
+        RuleDomain::Ptr => "::tir::backend::isel::ValueDomain::Ptr, 0, 0".to_owned(),
+        RuleDomain::FixedVecInt(n, eb) => {
+            format!("::tir::backend::isel::ValueDomain::FixedVecInt, {n}, {eb}")
+        }
+        RuleDomain::FixedVecFloat(n, eb) => {
+            format!("::tir::backend::isel::ValueDomain::FixedVecFloat, {n}, {eb}")
+        }
+        RuleDomain::ScalableVecInt(eb) => {
+            format!("::tir::backend::isel::ValueDomain::ScalableVecInt, 0, {eb}")
+        }
+        RuleDomain::ScalableVecFloat(eb) => {
+            format!("::tir::backend::isel::ValueDomain::ScalableVecFloat, 0, {eb}")
+        }
     }
 }
 
@@ -267,8 +267,10 @@ fn emit_rust_action(action: &RuleAction) -> String {
             ext_rust,
             div_rust,
             res_class,
+            in_reg_idx,
+            out_reg_idx,
         } => format!(
-            "::tir::backend::isel::IselAction::FixedPair {{ ext_op: {}, div_op: {}, res_class: {} }}",
+            "::tir::backend::isel::IselAction::FixedPair {{ ext_op: {}, div_op: {}, res_class: {}, in_reg_idx: {in_reg_idx}, out_reg_idx: {out_reg_idx} }}",
             op(ext_rust),
             op(div_rust),
             rc(res_class),
@@ -317,103 +319,101 @@ fn emit_rust_action(action: &RuleAction) -> String {
     }
 }
 
-fn emit_unit_enum(out: &mut String, name: &str, prefix: &str, count: usize) {
-    let _ = writeln!(out, "pub enum {name} {{");
-    if count == 0 {
-        out.push_str("    Empty,\n");
-    } else {
-        for i in 0..count {
-            let _ = writeln!(out, "    {prefix}{i},");
-        }
-    }
-    out.push_str("}\n\n");
-}
-
-fn emit_rule(
-    out: &mut String,
-    idx: usize,
+fn emit_rust_pattern(
     r: &SynthesizedRule,
     imm_index: &BTreeMap<ImmSpec, usize>,
     feat_index: &BTreeMap<String, usize>,
 ) -> Result<String, TMDLError> {
-    let mut params = vec!["id: OperationId".to_owned()];
-    let mut guards = vec![format!(
-        "src_op(id, {})",
-        lookup_glog(SRC_OP_GLOG, &r.src_op, "source operation")?
-    )];
-
-    if let Some(w) = r.src_width {
-        guards.push(format!("src_width(id, {w})"));
-    }
-    if let Some(iw) = r.src_in_width {
-        guards.push(format!("src_in_width(id, {iw})"));
-    }
-    if let Some(dom) = r.src_domain {
-        guards.push(format!("src_domain(id, {})", domain_glog_args(dom)));
-    }
-    if let Some(ref pred) = r.src_pred {
-        guards.push(format!(
-            "src_pred(id, {})",
-            lookup_glog(PRED_GLOG, pred, "predicate")?
-        ));
-    }
-    if let Some(ref rm) = r.src_rm {
-        guards.push(format!(
-            "src_rm(id, {})",
-            lookup_glog(RM_GLOG, rm, "rounding mode")?
-        ));
-    }
-    if let Some((arg_idx, spec)) = r.imm_guard {
-        let fmt_idx = imm_index[&spec];
-        if arg_idx == usize::MAX {
-            guards.push(format!("imm_fits(id, ImmFmt::Fmt{fmt_idx})"));
-        } else {
-            params.push("c: OperationId".to_owned());
-            guards.push(format!("src_arg(id, {arg_idx}, c)"));
-            guards.push(format!("imm_fits(c, ImmFmt::Fmt{fmt_idx})"));
+    let src_rust = lookup_str(SRC_OP_RUST, &r.src_op, "source operation")?;
+    let shape = match (
+        r.src_width,
+        r.src_in_width,
+        r.src_domain,
+        r.src_pred.as_deref(),
+        r.src_rm.as_deref(),
+        r.imm_guard,
+        r.disp_guard,
+        r.cmp_br_guard.as_ref(),
+    ) {
+        (None, None, None, None, None, None, None, None) => {
+            "::tir::backend::isel::IselPatShape::Op".to_owned()
         }
-    }
-    if let Some((ptr_idx, spec)) = r.disp_guard {
-        let fmt_idx = imm_index[&spec];
-        params.push("pa: OperationId".to_owned());
-        params.push("c: OperationId".to_owned());
-        guards.push(format!("src_arg(id, {ptr_idx}, pa)"));
-        guards.push("src_op(pa, kind_of(ptr::ptradd<64>))".to_owned());
-        guards.push("src_arg(pa, 1, c)".to_owned());
-        guards.push(format!("imm_fits(c, ImmFmt::Fmt{fmt_idx})"));
-    }
-    if let Some((cmp_w, ref pred)) = r.cmp_br_guard {
-        params.push("cmp: OperationId".to_owned());
-        guards.push("src_arg(id, 0, cmp)".to_owned());
-        guards.push("src_op(cmp, kind_of(builtin::cmpi<64>))".to_owned());
-        guards.push(format!("src_width(cmp, {cmp_w})"));
-        guards.push(format!(
-            "src_pred(cmp, {})",
-            lookup_glog(PRED_GLOG, pred, "predicate")?
-        ));
-    }
-    for f in &r.features {
-        let fidx = feat_index[f];
-        guards.push(format!("feature(Feature::Feat{fidx})"));
-    }
-
-    let rname = format!("select_{idx}");
-    let _ = writeln!(
-        out,
-        "pub let {rname} = |{}| {{\n    Rewrite::InferCond(\n        {},\n        selected(id, IselRule::R{idx}, {}),\n    )\n}};\n",
-        params.join(", "),
-        guards.join(" && "),
+        (Some(w), None, None, None, None, None, None, None) => {
+            format!("::tir::backend::isel::IselPatShape::Width({w})")
+        }
+        (None, None, Some(dom), None, None, None, None, None) => format!(
+            "::tir::backend::isel::IselPatShape::Domain({})",
+            domain_rust_args(dom)
+        ),
+        (Some(w), None, Some(dom), None, None, None, None, None) => format!(
+            "::tir::backend::isel::IselPatShape::WidthDomain({w}, {})",
+            domain_rust_args(dom)
+        ),
+        (Some(w), Some(iw), None, None, None, None, None, None) => {
+            format!("::tir::backend::isel::IselPatShape::WidthInWidth({w}, {iw})")
+        }
+        (Some(w), None, None, Some(pred), None, None, None, None) => format!(
+            "::tir::backend::isel::IselPatShape::WidthPred({w}, {})",
+            lookup_str(PRED_RUST, pred, "predicate")?
+        ),
+        (Some(w), None, None, None, Some(rm), None, None, None) => format!(
+            "::tir::backend::isel::IselPatShape::WidthRm({w}, {})",
+            lookup_str(RM_RUST, rm, "rounding mode")?
+        ),
+        (Some(w), None, None, None, None, Some((arg_idx, spec)), None, None) => {
+            let fmt = imm_index[&spec];
+            if arg_idx == usize::MAX {
+                format!("::tir::backend::isel::IselPatShape::WidthSelfImm({w}, {fmt})")
+            } else {
+                format!("::tir::backend::isel::IselPatShape::WidthArgImm({w}, {arg_idx}, {fmt})")
+            }
+        }
+        (Some(w), None, Some(dom), None, None, None, Some((ptr_idx, spec)), None) => {
+            let fmt = imm_index[&spec];
+            format!(
+                "::tir::backend::isel::IselPatShape::WidthDomainDisp({w}, {}, {ptr_idx}, {fmt})",
+                domain_rust_args(dom)
+            )
+        }
+        (None, None, None, None, None, None, None, Some((cw, pred))) => format!(
+            "::tir::backend::isel::IselPatShape::CmpBr({cw}, {})",
+            lookup_str(PRED_RUST, pred, "predicate")?
+        ),
+        _ => {
+            return Err(TMDLError::Codegen(format!(
+                "unsupported ISel pattern guard combination for `{}`",
+                r.src_op
+            )));
+        }
+    };
+    let feats: Vec<String> = r
+        .features
+        .iter()
+        .map(|f| feat_index[f].to_string())
+        .collect();
+    Ok(format!(
+        "::tir::backend::isel::IselPattern {{ src_op: <{src_rust} as ::tir::Operation>::native_identity, shape: {shape}, features: &[{}], cost: {} }}",
+        feats.join(", "),
         r.cost,
-    );
-    Ok(rname)
+    ))
 }
 
 fn emit_rust_tables(
     rules: &[SynthesizedRule],
+    imm_index: &BTreeMap<ImmSpec, usize>,
     imm_specs: &[ImmSpec],
+    feat_index: &BTreeMap<String, usize>,
     features: &[String],
-) -> String {
+    branch_inverses: &[(String, String)],
+    helpers: &SynthesizedHelpers,
+) -> Result<String, TMDLError> {
     let mut rs = String::new();
+    rs.push_str("pub static ISEL_PATTERNS: &[::tir::backend::isel::IselPattern] = &[\n");
+    for r in rules {
+        let _ = writeln!(rs, "    {},", emit_rust_pattern(r, imm_index, feat_index)?);
+    }
+    rs.push_str("];\n\n");
+
     rs.push_str("pub static ISEL_ACTIONS: &[::tir::backend::isel::IselAction] = &[\n");
     for r in rules {
         let _ = writeln!(rs, "    {},", emit_rust_action(&r.action));
@@ -436,22 +436,131 @@ fn emit_rust_tables(
     }
     rs.push_str("];\n\n");
 
-    let extern_fn = if rules.is_empty() {
-        "Vec::new"
-    } else {
-        "extern_slots"
+    let op_fn = |rust: &str| format!("<super::{rust}Op as ::tir::Operation>::native_identity");
+    let rc_id = |cls: &str| format!("super::RegClass::{cls}.id()");
+
+    rs.push_str("pub static BRANCH_INVERSES: &[(fn() -> ::tir::NativeIdentity, fn() -> ::tir::NativeIdentity)] = &[\n");
+    for (a, b) in branch_inverses {
+        let _ = writeln!(rs, "    ({}, {}),", op_fn(a), op_fn(b));
+    }
+    rs.push_str("];\n\n");
+
+    rs.push_str("pub static HELPER_REG_COPIES: &[::tir::backend::isel::HelperRegCopy] = &[\n");
+    for (cls, r, src, dst) in &helpers.reg_copies {
+        let _ = writeln!(
+            rs,
+            "    ::tir::backend::isel::HelperRegCopy {{ class: {}, op: {}, source: {src:?}, destination: {dst:?} }},",
+            rc_id(cls),
+            op_fn(r),
+        );
+    }
+    rs.push_str("];\n\n");
+
+    rs.push_str(
+        "pub static HELPER_SPILL_ACCESSES: &[::tir::backend::isel::HelperSpillAccess] = &[\n",
+    );
+    for (cls, store_r, load_r, src, dst, base, disp) in &helpers.spill_accesses {
+        let _ = writeln!(
+            rs,
+            "    ::tir::backend::isel::HelperSpillAccess {{ class: {}, save: {}, restore: {}, source: {src:?}, destination: {dst:?}, base: {base:?}, displacement: {disp:?} }},",
+            rc_id(cls),
+            op_fn(store_r),
+            op_fn(load_r),
+        );
+    }
+    rs.push_str("];\n\n");
+
+    rs.push_str("pub static HELPER_RETURN_EXTS: &[::tir::backend::isel::HelperReturnExt] = &[\n");
+    for (src_cls, signed, r, src, dst, dst_cls) in &helpers.return_extensions {
+        let _ = writeln!(
+            rs,
+            "    ::tir::backend::isel::HelperReturnExt {{ src_class: {}, signed: {signed}, op: {}, source: {src:?}, destination: {dst:?}, dst_class: {} }},",
+            rc_id(src_cls),
+            op_fn(r),
+            rc_id(dst_cls),
+        );
+    }
+    rs.push_str("];\n\n");
+
+    rs.push_str("pub static HELPER_SCALAR_CLASSES: &[(bool, u32, ::tir::backend::regalloc::RegClassId)] = &[\n");
+    for (is_float, bits, cls) in &helpers.scalar_classes {
+        let _ = writeln!(rs, "    ({is_float}, {bits}, {}),", rc_id(cls));
+    }
+    rs.push_str("];\n\n");
+
+    let opt_op = |o: &Option<String>| match o {
+        Some(r) => format!("Some({})", op_fn(r)),
+        None => "None".to_owned(),
     };
+    let opt_sym = |o: &Option<(String, String)>| match o {
+        Some((r, operand)) => format!(
+            "Some(::tir::backend::isel::HelperSymbolOp {{ op: {}, operand: {operand:?} }})",
+            op_fn(r)
+        ),
+        None => "None".to_owned(),
+    };
+    let opt_indirect = |o: &Option<super::helpers::IndirectCallSpec>| match o {
+        Some((r, operand, _)) => format!(
+            "Some(::tir::backend::isel::HelperSymbolOp {{ op: {}, operand: {operand:?} }})",
+            op_fn(r)
+        ),
+        None => "None".to_owned(),
+    };
+    let opt_imm2 = |o: &Option<(String, String, String)>| match o {
+        Some((r, d, i)) => format!(
+            "Some(::tir::backend::isel::HelperImmOp {{ op: {}, dst: {d:?}, imm: {i:?}, dst_class: None }})",
+            op_fn(r)
+        ),
+        None => "None".to_owned(),
+    };
+    let opt_imm32 = |o: &Option<(String, String, String, String)>| match o {
+        Some((r, d, i, cls)) => format!(
+            "Some(::tir::backend::isel::HelperImmOp {{ op: {}, dst: {d:?}, imm: {i:?}, dst_class: Some({}) }})",
+            op_fn(r),
+            rc_id(cls)
+        ),
+        None => "None".to_owned(),
+    };
+    let opt_saddr = |o: &Option<(String, String, String, String)>| match o {
+        Some((r, d, b, i)) => format!(
+            "Some(::tir::backend::isel::HelperStackAddr {{ op: {}, destination: {d:?}, base: {b:?}, displacement: {i:?} }})",
+            op_fn(r)
+        ),
+        None => "None".to_owned(),
+    };
+    let opt_rc = |o: &Option<String>| match o {
+        Some(cls) => format!("Some({})", rc_id(cls)),
+        None => "None".to_owned(),
+    };
+
     let _ = writeln!(
         rs,
-        "pub static ISEL_TABLE: ::tir::backend::isel::IselTable = ::tir::backend::isel::IselTable {{\n    bitcode: BITCODE,\n    extern_kinds: {extern_fn},\n    actions: ISEL_ACTIONS,\n    imm_fmts: ISEL_IMM_FMTS,\n    features: ISEL_FEATURES,\n}};"
+        "pub static TARGET_HELPERS: ::tir::backend::isel::TargetHelpers = ::tir::backend::isel::TargetHelpers {{\n    native_return: {},\n    uncond_jump: {},\n    direct_call: {},\n    indirect_call: {},\n    symbol_address: {},\n    sp_sub_imm: {},\n    sp_add_imm: {},\n    imm32_load: {},\n    stack_address: {},\n    condition_class: {},\n    reg_copies: HELPER_REG_COPIES,\n    spill_accesses: HELPER_SPILL_ACCESSES,\n    return_extensions: HELPER_RETURN_EXTS,\n    scalar_classes: HELPER_SCALAR_CLASSES,\n}};\n",
+        opt_op(&helpers.native_return),
+        opt_sym(&helpers.uncond_jump),
+        opt_sym(&helpers.direct_call),
+        opt_indirect(&helpers.indirect_call),
+        opt_sym(&helpers.symbol_address),
+        opt_imm2(&helpers.sp_sub_imm),
+        opt_imm2(&helpers.sp_add_imm),
+        opt_imm32(&helpers.imm32_load),
+        opt_saddr(&helpers.stack_address),
+        opt_rc(&helpers.condition_class),
     );
-    rs
+
+    let _ = writeln!(
+        rs,
+        "pub static ISEL_TABLE: ::tir::backend::isel::IselTable = ::tir::backend::isel::IselTable {{\n    patterns: ISEL_PATTERNS,\n    actions: ISEL_ACTIONS,\n    imm_fmts: ISEL_IMM_FMTS,\n    features: ISEL_FEATURES,\n    branch_inverses: BRANCH_INVERSES,\n    helpers: TARGET_HELPERS,\n}};"
+    );
+    Ok(rs)
 }
 
 pub(crate) fn emit_isel_glog(
     isa: &TargetIsa,
     _catalog: &SourceCatalog,
     rules: &[SynthesizedRule],
+    branch_inverses: &[(String, String)],
+    helpers: &SynthesizedHelpers,
 ) -> Result<(String, String), TMDLError> {
     let mut imm_index: BTreeMap<ImmSpec, usize> = BTreeMap::new();
     let mut imm_specs: Vec<ImmSpec> = Vec::new();
@@ -478,35 +587,21 @@ pub(crate) fn emit_isel_glog(
         }
     }
 
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "// Synthesized Graphlog ISel pass for `{}`.",
-        isa.dialect
+    let out = format!(
+        "// Data-driven ISel rules for `{}` ({} rules, {} imm formats, {} features) run via `core::isel::run`.\n",
+        isa.dialect,
+        rules.len(),
+        imm_specs.len(),
+        features.len()
     );
-    out.push_str("use std::{Nat, Pass, saturate};\n");
-    out.push_str("use core::{Integer, Rewrite, kind_of};\n");
-    out.push_str("use core::ir::OperationId;\n");
-    out.push_str("use core::isel::{ValueDomain, CmpPred, RoundMode, src_op, src_width, src_in_width, src_domain, src_arg, src_pred, src_rm};\n");
-    out.push_str("use core::dialects::{builtin, cfg, ptr, fp, vector};\n\n");
-
-    emit_unit_enum(&mut out, "ImmFmt", "Fmt", imm_specs.len());
-    emit_unit_enum(&mut out, "Feature", "Feat", features.len());
-    emit_unit_enum(&mut out, "IselRule", "R", rules.len());
-
-    out.push_str("pub let imm_fits(op: OperationId, fmt: ImmFmt): Prop;\n");
-    out.push_str("pub let feature(feat: Feature): Prop;\n");
-    out.push_str("pub let selected(id: OperationId, rule: IselRule, cost: Nat): Prop;\n\n");
-
-    let mut rule_names = Vec::with_capacity(rules.len());
-    for (idx, r) in rules.iter().enumerate() {
-        rule_names.push(emit_rule(&mut out, idx, r, &imm_index, &feat_index)?);
-    }
-
-    out.push_str("pub fn run() -> Pass<()> {\n");
-    let _ = writeln!(out, "    saturate([{}])", rule_names.join(", "));
-    out.push_str("}\n");
-
-    let rs = emit_rust_tables(rules, &imm_specs, &features);
+    let rs = emit_rust_tables(
+        rules,
+        &imm_index,
+        &imm_specs,
+        &feat_index,
+        &features,
+        branch_inverses,
+        helpers,
+    )?;
     Ok((out, rs))
 }

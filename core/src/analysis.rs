@@ -75,16 +75,20 @@ fn collect_block_targets(context: &Context, expr: ExprId, out: &mut Vec<BlockId>
 // All operations contained within `roots` (inclusive), in structural pre-order.
 pub(crate) fn subtree_ops(context: &Context, roots: &[OpId]) -> Vec<OpId> {
     let view = context.view();
+    let region_owners = view.ops_with_regions();
     let mut out = Vec::new();
     let mut stack: Vec<OpId> = roots.iter().copied().rev().collect();
+    let mut children = Vec::new();
     while let Some(op) = stack.pop() {
         if !view.has_operation(op) {
             continue;
         }
         out.push(op);
-        let regions = view.op_regions(op);
-        let mut children = Vec::new();
-        for r in regions {
+        if !region_owners.contains(&op) {
+            continue;
+        }
+        children.clear();
+        for r in view.op_regions(op) {
             if view.region_is_nodes(r) {
                 children.extend(view.region_ops(r));
             } else {
@@ -93,7 +97,7 @@ pub(crate) fn subtree_ops(context: &Context, roots: &[OpId]) -> Vec<OpId> {
                 }
             }
         }
-        stack.extend(children.into_iter().rev());
+        stack.extend(children.drain(..).rev());
     }
     out
 }

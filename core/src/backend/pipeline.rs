@@ -1,8 +1,8 @@
 use crate::backend::{
-    TargetMachine, isel::InstructionSelectPass, lower::OpLoweringPass,
-    regalloc::RegisterAllocationPass,
+    AbiLowerPass, InstructionSchedulePass, MachineBlockLayoutPass, SchedMode, StackLowerPass,
+    TargetMachine, isel::InstructionSelectPass, regalloc::RegisterAllocationPass,
 };
-use crate::passes::{DeadCodeEliminationPass, DestructurePass, MemoryOptPass};
+use crate::passes::{DeadCodeEliminationPass, DestructurePass, LowerSwitchesPass, MemoryOptPass};
 use tir::{Context, Operation, PassError, PassManager, builtin::ModuleOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +10,18 @@ pub enum StopAfter {
     ISel,
     RegAlloc,
     Finalize,
+}
+
+/// Backend optimization tier controlling scheduling and basic-block layout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BackendOptLevel {
+    /// No scheduling or block layout (fastest compile time).
+    #[default]
+    O0,
+    /// Post-RA instruction scheduling + basic-block layout.
+    O1,
+    /// Pre-RA scheduling + Post-RA scheduling + basic-block layout.
+    O2,
 }
 
 /// The oracles a differential-testing variant turns on. All of them are
@@ -31,22 +43,63 @@ pub fn build_pipeline(
     target: &dyn TargetMachine,
     context: &Context,
     stop: StopAfter,
+    oracles: Oracles,
+) -> PassManager {
+    build_pipeline_with_opt(target, context, stop, BackendOptLevel::O0, oracles)
+}
+
+pub fn build_pipeline_with_opt(
+    target: &dyn TargetMachine,
+    context: &Context,
+    stop: StopAfter,
+    opt: BackendOptLevel,
     _oracles: Oracles,
 ) -> PassManager {
     let mut pm = PassManager::new();
-    add_selection(&mut pm, context, target.isel_pass(context));
-    if stop != StopAfter::ISel {
-        pm.add_pass(RegisterAllocationPass::for_target(target, context));
+    let isel = target.isel_pass(context);
+    add_selection(&mut pm, isel);
+    if stop == StopAfter::Finalize {
+        pm.add_pass(AbiLowerPass::for_target(target, context));
+        pm.add_pass(DeadCodeEliminationPass::new());
+        pm.add_pass(StackLowerPass::for_target(target));
+    } else {
+        pm.add_pass(DeadCodeEliminationPass::new());
+    }
+    match stop {
+        StopAfter::ISel => {}
+        StopAfter::RegAlloc => {
+            if opt >= BackendOptLevel::O2 {
+                pm.add_pass(InstructionSchedulePass::for_target(
+                    target,
+                    SchedMode::PreRa,
+                ));
+            }
+            pm.add_pass(RegisterAllocationPass::for_target(target, context));
+        }
+        StopAfter::Finalize => {
+            if opt >= BackendOptLevel::O2 {
+                pm.add_pass(InstructionSchedulePass::for_target(
+                    target,
+                    SchedMode::PreRa,
+                ));
+            }
+            pm.add_pass(RegisterAllocationPass::for_target_physical(target, context));
+            if opt >= BackendOptLevel::O1 {
+                pm.add_pass(InstructionSchedulePass::for_target(
+                    target,
+                    SchedMode::PostRa,
+                ));
+                pm.add_pass(MachineBlockLayoutPass::for_target(target));
+            }
+        }
     }
     pm
 }
 
-fn add_selection(pm: &mut PassManager, context: &Context, isel: InstructionSelectPass) {
+fn add_selection(pm: &mut PassManager, isel: InstructionSelectPass) {
     pm.add_pass(DestructurePass::new());
-    pm.add_pass(OpLoweringPass::lower_switches(context));
-    pm.add_pass(DeadCodeEliminationPass::new());
+    pm.add_pass(LowerSwitchesPass::new());
     pm.add_pass(isel);
-    pm.add_pass(DeadCodeEliminationPass::new());
 }
 
 pub fn lower_and_emit(
@@ -54,27 +107,58 @@ pub fn lower_and_emit(
     context: &Context,
     module: &ModuleOp,
     isel: InstructionSelectPass,
+    oracles: Oracles,
+    emit: impl FnMut(&Context, &tir::OpHandle) -> Result<(), String>,
+) -> Result<(), String> {
+    lower_and_emit_with_opt(
+        target,
+        context,
+        module,
+        isel,
+        BackendOptLevel::O0,
+        oracles,
+        emit,
+    )
+}
+
+pub fn lower_and_emit_with_opt(
+    target: &dyn TargetMachine,
+    context: &Context,
+    module: &ModuleOp,
+    isel: InstructionSelectPass,
+    opt: BackendOptLevel,
     _oracles: Oracles,
     mut emit: impl FnMut(&Context, &tir::OpHandle) -> Result<(), String>,
 ) -> Result<(), String> {
-    let native_return = target.native_return().ok_or_else(|| {
+    let _ = target.native_return().ok_or_else(|| {
         format!(
             "target '{}' does not support native lowering",
             target.name()
         )
     })?;
     let mut pm = PassManager::new();
-    pm.add_pass(MemoryOptPass::new());
-    add_selection(&mut pm, context, isel);
-    pm.add_pass(OpLoweringPass::prepare_abi(target, context));
-    if let Some(lower_stack) = OpLoweringPass::lower_stack(target, context) {
-        pm.add_pass(lower_stack);
+    if opt >= BackendOptLevel::O1 {
+        pm.add_pass(MemoryOptPass::new());
+        pm.add_pass(DeadCodeEliminationPass::new());
     }
-    pm.add_pass(RegisterAllocationPass::for_target(target, context));
-    if let Some(preserve_stack) = OpLoweringPass::preserve_stack(target, context) {
-        pm.add_pass(preserve_stack);
+    add_selection(&mut pm, isel);
+    pm.add_pass(AbiLowerPass::for_target(target, context));
+    pm.add_pass(DeadCodeEliminationPass::new());
+    pm.add_pass(StackLowerPass::for_target(target));
+    if opt >= BackendOptLevel::O2 {
+        pm.add_pass(InstructionSchedulePass::for_target(
+            target,
+            SchedMode::PreRa,
+        ));
     }
-    pm.add_pass(OpLoweringPass::for_target(target, context, native_return));
+    pm.add_pass(RegisterAllocationPass::for_target_physical(target, context));
+    if opt >= BackendOptLevel::O1 {
+        pm.add_pass(InstructionSchedulePass::for_target(
+            target,
+            SchedMode::PostRa,
+        ));
+        pm.add_pass(MachineBlockLayoutPass::for_target(target));
+    }
     pm.run(context, module.id())
         .map_err(|error| format!("pass pipeline failed: {error}"))?;
 

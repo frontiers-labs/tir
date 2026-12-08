@@ -37,7 +37,7 @@ impl CallOp {
         if let ExprView::List(values) = view
             && values.len() == 1
             && let ExprView::String(sym) = ctx.view().expr(values[0])
-            && ctx.resolve(sym) == StateResource::Memory.name()
+            && ctx.resolve_eq(sym, StateResource::Memory.name())
         {
             return Ok(vec![StateResource::Memory]);
         }

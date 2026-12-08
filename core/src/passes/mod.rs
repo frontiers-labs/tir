@@ -20,7 +20,7 @@ pub mod verify_deps;
 pub use affine::AffineSchedulePass;
 pub use control_simplify::ControlSimplifyPass;
 pub use dce::DeadCodeEliminationPass;
-pub use destructure::DestructurePass;
+pub use destructure::{DestructurePass, LowerSwitchesPass};
 pub use eqsat::EqSatPass;
 pub use erase_layout::EraseLayoutPass;
 pub use inline::{InlineBudget, InlinePass};

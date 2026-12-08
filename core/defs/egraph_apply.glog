@@ -1,0 +1,412 @@
+// Declarative e-graph extraction applier over live normalized TIR `Table`
+// partitions. Materializes extracted ops, rewires replaced values, and sweeps
+// dead ops and dead unthreaded stores purely inside Graphlog.
+
+use std::{
+    Nat, Int, Bool, String, Pass, Merge, merge_policy, run_once, saturate, repeat, delete,
+    alloc_seq, nat_to_int,
+};
+use ir::{
+    OperationId, RegionId, BlockId, ValueId, TypeId, ExprId,
+    op_kind, op_blk, op_reg, op_ord, op_arg, op_res, op_meta, val_ty,
+    blk_reg, blk_ord, blk_arg, blk_meta,
+    reg_mode, reg_owner, reg_slot, reg_entry, reg_port, reg_yield,
+    e_val, e_int, e_bool, e_str, e_none, e_some, e_list_item, e_term_arg,
+};
+
+// ── Seeded extraction intents ────────────────────────────────────────────────
+
+pub let eg_new_blk(tag: Int, anchor: OperationId, kind: OperationKind, ty: TypeId): Prop;
+pub let eg_new_reg(tag: Int, reg: RegionId, kind: OperationKind, ty: TypeId): Prop;
+pub let eg_arg_val(tag: Int, slot: Nat, v: ValueId): Prop;
+pub let eg_arg_new(tag: Int, slot: Nat, src_tag: Int): Prop;
+pub let eg_arg_int(tag: Int, slot: Nat, iv: Int): Prop;
+pub let eg_arg_bool(tag: Int, slot: Nat, bv: Bool): Prop;
+pub let eg_arg_str(tag: Int, slot: Nat, sv: String): Prop;
+pub let eg_arg_none(tag: Int, slot: Nat): Prop;
+pub let eg_arg_some_bool(tag: Int, slot: Nat, bv: Bool): Prop;
+pub let eg_arg_some_int(tag: Int, slot: Nat, iv: Int): Prop;
+pub let eg_replace_val(old_v: ValueId, new_v: ValueId): Prop;
+pub let eg_replace_new(old_v: ValueId, tag: Int): Prop;
+pub let eg_sweep_cand(o: OperationId): Prop;
+pub let eg_safe_erase(o: OperationId): Prop;
+pub let eg_unthreaded_load(o: OperationId, ptr_canon: Nat): Prop;
+pub let eg_cand_dead_store(o: OperationId, ptr_canon: Nat): Prop;
+
+// ── Internal scratch relations ───────────────────────────────────────────────
+
+let eg_tag_lt(anchor: OperationId, t1: Int, t2: Int): Prop;
+let eg_tag_rank(anchor: OperationId, tag: Int): Nat;
+
+let eg_replaced_val(v: ValueId): Prop;
+let eg_union_dst(v: ValueId): Prop;
+let eg_final_ty(v: ValueId, ty: TypeId): Prop;
+let eg_replaced_op_res(o: OperationId, sl: Nat): Prop;
+let eg_keep_distinct(v: ValueId): Prop;
+let eg_rebind_ev(e: ExprId, dst: ValueId): Prop;
+
+let eg_used_expr(e: ExprId): Prop;
+let eg_used_val(v: ValueId): Prop;
+let eg_op_has_live_res(o: OperationId): Prop;
+let eg_surviving_load_ptr(pc: Nat): Prop;
+let eg_need_sweep(t: Nat): Prop;
+
+let eg_del_op(o: OperationId): Prop;
+let eg_del_reg(r: RegionId): Prop;
+let eg_del_blk(b: BlockId): Prop;
+
+// ── Fresh ID allocators (0=OP, 3=VAL, 4=EXPR) ────────────────────────────────
+
+let eg_f_op(tag: Int): OperationId;
+let eg_f_val(tag: Int): ValueId;
+let eg_f_expr(tag: Int, slot: Nat, sub: Nat): ExprId;
+
+// ── Phase 1: Op materialization with O(1) strided `op_ord` ───────────────────
+
+let r_tag_rank_0 = |tag: Int, anchor: OperationId, k: OperationKind, ty: TypeId| {
+    Rewrite::InferCond(eg_new_blk(tag, anchor, k, ty), eg_tag_rank(anchor, tag) == 0)
+};
+
+let r_tag_lt = |anchor: OperationId, t1: Int, k1: OperationKind, ty1: TypeId, t2: Int, k2: OperationKind, ty2: TypeId| {
+    Rewrite::InferCond(
+        eg_new_blk(t1, anchor, k1, ty1) && eg_new_blk(t2, anchor, k2, ty2) && t1 < t2,
+        eg_tag_lt(anchor, t1, t2),
+    )
+};
+
+let r_tag_rank_1 = |anchor: OperationId, t1: Int, t2: Int| {
+    Rewrite::InferCond(eg_tag_lt(anchor, t1, t2), eg_tag_rank(anchor, t2) == 1)
+};
+
+let r_emit_blk_op = |
+    tag: Int, anchor: OperationId, k: OperationKind, ty: TypeId,
+    b: BlockId, aord: Int, trk: Nat,
+| {
+    Rewrite::InferCond(
+        eg_new_blk(tag, anchor, k, ty)
+            && op_blk(anchor) == b
+            && op_ord(anchor) == aord
+            && eg_tag_rank(anchor, tag) == trk,
+        op_kind(eg_f_op(tag)) == k
+            && op_blk(eg_f_op(tag)) == b
+            && op_ord(eg_f_op(tag)) == aord - 1000000000 + nat_to_int(trk) * 10000000
+            && val_ty(eg_f_val(tag)) == ty
+            && op_res(eg_f_op(tag), 0) == eg_f_val(tag),
+    )
+};
+
+let r_emit_reg_op = |tag: Int, r: RegionId, k: OperationKind, ty: TypeId| {
+    Rewrite::InferCond(
+        eg_new_reg(tag, r, k, ty),
+        op_kind(eg_f_op(tag)) == k
+            && op_reg(eg_f_op(tag)) == r
+            && val_ty(eg_f_val(tag)) == ty
+            && op_res(eg_f_op(tag), 0) == eg_f_val(tag),
+    )
+};
+
+let r_arg_val = |tag: Int, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        eg_arg_val(tag, sl, v),
+        e_val(eg_f_expr(tag, sl, 0)) == v && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_new = |tag: Int, sl: Nat, src_tag: Int| {
+    Rewrite::InferCond(
+        eg_arg_new(tag, sl, src_tag),
+        e_val(eg_f_expr(tag, sl, 0)) == eg_f_val(src_tag)
+            && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_int = |tag: Int, sl: Nat, iv: Int| {
+    Rewrite::InferCond(
+        eg_arg_int(tag, sl, iv),
+        e_int(eg_f_expr(tag, sl, 0)) == iv && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_bool = |tag: Int, sl: Nat, bv: Bool| {
+    Rewrite::InferCond(
+        eg_arg_bool(tag, sl, bv),
+        e_bool(eg_f_expr(tag, sl, 0)) == bv && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_str = |tag: Int, sl: Nat, sv: String| {
+    Rewrite::InferCond(
+        eg_arg_str(tag, sl, sv),
+        e_str(eg_f_expr(tag, sl, 0)) == sv && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_none = |tag: Int, sl: Nat| {
+    Rewrite::InferCond(
+        eg_arg_none(tag, sl),
+        e_none(eg_f_expr(tag, sl, 0)) && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_some_bool = |tag: Int, sl: Nat, bv: Bool| {
+    Rewrite::InferCond(
+        eg_arg_some_bool(tag, sl, bv),
+        e_bool(eg_f_expr(tag, sl, 1)) == bv
+            && e_some(eg_f_expr(tag, sl, 0)) == eg_f_expr(tag, sl, 1)
+            && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+let r_arg_some_int = |tag: Int, sl: Nat, iv: Int| {
+    Rewrite::InferCond(
+        eg_arg_some_int(tag, sl, iv),
+        e_int(eg_f_expr(tag, sl, 1)) == iv
+            && e_some(eg_f_expr(tag, sl, 0)) == eg_f_expr(tag, sl, 1)
+            && op_arg(eg_f_op(tag), sl) == eg_f_expr(tag, sl, 0),
+    )
+};
+
+// ── Phase 2: E-graph value unification ───────────────────────────────────────
+
+let r_mark_rep_val = |a: ValueId, b: ValueId| {
+    Rewrite::InferCond(eg_replace_val(a, b) && a != b, eg_replaced_val(a) && eg_union_dst(b))
+};
+
+let r_mark_rep_new = |a: ValueId, tag: Int| {
+    Rewrite::InferCond(
+        eg_replace_new(a, tag),
+        eg_replaced_val(a) && eg_union_dst(eg_f_val(tag)),
+    )
+};
+
+let r_save_final_ty = |v: ValueId, ty: TypeId| {
+    Rewrite::InferCond(eg_union_dst(v) && !eg_replaced_val(v) && val_ty(v) == ty, eg_final_ty(v, ty))
+};
+
+let r_mark_rep_res = |o: OperationId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(eg_replaced_val(v) && op_res(o, sl) == v, eg_replaced_op_res(o, sl))
+};
+
+let r_mark_keep_unsafe = |o: OperationId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        eg_replaced_val(v) && op_res(o, sl) == v && !eg_safe_erase(o),
+        eg_keep_distinct(v),
+    )
+};
+
+let r_mark_keep_partial = |o: OperationId, sl: Nat, v: ValueId, sl2: Nat, v2: ValueId| {
+    Rewrite::InferCond(
+        eg_replaced_val(v)
+            && op_res(o, sl) == v
+            && op_res(o, sl2) == v2
+            && sl2 != sl
+            && !eg_replaced_val(v2),
+        eg_keep_distinct(v),
+    )
+};
+
+let r_union_val = |a: ValueId, b: ValueId| {
+    Rewrite::InferCond(eg_replace_val(a, b) && a != b && !eg_keep_distinct(a), a == b)
+};
+
+let r_union_new = |a: ValueId, tag: Int| {
+    Rewrite::InferCond(eg_replace_new(a, tag) && !eg_keep_distinct(a), a == eg_f_val(tag))
+};
+
+let r_mark_rebind_val = |a: ValueId, b: ValueId, e: ExprId| {
+    Rewrite::InferCond(
+        eg_replace_val(a, b) && a != b && eg_keep_distinct(a) && e_val(e) == a,
+        eg_rebind_ev(e, b),
+    )
+};
+
+let r_rebind_del = |e: ExprId, dst: ValueId| {
+    Rewrite::InferCond(eg_rebind_ev(e, dst), delete(e_val(e)))
+};
+
+let r_rebind_set = |e: ExprId, dst: ValueId| {
+    Rewrite::InferCond(eg_rebind_ev(e, dst), e_val(e) == dst)
+};
+
+let r_apply_final_ty = |v: ValueId, ty: TypeId| {
+    Rewrite::InferCond(eg_final_ty(v, ty), val_ty(v) == ty)
+};
+
+// ── Phase 3: Transitive dead-op sweep & dead unthreaded store erasure ────────
+
+let r_init_sweep = |o: OperationId| {
+    Rewrite::InferCond(eg_sweep_cand(o), eg_need_sweep(1))
+};
+let r_clr_ue = |e: ExprId| { Rewrite::InferCond(eg_need_sweep(1) && eg_used_expr(e), delete(eg_used_expr(e))) };
+let r_clr_uv = |v: ValueId| { Rewrite::InferCond(eg_need_sweep(1) && eg_used_val(v), delete(eg_used_val(v))) };
+let r_clr_lr = |o: OperationId| { Rewrite::InferCond(eg_need_sweep(1) && eg_op_has_live_res(o), delete(eg_op_has_live_res(o))) };
+let r_clr_do = |o: OperationId| { Rewrite::InferCond(eg_del_op(o), delete(eg_del_op(o))) };
+let r_clr_dr = |r: RegionId| { Rewrite::InferCond(eg_del_reg(r), delete(eg_del_reg(r))) };
+let r_clr_db = |b: BlockId| { Rewrite::InferCond(eg_del_blk(b), delete(eg_del_blk(b))) };
+let r_clr_ns = |t: Nat| { Rewrite::InferCond(eg_need_sweep(t), delete(eg_need_sweep(t))) };
+
+let r_ue_op = |u: OperationId, k: OperationKind, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(eg_need_sweep(1) && op_kind(u) == k && op_arg(u, sl) == e, eg_used_expr(e))
+};
+let r_ue_yield = |r: RegionId, m: Nat, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(eg_need_sweep(1) && reg_mode(r) == m && reg_yield(r, sl) == e, eg_used_expr(e))
+};
+let r_ue_list = |e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(eg_need_sweep(1) && eg_used_expr(e) && e_list_item(e, i) == c, eg_used_expr(c))
+};
+let r_ue_term = |e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(eg_need_sweep(1) && eg_used_expr(e) && e_term_arg(e, i) == c, eg_used_expr(c))
+};
+let r_ue_some = |e: ExprId, c: ExprId| {
+    Rewrite::InferCond(eg_need_sweep(1) && eg_used_expr(e) && e_some(e) == c, eg_used_expr(c))
+};
+
+let r_uv = |e: ExprId, v: ValueId| {
+    Rewrite::InferCond(eg_need_sweep(1) && eg_used_expr(e) && e_val(e) == v, eg_used_val(v))
+};
+
+let r_op_live_res = |o: OperationId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        eg_need_sweep(1) && eg_sweep_cand(o) && op_res(o, sl) == v && !eg_replaced_op_res(o, sl) && eg_used_val(v),
+        eg_op_has_live_res(o),
+    )
+};
+
+let r_mark_dead = |o: OperationId, k: OperationKind| {
+    Rewrite::InferCond(
+        eg_need_sweep(1) && eg_sweep_cand(o) && eg_safe_erase(o) && op_kind(o) == k && !eg_op_has_live_res(o),
+        eg_del_op(o),
+    )
+};
+
+let r_keep_sweeping = |o: OperationId| {
+    Rewrite::InferCond(eg_del_op(o), eg_need_sweep(1))
+};
+
+let r_prop_cand = |o: OperationId, sl: Nat, e: ExprId, v: ValueId, def_o: OperationId, rsl: Nat| {
+    Rewrite::InferCond(
+        eg_del_op(o) && op_arg(o, sl) == e && e_val(e) == v && op_res(def_o, rsl) == v,
+        eg_sweep_cand(def_o),
+    )
+};
+
+let r_mark_surviving_load = |lo: OperationId, pc: Nat, k: OperationKind| {
+    Rewrite::InferCond(eg_unthreaded_load(lo, pc) && op_kind(lo) == k, eg_surviving_load_ptr(pc))
+};
+
+let r_mark_dead_store = |so: OperationId, pc: Nat, k: OperationKind| {
+    Rewrite::InferCond(
+        eg_cand_dead_store(so, pc) && op_kind(so) == k && !eg_surviving_load_ptr(pc),
+        eg_del_op(so),
+    )
+};
+
+let r_del_reg_sub = |o: OperationId, r: RegionId| {
+    Rewrite::InferCond(eg_del_op(o) && reg_owner(r) == o, eg_del_reg(r))
+};
+let r_del_reg_op = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(eg_del_reg(r) && op_reg(o) == r, eg_del_op(o))
+};
+let r_del_blk_sub = |r: RegionId, b: BlockId| {
+    Rewrite::InferCond(eg_del_reg(r) && blk_reg(b) == r, eg_del_blk(b))
+};
+let r_del_blk_op = |b: BlockId, o: OperationId| {
+    Rewrite::InferCond(eg_del_blk(b) && op_blk(o) == b, eg_del_op(o))
+};
+
+let r_do_del_op_kind = |o: OperationId, k: OperationKind| { Rewrite::InferCond(eg_del_op(o) && op_kind(o) == k, delete(op_kind(o))) };
+let r_do_del_op_blk = |o: OperationId, b: BlockId| { Rewrite::InferCond(eg_del_op(o) && op_blk(o) == b, delete(op_blk(o))) };
+let r_do_del_op_reg = |o: OperationId, r: RegionId| { Rewrite::InferCond(eg_del_op(o) && op_reg(o) == r, delete(op_reg(o))) };
+let r_do_del_op_ord = |o: OperationId, p: Int| { Rewrite::InferCond(eg_del_op(o) && op_ord(o) == p, delete(op_ord(o))) };
+let r_do_del_op_arg = |o: OperationId, sl: Nat, e: ExprId| { Rewrite::InferCond(eg_del_op(o) && op_arg(o, sl) == e, delete(op_arg(o, sl))) };
+let r_do_del_op_res = |o: OperationId, sl: Nat, v: ValueId| { Rewrite::InferCond(eg_del_op(o) && op_res(o, sl) == v, delete(op_res(o, sl))) };
+let r_do_del_op_meta = |o: OperationId, k: String, e: ExprId| { Rewrite::InferCond(eg_del_op(o) && op_meta(o, k) == e, delete(op_meta(o, k))) };
+let r_do_del_reg_mode = |r: RegionId, m: Nat| { Rewrite::InferCond(eg_del_reg(r) && reg_mode(r) == m, delete(reg_mode(r))) };
+let r_do_del_reg_owner = |r: RegionId, o: OperationId| { Rewrite::InferCond(eg_del_reg(r) && reg_owner(r) == o, delete(reg_owner(r))) };
+let r_do_del_reg_slot = |r: RegionId, sl: Nat| { Rewrite::InferCond(eg_del_reg(r) && reg_slot(r) == sl, delete(reg_slot(r))) };
+let r_do_del_reg_entry = |r: RegionId, b: BlockId| { Rewrite::InferCond(eg_del_reg(r) && reg_entry(r) == b, delete(reg_entry(r))) };
+let r_do_del_reg_port = |r: RegionId, sl: Nat, v: ValueId| { Rewrite::InferCond(eg_del_reg(r) && reg_port(r, sl) == v, delete(reg_port(r, sl))) };
+let r_do_del_reg_yield = |r: RegionId, sl: Nat, e: ExprId| { Rewrite::InferCond(eg_del_reg(r) && reg_yield(r, sl) == e, delete(reg_yield(r, sl))) };
+let r_do_del_blk_reg = |b: BlockId, r: RegionId| { Rewrite::InferCond(eg_del_blk(b) && blk_reg(b) == r, delete(blk_reg(b))) };
+let r_do_del_blk_ord = |b: BlockId, p: Int| { Rewrite::InferCond(eg_del_blk(b) && blk_ord(b) == p, delete(blk_ord(b))) };
+let r_do_del_blk_arg = |b: BlockId, sl: Nat, v: ValueId| { Rewrite::InferCond(eg_del_blk(b) && blk_arg(b, sl) == v, delete(blk_arg(b, sl))) };
+let r_do_del_blk_meta = |b: BlockId, k: String, e: ExprId| { Rewrite::InferCond(eg_del_blk(b) && blk_meta(b, k) == e, delete(blk_meta(b, k))) };
+
+pub fn run() -> Pass<()> {
+    merge_policy(eg_tag_rank, Merge::Sum);
+
+    alloc_seq(eg_f_op, 0);
+    alloc_seq(eg_f_expr, 4);
+
+    // Phase 1: Materialize extracted ops.
+    run_once([r_tag_rank_0, r_tag_lt]);
+    run_once([r_tag_rank_1]);
+    run_once([
+        r_emit_blk_op, r_emit_reg_op,
+        r_arg_val, r_arg_new, r_arg_int, r_arg_bool, r_arg_str,
+        r_arg_none, r_arg_some_bool, r_arg_some_int,
+    ]);
+
+    // Phase 2: Unify replaced values via native e-graph union (rebind only if defining op survives).
+    run_once([r_mark_rep_val, r_mark_rep_new]);
+    run_once([r_save_final_ty, r_mark_rep_res, r_mark_keep_unsafe, r_mark_keep_partial]);
+    run_once([r_mark_rebind_val]);
+    run_once([r_union_val, r_union_new, r_rebind_del]);
+    run_once([r_apply_final_ty, r_rebind_set, r_init_sweep]);
+
+    // Phase 3a: First transitive dead-op sweep (exits early as soon as no candidates remain).
+    repeat(16, {
+        run_once([r_clr_ue, r_clr_uv, r_clr_lr, r_clr_do, r_clr_dr, r_clr_db]);
+        run_once([r_ue_op, r_ue_yield]);
+        run_once([r_ue_list, r_ue_term, r_ue_some]);
+        run_once([r_ue_list, r_ue_term, r_ue_some]);
+        run_once([r_uv]);
+        run_once([r_op_live_res]);
+        run_once([r_mark_dead]);
+        run_once([r_clr_ns]);
+        run_once([r_prop_cand, r_keep_sweeping]);
+        saturate([r_del_reg_sub, r_del_reg_op, r_del_blk_sub, r_del_blk_op]);
+        run_once([
+            r_do_del_op_kind, r_do_del_op_blk, r_do_del_op_reg, r_do_del_op_ord,
+            r_do_del_op_arg, r_do_del_op_res, r_do_del_op_meta,
+            r_do_del_reg_mode, r_do_del_reg_owner, r_do_del_reg_slot, r_do_del_reg_entry,
+            r_do_del_reg_port, r_do_del_reg_yield,
+            r_do_del_blk_reg, r_do_del_blk_ord, r_do_del_blk_arg, r_do_del_blk_meta,
+        ])
+    });
+
+    // Phase 3b: Erase dead unthreaded stores whose pointers have no surviving loads.
+    run_once([r_clr_do, r_clr_dr, r_clr_db, r_clr_ns]);
+    run_once([r_mark_surviving_load]);
+    run_once([r_mark_dead_store]);
+    run_once([r_prop_cand, r_keep_sweeping]);
+    saturate([r_del_reg_sub, r_del_reg_op, r_del_blk_sub, r_del_blk_op]);
+    run_once([
+        r_do_del_op_kind, r_do_del_op_blk, r_do_del_op_reg, r_do_del_op_ord,
+        r_do_del_op_arg, r_do_del_op_res, r_do_del_op_meta,
+        r_do_del_reg_mode, r_do_del_reg_owner, r_do_del_reg_slot, r_do_del_reg_entry,
+        r_do_del_reg_port, r_do_del_reg_yield,
+        r_do_del_blk_reg, r_do_del_blk_ord, r_do_del_blk_arg, r_do_del_blk_meta,
+    ]);
+
+    // Phase 3c: Second dead-op sweep after dead-store erasure.
+    repeat(8, {
+        run_once([r_clr_ue, r_clr_uv, r_clr_lr, r_clr_do, r_clr_dr, r_clr_db]);
+        run_once([r_ue_op, r_ue_yield]);
+        run_once([r_ue_list, r_ue_term, r_ue_some]);
+        run_once([r_ue_list, r_ue_term, r_ue_some]);
+        run_once([r_uv]);
+        run_once([r_op_live_res]);
+        run_once([r_mark_dead]);
+        run_once([r_clr_ns]);
+        run_once([r_prop_cand, r_keep_sweeping]);
+        saturate([r_del_reg_sub, r_del_reg_op, r_del_blk_sub, r_del_blk_op]);
+        run_once([
+            r_do_del_op_kind, r_do_del_op_blk, r_do_del_op_reg, r_do_del_op_ord,
+            r_do_del_op_arg, r_do_del_op_res, r_do_del_op_meta,
+            r_do_del_reg_mode, r_do_del_reg_owner, r_do_del_reg_slot, r_do_del_reg_entry,
+            r_do_del_reg_port, r_do_del_reg_yield,
+            r_do_del_blk_reg, r_do_del_blk_ord, r_do_del_blk_arg, r_do_del_blk_meta,
+        ])
+    })
+}

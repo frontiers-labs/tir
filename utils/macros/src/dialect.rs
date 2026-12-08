@@ -19,18 +19,15 @@ pub fn construct_dialect(item: TokenStream) -> TokenStream {
     } = parse_macro_input!(item as Dialect);
 
     let register_operations = make_register_operations(&struct_name, &operations);
+    let parser_table = make_parser_table(&struct_name, &operations);
     let register_types = make_register_types(&name, &types, type_parsers.as_ref());
 
     quote! {
-        pub struct #struct_name {
-            parsers: std::collections::HashMap<&'static str, fn(&mut tir::parse::text::Parser<'_>, &tir::Context) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)>>,
-        }
+        pub struct #struct_name;
 
         impl tir::Dialect for #struct_name {
             fn new() -> std::sync::Arc<dyn tir::Dialect> {
-                std::sync::Arc::new(#struct_name {
-                    parsers: std::collections::HashMap::new(),
-                })
+                std::sync::Arc::new(#struct_name)
             }
 
             fn name() -> &'static str {
@@ -42,7 +39,8 @@ pub fn construct_dialect(item: TokenStream) -> TokenStream {
 
             fn get_parser(&self, name: &str)
             -> Result<fn(&mut tir::parse::text::Parser<'_>, &tir::Context) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)>, tir::Error> {
-                self.parsers.get(name).cloned().ok_or(tir::Error::UnknownOperation(#name.to_string(), name.to_string()))
+                #parser_table
+                PARSERS.get_or_init(init_parsers).get(name).cloned().ok_or(tir::Error::UnknownOperation(#name.to_string(), name.to_string()))
             }
         }
     }
@@ -191,8 +189,7 @@ fn make_register_operations(dialect: &Ident, operations: &[Ident]) -> proc_macro
         .iter()
         .map(|name| {
             quote! {
-                assert_eq!(tir::DialectName::of_operation::<#name>(), tir::DialectName::of::<#dialect>());
-                self.parsers.insert(<#name as tir::Operation>::name(), #name::parse);
+                debug_assert_eq!(tir::DialectName::of_operation::<#name>(), tir::DialectName::of::<#dialect>());
                 #name::register_interfaces(registry);
             }
         })
@@ -201,6 +198,31 @@ fn make_register_operations(dialect: &Ident, operations: &[Ident]) -> proc_macro
         fn register_operations(&mut self, registry: &mut tir::Registry) {
             use tir::Operation;
             #(#op)*
+        }
+    }
+}
+
+fn make_parser_table(dialect: &Ident, operations: &[Ident]) -> proc_macro2::TokenStream {
+    let count = operations.len();
+    let entries = operations
+        .iter()
+        .map(|name| {
+            quote! {
+                assert_eq!(tir::DialectName::of_operation::<#name>(), tir::DialectName::of::<#dialect>());
+                map.insert(<#name as tir::Operation>::name(), #name::parse as OpParser);
+            }
+        })
+        .collect::<Vec<_>>();
+    quote! {
+        type OpParser = fn(&mut tir::parse::text::Parser<'_>, &tir::Context) -> Result<Box<dyn tir::Operation>, (tir::parse::Span, tir::Error)>;
+        static PARSERS: std::sync::OnceLock<std::collections::HashMap<&'static str, OpParser>> =
+            std::sync::OnceLock::new();
+        fn init_parsers() -> std::collections::HashMap<&'static str, OpParser> {
+            use tir::Operation;
+            let mut map: std::collections::HashMap<&'static str, OpParser> =
+                std::collections::HashMap::with_capacity(#count);
+            #(#entries)*
+            map
         }
     }
 }

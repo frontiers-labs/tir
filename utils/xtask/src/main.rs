@@ -8,6 +8,7 @@ mod jevlint;
 mod lint;
 mod scripts;
 mod test;
+mod tune;
 mod verify_smt;
 
 use std::path::PathBuf;
@@ -54,6 +55,8 @@ enum Task {
     /// pipelines and reference compilers, run the binaries and compare
     /// observable behavior
     FccFuzz(fcc_fuzz::Options),
+    /// Fit static branch probability weights for `core/defs/passes/branch_prob.glog`.
+    Tune(tune::Options),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -69,6 +72,7 @@ fn main() -> anyhow::Result<()> {
         Task::Verify { isa, args } => verify_smt::verify_smt(&sh, &isa, args.into_iter()),
         Task::FccTorture { fcc } => fcc_torture::bless(&sh, &project_root(), fcc.as_deref()),
         Task::FccFuzz(options) => fcc_fuzz::run(&sh, &project_root(), &options),
+        Task::Tune(options) => tune::run(&project_root(), options),
     }
 }
 

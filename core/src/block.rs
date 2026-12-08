@@ -73,10 +73,7 @@ impl BlockHandle {
 
     /// The position after this block's current operations.
     pub fn end(&self) -> crate::InsertionPoint {
-        crate::InsertionPoint::Block {
-            block: self.id,
-            position: self.len(),
-        }
+        crate::InsertionPoint::BlockEnd(self.id)
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = crate::OpHandle> + use<> {

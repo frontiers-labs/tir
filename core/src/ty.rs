@@ -77,8 +77,8 @@ impl Ctor {
 /// The spellings a context parses and prints types with.
 pub struct Spellings {
     terms: Rc<Terms>,
-    printers: HashMap<CtorId, TypePrinter>,
-    parsers: HashMap<&'static str, HashMap<&'static str, TypeParser>>,
+    printers: HashMap<CtorId, TypePrinter, tir_adt::FxBuildHasher>,
+    parsers: HashMap<&'static str, HashMap<&'static str, TypeParser, tir_adt::FxBuildHasher>, tir_adt::FxBuildHasher>,
 }
 
 impl AsRef<Terms> for Spellings {
@@ -91,8 +91,8 @@ impl Spellings {
     pub(crate) fn new(terms: Rc<Terms>) -> Self {
         Self {
             terms,
-            printers: HashMap::new(),
-            parsers: HashMap::new(),
+            printers: HashMap::default(),
+            parsers: HashMap::default(),
         }
     }
 

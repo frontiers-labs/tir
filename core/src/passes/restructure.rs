@@ -23,6 +23,9 @@ impl Pass for RestructureNodesPass {
     }
 
     fn schedule(&self, _root: OpId) -> Result<CompiledPass, PassError> {
-        CompiledPass::from_bitcode(generated::BITCODE, Vec::new())
+        Ok(
+            CompiledPass::from_bitcode(generated::BITCODE, vec![u32::MAX - 2, u32::MAX - 1])?
+                .with_extern_kinds(generated::extern_slots()),
+        )
     }
 }

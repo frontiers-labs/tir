@@ -1,0 +1,2014 @@
+// Shared declarative live-IR mutation library for Graphlog compiler passes.
+//
+// Translates standard `ir::new_op*`, `ir::replace_val*`, `ir::erase_op`,
+// `ir::set_op_meta_int`, `ir::set_func_arg_pin`, `ir::set_func_assign`,
+// `ir::clear_block_args`, `ir::emit_reg_pcopy`, `ir::split_cond_br_args`,
+// `ir::insert_tied_pcopy`, `ir::remat_const`, and `ir::spill_val` edit intents
+// directly into in-place `Table` mutations inside the Graphlog VM — eliminating
+// `core/src/ir_commit.rs` and all Rust IR committers.
+
+use std::{Nat, Int, String, Merge, Pass, merge_policy, alloc_seq, run_once, saturate, repeat, delete, nat_to_int, id_to_nat};
+use dialects::{asm, cfg};
+use ir::{
+    OperationId, RegionId, BlockId, ValueId, TypeId, ExprId,
+    op_kind, op_blk, op_reg, op_ord, op_arg, op_res, op_meta,
+    val_ty, blk_reg, blk_ord, blk_arg, blk_meta,
+    reg_mode, reg_owner, reg_slot, reg_entry, reg_port, reg_yield,
+    e_val, e_int, e_str, e_block, e_some, e_list, e_list_item, e_term, e_term_arg,
+    kind_arity, reg_class_ty, reg_class_file, reg_class_width, reg_class_member,
+    arg_slot_str, nat_lt,
+    new_op, new_op_phys_arg, new_op_int_arg, new_op_block_arg, new_op_sym_arg,
+    new_op_copy_arg, new_op_val_arg, new_op_new_val_arg, new_op_raw_arg,
+    new_op_phys_list_arg, new_op_empty_list_arg,
+    new_op_res_class, new_op_res_like, new_op_meta_int,
+    replace_val, replace_val_with_new, replace_op_val_with_new,
+    erase_op, set_op_meta_int, set_func_arg_pin, set_func_assign, clear_block_args,
+    emit_reg_pcopy, split_cond_br_args, insert_tied_pcopy, remat_const, spill_val,
+    func_regalloc_done, request_next_round,
+};
+
+// ── Shared anchor ordering (O(1) strided `op_ord`, zero block re-spacing) ────
+
+pub let im_anchor_ins(anchor: OperationId, before: Nat, tag: Int): Prop;
+pub let im_anchor_tag_lt(anchor: OperationId, before: Nat, t1: Int, t2: Int): Prop;
+pub let im_anchor_tag_rank(anchor: OperationId, before: Nat, tag: Int): Nat;
+pub let im_tag_ord(tag: Int): Int;
+
+// ── Shared interned expressions & in-place machine materialization ───────────
+
+pub let im_phys_need(d: String, c: String, ri: Nat): Prop;
+pub let im_blk_need(dst: BlockId): Prop;
+pub let im_zero_need(k: Nat): Prop;
+
+pub let im_mat_op(o: OperationId): Prop;
+pub let im_mat_phys(o: OperationId, sl: Nat, d: String, c: String, ri: Nat): Prop;
+pub let im_mat_copy(o: OperationId, sl: Nat, osl: Nat): Prop;
+pub let im_mat_has_arg(o: OperationId, sl: Nat): Prop;
+pub let im_mat_copy_is_tgt(o: OperationId, sl: Nat): Prop;
+pub let im_mat_snap_expr(o: OperationId, sl: Nat, oe: ExprId): Prop;
+pub let im_mat_snap_blk(o: OperationId, sl: Nat, dst: BlockId): Prop;
+pub let im_mat_pad(o: OperationId, sl: Nat): Prop;
+
+// ── `new_op` state ───────────────────────────────────────────────────────────
+
+pub let im_ssa_tag(tag: Int): Prop;
+pub let im_has_arg(tag: Int, slot: Nat): Prop;
+pub let im_created_res(tag: Int, rslot: Nat): ValueId;
+pub let im_plist_exists(tag: Int, slot: Nat): Prop;
+
+// ── Value substitution & recursive erase state ───────────────────────────────
+
+pub let im_replaced_val(v: ValueId): Prop;
+pub let im_union_dst(v: ValueId): Prop;
+pub let im_final_ty(v: ValueId, ty: TypeId): Prop;
+pub let im_op_expr(o: OperationId, e: ExprId): Prop;
+pub let im_op_val_subst(o: OperationId, old_v: ValueId, new_v: ValueId): Prop;
+pub let im_op_rebind(e: ExprId, new_v: ValueId): Prop;
+
+pub let im_del_op(o: OperationId): Prop;
+pub let im_del_reg(r: RegionId): Prop;
+pub let im_del_blk(b: BlockId): Prop;
+
+// ── `set_func_arg_pin` & `set_func_assign` state ─────────────────────────────
+
+pub let im_pin_fn(fn_op: OperationId): Prop;
+pub let im_asgn_fn(fn_op: OperationId): Prop;
+
+// ── `split_cond_br_args` & `insert_tied_pcopy` state ─────────────────────────
+
+pub let im_reg_max_blk_ord(r: RegionId): Int;
+pub let im_scb_edge(term: OperationId, op_idx: Nat, reg: RegionId, dst: BlockId, args_e: ExprId): Prop;
+
+pub let im_watch_val(v: ValueId): Prop;
+pub let im_val_expr_up(v: ValueId, e: ExprId): Prop;
+pub let im_val_user_op(v: ValueId, u: OperationId): Prop;
+pub let im_spill_op_expr(o: OperationId, e: ExprId): Prop;
+
+pub let im_tied_used_else(o: OperationId, src: ValueId): Prop;
+pub let im_tied_min_slot(o: OperationId, src: ValueId): Nat;
+pub let im_tied_active(o: OperationId, src: ValueId, dialect: String, cls: String): Prop;
+pub let im_tied_lt(o: OperationId, v1: ValueId, v2: ValueId): Prop;
+pub let im_tied_rank(o: OperationId, src: ValueId): Nat;
+
+// ── `remat_const` & `spill_val` state ────────────────────────────────────────
+
+pub let im_iter_changed(t: Nat): Prop;
+pub let im_remat_val(fn_op: OperationId, def_op: OperationId, v: ValueId, blk: BlockId): Prop;
+pub let im_remat_multi_res(def_op: OperationId): Prop;
+pub let im_remat_user(def_op: OperationId, u: OperationId): Prop;
+pub let im_remat_has_user(def_op: OperationId): Prop;
+pub let im_remat_active(def_op: OperationId, v: ValueId): Prop;
+pub let im_remat_u_lt(u: OperationId, d1: OperationId, d2: OperationId): Prop;
+pub let im_remat_u_rank(u: OperationId, def_op: OperationId): Nat;
+
+pub let im_spill_already(fn_op: OperationId, v: ValueId): Prop;
+pub let im_spill_is_reload(v: ValueId): Prop;
+pub let im_spill_active(fn_op: OperationId, v: ValueId): Prop;
+pub let im_spill_fn(fn_op: OperationId): Prop;
+pub let im_spill_lt(fn_op: OperationId, v1: ValueId, v2: ValueId): Prop;
+pub let im_spill_rank(fn_op: OperationId, v: ValueId): Nat;
+pub let im_spill_cnt(fn_op: OperationId): Nat;
+pub let im_spill_cur_fs(fn_op: OperationId): Int;
+pub let im_spill_has_fs(fn_op: OperationId): Prop;
+pub let im_spill_base_fs(fn_op: OperationId): Int;
+pub let im_spill_off(fn_op: OperationId, v: ValueId): Int;
+pub let im_spill_user(fn_op: OperationId, v: ValueId, u: OperationId): Prop;
+pub let im_spill_u_lt(u: OperationId, v1: ValueId, v2: ValueId): Prop;
+pub let im_spill_u_rank(u: OperationId, v: ValueId): Nat;
+pub let im_spill_barg_blk(b: BlockId): Prop;
+pub let im_spill_blk_min_ord(b: BlockId): Int;
+pub let im_spill_has_assign(fn_op: OperationId): Prop;
+pub let im_spill_old_list(fn_op: OperationId, list_e: ExprId): Prop;
+pub let im_spill_old_has_item(fn_op: OperationId): Prop;
+pub let im_spill_old_max(fn_op: OperationId): Nat;
+pub let im_spill_old_n(fn_op: OperationId): Nat;
+
+// ── `emit_reg_pcopy` parallel-copy sequentializer state ──────────────────────
+
+pub let pc_group(tag: Int, anchor: OperationId, before: Nat): Prop;
+pub let pc_raw_move(
+    tag: Int,
+    ck: OperationKind,
+    dsl: Nat,
+    ssl: Nat,
+    dd: String,
+    dc: String,
+    di: Nat,
+    sd: String,
+    sc: String,
+    si: Nat,
+): Prop;
+pub let pc_raw_lt(
+    tag: Int,
+    d1: Nat, s1: Nat,
+    d2: Nat, s2: Nat,
+): Prop;
+pub let pc_raw_id(tag: Int, di: Nat, si: Nat): Nat;
+pub let pc_pending(
+    tag: Int,
+    mid: Nat,
+    ck: OperationKind,
+    dsl: Nat,
+    ssl: Nat,
+    dd: String,
+    dc: String,
+    di: Nat,
+    sd: String,
+    sc: String,
+    si: Nat,
+): Prop;
+pub let pc_step(tag: Int): Nat;
+pub let pc_blocked(tag: Int, mid: Nat): Prop;
+pub let pc_has_ready(tag: Int): Prop;
+pub let pc_min_ready(tag: Int): Nat;
+pub let pc_has_any(tag: Int): Prop;
+pub let pc_min_any(tag: Int): Nat;
+pub let pc_used_reg(tag: Int, r: Nat): Prop;
+pub let pc_has_free(tag: Int): Prop;
+pub let pc_min_free(tag: Int): Nat;
+pub let pc_scratch(tag: Int): Nat;
+pub let pc_cycle_src(tag: Int, sd: String, sc: String, si: Nat, scr: Nat): Prop;
+pub let pc_emitted(
+    tag: Int,
+    step: Nat,
+    ck: OperationKind,
+    dsl: Nat,
+    ssl: Nat,
+    dd: String,
+    dc: String,
+    di: Nat,
+    sd: String,
+    sc: String,
+    si: Nat,
+): Prop;
+
+// ── Fresh ID allocators (`Table::seqs`: 0=OP, 2=BLK, 3=VAL, 4=EXPR) ──────────
+
+pub let im_f_op_tag(tag: Int): OperationId;
+pub let im_f_op_pc(tag: Int, step: Nat): OperationId;
+pub let im_f_op_scb(term: OperationId, idx: Nat, sub: Nat): OperationId;
+pub let im_f_op_tied(o: OperationId, src: ValueId): OperationId;
+pub let im_f_op_remat(def_op: OperationId, u: OperationId): OperationId;
+pub let im_f_op_sp_rel(v: ValueId, u: OperationId): OperationId;
+pub let im_f_op_sp_st(v: ValueId): OperationId;
+
+pub let im_f_blk_scb(term: OperationId, idx: Nat): BlockId;
+
+pub let im_f_val_res(tag: Int, rslot: Nat): ValueId;
+pub let im_f_val_scb(term: OperationId, idx: Nat, sl: Nat): ValueId;
+pub let im_f_val_tied(o: OperationId, src: ValueId): ValueId;
+pub let im_f_val_remat(def_op: OperationId, u: OperationId): ValueId;
+pub let im_f_val_sp_rel(v: ValueId, u: OperationId): ValueId;
+
+pub let im_f_phys(d: String, c: String, ri: Nat, sub: Nat): ExprId;
+pub let im_f_blk(dst: BlockId): ExprId;
+pub let im_f_zero(k: Nat): ExprId;
+pub let im_f_expr_arg(tag: Int, slot: Nat, sub: Nat): ExprId;
+pub let im_f_expr_meta(tag: Int, key: String): ExprId;
+pub let im_f_expr_om(o: OperationId, key: String): ExprId;
+pub let im_f_expr_pin_l(fn_op: OperationId): ExprId;
+pub let im_f_expr_pin(fn_op: OperationId, arg_idx: Nat, sub: Nat): ExprId;
+pub let im_f_expr_asgn_l(fn_op: OperationId): ExprId;
+pub let im_f_expr_asgn(fn_op: OperationId, v: ValueId, sub: Nat): ExprId;
+pub let im_f_expr_scb(term: OperationId, idx: Nat, sub: Nat): ExprId;
+pub let im_f_expr_scb_a(term: OperationId, idx: Nat, sl: Nat): ExprId;
+pub let im_f_expr_tied(o: OperationId, src: ValueId, sub: Nat): ExprId;
+pub let im_f_expr_remat(def_op: OperationId, u: OperationId): ExprId;
+pub let im_f_expr_sp_fn(fn_op: OperationId, sub: Nat): ExprId;
+pub let im_f_expr_sp_v(fn_op: OperationId, v: ValueId, sub: Nat): ExprId;
+pub let im_f_expr_sp_rel(v: ValueId, u: OperationId): ExprId;
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. O(1) Strided Anchor Tag Ordering (zero block re-spacing)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_dirty_new = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, b: BlockId| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && op_blk(anchor) == b,
+        im_anchor_ins(anchor, before, tag),
+    )
+};
+
+pub let r_im_dirty_pcopy = |
+    tag: Int, anchor: OperationId, before: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat, b: BlockId,
+| {
+    Rewrite::InferCond(
+        emit_reg_pcopy(tag, anchor, before, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && op_blk(anchor) == b,
+        im_anchor_ins(anchor, before, tag) && pc_group(tag, anchor, before),
+    )
+};
+
+pub let r_im_tag_lt = |anchor: OperationId, before: Nat, t1: Int, t2: Int| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, before, t1) && im_anchor_ins(anchor, before, t2) && t1 < t2,
+        im_anchor_tag_lt(anchor, before, t1, t2),
+    )
+};
+
+pub let r_im_tag_rank_0 = |anchor: OperationId, before: Nat, t: Int| {
+    Rewrite::InferCond(im_anchor_ins(anchor, before, t), im_anchor_tag_rank(anchor, before, t) == 0)
+};
+
+pub let r_im_tag_rank_1 = |anchor: OperationId, before: Nat, t1: Int, t2: Int| {
+    Rewrite::InferCond(im_anchor_tag_lt(anchor, before, t1, t2), im_anchor_tag_rank(anchor, before, t2) == 1)
+};
+
+// `isel` sub-stride (4M gap inside 100M/4.29B):
+pub let r_im_ord_isel_before = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 1, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 1, tag) == trk,
+        im_tag_ord(tag) == aord - 60000000 + nat_to_int(trk) * 4000000,
+    )
+};
+
+pub let r_im_ord_isel_after = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 0, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 0, tag) == trk,
+        im_tag_ord(tag) == aord + 4000000 + nat_to_int(trk) * 4000000,
+    )
+};
+
+// `abi_lower` sub-stride (200K gap inside 4M):
+pub let r_im_ord_abi_before = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 1, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 1, tag) == trk,
+        im_tag_ord(tag) == aord - 3600000 + nat_to_int(trk) * 200000,
+    )
+};
+
+pub let r_im_ord_abi_after = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 0, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 0, tag) == trk,
+        im_tag_ord(tag) == aord + 200000 + nat_to_int(trk) * 200000,
+    )
+};
+
+// `stack_lower` sub-stride (replaces & erases `alloca` in-place):
+pub let r_im_ord_stack = |anchor: OperationId, aord: Int, before: Nat, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, before, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, before, tag) == trk,
+        im_tag_ord(tag) == aord + nat_to_int(trk) * 100000,
+    )
+};
+
+// `regalloc` final materialization sub-stride (64 per group inside 4000):
+pub let r_im_ord_ra_before = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 1, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 1, tag) == trk,
+        im_tag_ord(tag) == aord - 1900 + nat_to_int(trk) * 64,
+    )
+};
+
+pub let r_im_ord_ra_after = |anchor: OperationId, aord: Int, tag: Int, trk: Nat| {
+    Rewrite::InferCond(
+        im_anchor_ins(anchor, 0, tag)
+            && op_ord(anchor) == aord
+            && im_anchor_tag_rank(anchor, 0, tag) == trk,
+        im_tag_ord(tag) == aord + 320 + nat_to_int(trk) * 64,
+    )
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. `new_op`, `new_op_*_arg`, `new_op_res_*`, `new_op_meta_int`
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_mark_ssa_rc = |tag: Int, rsl: Nat, d: String, c: String| {
+    Rewrite::InferCond(new_op_res_class(tag, rsl, d, c), im_ssa_tag(tag))
+};
+pub let r_im_mark_ssa_rl = |tag: Int, rsl: Nat, lv: ValueId| {
+    Rewrite::InferCond(new_op_res_like(tag, rsl, lv), im_ssa_tag(tag))
+};
+pub let r_im_mark_ssa_va = |tag: Int, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(new_op_val_arg(tag, sl, v), im_ssa_tag(tag) && im_has_arg(tag, sl))
+};
+pub let r_im_mark_ssa_nva = |tag: Int, sl: Nat, st: Int, sr: Nat| {
+    Rewrite::InferCond(new_op_new_val_arg(tag, sl, st, sr), im_ssa_tag(tag) && im_has_arg(tag, sl))
+};
+pub let r_im_mark_ssa_ra = |tag: Int, sl: Nat, so: OperationId, os: Nat| {
+    Rewrite::InferCond(new_op_raw_arg(tag, sl, so, os), im_ssa_tag(tag) && im_has_arg(tag, sl))
+};
+pub let r_im_mark_ssa_el = |tag: Int, sl: Nat| {
+    Rewrite::InferCond(new_op_empty_list_arg(tag, sl), im_ssa_tag(tag) && im_has_arg(tag, sl) && im_plist_exists(tag, sl))
+};
+pub let r_im_mark_ssa_pl = |tag: Int, sl: Nat, idx: Nat, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        new_op_phys_list_arg(tag, sl, idx, d, c, ri),
+        im_ssa_tag(tag) && im_has_arg(tag, sl) && im_plist_exists(tag, sl) && im_phys_need(d, c, ri),
+    )
+};
+pub let r_im_mark_arg_phys = |tag: Int, sl: Nat, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(new_op_phys_arg(tag, sl, d, c, ri), im_has_arg(tag, sl) && im_phys_need(d, c, ri))
+};
+pub let r_im_mark_arg_int = |tag: Int, sl: Nat, v: Int| {
+    Rewrite::InferCond(new_op_int_arg(tag, sl, v), im_has_arg(tag, sl))
+};
+pub let r_im_mark_arg_blk = |tag: Int, sl: Nat, dst: BlockId| {
+    Rewrite::InferCond(new_op_block_arg(tag, sl, dst), im_has_arg(tag, sl) && im_blk_need(dst))
+};
+
+// Materialize each distinct `asm.phys_reg`, `e_block`, and `e_int(0)` ONCE:
+pub let r_im_emit_phys = |d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        im_phys_need(d, c, ri),
+        e_str(im_f_phys(d, c, ri, 0)) == d
+            && e_str(im_f_phys(d, c, ri, 1)) == c
+            && e_int(im_f_phys(d, c, ri, 2)) == nat_to_int(ri)
+            && e_term(im_f_phys(d, c, ri, 3)) == "asm.phys_reg"
+            && e_term_arg(im_f_phys(d, c, ri, 3), 0) == im_f_phys(d, c, ri, 0)
+            && e_term_arg(im_f_phys(d, c, ri, 3), 1) == im_f_phys(d, c, ri, 1)
+            && e_term_arg(im_f_phys(d, c, ri, 3), 2) == im_f_phys(d, c, ri, 2),
+    )
+};
+
+pub let r_im_emit_blk = |dst: BlockId| {
+    Rewrite::InferCond(im_blk_need(dst), e_block(im_f_blk(dst)) == dst)
+};
+
+pub let r_im_emit_zero = |k: Nat| {
+    Rewrite::InferCond(im_zero_need(k), e_int(im_f_zero(k)) == 0)
+};
+pub let r_im_mark_arg_sym = |tag: Int, sl: Nat, nm: String| {
+    Rewrite::InferCond(new_op_sym_arg(tag, sl, nm), im_has_arg(tag, sl))
+};
+pub let r_im_mark_arg_copy = |tag: Int, sl: Nat, so: OperationId, os: Nat| {
+    Rewrite::InferCond(new_op_copy_arg(tag, sl, so, os), im_has_arg(tag, sl))
+};
+
+// Allocate new ops and results:
+pub let r_im_emit_new_op = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, b: BlockId, ord: Int| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && op_blk(anchor) == b && im_tag_ord(tag) == ord,
+        op_kind(im_f_op_tag(tag)) == k
+            && op_blk(im_f_op_tag(tag)) == b
+            && op_ord(im_f_op_tag(tag)) == ord,
+    )
+};
+
+pub let r_im_emit_res_class = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    rsl: Nat, d: String, c: String, ty: TypeId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_res_class(tag, rsl, d, c)
+            && reg_class_ty(d, c) == ty,
+        im_created_res(tag, rsl) == im_f_val_res(tag, rsl)
+            && val_ty(im_f_val_res(tag, rsl)) == ty
+            && op_res(im_f_op_tag(tag), rsl) == im_f_val_res(tag, rsl),
+    )
+};
+
+pub let r_im_emit_res_like = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    rsl: Nat, lv: ValueId, ty: TypeId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_res_like(tag, rsl, lv)
+            && val_ty(lv) == ty,
+        im_created_res(tag, rsl) == im_f_val_res(tag, rsl)
+            && val_ty(im_f_val_res(tag, rsl)) == ty
+            && op_res(im_f_op_tag(tag), rsl) == im_f_val_res(tag, rsl),
+    )
+};
+
+// Emit all operand variants:
+pub let r_im_arg_phys = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, d: String, c: String, ri: Nat,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_phys_arg(tag, sl, d, c, ri),
+        op_arg(im_f_op_tag(tag), sl) == im_f_phys(d, c, ri, 3),
+    )
+};
+
+pub let r_im_arg_int = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, sl: Nat, v: Int| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_int_arg(tag, sl, v),
+        e_int(im_f_expr_arg(tag, sl, 0)) == v && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let r_im_arg_blk = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, sl: Nat, dst: BlockId| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_block_arg(tag, sl, dst),
+        op_arg(im_f_op_tag(tag), sl) == im_f_blk(dst),
+    )
+};
+
+pub let r_im_arg_sym = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, sl: Nat, nm: String| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_sym_arg(tag, sl, nm),
+        e_str(im_f_expr_arg(tag, sl, 0)) == nm && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let im_copy_is_tgt(tag: Int, sl: Nat): Prop;
+
+pub let r_im_arg_copy_tgt = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, so: OperationId, os: Nat, oe: ExprId, be: ExprId, dst: BlockId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_copy_arg(tag, sl, so, os)
+            && op_arg(so, os) == oe
+            && e_term(oe) == "cfg.target"
+            && e_term_arg(oe, 0) == be
+            && e_block(be) == dst,
+        im_copy_is_tgt(tag, sl)
+            && e_block(im_f_expr_arg(tag, sl, 0)) == dst
+            && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let r_im_arg_copy_plain = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, so: OperationId, os: Nat, oe: ExprId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_copy_arg(tag, sl, so, os)
+            && !im_copy_is_tgt(tag, sl)
+            && op_arg(so, os) == oe,
+        op_arg(im_f_op_tag(tag), sl) == oe,
+    )
+};
+
+pub let r_im_arg_val = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_val_arg(tag, sl, v),
+        e_val(im_f_expr_arg(tag, sl, 0)) == v && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let r_im_arg_new_val = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, st: Int, sr: Nat, nv: ValueId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_new_val_arg(tag, sl, st, sr)
+            && im_created_res(st, sr) == nv,
+        e_val(im_f_expr_arg(tag, sl, 0)) == nv && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let r_im_arg_raw = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, so: OperationId, os: Nat, oe: ExprId,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_raw_arg(tag, sl, so, os) && op_arg(so, os) == oe,
+        op_arg(im_f_op_tag(tag), sl) == oe,
+    )
+};
+
+pub let r_im_arg_plist_hdr = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, sl: Nat| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && im_plist_exists(tag, sl),
+        e_list(im_f_expr_arg(tag, sl, 0)) && op_arg(im_f_op_tag(tag), sl) == im_f_expr_arg(tag, sl, 0),
+    )
+};
+
+pub let r_im_arg_plist_item = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind,
+    sl: Nat, idx: Nat, d: String, c: String, ri: Nat,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && new_op_phys_list_arg(tag, sl, idx, d, c, ri),
+        e_list_item(im_f_expr_arg(tag, sl, 0), idx) == im_f_phys(d, c, ri, 3),
+    )
+};
+
+pub let r_im_arg_pad_zero = |
+    tag: Int, anchor: OperationId, before: Nat, k: OperationKind, ar: Nat, sl: Nat,
+| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k)
+            && !im_ssa_tag(tag)
+            && kind_arity(k) == ar
+            && nat_lt(sl, ar)
+            && !im_has_arg(tag, sl),
+        e_int(im_f_zero(0)) == 0 && op_arg(im_f_op_tag(tag), sl) == im_f_zero(0),
+    )
+};
+
+pub let r_im_new_meta = |tag: Int, anchor: OperationId, before: Nat, k: OperationKind, mkey: String, mv: Int| {
+    Rewrite::InferCond(
+        new_op(tag, anchor, before, k) && new_op_meta_int(tag, mkey, mv),
+        e_int(im_f_expr_meta(tag, mkey)) == mv && op_meta(im_f_op_tag(tag), mkey) == im_f_expr_meta(tag, mkey),
+    )
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. Value Replacement (`replace_val`, `replace_val_with_new`, `replace_op_val_with_new`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_mark_rep_new = |old_v: ValueId, st: Int, sr: Nat, nv: ValueId| {
+    Rewrite::InferCond(
+        replace_val_with_new(old_v, st, sr) && im_created_res(st, sr) == nv && old_v != nv,
+        im_replaced_val(old_v) && im_union_dst(nv),
+    )
+};
+
+pub let r_im_mark_rep_raw = |old_v: ValueId, nv: ValueId| {
+    Rewrite::InferCond(
+        replace_val(old_v, nv) && old_v != nv,
+        im_replaced_val(old_v) && im_union_dst(nv),
+    )
+};
+
+pub let r_im_save_final_ty = |nv: ValueId, ty: TypeId| {
+    Rewrite::InferCond(im_union_dst(nv) && !im_replaced_val(nv) && val_ty(nv) == ty, im_final_ty(nv, ty))
+};
+
+pub let r_im_union_new = |old_v: ValueId, st: Int, sr: Nat, nv: ValueId| {
+    Rewrite::InferCond(
+        replace_val_with_new(old_v, st, sr) && im_created_res(st, sr) == nv && old_v != nv,
+        old_v == nv,
+    )
+};
+
+pub let r_im_union_raw = |old_v: ValueId, nv: ValueId| {
+    Rewrite::InferCond(replace_val(old_v, nv) && old_v != nv, old_v == nv)
+};
+
+pub let r_im_apply_final_ty = |nv: ValueId, ty: TypeId| {
+    Rewrite::InferCond(im_final_ty(nv, ty), val_ty(nv) == ty)
+};
+
+// Op-scoped replacement (`replace_op_val_with_new`):
+pub let r_im_op_val_subst = |o: OperationId, old_v: ValueId, st: Int, sr: Nat, nv: ValueId| {
+    Rewrite::InferCond(
+        replace_op_val_with_new(o, old_v, st, sr) && im_created_res(st, sr) == nv && old_v != nv,
+        im_op_val_subst(o, old_v, nv),
+    )
+};
+
+pub let r_im_op_expr_0 = |o: OperationId, old_v: ValueId, nv: ValueId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(im_op_val_subst(o, old_v, nv) && op_arg(o, sl) == e, im_op_expr(o, e))
+};
+
+pub let r_im_op_expr_list = |o: OperationId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(im_op_expr(o, e) && e_list_item(e, i) == c, im_op_expr(o, c))
+};
+
+pub let r_im_op_expr_term = |o: OperationId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(im_op_expr(o, e) && e_term_arg(e, i) == c, im_op_expr(o, c))
+};
+
+pub let r_im_op_expr_some = |o: OperationId, e: ExprId, c: ExprId| {
+    Rewrite::InferCond(im_op_expr(o, e) && e_some(e) == c, im_op_expr(o, c))
+};
+
+pub let r_im_op_rebind_mark = |o: OperationId, old_v: ValueId, nv: ValueId, e: ExprId| {
+    Rewrite::InferCond(
+        im_op_val_subst(o, old_v, nv) && im_op_expr(o, e) && e_val(e) == old_v,
+        im_op_rebind(e, nv),
+    )
+};
+
+pub let r_im_op_rebind_del = |e: ExprId, nv: ValueId| {
+    Rewrite::InferCond(im_op_rebind(e, nv), delete(e_val(e)))
+};
+
+pub let r_im_op_rebind_set = |e: ExprId, nv: ValueId| {
+    Rewrite::InferCond(im_op_rebind(e, nv), e_val(e) == nv)
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. Metadata & Function Pins / Assignments (`set_op_meta_int`, `set_func_*`, `clear_block_args`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_set_om_int = |o: OperationId, k: OperationKind, mkey: String, mv: Int| {
+    Rewrite::InferCond(
+        set_op_meta_int(o, mkey, mv) && op_kind(o) == k && mkey != "__regalloc_done",
+        e_int(im_f_expr_om(o, mkey)) == mv && op_meta(o, mkey) == im_f_expr_om(o, mkey),
+    )
+};
+
+pub let r_im_set_om_ra_done = |o: OperationId, k: OperationKind, mv: Int| {
+    Rewrite::InferCond(
+        set_op_meta_int(o, "__regalloc_done", mv) && op_kind(o) == k && im_iter_changed(1),
+        e_int(im_f_expr_om(o, "__regalloc_done")) == mv && op_meta(o, "__regalloc_done") == im_f_expr_om(o, "__regalloc_done"),
+    )
+};
+
+pub let r_im_del_ra_done = |fn_op: OperationId, me: ExprId| {
+    Rewrite::InferCond(
+        func_regalloc_done(fn_op) && !im_iter_changed(1) && op_meta(fn_op, "__regalloc_done") == me,
+        delete(op_meta(fn_op, "__regalloc_done")),
+    )
+};
+
+pub let r_im_pin_seed = |fn_op: OperationId, k: OperationKind, ai: Nat, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        set_func_arg_pin(fn_op, ai, d, c, ri) && op_kind(fn_op) == k,
+        im_pin_fn(fn_op) && im_phys_need(d, c, ri),
+    )
+};
+
+pub let r_im_pin_hdr = |fn_op: OperationId| {
+    Rewrite::InferCond(
+        im_pin_fn(fn_op),
+        e_list(im_f_expr_pin_l(fn_op)) && op_meta(fn_op, "pins") == im_f_expr_pin_l(fn_op),
+    )
+};
+
+pub let r_im_pin_item = |
+    fn_op: OperationId, ai: Nat, d: String, c: String, ri: Nat, sname: String,
+| {
+    Rewrite::InferCond(
+        set_func_arg_pin(fn_op, ai, d, c, ri)
+            && arg_slot_str(ai) == sname,
+        e_str(im_f_expr_pin(fn_op, ai, 0)) == sname
+            && e_term(im_f_expr_pin(fn_op, ai, 1)) == "asm.slot_pin"
+            && e_term_arg(im_f_expr_pin(fn_op, ai, 1), 0) == im_f_expr_pin(fn_op, ai, 0)
+            && e_term_arg(im_f_expr_pin(fn_op, ai, 1), 1) == im_f_phys(d, c, ri, 3)
+            && e_list_item(im_f_expr_pin_l(fn_op), ai) == im_f_expr_pin(fn_op, ai, 1),
+    )
+};
+
+pub let r_im_asgn_seed = |fn_op: OperationId, k: OperationKind, v: ValueId, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        set_func_assign(fn_op, v, d, c, ri) && op_kind(fn_op) == k,
+        im_asgn_fn(fn_op) && im_phys_need(d, c, ri),
+    )
+};
+
+pub let r_im_asgn_hdr = |fn_op: OperationId| {
+    Rewrite::InferCond(
+        im_asgn_fn(fn_op),
+        e_list(im_f_expr_asgn_l(fn_op)) && op_meta(fn_op, "assignment") == im_f_expr_asgn_l(fn_op),
+    )
+};
+
+pub let r_im_asgn_item = |
+    fn_op: OperationId, v: ValueId, d: String, c: String, ri: Nat,
+| {
+    Rewrite::InferCond(
+        set_func_assign(fn_op, v, d, c, ri),
+        e_val(im_f_expr_asgn(fn_op, v, 0)) == v
+            && e_term(im_f_expr_asgn(fn_op, v, 1)) == "asm.reg_assign"
+            && e_term_arg(im_f_expr_asgn(fn_op, v, 1), 0) == im_f_expr_asgn(fn_op, v, 0)
+            && e_term_arg(im_f_expr_asgn(fn_op, v, 1), 1) == im_f_phys(d, c, ri, 3)
+            && e_list_item(im_f_expr_asgn_l(fn_op), id_to_nat(v)) == im_f_expr_asgn(fn_op, v, 1),
+    )
+};
+
+pub let r_im_clear_blk_args = |b: BlockId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(clear_block_args(b) && blk_arg(b, sl) == v, delete(blk_arg(b, sl)))
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5. `split_cond_br_args` & `insert_tied_pcopy` (RegAlloc Prep)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_scb_scan = |
+    term: OperationId, b: BlockId, r: RegionId, op_idx: Nat,
+    tgt_e: ExprId, be: ExprId, dst: BlockId, args_e: ExprId, item0: ExprId,
+| {
+    Rewrite::InferCond(
+        split_cond_br_args(term)
+            && op_blk(term) == b
+            && blk_reg(b) == r
+            && op_arg(term, op_idx) == tgt_e
+            && e_term(tgt_e) == "cfg.target"
+            && e_term_arg(tgt_e, 0) == be
+            && e_block(be) == dst
+            && e_term_arg(tgt_e, 1) == args_e
+            && e_list_item(args_e, 0) == item0,
+        im_scb_edge(term, op_idx, r, dst, args_e),
+    )
+};
+
+pub let r_im_scb_max_bord = |r: RegionId, b: BlockId, bord: Int, term: OperationId, idx: Nat, dst: BlockId, ae: ExprId| {
+    Rewrite::InferCond(
+        im_scb_edge(term, idx, r, dst, ae) && blk_reg(b) == r && blk_ord(b) == bord,
+        im_reg_max_blk_ord(r) == bord,
+    )
+};
+
+pub let r_im_scb_emit = |
+    term: OperationId, op_idx: Nat, r: RegionId, dst: BlockId, args_e: ExprId,
+    max_bord: Int,
+| {
+    Rewrite::InferCond(
+        im_scb_edge(term, op_idx, r, dst, args_e)
+            && im_reg_max_blk_ord(r) == max_bord,
+        blk_reg(im_f_blk_scb(term, op_idx)) == r
+            && blk_ord(im_f_blk_scb(term, op_idx)) == max_bord + (nat_to_int(id_to_nat(term)) * 8 + nat_to_int(op_idx) + 1) * 1048576
+            && op_kind(im_f_op_scb(term, op_idx, 0)) == kind_of(asm::pcopy<[]>)
+            && op_blk(im_f_op_scb(term, op_idx, 0)) == im_f_blk_scb(term, op_idx)
+            && op_ord(im_f_op_scb(term, op_idx, 0)) == 0
+            && e_block(im_f_expr_scb(term, op_idx, 0)) == dst
+            && e_list(im_f_expr_scb(term, op_idx, 1))
+            && e_term(im_f_expr_scb(term, op_idx, 2)) == "cfg.target"
+            && e_term_arg(im_f_expr_scb(term, op_idx, 2), 0) == im_f_expr_scb(term, op_idx, 0)
+            && e_term_arg(im_f_expr_scb(term, op_idx, 2), 1) == im_f_expr_scb(term, op_idx, 1)
+            && op_kind(im_f_op_scb(term, op_idx, 1)) == kind_of(cfg::br)
+            && op_blk(im_f_op_scb(term, op_idx, 1)) == im_f_blk_scb(term, op_idx)
+            && op_ord(im_f_op_scb(term, op_idx, 1)) == 1000000000
+            && op_arg(im_f_op_scb(term, op_idx, 1), 0) == im_f_expr_scb(term, op_idx, 2)
+            && e_block(im_f_expr_scb(term, op_idx, 3)) == im_f_blk_scb(term, op_idx)
+            && e_list(im_f_expr_scb(term, op_idx, 4))
+            && e_term(im_f_expr_scb(term, op_idx, 5)) == "cfg.target"
+            && e_term_arg(im_f_expr_scb(term, op_idx, 5), 0) == im_f_expr_scb(term, op_idx, 3)
+            && e_term_arg(im_f_expr_scb(term, op_idx, 5), 1) == im_f_expr_scb(term, op_idx, 4)
+            && op_arg(term, op_idx) == im_f_expr_scb(term, op_idx, 5),
+    )
+};
+
+pub let r_im_scb_copy_arg = |
+    term: OperationId, op_idx: Nat, r: RegionId, dst: BlockId, args_e: ExprId,
+    sl: Nat, pe: ExprId, v: ValueId, ty: TypeId,
+| {
+    Rewrite::InferCond(
+        im_scb_edge(term, op_idx, r, dst, args_e)
+            && e_list_item(args_e, sl) == pe
+            && e_val(pe) == v
+            && val_ty(v) == ty,
+        val_ty(im_f_val_scb(term, op_idx, sl)) == ty
+            && op_arg(im_f_op_scb(term, op_idx, 0), sl) == pe
+            && op_res(im_f_op_scb(term, op_idx, 0), sl) == im_f_val_scb(term, op_idx, sl)
+            && e_val(im_f_expr_scb_a(term, op_idx, sl)) == im_f_val_scb(term, op_idx, sl)
+            && e_list_item(im_f_expr_scb(term, op_idx, 1), sl) == im_f_expr_scb_a(term, op_idx, sl),
+    )
+};
+
+// Targeted upward expression-owner demand walk (touches ONLY watched values):
+pub let r_im_watch_tied = |o: OperationId, src: ValueId, d: String, cls: String| {
+    Rewrite::InferCond(insert_tied_pcopy(o, src, d, cls), im_watch_val(src))
+};
+pub let r_im_watch_remat = |fn_op: OperationId, def_op: OperationId, v: ValueId, b: BlockId| {
+    Rewrite::InferCond(im_remat_val(fn_op, def_op, v, b), im_watch_val(v))
+};
+pub let r_im_watch_spill = |fn_op: OperationId, v: ValueId| {
+    Rewrite::InferCond(im_spill_active(fn_op, v), im_watch_val(v))
+};
+pub let r_im_val_up_0 = |v: ValueId, e: ExprId| {
+    Rewrite::InferCond(im_watch_val(v) && e_val(e) == v, im_val_expr_up(v, e))
+};
+pub let r_im_val_up_list = |v: ValueId, c: ExprId, p: ExprId, i: Nat| {
+    Rewrite::InferCond(im_val_expr_up(v, c) && e_list_item(p, i) == c, im_val_expr_up(v, p))
+};
+pub let r_im_val_up_term = |v: ValueId, c: ExprId, p: ExprId, i: Nat| {
+    Rewrite::InferCond(im_val_expr_up(v, c) && e_term_arg(p, i) == c, im_val_expr_up(v, p))
+};
+pub let r_im_val_up_some = |v: ValueId, c: ExprId, p: ExprId| {
+    Rewrite::InferCond(im_val_expr_up(v, c) && e_some(p) == c, im_val_expr_up(v, p))
+};
+pub let r_im_val_user = |v: ValueId, e: ExprId, u: OperationId, sl: Nat| {
+    Rewrite::InferCond(im_val_expr_up(v, e) && op_arg(u, sl) == e, im_val_user_op(v, u))
+};
+pub let r_im_clr_watch_val = |v: ValueId| {
+    Rewrite::InferCond(im_watch_val(v), delete(im_watch_val(v)))
+};
+pub let r_im_clr_val_expr_up = |v: ValueId, e: ExprId| {
+    Rewrite::InferCond(im_val_expr_up(v, e), delete(im_val_expr_up(v, e)))
+};
+pub let r_im_clr_val_user_op = |v: ValueId, u: OperationId| {
+    Rewrite::InferCond(im_val_user_op(v, u), delete(im_val_user_op(v, u)))
+};
+
+// Targeted downward expression walk ONLY for ops in `im_spill_user`:
+pub let r_im_spill_op_expr_0 = |fn_op: OperationId, v: ValueId, u: OperationId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(im_spill_user(fn_op, v, u) && op_arg(u, sl) == e, im_spill_op_expr(u, e))
+};
+pub let r_im_spill_op_expr_list = |u: OperationId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(im_spill_op_expr(u, e) && e_list_item(e, i) == c, im_spill_op_expr(u, c))
+};
+pub let r_im_spill_op_expr_term = |u: OperationId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(im_spill_op_expr(u, e) && e_term_arg(e, i) == c, im_spill_op_expr(u, c))
+};
+pub let r_im_spill_op_expr_some = |u: OperationId, e: ExprId, c: ExprId| {
+    Rewrite::InferCond(im_spill_op_expr(u, e) && e_some(e) == c, im_spill_op_expr(u, c))
+};
+
+pub let r_im_tied_check = |o: OperationId, src: ValueId, d: String, cls: String, u: OperationId| {
+    Rewrite::InferCond(
+        insert_tied_pcopy(o, src, d, cls)
+            && im_val_user_op(src, u)
+            && u != o,
+        im_tied_used_else(o, src),
+    )
+};
+
+pub let r_im_tied_slot = |o: OperationId, src: ValueId, d: String, cls: String, b: BlockId, sl: Nat, oe: ExprId| {
+    Rewrite::InferCond(
+        insert_tied_pcopy(o, src, d, cls)
+            && im_tied_used_else(o, src)
+            && op_blk(o) == b
+            && op_arg(o, sl) == oe
+            && e_val(oe) == src,
+        im_tied_min_slot(o, src) == sl
+            && im_tied_active(o, src, d, cls)
+            && im_tied_rank(o, src) == 0,
+    )
+};
+
+pub let r_im_tied_lt = |o: OperationId, v1: ValueId, d1: String, c1: String, v2: ValueId, d2: String, c2: String| {
+    Rewrite::InferCond(
+        im_tied_active(o, v1, d1, c1) && im_tied_active(o, v2, d2, c2) && v1 < v2,
+        im_tied_lt(o, v1, v2),
+    )
+};
+
+pub let r_im_tied_rank_1 = |o: OperationId, v1: ValueId, v2: ValueId| {
+    Rewrite::InferCond(im_tied_lt(o, v1, v2), im_tied_rank(o, v2) == 1)
+};
+
+pub let r_im_tied_emit = |
+    o: OperationId, src: ValueId, d: String, cls: String, b: BlockId, aord: Int, trk: Nat,
+    sl: Nat, ty: TypeId,
+| {
+    Rewrite::InferCond(
+        im_tied_active(o, src, d, cls)
+            && op_blk(o) == b
+            && op_ord(o) == aord
+            && im_tied_rank(o, src) == trk
+            && im_tied_min_slot(o, src) == sl
+            && reg_class_ty(d, cls) == ty,
+        val_ty(im_f_val_tied(o, src)) == ty
+            && e_val(im_f_expr_tied(o, src, 0)) == src
+            && op_kind(im_f_op_tied(o, src)) == kind_of(asm::pcopy<[]>)
+            && op_blk(im_f_op_tied(o, src)) == b
+            && op_ord(im_f_op_tied(o, src)) == aord - 120000 + nat_to_int(trk) * 20000
+            && op_arg(im_f_op_tied(o, src), 0) == im_f_expr_tied(o, src, 0)
+            && op_res(im_f_op_tied(o, src), 0) == im_f_val_tied(o, src)
+            && e_val(im_f_expr_tied(o, src, 1)) == im_f_val_tied(o, src)
+            && op_arg(o, sl) == im_f_expr_tied(o, src, 1),
+    )
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6. `remat_const` & `spill_val` (Iterative RegAlloc Mutations)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_remat_done_meta = |fn_op: OperationId, k: OperationKind, def_op: OperationId| {
+    Rewrite::InferCond(
+        remat_const(fn_op, def_op) && op_kind(fn_op) == k,
+        e_int(im_f_expr_om(fn_op, "remat_done")) == 1
+            && op_meta(fn_op, "remat_done") == im_f_expr_om(fn_op, "remat_done"),
+    )
+};
+
+pub let r_im_remat_scan = |fn_op: OperationId, def_op: OperationId, b: BlockId, v: ValueId| {
+    Rewrite::InferCond(
+        remat_const(fn_op, def_op) && op_blk(def_op) == b && op_res(def_op, 0) == v,
+        im_remat_val(fn_op, def_op, v, b),
+    )
+};
+
+pub let r_im_remat_multi = |fn_op: OperationId, def_op: OperationId, v: ValueId, b: BlockId, sl: Nat, v2: ValueId| {
+    Rewrite::InferCond(
+        im_remat_val(fn_op, def_op, v, b) && op_res(def_op, sl) == v2 && sl >= 1,
+        im_remat_multi_res(def_op),
+    )
+};
+
+pub let r_im_remat_user = |fn_op: OperationId, def_op: OperationId, v: ValueId, b: BlockId, u: OperationId, ub: BlockId| {
+    Rewrite::InferCond(
+        im_remat_val(fn_op, def_op, v, b)
+            && !im_remat_multi_res(def_op)
+            && im_val_user_op(v, u)
+            && op_blk(u) == ub,
+        im_remat_user(def_op, u) && im_remat_has_user(def_op),
+    )
+};
+
+pub let r_im_remat_activate = |fn_op: OperationId, def_op: OperationId, v: ValueId, b: BlockId| {
+    Rewrite::InferCond(
+        im_remat_val(fn_op, def_op, v, b) && !im_remat_multi_res(def_op) && im_remat_has_user(def_op),
+        im_remat_active(def_op, v) && im_del_op(def_op) && im_iter_changed(1) && request_next_round(1),
+    )
+};
+
+pub let r_im_remat_u_rank_0 = |def_op: OperationId, v: ValueId, u: OperationId| {
+    Rewrite::InferCond(im_remat_active(def_op, v) && im_remat_user(def_op, u), im_remat_u_rank(u, def_op) == 0)
+};
+
+pub let r_im_remat_u_lt = |u: OperationId, d1: OperationId, v1: ValueId, d2: OperationId, v2: ValueId| {
+    Rewrite::InferCond(
+        im_remat_active(d1, v1) && im_remat_user(d1, u)
+            && im_remat_active(d2, v2) && im_remat_user(d2, u)
+            && d1 < d2,
+        im_remat_u_lt(u, d1, d2),
+    )
+};
+
+pub let r_im_remat_u_rank_1 = |u: OperationId, d1: OperationId, d2: OperationId| {
+    Rewrite::InferCond(im_remat_u_lt(u, d1, d2), im_remat_u_rank(u, d2) == 1)
+};
+
+pub let r_im_remat_clone = |
+    def_op: OperationId, v: ValueId, k: OperationKind, ty: TypeId,
+    u: OperationId, ub: BlockId, uord: Int, rrk: Nat,
+| {
+    Rewrite::InferCond(
+        im_remat_active(def_op, v)
+            && op_kind(def_op) == k
+            && val_ty(v) == ty
+            && im_remat_user(def_op, u)
+            && op_blk(u) == ub
+            && op_ord(u) == uord
+            && im_remat_u_rank(u, def_op) == rrk,
+        val_ty(im_f_val_remat(def_op, u)) == ty
+            && op_kind(im_f_op_remat(def_op, u)) == k
+            && op_blk(im_f_op_remat(def_op, u)) == ub
+            && op_ord(im_f_op_remat(def_op, u)) == uord - 16000 + nat_to_int(rrk) * 4000
+            && op_res(im_f_op_remat(def_op, u), 0) == im_f_val_remat(def_op, u)
+            && e_val(im_f_expr_remat(def_op, u)) == im_f_val_remat(def_op, u),
+    )
+};
+
+pub let r_im_remat_clone_arg = |def_op: OperationId, v: ValueId, u: OperationId, sl: Nat, oe: ExprId| {
+    Rewrite::InferCond(
+        im_remat_active(def_op, v) && im_remat_user(def_op, u) && op_arg(def_op, sl) == oe,
+        op_arg(im_f_op_remat(def_op, u), sl) == oe,
+    )
+};
+
+pub let r_im_remat_rewire = |def_op: OperationId, v: ValueId, u: OperationId, sl: Nat, oe: ExprId| {
+    Rewrite::InferCond(
+        im_remat_active(def_op, v)
+            && im_remat_user(def_op, u)
+            && op_arg(u, sl) == oe
+            && e_val(oe) == v,
+        op_arg(u, sl) == im_f_expr_remat(def_op, u),
+    )
+};
+
+// `spill_val(fn_op, v)`:
+pub let r_im_spill_chk_already = |fn_op: OperationId, v: ValueId, le: ExprId, i: Nat, te: ExprId, a0: ExprId| {
+    Rewrite::InferCond(
+        spill_val(fn_op, v)
+            && op_meta(fn_op, "spill_slots") == le
+            && e_list_item(le, i) == te
+            && e_term_arg(te, 0) == a0
+            && e_val(a0) == v,
+        im_spill_already(fn_op, v),
+    )
+};
+
+pub let r_im_spill_chk_reload = |fn_op: OperationId, v: ValueId, def_op: OperationId, rsl: Nat, me: ExprId| {
+    Rewrite::InferCond(
+        spill_val(fn_op, v)
+            && op_res(def_op, rsl) == v
+            && op_kind(def_op) == kind_of(asm::pcopy<[]>)
+            && op_meta(def_op, "spill_reload") == me,
+        im_spill_is_reload(v),
+    )
+};
+
+pub let r_im_spill_activate = |fn_op: OperationId, k: OperationKind, v: ValueId| {
+    Rewrite::InferCond(
+        spill_val(fn_op, v)
+            && op_kind(fn_op) == k
+            && !im_spill_already(fn_op, v)
+            && !im_spill_is_reload(v),
+        im_spill_active(fn_op, v)
+            && im_spill_fn(fn_op)
+            && im_spill_rank(fn_op, v) == 0
+            && im_spill_cnt(fn_op) == 1
+            && im_iter_changed(1)
+            && request_next_round(1),
+    )
+};
+
+pub let r_im_spill_lt = |fn_op: OperationId, v1: ValueId, v2: ValueId| {
+    Rewrite::InferCond(im_spill_active(fn_op, v1) && im_spill_active(fn_op, v2) && v1 < v2, im_spill_lt(fn_op, v1, v2))
+};
+
+pub let r_im_spill_rank_1 = |fn_op: OperationId, v1: ValueId, v2: ValueId| {
+    Rewrite::InferCond(im_spill_lt(fn_op, v1, v2), im_spill_rank(fn_op, v2) == 1)
+};
+
+pub let r_im_spill_fs_read = |fn_op: OperationId, fse: ExprId, fs: Int| {
+    Rewrite::InferCond(
+        im_spill_fn(fn_op) && op_meta(fn_op, "frame_size") == fse && e_int(fse) == fs && fs > 0,
+        im_spill_has_fs(fn_op) && im_spill_cur_fs(fn_op) == fs,
+    )
+};
+
+pub let r_im_spill_fs_base_1 = |fn_op: OperationId, fs: Int| {
+    Rewrite::InferCond(im_spill_cur_fs(fn_op) == fs, im_spill_base_fs(fn_op) == ((fs + 7) / 8) * 8)
+};
+
+pub let r_im_spill_fs_base_0 = |fn_op: OperationId| {
+    Rewrite::InferCond(im_spill_fn(fn_op) && !im_spill_has_fs(fn_op), im_spill_base_fs(fn_op) == 0)
+};
+
+pub let r_im_spill_off = |fn_op: OperationId, v: ValueId, base: Int, rk: Nat| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v) && im_spill_base_fs(fn_op) == base && im_spill_rank(fn_op, v) == rk,
+        im_spill_off(fn_op, v) == base + nat_to_int(rk) * 8,
+    )
+};
+
+pub let r_im_spill_snap_meta = |fn_op: OperationId, le: ExprId| {
+    Rewrite::InferCond(im_spill_fn(fn_op) && op_meta(fn_op, "spill_slots") == le, im_spill_old_list(fn_op, le))
+};
+
+pub let r_im_spill_snap_asgn = |fn_op: OperationId, ae: ExprId| {
+    Rewrite::InferCond(im_spill_fn(fn_op) && op_meta(fn_op, "assignment") == ae, im_spill_has_assign(fn_op))
+};
+
+pub let r_im_spill_old_max = |fn_op: OperationId, le: ExprId, i: Nat, it: ExprId| {
+    Rewrite::InferCond(
+        im_spill_old_list(fn_op, le) && e_list_item(le, i) == it,
+        im_spill_old_has_item(fn_op) && im_spill_old_max(fn_op) == i,
+    )
+};
+
+pub let r_im_spill_old_n1 = |fn_op: OperationId, mx: Nat| {
+    Rewrite::InferCond(im_spill_old_max(fn_op) == mx, im_spill_old_n(fn_op) == mx + 1)
+};
+
+pub let r_im_spill_old_n0 = |fn_op: OperationId| {
+    Rewrite::InferCond(im_spill_fn(fn_op) && !im_spill_old_has_item(fn_op), im_spill_old_n(fn_op) == 0)
+};
+
+pub let r_im_spill_find_user = |fn_op: OperationId, v: ValueId, u: OperationId, ub: BlockId| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v) && im_val_user_op(v, u) && op_blk(u) == ub,
+        im_spill_user(fn_op, v, u) && im_spill_u_rank(u, v) == 0,
+    )
+};
+
+pub let r_im_spill_barg_blk = |fn_op: OperationId, v: ValueId, b: BlockId, sl: Nat| {
+    Rewrite::InferCond(im_spill_active(fn_op, v) && blk_arg(b, sl) == v, im_spill_barg_blk(b))
+};
+
+pub let r_im_spill_blk_min = |b: BlockId, o: OperationId, ord: Int| {
+    Rewrite::InferCond(im_spill_barg_blk(b) && op_blk(o) == b && op_ord(o) == ord, im_spill_blk_min_ord(b) == ord)
+};
+
+pub let r_im_spill_u_lt = |u: OperationId, f1: OperationId, v1: ValueId, f2: OperationId, v2: ValueId| {
+    Rewrite::InferCond(
+        im_spill_user(f1, v1, u) && im_spill_user(f2, v2, u) && v1 < v2,
+        im_spill_u_lt(u, v1, v2),
+    )
+};
+
+pub let r_im_spill_u_rank_1 = |u: OperationId, v1: ValueId, v2: ValueId| {
+    Rewrite::InferCond(im_spill_u_lt(u, v1, v2), im_spill_u_rank(u, v2) == 1)
+};
+
+pub let r_im_spill_update_fn = |fn_op: OperationId, base: Int, cnt: Nat| {
+    Rewrite::InferCond(
+        im_spill_fn(fn_op) && im_spill_base_fs(fn_op) == base && im_spill_cnt(fn_op) == cnt,
+        e_int(im_f_expr_sp_fn(fn_op, 0)) == base + nat_to_int(cnt) * 8
+            && op_meta(fn_op, "frame_size") == im_f_expr_sp_fn(fn_op, 0),
+    )
+};
+
+pub let r_im_spill_ensure_asgn = |fn_op: OperationId| {
+    Rewrite::InferCond(
+        im_spill_fn(fn_op) && !im_spill_has_assign(fn_op),
+        e_list(im_f_expr_sp_fn(fn_op, 1)) && op_meta(fn_op, "assignment") == im_f_expr_sp_fn(fn_op, 1),
+    )
+};
+
+pub let r_im_spill_new_list = |fn_op: OperationId| {
+    Rewrite::InferCond(
+        im_spill_fn(fn_op) && !im_spill_old_has_item(fn_op),
+        e_list(im_f_expr_sp_fn(fn_op, 2)) && op_meta(fn_op, "spill_slots") == im_f_expr_sp_fn(fn_op, 2),
+    )
+};
+
+pub let r_im_spill_append_existing = |
+    fn_op: OperationId, v: ValueId, off: Int, rk: Nat, old_n: Nat, le: ExprId,
+| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v)
+            && im_spill_off(fn_op, v) == off
+            && im_spill_rank(fn_op, v) == rk
+            && im_spill_old_list(fn_op, le)
+            && im_spill_old_has_item(fn_op)
+            && im_spill_old_n(fn_op) == old_n,
+        e_val(im_f_expr_sp_v(fn_op, v, 0)) == v
+            && e_int(im_f_expr_sp_v(fn_op, v, 1)) == off
+            && e_term(im_f_expr_sp_v(fn_op, v, 2)) == "asm.spill_slot"
+            && e_term_arg(im_f_expr_sp_v(fn_op, v, 2), 0) == im_f_expr_sp_v(fn_op, v, 0)
+            && e_term_arg(im_f_expr_sp_v(fn_op, v, 2), 1) == im_f_expr_sp_v(fn_op, v, 1)
+            && e_list_item(le, old_n + rk) == im_f_expr_sp_v(fn_op, v, 2),
+    )
+};
+
+pub let r_im_spill_append_new = |fn_op: OperationId, v: ValueId, off: Int, rk: Nat| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v)
+            && im_spill_off(fn_op, v) == off
+            && im_spill_rank(fn_op, v) == rk
+            && !im_spill_old_has_item(fn_op),
+        e_val(im_f_expr_sp_v(fn_op, v, 0)) == v
+            && e_int(im_f_expr_sp_v(fn_op, v, 1)) == off
+            && e_term(im_f_expr_sp_v(fn_op, v, 2)) == "asm.spill_slot"
+            && e_term_arg(im_f_expr_sp_v(fn_op, v, 2), 0) == im_f_expr_sp_v(fn_op, v, 0)
+            && e_term_arg(im_f_expr_sp_v(fn_op, v, 2), 1) == im_f_expr_sp_v(fn_op, v, 1)
+            && e_list_item(im_f_expr_sp_fn(fn_op, 2), rk) == im_f_expr_sp_v(fn_op, v, 2),
+    )
+};
+
+pub let r_im_spill_emit_reload = |
+    fn_op: OperationId, v: ValueId, ty: TypeId, off: Int,
+    u: OperationId, ub: BlockId, uord: Int, srk: Nat,
+| {
+    Rewrite::InferCond(
+        im_spill_user(fn_op, v, u)
+            && val_ty(v) == ty
+            && im_spill_off(fn_op, v) == off
+            && op_blk(u) == ub
+            && op_ord(u) == uord
+            && im_spill_u_rank(u, v) == srk,
+        val_ty(im_f_val_sp_rel(v, u)) == ty
+            && op_kind(im_f_op_sp_rel(v, u)) == kind_of(asm::pcopy<[]>)
+            && op_blk(im_f_op_sp_rel(v, u)) == ub
+            && op_ord(im_f_op_sp_rel(v, u)) == uord - 3000 + nat_to_int(srk) * 100
+            && op_res(im_f_op_sp_rel(v, u), 0) == im_f_val_sp_rel(v, u)
+            && op_meta(im_f_op_sp_rel(v, u), "spill_reload") == im_f_expr_sp_v(fn_op, v, 1)
+            && e_val(im_f_expr_sp_rel(v, u)) == im_f_val_sp_rel(v, u),
+    )
+};
+
+pub let r_im_spill_rewire_arg = |fn_op: OperationId, v: ValueId, u: OperationId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        im_spill_user(fn_op, v, u) && op_arg(u, sl) == e && e_val(e) == v,
+        op_arg(u, sl) == im_f_expr_sp_rel(v, u),
+    )
+};
+
+pub let r_im_spill_rewire_list = |fn_op: OperationId, v: ValueId, u: OperationId, p: ExprId, i: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        im_spill_user(fn_op, v, u)
+            && im_spill_op_expr(u, p)
+            && e_list_item(p, i) == e
+            && e_val(e) == v,
+        e_list_item(p, i) == im_f_expr_sp_rel(v, u),
+    )
+};
+
+pub let r_im_spill_rewire_term = |fn_op: OperationId, v: ValueId, u: OperationId, p: ExprId, i: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        im_spill_user(fn_op, v, u)
+            && im_spill_op_expr(u, p)
+            && e_term_arg(p, i) == e
+            && e_val(e) == v,
+        e_term_arg(p, i) == im_f_expr_sp_rel(v, u),
+    )
+};
+
+pub let r_im_spill_rewire_some = |fn_op: OperationId, v: ValueId, u: OperationId, p: ExprId, e: ExprId| {
+    Rewrite::InferCond(
+        im_spill_user(fn_op, v, u)
+            && im_spill_op_expr(u, p)
+            && e_some(p) == e
+            && e_val(e) == v,
+        e_some(p) == im_f_expr_sp_rel(v, u),
+    )
+};
+
+pub let r_im_spill_store_op = |
+    fn_op: OperationId, v: ValueId, rk: Nat, def_op: OperationId, rsl: Nat, db: BlockId, dord: Int,
+| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v)
+            && im_spill_rank(fn_op, v) == rk
+            && op_res(def_op, rsl) == v
+            && op_blk(def_op) == db
+            && op_ord(def_op) == dord,
+        e_val(im_f_expr_sp_v(fn_op, v, 3)) == v
+            && op_kind(im_f_op_sp_st(v)) == kind_of(asm::pcopy<[]>)
+            && op_blk(im_f_op_sp_st(v)) == db
+            && op_ord(im_f_op_sp_st(v)) == dord + 32 + nat_to_int(rk) * 16
+            && op_arg(im_f_op_sp_st(v), 0) == im_f_expr_sp_v(fn_op, v, 3)
+            && op_meta(im_f_op_sp_st(v), "spill_store") == im_f_expr_sp_v(fn_op, v, 1),
+    )
+};
+
+pub let r_im_spill_store_barg = |fn_op: OperationId, v: ValueId, rk: Nat, b: BlockId, sl: Nat, min_ord: Int| {
+    Rewrite::InferCond(
+        im_spill_active(fn_op, v)
+            && im_spill_rank(fn_op, v) == rk
+            && blk_arg(b, sl) == v
+            && im_spill_blk_min_ord(b) == min_ord,
+        e_val(im_f_expr_sp_v(fn_op, v, 3)) == v
+            && op_kind(im_f_op_sp_st(v)) == kind_of(asm::pcopy<[]>)
+            && op_blk(im_f_op_sp_st(v)) == b
+            && op_ord(im_f_op_sp_st(v)) == min_ord - 40000 + nat_to_int(rk) * 16
+            && op_arg(im_f_op_sp_st(v), 0) == im_f_expr_sp_v(fn_op, v, 3)
+            && op_meta(im_f_op_sp_st(v), "spill_store") == im_f_expr_sp_v(fn_op, v, 1),
+    )
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7. `emit_reg_pcopy` Sequentialization (with Cycle-Breaking Scratch Reg)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_pc_filter_diff_file = |
+    tag: Int, anchor: OperationId, before: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat, df: String, sf: String,
+| {
+    Rewrite::InferCond(
+        emit_reg_pcopy(tag, anchor, before, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && reg_class_file(dd, dc) == df
+            && reg_class_file(sd, sc) == sf
+            && df != sf,
+        pc_raw_move(tag, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && pc_raw_id(tag, di, si) == 0
+            && pc_step(tag) == 0,
+    )
+};
+
+pub let r_pc_filter_diff_idx = |
+    tag: Int, anchor: OperationId, before: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat, f: String,
+| {
+    Rewrite::InferCond(
+        emit_reg_pcopy(tag, anchor, before, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && reg_class_file(dd, dc) == f
+            && reg_class_file(sd, sc) == f
+            && di != si,
+        pc_raw_move(tag, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && pc_raw_id(tag, di, si) == 0
+            && pc_step(tag) == 0,
+    )
+};
+
+pub let r_pc_raw_lt_d = |
+    tag: Int,
+    ck1: OperationKind, ds1: Nat, ss1: Nat, dd1: String, dc1: String, di1: Nat, sd1: String, sc1: String, si1: Nat,
+    ck2: OperationKind, ds2: Nat, ss2: Nat, dd2: String, dc2: String, di2: Nat, sd2: String, sc2: String, si2: Nat,
+| {
+    Rewrite::InferCond(
+        pc_raw_move(tag, ck1, ds1, ss1, dd1, dc1, di1, sd1, sc1, si1)
+            && pc_raw_move(tag, ck2, ds2, ss2, dd2, dc2, di2, sd2, sc2, si2)
+            && di1 < di2,
+        pc_raw_lt(tag, di1, si1, di2, si2),
+    )
+};
+
+pub let r_pc_raw_lt_s = |
+    tag: Int,
+    ck1: OperationKind, ds1: Nat, ss1: Nat, dd1: String, dc1: String, di: Nat, sd1: String, sc1: String, si1: Nat,
+    ck2: OperationKind, ds2: Nat, ss2: Nat, dd2: String, dc2: String, sd2: String, sc2: String, si2: Nat,
+| {
+    Rewrite::InferCond(
+        pc_raw_move(tag, ck1, ds1, ss1, dd1, dc1, di, sd1, sc1, si1)
+            && pc_raw_move(tag, ck2, ds2, ss2, dd2, dc2, di, sd2, sc2, si2)
+            && si1 < si2,
+        pc_raw_lt(tag, di, si1, di, si2),
+    )
+};
+
+pub let r_pc_raw_id_1 = |tag: Int, d1: Nat, s1: Nat, d2: Nat, s2: Nat| {
+    Rewrite::InferCond(pc_raw_lt(tag, d1, s1, d2, s2), pc_raw_id(tag, d2, s2) == 1)
+};
+
+pub let r_pc_init_pending = |
+    tag: Int, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat, mid: Nat,
+| {
+    Rewrite::InferCond(
+        pc_raw_move(tag, ck, dsl, ssl, dd, dc, di, sd, sc, si) && pc_raw_id(tag, di, si) == mid,
+        pc_pending(tag, mid, ck, dsl, ssl, dd, dc, di, sd, sc, si),
+    )
+};
+
+// One sequentialization step inside `repeat(32, ...)`:
+pub let r_pc_clr_blk = |t: Int, m: Nat| { Rewrite::InferCond(pc_blocked(t, m), delete(pc_blocked(t, m))) };
+pub let r_pc_clr_hr = |t: Int| { Rewrite::InferCond(pc_has_ready(t), delete(pc_has_ready(t))) };
+pub let r_pc_clr_mr = |t: Int, m: Nat| { Rewrite::InferCond(pc_min_ready(t) == m, delete(pc_min_ready(t))) };
+pub let r_pc_clr_ha = |t: Int| { Rewrite::InferCond(pc_has_any(t), delete(pc_has_any(t))) };
+pub let r_pc_clr_ma = |t: Int, m: Nat| { Rewrite::InferCond(pc_min_any(t) == m, delete(pc_min_any(t))) };
+pub let r_pc_clr_ur = |t: Int, r: Nat| { Rewrite::InferCond(pc_used_reg(t, r), delete(pc_used_reg(t, r))) };
+pub let r_pc_clr_hf = |t: Int| { Rewrite::InferCond(pc_has_free(t), delete(pc_has_free(t))) };
+pub let r_pc_clr_mf = |t: Int, r: Nat| { Rewrite::InferCond(pc_min_free(t) == r, delete(pc_min_free(t))) };
+pub let r_pc_clr_sc = |t: Int, r: Nat| { Rewrite::InferCond(pc_scratch(t) == r, delete(pc_scratch(t))) };
+pub let r_pc_clr_cs = |t: Int, sd: String, sc: String, si: Nat, scr: Nat| {
+    Rewrite::InferCond(pc_cycle_src(t, sd, sc, si, scr), delete(pc_cycle_src(t, sd, sc, si, scr)))
+};
+
+pub let r_pc_mark_blocked = |
+    tag: Int,
+    m1: Nat, ck1: OperationKind, ds1: Nat, ss1: Nat, dd1: String, dc1: String, di1: Nat, sd1: String, sc1: String, si1: Nat,
+    m2: Nat, ck2: OperationKind, ds2: Nat, ss2: Nat, dd2: String, dc2: String, di2: Nat, sd2: String, sc2: String, si2: Nat,
+    f: String, wd: Nat, ws: Nat,
+| {
+    Rewrite::InferCond(
+        pc_pending(tag, m1, ck1, ds1, ss1, dd1, dc1, di1, sd1, sc1, si1)
+            && pc_pending(tag, m2, ck2, ds2, ss2, dd2, dc2, di2, sd2, sc2, si2)
+            && m1 != m2
+            && reg_class_file(dd1, dc1) == f
+            && reg_class_file(sd2, sc2) == f
+            && reg_class_width(dd1, dc1) == wd
+            && reg_class_width(sd2, sc2) == ws
+            && di1 < si2 + ws
+            && si2 < di1 + wd,
+        pc_blocked(tag, m1),
+    )
+};
+
+pub let r_pc_find_any = |
+    tag: Int, m: Nat, ck: OperationKind, ds: Nat, ss: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+| {
+    Rewrite::InferCond(
+        pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si),
+        pc_has_any(tag) && pc_min_any(tag) == m,
+    )
+};
+
+pub let r_pc_find_ready = |
+    tag: Int, m: Nat, ck: OperationKind, ds: Nat, ss: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+| {
+    Rewrite::InferCond(
+        pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si) && !pc_blocked(tag, m),
+        pc_has_ready(tag) && pc_min_ready(tag) == m,
+    )
+};
+
+pub let r_pc_emit_ready = |
+    tag: Int, m: Nat, ck: OperationKind, ds: Nat, ss: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat, step: Nat,
+| {
+    Rewrite::InferCond(
+        pc_min_ready(tag) == m
+            && pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si)
+            && pc_step(tag) == step,
+        pc_emitted(tag, step, ck, ds, ss, dd, dc, di, sd, sc, si)
+            && pc_step(tag) == step + 1
+            && delete(pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si)),
+    )
+};
+
+// Cycle breaker when `pc_has_any(tag) && !pc_has_ready(tag)`:
+pub let r_pc_mark_used_src = |
+    tag: Int, m0: Nat, ck0: OperationKind, ds0: Nat, ss0: Nat, dd0: String, dc0: String, di0: Nat, sd0: String, sc0: String, si0: Nat,
+    m: Nat, ck: OperationKind, ds: Nat, ss: Nat, dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+    r: Nat, f: String, w0: Nat, ws: Nat,
+| {
+    Rewrite::InferCond(
+        pc_has_any(tag)
+            && !pc_has_ready(tag)
+            && pc_min_any(tag) == m0
+            && pc_pending(tag, m0, ck0, ds0, ss0, dd0, dc0, di0, sd0, sc0, si0)
+            && reg_class_member(dd0, dc0, r)
+            && reg_class_file(dd0, dc0) == f
+            && reg_class_width(dd0, dc0) == w0
+            && pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si)
+            && reg_class_file(sd, sc) == f
+            && reg_class_width(sd, sc) == ws
+            && r < si + ws
+            && si < r + w0,
+        pc_used_reg(tag, r),
+    )
+};
+
+pub let r_pc_mark_used_dst = |
+    tag: Int, m0: Nat, ck0: OperationKind, ds0: Nat, ss0: Nat, dd0: String, dc0: String, di0: Nat, sd0: String, sc0: String, si0: Nat,
+    m: Nat, ck: OperationKind, ds: Nat, ss: Nat, dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+    r: Nat, f: String, w0: Nat, wd: Nat,
+| {
+    Rewrite::InferCond(
+        pc_has_any(tag)
+            && !pc_has_ready(tag)
+            && pc_min_any(tag) == m0
+            && pc_pending(tag, m0, ck0, ds0, ss0, dd0, dc0, di0, sd0, sc0, si0)
+            && reg_class_member(dd0, dc0, r)
+            && reg_class_file(dd0, dc0) == f
+            && reg_class_width(dd0, dc0) == w0
+            && pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si)
+            && reg_class_file(dd, dc) == f
+            && reg_class_width(dd, dc) == wd
+            && r < di + wd
+            && di < r + w0,
+        pc_used_reg(tag, r),
+    )
+};
+
+pub let r_pc_find_free = |
+    tag: Int, m0: Nat, ck0: OperationKind, ds0: Nat, ss0: Nat, dd0: String, dc0: String, di0: Nat, sd0: String, sc0: String, si0: Nat,
+    r: Nat,
+| {
+    Rewrite::InferCond(
+        pc_has_any(tag)
+            && !pc_has_ready(tag)
+            && pc_min_any(tag) == m0
+            && pc_pending(tag, m0, ck0, ds0, ss0, dd0, dc0, di0, sd0, sc0, si0)
+            && reg_class_member(dd0, dc0, r)
+            && !pc_used_reg(tag, r),
+        pc_has_free(tag) && pc_min_free(tag) == r,
+    )
+};
+
+pub let r_pc_pick_scratch_free = |tag: Int, r: Nat| {
+    Rewrite::InferCond(pc_min_free(tag) == r, pc_scratch(tag) == r)
+};
+
+pub let r_pc_pick_scratch_fb = |
+    tag: Int, m0: Nat, ck0: OperationKind, ds0: Nat, ss0: Nat, dd0: String, dc0: String, di0: Nat, sd0: String, sc0: String, si0: Nat,
+| {
+    Rewrite::InferCond(
+        pc_has_any(tag)
+            && !pc_has_ready(tag)
+            && !pc_has_free(tag)
+            && pc_min_any(tag) == m0
+            && pc_pending(tag, m0, ck0, ds0, ss0, dd0, dc0, di0, sd0, sc0, si0),
+        pc_scratch(tag) == di0,
+    )
+};
+
+pub let r_pc_break_cycle = |
+    tag: Int, m0: Nat, ck0: OperationKind, ds0: Nat, ss0: Nat, dd0: String, dc0: String, di0: Nat, sd0: String, sc0: String, si0: Nat,
+    scr: Nat, step: Nat,
+| {
+    Rewrite::InferCond(
+        pc_has_any(tag)
+            && !pc_has_ready(tag)
+            && pc_min_any(tag) == m0
+            && pc_pending(tag, m0, ck0, ds0, ss0, dd0, dc0, di0, sd0, sc0, si0)
+            && pc_scratch(tag) == scr
+            && pc_step(tag) == step,
+        pc_emitted(tag, step, ck0, ds0, ss0, dd0, dc0, scr, sd0, sc0, si0)
+            && pc_cycle_src(tag, sd0, sc0, si0, scr)
+            && pc_step(tag) == step + 1,
+    )
+};
+
+pub let r_pc_rewrite_cycle_src = |
+    tag: Int, sd0: String, sc0: String, si0: Nat, scr: Nat,
+    m: Nat, ck: OperationKind, ds: Nat, ss: Nat, dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+    f: String, w0: Nat, ws: Nat,
+| {
+    Rewrite::InferCond(
+        pc_cycle_src(tag, sd0, sc0, si0, scr)
+            && pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si)
+            && reg_class_file(sd0, sc0) == f
+            && reg_class_file(sd, sc) == f
+            && reg_class_width(sd0, sc0) == w0
+            && reg_class_width(sd, sc) == ws
+            && si < si0 + w0
+            && si0 < si + ws,
+        delete(pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, si))
+            && pc_pending(tag, m, ck, ds, ss, dd, dc, di, sd, sc, scr),
+    )
+};
+
+// Materialize sequentialized `pc_emitted` moves directly into live IR:
+pub let r_pc_phys_need = |
+    tag: Int, step: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+| {
+    Rewrite::InferCond(
+        pc_emitted(tag, step, ck, dsl, ssl, dd, dc, di, sd, sc, si),
+        im_phys_need(dd, dc, di) && im_phys_need(sd, sc, si),
+    )
+};
+
+pub let r_pc_materialize = |
+    tag: Int, anchor: OperationId, before: Nat, b: BlockId, base_ord: Int,
+    step: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+| {
+    Rewrite::InferCond(
+        pc_group(tag, anchor, before)
+            && op_blk(anchor) == b
+            && im_tag_ord(tag) == base_ord
+            && pc_emitted(tag, step, ck, dsl, ssl, dd, dc, di, sd, sc, si),
+        op_kind(im_f_op_pc(tag, step)) == ck
+            && op_blk(im_f_op_pc(tag, step)) == b
+            && op_ord(im_f_op_pc(tag, step)) == base_ord + nat_to_int(step)
+            && op_arg(im_f_op_pc(tag, step), dsl) == im_f_phys(dd, dc, di, 3)
+            && op_arg(im_f_op_pc(tag, step), ssl) == im_f_phys(sd, sc, si, 3),
+    )
+};
+
+pub let r_pc_pad_zero = |
+    tag: Int, step: Nat, ck: OperationKind, dsl: Nat, ssl: Nat,
+    dd: String, dc: String, di: Nat, sd: String, sc: String, si: Nat,
+    ar: Nat, sl: Nat,
+| {
+    Rewrite::InferCond(
+        pc_emitted(tag, step, ck, dsl, ssl, dd, dc, di, sd, sc, si)
+            && kind_arity(ck) == ar
+            && nat_lt(sl, ar)
+            && sl != dsl
+            && sl != ssl,
+        e_int(im_f_zero(0)) == 0
+            && op_arg(im_f_op_pc(tag, step), sl) == im_f_zero(0),
+    )
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7b. In-Place Physical Materialization (`im_mat_op`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_mat_phys_mark = |o: OperationId, sl: Nat, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        im_mat_phys(o, sl, d, c, ri),
+        im_mat_has_arg(o, sl) && im_phys_need(d, c, ri),
+    )
+};
+
+pub let r_im_mat_copy_tgt = |
+    o: OperationId, sl: Nat, osl: Nat, oe: ExprId, be: ExprId, dst: BlockId,
+| {
+    Rewrite::InferCond(
+        im_mat_copy(o, sl, osl)
+            && op_arg(o, osl) == oe
+            && e_term(oe) == "cfg.target"
+            && e_term_arg(oe, 0) == be
+            && e_block(be) == dst,
+        im_mat_has_arg(o, sl)
+            && im_mat_copy_is_tgt(o, sl)
+            && im_mat_snap_blk(o, sl, dst)
+            && im_blk_need(dst),
+    )
+};
+
+pub let r_im_mat_copy_keep = |o: OperationId, sl: Nat| {
+    Rewrite::InferCond(
+        im_mat_copy(o, sl, sl) && !im_mat_copy_is_tgt(o, sl),
+        im_mat_has_arg(o, sl),
+    )
+};
+
+pub let r_im_mat_copy_shift = |o: OperationId, sl: Nat, osl: Nat, oe: ExprId| {
+    Rewrite::InferCond(
+        im_mat_copy(o, sl, osl)
+            && sl != osl
+            && !im_mat_copy_is_tgt(o, sl)
+            && op_arg(o, osl) == oe,
+        im_mat_has_arg(o, sl) && im_mat_snap_expr(o, sl, oe),
+    )
+};
+
+pub let r_im_mat_pad_mark = |o: OperationId, k: OperationKind, ar: Nat, sl: Nat| {
+    Rewrite::InferCond(
+        im_mat_op(o)
+            && op_kind(o) == k
+            && kind_arity(k) == ar
+            && nat_lt(sl, ar)
+            && !im_mat_has_arg(o, sl),
+        im_mat_pad(o, sl) && im_zero_need(0),
+    )
+};
+
+pub let r_im_mat_write_phys = |o: OperationId, sl: Nat, d: String, c: String, ri: Nat| {
+    Rewrite::InferCond(
+        im_mat_phys(o, sl, d, c, ri),
+        op_arg(o, sl) == im_f_phys(d, c, ri, 3),
+    )
+};
+
+pub let r_im_mat_write_copy = |o: OperationId, sl: Nat, oe: ExprId| {
+    Rewrite::InferCond(im_mat_snap_expr(o, sl, oe), op_arg(o, sl) == oe)
+};
+
+pub let r_im_mat_write_blk = |o: OperationId, sl: Nat, dst: BlockId| {
+    Rewrite::InferCond(im_mat_snap_blk(o, sl, dst), op_arg(o, sl) == im_f_blk(dst))
+};
+
+pub let r_im_mat_write_pad = |o: OperationId, sl: Nat| {
+    Rewrite::InferCond(im_mat_pad(o, sl), op_arg(o, sl) == im_f_zero(0))
+};
+
+pub let r_im_mat_del_extra_arg = |o: OperationId, k: OperationKind, ar: Nat, sl: Nat, oe: ExprId| {
+    Rewrite::InferCond(
+        im_mat_op(o) && op_kind(o) == k && kind_arity(k) == ar && op_arg(o, sl) == oe && sl >= ar,
+        delete(op_arg(o, sl)),
+    )
+};
+
+pub let r_im_mat_del_res = |o: OperationId, rsl: Nat, v: ValueId| {
+    Rewrite::InferCond(im_mat_op(o) && op_res(o, rsl) == v, delete(op_res(o, rsl)))
+};
+
+pub let r_im_mat_del_meta = |o: OperationId, mk: String, me: ExprId| {
+    Rewrite::InferCond(im_mat_op(o) && op_meta(o, mk) == me, delete(op_meta(o, mk)))
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 8. Recursive `erase_op` Deletion
+// ═════════════════════════════════════════════════════════════════════════════
+
+pub let r_im_erase_seed = |o: OperationId, k: OperationKind| {
+    Rewrite::InferCond(erase_op(o) && op_kind(o) == k, im_del_op(o))
+};
+
+pub let r_im_erase_reg = |o: OperationId, r: RegionId| {
+    Rewrite::InferCond(im_del_op(o) && reg_owner(r) == o, im_del_reg(r))
+};
+
+pub let r_im_erase_reg_op = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(im_del_reg(r) && op_reg(o) == r, im_del_op(o))
+};
+
+pub let r_im_erase_blk = |r: RegionId, b: BlockId| {
+    Rewrite::InferCond(im_del_reg(r) && blk_reg(b) == r, im_del_blk(b))
+};
+
+pub let r_im_erase_blk_op = |b: BlockId, o: OperationId| {
+    Rewrite::InferCond(im_del_blk(b) && op_blk(o) == b, im_del_op(o))
+};
+
+pub let r_im_del_op_kind = |o: OperationId, k: OperationKind| { Rewrite::InferCond(im_del_op(o) && op_kind(o) == k, delete(op_kind(o))) };
+pub let r_im_del_op_blk = |o: OperationId, b: BlockId| { Rewrite::InferCond(im_del_op(o) && op_blk(o) == b, delete(op_blk(o))) };
+pub let r_im_del_op_reg = |o: OperationId, r: RegionId| { Rewrite::InferCond(im_del_op(o) && op_reg(o) == r, delete(op_reg(o))) };
+pub let r_im_del_op_ord = |o: OperationId, ord: Int| { Rewrite::InferCond(im_del_op(o) && op_ord(o) == ord, delete(op_ord(o))) };
+pub let r_im_del_op_arg = |o: OperationId, sl: Nat, e: ExprId| { Rewrite::InferCond(im_del_op(o) && op_arg(o, sl) == e, delete(op_arg(o, sl))) };
+pub let r_im_del_op_res = |o: OperationId, sl: Nat, v: ValueId| { Rewrite::InferCond(im_del_op(o) && op_res(o, sl) == v, delete(op_res(o, sl))) };
+pub let r_im_del_op_meta = |o: OperationId, k: String, e: ExprId| { Rewrite::InferCond(im_del_op(o) && op_meta(o, k) == e, delete(op_meta(o, k))) };
+
+pub let r_im_del_reg_mode = |r: RegionId, m: Nat| { Rewrite::InferCond(im_del_reg(r) && reg_mode(r) == m, delete(reg_mode(r))) };
+pub let r_im_del_reg_owner = |r: RegionId, o: OperationId| { Rewrite::InferCond(im_del_reg(r) && reg_owner(r) == o, delete(reg_owner(r))) };
+pub let r_im_del_reg_slot = |r: RegionId, sl: Nat| { Rewrite::InferCond(im_del_reg(r) && reg_slot(r) == sl, delete(reg_slot(r))) };
+pub let r_im_del_reg_entry = |r: RegionId, eb: BlockId| { Rewrite::InferCond(im_del_reg(r) && reg_entry(r) == eb, delete(reg_entry(r))) };
+pub let r_im_del_reg_port = |r: RegionId, sl: Nat, v: ValueId| { Rewrite::InferCond(im_del_reg(r) && reg_port(r, sl) == v, delete(reg_port(r, sl))) };
+pub let r_im_del_reg_yield = |r: RegionId, sl: Nat, e: ExprId| { Rewrite::InferCond(im_del_reg(r) && reg_yield(r, sl) == e, delete(reg_yield(r, sl))) };
+
+pub let r_im_del_blk_reg = |b: BlockId, r: RegionId| { Rewrite::InferCond(im_del_blk(b) && blk_reg(b) == r, delete(blk_reg(b))) };
+pub let r_im_del_blk_ord = |b: BlockId, ord: Int| { Rewrite::InferCond(im_del_blk(b) && blk_ord(b) == ord, delete(blk_ord(b))) };
+pub let r_im_del_blk_arg = |b: BlockId, sl: Nat, v: ValueId| { Rewrite::InferCond(im_del_blk(b) && blk_arg(b, sl) == v, delete(blk_arg(b, sl))) };
+pub let r_im_del_blk_meta = |b: BlockId, k: String, e: ExprId| { Rewrite::InferCond(im_del_blk(b) && blk_meta(b, k) == e, delete(blk_meta(b, k))) };
+
+// ═════════════════════════════════════════════════════════════════════════════
+// COMPOSABLE LIVE-IR MUTATION SCHEDULES
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Shared tail for `isel`, `abi_lower`, `stack_lower`:
+fn finish_std_edits() -> Pass<()> {
+    run_once([r_im_emit_new_op, r_im_emit_res_class, r_im_emit_res_like]);
+    run_once([
+        r_im_arg_phys,
+        r_im_arg_int,
+        r_im_arg_blk,
+        r_im_arg_sym,
+        r_im_arg_copy_tgt,
+        r_im_arg_val,
+        r_im_arg_new_val,
+        r_im_arg_raw,
+        r_im_arg_plist_hdr,
+        r_im_arg_plist_item,
+        r_im_arg_pad_zero,
+        r_im_new_meta,
+        r_im_mark_rep_new,
+        r_im_mark_rep_raw,
+        r_im_op_val_subst,
+    ]);
+    run_once([r_im_arg_copy_plain, r_im_save_final_ty]);
+    saturate([r_im_op_expr_0, r_im_op_expr_list, r_im_op_expr_term, r_im_op_expr_some]);
+    run_once([r_im_op_rebind_mark]);
+    run_once([r_im_union_new, r_im_union_raw, r_im_op_rebind_del]);
+    run_once([r_im_apply_final_ty, r_im_op_rebind_set]);
+    saturate([r_im_erase_seed, r_im_erase_reg, r_im_erase_reg_op, r_im_erase_blk, r_im_erase_blk_op]);
+    run_once([
+        r_im_del_op_kind, r_im_del_op_blk, r_im_del_op_reg, r_im_del_op_ord,
+        r_im_del_op_arg, r_im_del_op_res, r_im_del_op_meta,
+        r_im_del_reg_mode, r_im_del_reg_owner, r_im_del_reg_slot, r_im_del_reg_entry,
+        r_im_del_reg_port, r_im_del_reg_yield,
+        r_im_del_blk_reg, r_im_del_blk_ord, r_im_del_blk_arg, r_im_del_blk_meta,
+    ])
+}
+
+fn prep_std_edits() -> Pass<()> {
+    merge_policy(im_anchor_tag_rank, Merge::Sum);
+
+    alloc_seq(im_f_op_tag, 0);
+    alloc_seq(im_f_phys, 4);
+    alloc_seq(im_f_blk, 4);
+    alloc_seq(im_f_zero, 4);
+    alloc_seq(im_f_expr_arg, 4);
+    alloc_seq(im_f_expr_meta, 4);
+    alloc_seq(im_f_expr_om, 4);
+    alloc_seq(im_f_expr_pin_l, 4);
+    alloc_seq(im_f_expr_pin, 4);
+
+    run_once([
+        r_im_dirty_new,
+        r_im_mark_ssa_rc,
+        r_im_mark_ssa_rl,
+        r_im_mark_ssa_va,
+        r_im_mark_ssa_nva,
+        r_im_mark_ssa_ra,
+        r_im_mark_ssa_el,
+        r_im_mark_ssa_pl,
+        r_im_mark_arg_phys,
+        r_im_mark_arg_int,
+        r_im_mark_arg_blk,
+        r_im_mark_arg_sym,
+        r_im_mark_arg_copy,
+        r_im_pin_seed,
+        r_im_set_om_int,
+    ]);
+    run_once([r_im_emit_phys, r_im_emit_blk, r_im_tag_lt, r_im_tag_rank_0, r_im_pin_hdr, r_im_pin_item]);
+    run_once([r_im_tag_rank_1])
+}
+
+// Used by `isel` (all backends):
+pub fn apply_isel_edits() -> Pass<()> {
+    prep_std_edits();
+    run_once([r_im_ord_isel_before, r_im_ord_isel_after]);
+    finish_std_edits()
+}
+
+// Used by `abi_lower`:
+pub fn apply_abi_edits() -> Pass<()> {
+    prep_std_edits();
+    run_once([r_im_ord_abi_before, r_im_ord_abi_after]);
+    finish_std_edits()
+}
+
+// Used by `stack_lower`:
+pub fn apply_stack_edits() -> Pass<()> {
+    prep_std_edits();
+    run_once([r_im_ord_stack]);
+    finish_std_edits()
+}
+
+// Used by `regalloc_prep`:
+pub fn apply_regalloc_prep_edits() -> Pass<()> {
+    merge_policy(im_reg_max_blk_ord, Merge::Max);
+    merge_policy(im_tied_min_slot, Merge::Min);
+    merge_policy(im_tied_rank, Merge::Sum);
+    merge_policy(im_remat_u_rank, Merge::Sum);
+
+    alloc_seq(im_f_op_scb, 0);
+    alloc_seq(im_f_op_tied, 0);
+    alloc_seq(im_f_op_remat, 0);
+    alloc_seq(im_f_blk_scb, 2);
+    alloc_seq(im_f_expr_scb, 4);
+    alloc_seq(im_f_expr_scb_a, 4);
+    alloc_seq(im_f_expr_tied, 4);
+    alloc_seq(im_f_expr_om, 4);
+    alloc_seq(im_f_expr_remat, 4);
+
+    // Phase A: split cond_br edge args:
+    run_once([r_im_scb_scan]);
+    run_once([r_im_scb_max_bord]);
+    run_once([r_im_scb_emit, r_im_scb_copy_arg]);
+
+    // Phase B: insert tied pcopies (targeted upward demand walk ONLY on `insert_tied_pcopy`):
+    run_once([r_im_watch_tied]);
+    run_once([r_im_val_up_0]);
+    saturate([r_im_val_up_list, r_im_val_up_term, r_im_val_up_some]);
+    run_once([r_im_val_user]);
+    run_once([r_im_tied_check]);
+    run_once([r_im_tied_slot]);
+    run_once([r_im_tied_lt]);
+    run_once([r_im_tied_rank_1]);
+    run_once([r_im_tied_emit]);
+
+    // Phase C: remat_const on the post-tied-pcopy IR (targeted upward demand walk ONLY on `remat_const`):
+    run_once([r_im_clr_watch_val, r_im_clr_val_expr_up, r_im_clr_val_user_op]);
+    run_once([r_im_remat_done_meta, r_im_remat_scan]);
+    run_once([r_im_remat_multi, r_im_watch_remat]);
+    run_once([r_im_val_up_0]);
+    saturate([r_im_val_up_list, r_im_val_up_term, r_im_val_up_some]);
+    run_once([r_im_val_user]);
+    run_once([r_im_remat_user]);
+    run_once([r_im_remat_activate]);
+    run_once([r_im_remat_u_rank_0, r_im_remat_u_lt]);
+    run_once([r_im_remat_u_rank_1]);
+    run_once([r_im_remat_clone, r_im_remat_clone_arg]);
+    run_once([r_im_remat_rewire]);
+    saturate([r_im_erase_seed, r_im_erase_reg, r_im_erase_reg_op, r_im_erase_blk, r_im_erase_blk_op]);
+    run_once([
+        r_im_del_op_kind, r_im_del_op_blk, r_im_del_op_reg, r_im_del_op_ord,
+        r_im_del_op_arg, r_im_del_op_res, r_im_del_op_meta,
+        r_im_del_reg_mode, r_im_del_reg_owner, r_im_del_reg_slot, r_im_del_reg_entry,
+        r_im_del_reg_port, r_im_del_reg_yield,
+        r_im_del_blk_reg, r_im_del_blk_ord, r_im_del_blk_arg, r_im_del_blk_meta,
+    ])
+}
+
+// Used by `regalloc`:
+pub fn apply_regalloc_edits() -> Pass<()> {
+    merge_policy(im_anchor_tag_rank, Merge::Sum);
+    merge_policy(im_remat_u_rank, Merge::Sum);
+    merge_policy(im_spill_rank, Merge::Sum);
+    merge_policy(im_spill_cnt, Merge::Sum);
+    merge_policy(im_spill_old_max, Merge::Max);
+    merge_policy(im_spill_u_rank, Merge::Sum);
+    merge_policy(im_spill_blk_min_ord, Merge::Min);
+    merge_policy(pc_raw_id, Merge::Sum);
+    merge_policy(pc_step, Merge::New);
+    merge_policy(pc_min_ready, Merge::Min);
+    merge_policy(pc_min_any, Merge::Min);
+    merge_policy(pc_min_free, Merge::Min);
+
+    alloc_seq(im_f_op_tag, 0);
+    alloc_seq(im_f_op_pc, 0);
+    alloc_seq(im_f_op_remat, 0);
+    alloc_seq(im_f_op_sp_rel, 0);
+    alloc_seq(im_f_op_sp_st, 0);
+    alloc_seq(im_f_phys, 4);
+    alloc_seq(im_f_blk, 4);
+    alloc_seq(im_f_zero, 4);
+    alloc_seq(im_f_expr_arg, 4);
+    alloc_seq(im_f_expr_om, 4);
+    alloc_seq(im_f_expr_asgn_l, 4);
+    alloc_seq(im_f_expr_asgn, 4);
+    alloc_seq(im_f_expr_remat, 4);
+    alloc_seq(im_f_expr_sp_fn, 4);
+    alloc_seq(im_f_expr_sp_v, 4);
+    alloc_seq(im_f_expr_sp_rel, 4);
+
+    // Phase 1: remat_const & spill_val discovery + in-place snapshot prep:
+    run_once([
+        r_im_remat_done_meta,
+        r_im_remat_scan,
+        r_im_spill_chk_already,
+        r_im_spill_chk_reload,
+        r_im_dirty_new,
+        r_im_dirty_pcopy,
+        r_im_mark_arg_phys,
+        r_im_mark_arg_int,
+        r_im_mark_arg_blk,
+        r_im_mark_arg_sym,
+        r_im_mat_phys_mark,
+        r_im_mat_copy_tgt,
+        r_im_asgn_seed,
+        r_pc_filter_diff_file,
+        r_pc_filter_diff_idx,
+    ]);
+    run_once([
+        r_im_remat_multi,
+        r_im_spill_activate,
+        r_im_watch_remat,
+        r_im_tag_lt,
+        r_im_tag_rank_0,
+        r_im_mat_copy_keep,
+        r_im_mat_copy_shift,
+        r_pc_raw_lt_d,
+        r_pc_raw_lt_s,
+    ]);
+    run_once([
+        r_im_watch_spill,
+        r_im_spill_lt,
+        r_im_spill_fs_read,
+        r_im_spill_snap_meta,
+        r_im_spill_snap_asgn,
+        r_im_spill_barg_blk,
+        r_im_tag_rank_1,
+        r_im_mat_pad_mark,
+        r_pc_raw_id_1,
+    ]);
+    run_once([r_im_val_up_0, r_im_spill_blk_min]);
+    saturate([r_im_val_up_list, r_im_val_up_term, r_im_val_up_some]);
+    run_once([r_im_val_user]);
+    run_once([
+        r_im_remat_user,
+        r_im_spill_find_user,
+        r_im_spill_rank_1,
+        r_im_spill_fs_base_1,
+        r_im_spill_fs_base_0,
+        r_im_spill_old_max,
+        r_pc_init_pending,
+    ]);
+    saturate([r_im_spill_op_expr_0, r_im_spill_op_expr_list, r_im_spill_op_expr_term, r_im_spill_op_expr_some]);
+    run_once([
+        r_im_remat_activate,
+        r_im_spill_off,
+        r_im_spill_old_n1,
+        r_im_spill_old_n0,
+        r_im_spill_u_lt,
+    ]);
+    run_once([r_im_remat_u_rank_0, r_im_remat_u_lt, r_im_spill_u_rank_1]);
+    run_once([r_im_remat_u_rank_1]);
+
+    // Phase 2: Sequentialize parallel register copies (exits immediately when `pc_pending` is empty):
+    repeat(32, {
+        run_once([
+            r_pc_clr_blk, r_pc_clr_hr, r_pc_clr_mr, r_pc_clr_ha, r_pc_clr_ma,
+            r_pc_clr_ur, r_pc_clr_hf, r_pc_clr_mf, r_pc_clr_sc, r_pc_clr_cs,
+        ]);
+        run_once([r_pc_mark_blocked, r_pc_find_any]);
+        run_once([r_pc_find_ready]);
+        run_once([r_pc_emit_ready, r_pc_mark_used_src, r_pc_mark_used_dst]);
+        run_once([r_pc_find_free]);
+        run_once([r_pc_pick_scratch_free, r_pc_pick_scratch_fb]);
+        run_once([r_pc_break_cycle]);
+        run_once([r_pc_rewrite_cycle_src])
+    });
+
+    // Phase 3: Emit interned phys/blk/zero exprs ONCE, then apply remat/spill/assign/meta/new_op/in-place/pcopy:
+    run_once([r_pc_phys_need]);
+    run_once([
+        r_im_emit_phys,
+        r_im_emit_blk,
+        r_im_emit_zero,
+        r_im_ord_ra_before,
+        r_im_ord_ra_after,
+        r_im_asgn_hdr,
+        r_im_asgn_item,
+        r_im_set_om_int,
+        r_im_set_om_ra_done,
+        r_im_del_ra_done,
+        r_im_spill_update_fn,
+        r_im_spill_ensure_asgn,
+        r_im_spill_new_list,
+    ]);
+    run_once([
+        r_im_remat_clone,
+        r_im_remat_clone_arg,
+        r_im_spill_append_existing,
+        r_im_spill_append_new,
+        r_im_emit_new_op,
+        r_pc_materialize,
+        r_pc_pad_zero,
+        r_im_mat_del_extra_arg,
+        r_im_mat_del_res,
+        r_im_mat_del_meta,
+    ]);
+    run_once([
+        r_im_remat_rewire,
+        r_im_spill_emit_reload,
+        r_im_spill_rewire_arg,
+        r_im_spill_rewire_list,
+        r_im_spill_rewire_term,
+        r_im_spill_rewire_some,
+        r_im_spill_store_op,
+        r_im_spill_store_barg,
+        r_im_arg_phys,
+        r_im_arg_int,
+        r_im_arg_blk,
+        r_im_arg_sym,
+        r_im_arg_pad_zero,
+        r_im_mat_write_phys,
+        r_im_mat_write_copy,
+        r_im_mat_write_blk,
+        r_im_mat_write_pad,
+        r_im_clear_blk_args,
+    ]);
+
+    // Phase 4: Delete erased ops & subtrees:
+    saturate([r_im_erase_seed, r_im_erase_reg, r_im_erase_reg_op, r_im_erase_blk, r_im_erase_blk_op]);
+    run_once([
+        r_im_del_op_kind, r_im_del_op_blk, r_im_del_op_reg, r_im_del_op_ord,
+        r_im_del_op_arg, r_im_del_op_res, r_im_del_op_meta,
+        r_im_del_reg_mode, r_im_del_reg_owner, r_im_del_reg_slot, r_im_del_reg_entry,
+        r_im_del_reg_port, r_im_del_reg_yield,
+        r_im_del_blk_reg, r_im_del_blk_ord, r_im_del_blk_arg, r_im_del_blk_meta,
+    ])
+}

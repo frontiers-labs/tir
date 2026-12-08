@@ -19,6 +19,7 @@ members = [
     "libs/cst",
     "utils/unit-tests",
     "utils/arrange",
+    "utils/autotune",
     "utils/bench",
     "utils/filecheck",
     "utils/lit",
@@ -46,6 +47,7 @@ tir-adt = { path = "libs/adt" }
 tir-symbolic = { path = "libs/symbolic" }
 tir-macros = { path = "utils/macros" }
 tir-lit = { path = "utils/lit" }
+tir-autotune = { path = "utils/autotune" }
 tir-llvm = { path = "tools/llvm" }
 tir-jit = { path = "libs/jit" }
 tir-bench = { path = "utils/bench" }

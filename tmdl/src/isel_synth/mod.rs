@@ -1,7 +1,9 @@
 //! Build-time ISel rule synthesis from TMDL target semantics and Graphlog source ops.
 
+mod branch_inv;
 mod emit_glog;
 mod glog_ops;
+mod helpers;
 mod sat;
 mod tmdl_isa;
 
@@ -359,6 +361,8 @@ pub(crate) enum RuleAction {
         ext_rust: String,
         div_rust: String,
         res_class: String,
+        in_reg_idx: u16,
+        out_reg_idx: u16,
     },
     RemMsub {
         div_rust: String,
@@ -478,6 +482,8 @@ pub fn synthesize_isel_glog(
     let isa = tmdl_isa::reflect_target_isa(files, dialect)?;
     let catalog = glog_ops::reflect_source_ops(glog_root, op_globs, &isa)?;
     let rules = sat::synthesize_rules(&isa, &catalog.ops)?;
+    let branch_inverses = branch_inv::synthesize_branch_inverses(&isa);
+    let target_helpers = helpers::synthesize_helpers(files, &isa);
     let covered = rules
         .iter()
         .map(|r| r.src_id.as_str())
@@ -489,7 +495,8 @@ pub fn synthesize_isel_glog(
         covered_sources: covered,
         synthesized_rules: rules.len(),
     };
-    let (glog, rust_tables) = emit_glog::emit_isel_glog(&isa, &catalog, &rules)?;
+    let (glog, rust_tables) =
+        emit_glog::emit_isel_glog(&isa, &catalog, &rules, &branch_inverses, &target_helpers)?;
     Ok(SynthesizedIsel {
         glog,
         rust_tables,

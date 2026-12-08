@@ -37,7 +37,6 @@ mod core_meta {
 
 pub mod analysis;
 pub mod backend;
-pub(crate) mod backend_commit;
 pub mod binding;
 mod block;
 mod builder;
@@ -51,6 +50,7 @@ pub mod interfaces;
 #[cfg(feature = "interp")]
 pub mod interp;
 pub mod ir_formatter;
+mod ir_read;
 pub mod ir_schema;
 pub mod layout;
 pub mod memstats;
@@ -62,7 +62,6 @@ mod print;
 mod region;
 pub mod region_format;
 pub mod registry;
-mod rvsdg_commit;
 pub mod schema;
 pub mod sem;
 pub mod state_verification;
@@ -103,8 +102,8 @@ pub use operation::{
     NewOp, OpBuilder, OpHandle, OpId, Operation, OperationName, RegionIds, ValueIds,
 };
 pub use pass::{
-    CompiledPass, PASSES, Pass, PassError, PassInfo, PassManager, PassTarget, parse_pipeline,
-    registered_passes, report_pass_timing,
+    CompiledPass, PASSES, Pass, PassError, PassInfo, PassManager, PassTarget, SeedRow, SeedVal,
+    parse_pipeline, registered_passes, report_pass_timing,
 };
 pub use print::print_ir;
 pub use region::{RegionHandle, RegionId, RegionKind};

@@ -1,0 +1,99 @@
+// Pre-pass for declarative register allocation: splits conditional branches
+// carrying block arguments, isolates multi-use tied-RW operands with a
+// `PcopyOp`, and rematerializes far constants in functions with heavy
+// entry-block constant/alloca pressure before interference analysis runs.
+
+use std::{Nat, Int, String, Pass, Merge, merge_policy, run_once};
+use ir_mutate::apply_regalloc_prep_edits;
+use ir::{
+    BlockId, OperationId, RegionId, RegionMode, TypeId, ValueId,
+    block, is_callable, op_block, op_cond_br_has_args, op_has_tied_rw,
+    op_is_remat_const, op_pos, op_val_operand, reg_class_ty, region,
+    val_reg_class, val_scalar_type, val_ty,
+    split_cond_br_args, insert_tied_pcopy, remat_const,
+};
+
+pub let scalar_cls_name(is_fp: Nat, bits: Nat, dialect: String, cname: String): Prop;
+
+let val_cname(val: ValueId, dialect: String, cname: String): Prop;
+let tied_src(op: OperationId, val: ValueId): Prop;
+let prep_remat_use(fn_op: OperationId, c_op: OperationId, b1: BlockId, u_op: OperationId, b2: BlockId): Prop;
+let prep_far_remat(fn_op: OperationId, c_op: OperationId): Prop;
+let prep_far_remat_cnt(fn_op: OperationId): Nat;
+
+let r_val_cname_explicit = |v: ValueId, d: String, cname: String, ty: TypeId|
+    Rewrite::InferCond(
+        val_reg_class(v, cname) && val_ty(v) == ty && reg_class_ty(d, cname) == ty,
+        val_cname(v, d, cname),
+    );
+
+let r_val_cname_scalar = |v: ValueId, is_fp: Nat, bits: Nat, d: String, cname: String|
+    Rewrite::InferCond(
+        val_scalar_type(v, is_fp, bits) && scalar_cls_name(is_fp, bits, d, cname),
+        val_cname(v, d, cname),
+    );
+
+let r_split_cond_br = |o: OperationId|
+    Rewrite::InferCond(op_cond_br_has_args(o), split_cond_br_args(o));
+
+let r_tied_src = |o: OperationId, s: ValueId|
+    Rewrite::InferCond(op_has_tied_rw(o) && op_val_operand(o, 0, s), tied_src(o, s));
+
+let r_tied_pcopy = |o: OperationId, o2: OperationId, s2: Nat, s: ValueId, d: String, cname: String|
+    Rewrite::InferCond(
+        tied_src(o, s)
+            && op_val_operand(o2, s2, s)
+            && (o2 != o)
+            && val_cname(s, d, cname),
+        insert_tied_pcopy(o, s, d, cname),
+    );
+
+let r_prep_remat_use = |fn_op: OperationId, reg: RegionId, b1: BlockId, b2: BlockId, bpos: Int, c_op: OperationId, u_op: OperationId, uslot: Nat, r: ValueId|
+    Rewrite::InferCond(
+        op_is_remat_const(c_op, r)
+            && op_block(c_op, b1)
+            && block(b1, reg, bpos)
+            && region(reg, RegionMode::Blocks, fn_op)
+            && is_callable(fn_op)
+            && op_val_operand(u_op, uslot, r)
+            && op_block(u_op, b2),
+        prep_remat_use(fn_op, c_op, b1, u_op, b2),
+    );
+
+let r_prep_remat_cross = |fn_op: OperationId, c_op: OperationId, b1: BlockId, u_op: OperationId, b2: BlockId|
+    Rewrite::InferCond(
+        prep_remat_use(fn_op, c_op, b1, u_op, b2) && (b1 != b2),
+        prep_far_remat(fn_op, c_op),
+    );
+
+let r_prep_remat_same = |fn_op: OperationId, c_op: OperationId, b: BlockId, u_op: OperationId, cpos: Int, upos: Int|
+    Rewrite::InferCond(
+        prep_remat_use(fn_op, c_op, b, u_op, b)
+            && op_pos(b, c_op, cpos)
+            && op_pos(b, u_op, upos)
+            && (upos > cpos + 2),
+        prep_far_remat(fn_op, c_op),
+    );
+
+let r_prep_remat_cnt = |fn_op: OperationId, c_op: OperationId|
+    Rewrite::InferCond(
+        prep_far_remat(fn_op, c_op),
+        prep_far_remat_cnt(fn_op) == 1,
+    );
+
+let r_prep_emit_remat = |fn_op: OperationId, c_op: OperationId, cnt: Nat|
+    Rewrite::InferCond(
+        prep_far_remat(fn_op, c_op)
+            && (prep_far_remat_cnt(fn_op) == cnt)
+            && (cnt >= 6),
+        remat_const(fn_op, c_op),
+    );
+
+pub fn run() -> Pass<()> {
+    merge_policy(prep_far_remat_cnt, Merge::Sum);
+    run_once([r_val_cname_explicit, r_val_cname_scalar, r_split_cond_br, r_tied_src, r_prep_remat_use]);
+    run_once([r_tied_pcopy, r_prep_remat_cross, r_prep_remat_same]);
+    run_once([r_prep_remat_cnt]);
+    run_once([r_prep_emit_remat]);
+    apply_regalloc_prep_edits()
+}

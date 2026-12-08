@@ -353,23 +353,10 @@ fn emit_op_desc_and_define(
         quote! { &[::tir::ir_schema::InterfaceDesc::ResourceEffects] }
     };
 
-    let register_ifaces = if terminator {
-        quote! {
-            ::tir::register_op_interface!(
-                #rust_name,
-                ::tir::backend::MachineInstruction,
-                ::tir::ResourceEffects,
-                ::tir::Terminator
-            );
-        }
+    let is_term_ident = if terminator {
+        quote! { true }
     } else {
-        quote! {
-            ::tir::register_op_interface!(
-                #rust_name,
-                ::tir::backend::MachineInstruction,
-                ::tir::ResourceEffects
-            );
-        }
+        quote! { false }
     };
 
     let tokens = quote! {
@@ -387,9 +374,8 @@ fn emit_op_desc_and_define(
             #desc_const,
             #dialect,
             #op_name,
-            #full_name
+            #is_term_ident
         );
-        #register_ifaces
     };
 
     let glog_ifaces = if terminator {

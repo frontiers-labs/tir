@@ -407,8 +407,10 @@ impl Emit<Rust> for OperationKind {
 // ── 7. Core IR Relations, Metadata, Dialects & Passes ────────────────────────
 
 pub mod ir;
-pub mod isel;
 pub mod meta;
 pub mod dialects;
+pub mod ir_mutate;
+pub mod egraph_apply;
+pub mod isel;
 pub mod eqsat;
 pub mod passes;

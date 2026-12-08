@@ -1,5 +1,6 @@
 use std::{
     any::{Any, TypeId},
+    cell::RefCell,
     collections::HashMap,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -29,14 +30,17 @@ where
 /// Dialect, operation-interface, register-class, type-spelling, and
 /// expression-spelling registry.
 pub struct Registry {
-    dialects: HashMap<&'static str, Arc<dyn Dialect>>,
-    reg_classes: HashMap<(Name, Name), RegClassId>,
+    dialects: HashMap<&'static str, Arc<dyn Dialect>, FxBuildHasher>,
+    reg_classes: HashMap<(Name, Name), RegClassId, FxBuildHasher>,
     spellings: Spellings,
-    expr_parsers: HashMap<&'static str, ExprParser>,
-    expr_printers: HashMap<&'static str, ExprPrinter>,
+    expr_parsers: HashMap<&'static str, ExprParser, FxBuildHasher>,
+    expr_printers: HashMap<&'static str, ExprPrinter, FxBuildHasher>,
     core_types: bool,
     op_interfaces:
         HashMap<(NativeIdentity, TypeId), &'static (dyn Any + Send + Sync), FxBuildHasher>,
+    reg_class_sym_cache:
+        RefCell<HashMap<(tir_adt::Sym, tir_adt::Sym), Option<RegClassId>, FxBuildHasher>>,
+    reg_class_str_id_cache: RefCell<HashMap<(u32, u32), Option<RegClassId>, FxBuildHasher>>,
 }
 
 impl AsRef<Terms> for Registry {
@@ -48,13 +52,15 @@ impl AsRef<Terms> for Registry {
 impl Registry {
     pub(crate) fn new(terms: Rc<Terms>) -> Self {
         Self {
-            dialects: HashMap::new(),
-            reg_classes: HashMap::new(),
+            dialects: HashMap::default(),
+            reg_classes: HashMap::default(),
             spellings: Spellings::new(terms),
-            expr_parsers: HashMap::new(),
-            expr_printers: HashMap::new(),
+            expr_parsers: HashMap::default(),
+            expr_printers: HashMap::default(),
             core_types: false,
             op_interfaces: HashMap::default(),
+            reg_class_sym_cache: RefCell::new(HashMap::default()),
+            reg_class_str_id_cache: RefCell::new(HashMap::default()),
         }
     }
 
@@ -137,6 +143,88 @@ impl Registry {
         let terms = self.terms();
         let key = (terms.name(class.dialect()), terms.name(class.name()));
         self.reg_classes.insert(key, class);
+        self.reg_class_sym_cache.borrow_mut().clear();
+    }
+
+    pub(crate) fn find_reg_class_str_ids(
+        &self,
+        table_cell: &std::cell::RefCell<graphlog_core::Table>,
+        dialect_sid: u32,
+        name_sid: u32,
+    ) -> Option<RegClassId> {
+        if let Some(&cached) = self
+            .reg_class_str_id_cache
+            .borrow()
+            .get(&(dialect_sid, name_sid))
+        {
+            return cached;
+        }
+        let mut fallback: Option<(String, String)> = None;
+        let mut found = {
+            let table = table_cell.borrow();
+            if let (Some(dialect_str), Some(name_str)) = (
+                table.resolve_string(dialect_sid),
+                table.resolve_string(name_sid),
+            ) {
+                let mut hit = None;
+                for reg_tbl in crate::backend::regalloc::REG_CLASS_TABLES {
+                    if let Some(class) = reg_tbl
+                        .iter()
+                        .find(|c| c.dialect == dialect_str && c.name == name_str)
+                    {
+                        hit = Some(RegClassId::new(class));
+                        break;
+                    }
+                }
+                if hit.is_none() && !self.reg_classes.is_empty() {
+                    fallback = Some((dialect_str.to_owned(), name_str.to_owned()));
+                }
+                hit
+            } else {
+                None
+            }
+        };
+        if let Some((d_str, c_str)) = fallback {
+            let d_name = self.terms().name(&d_str);
+            let c_name = self.terms().name(&c_str);
+            found = self.reg_classes.get(&(d_name, c_name)).copied();
+        }
+        self.reg_class_str_id_cache
+            .borrow_mut()
+            .insert((dialect_sid, name_sid), found);
+        found
+    }
+
+    pub(crate) fn find_reg_class_syms(
+        &self,
+        dialect: tir_adt::Sym,
+        name: tir_adt::Sym,
+    ) -> Option<RegClassId> {
+        if let Some(&cached) = self.reg_class_sym_cache.borrow().get(&(dialect, name)) {
+            return cached;
+        }
+        let mut found = self
+            .terms()
+            .with_symbol_texts_2(dialect, name, |dialect_str, name_str| {
+                for table in crate::backend::regalloc::REG_CLASS_TABLES {
+                    if let Some(class) = table
+                        .iter()
+                        .find(|c| c.dialect == dialect_str && c.name == name_str)
+                    {
+                        return Some(RegClassId::new(class));
+                    }
+                }
+                None
+            });
+        if found.is_none() && !self.reg_classes.is_empty() {
+            let dialect_name = self.terms().name(&self.terms().symbol_text(dialect));
+            let class_name = self.terms().name(&self.terms().symbol_text(name));
+            found = self.reg_classes.get(&(dialect_name, class_name)).copied();
+        }
+        self.reg_class_sym_cache
+            .borrow_mut()
+            .insert((dialect, name), found);
+        found
     }
 
     pub fn find_reg_class(&self, dialect: Name, name: Name) -> Option<RegClassId> {
@@ -205,6 +293,28 @@ impl Registry {
         &self,
         kind: NativeIdentity,
     ) -> Option<InterfaceConverter<I>> {
+        if let Some(schema) = kind.schema() {
+            let tid = TypeId::of::<I>();
+            if tid == TypeId::of::<dyn crate::backend::MachineInstruction>() {
+                if let Some(f) = schema.machine_instruction {
+                    return (&f as &dyn Any)
+                        .downcast_ref::<InterfaceConverter<I>>()
+                        .copied();
+                }
+            } else if tid == TypeId::of::<dyn crate::ResourceEffects>() {
+                if let Some(f) = schema.resource_effects {
+                    return (&f as &dyn Any)
+                        .downcast_ref::<InterfaceConverter<I>>()
+                        .copied();
+                }
+            } else if tid == TypeId::of::<dyn crate::Terminator>()
+                && let Some(f) = schema.terminator
+            {
+                return (&f as &dyn Any)
+                    .downcast_ref::<InterfaceConverter<I>>()
+                    .copied();
+            }
+        }
         if let Some(converter) = self.op_interfaces.get(&(kind, TypeId::of::<I>())) {
             return converter.downcast_ref::<InterfaceConverter<I>>().copied();
         }

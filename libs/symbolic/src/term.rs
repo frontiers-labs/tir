@@ -370,12 +370,6 @@ impl Terms {
                 .intern(ctor::STATE, vec![resource])
                 .expect("a state type");
         }
-        for width in 1..=FIXED_INT_WIDTHS {
-            terms
-                .intern(ctor::INT, vec![TypeArg::Nat(width)])
-                .expect("an integer type");
-        }
-        terms.intern(ctor::UNIT, vec![]).expect("the unit type");
         terms
     }
 
@@ -467,6 +461,33 @@ impl Terms {
         self.symbol_at(symbol.index()).expect("interned symbol")
     }
 
+    /// Borrow a spelling by its symbol handle without allocating a `String`.
+    pub fn with_symbol_text<R>(&self, symbol: Sym, f: impl FnOnce(&str) -> R) -> R {
+        let cache = self.cache.borrow();
+        let text = cache
+            .sym_texts
+            .get(symbol.index())
+            .expect("interned symbol");
+        f(text.as_str())
+    }
+
+    /// Borrow two spellings by their symbol handles without allocating.
+    pub fn with_symbol_texts_2<R>(&self, a: Sym, b: Sym, f: impl FnOnce(&str, &str) -> R) -> R {
+        let cache = self.cache.borrow();
+        let sa = cache.sym_texts.get(a.index()).expect("interned symbol");
+        let sb = cache.sym_texts.get(b.index()).expect("interned symbol");
+        f(sa.as_str(), sb.as_str())
+    }
+
+    /// Compare a symbol's spelling against `expected` without allocating.
+    pub fn symbol_eq(&self, symbol: Sym, expected: &str) -> bool {
+        let cache = self.cache.borrow();
+        cache
+            .sym_texts
+            .get(symbol.index())
+            .is_some_and(|s| s == expected)
+    }
+
     /// Read a spelling by its position in this context.
     pub fn symbol_at(&self, index: usize) -> Option<String> {
         self.cache.borrow().sym_texts.get(index).cloned()
@@ -511,12 +532,21 @@ impl Terms {
 
     /// Check `ctor` applied to `args` and intern it in normal form.
     pub fn try_intern(&self, ctor: CtorId, args: Box<[TypeArg]>) -> Result<TypeId, String> {
+        if args.is_empty()
+            && let Some(&id) = self.cache.borrow().nullary_by_ctor.get(&ctor)
+        {
+            return Ok(id);
+        }
         let args = self.normal_form(ctor, args);
         if let Some(args) = self.without_default(ctor, &args) {
             return self.try_intern(ctor, args);
         }
         self.check(ctor, &args)?;
-        Ok(self.intern_application(ctor, &args))
+        let id = self.intern_application(ctor, &args);
+        if args.is_empty() {
+            self.cache.borrow_mut().nullary_by_ctor.insert(ctor, id);
+        }
+        Ok(id)
     }
 
     /// Intern a partial constructor used only as a type pattern.
@@ -878,12 +908,44 @@ impl Terms {
 
     /// `builtin.i<width>`.
     pub fn int(&self, width: u64) -> TypeId {
+        if let Ok(w) = usize::try_from(width)
+            && w < 129
+        {
+            if let Some(id) = self.cache.borrow().ints[w] {
+                return id;
+            }
+            let id = self
+                .intern(ctor::INT, vec![TypeArg::Nat(width)])
+                .expect("an integer type");
+            self.cache.borrow_mut().ints[w] = Some(id);
+            return id;
+        }
         self.intern(ctor::INT, vec![TypeArg::Nat(width)])
             .expect("an integer type")
     }
 
     /// `builtin.f<exponent, mantissa>`.
     pub fn float(&self, exponent: u64, mantissa: u64) -> TypeId {
+        if exponent == 8 && mantissa == 23 {
+            if let Some(id) = self.cache.borrow().f32_ty {
+                return id;
+            }
+            let id = self
+                .intern(ctor::FLOAT, vec![TypeArg::Nat(8), TypeArg::Nat(23)])
+                .expect("a float type");
+            self.cache.borrow_mut().f32_ty = Some(id);
+            return id;
+        }
+        if exponent == 11 && mantissa == 52 {
+            if let Some(id) = self.cache.borrow().f64_ty {
+                return id;
+            }
+            let id = self
+                .intern(ctor::FLOAT, vec![TypeArg::Nat(11), TypeArg::Nat(52)])
+                .expect("a float type");
+            self.cache.borrow_mut().f64_ty = Some(id);
+            return id;
+        }
         let args = vec![TypeArg::Nat(exponent), TypeArg::Nat(mantissa)];
         self.intern(ctor::FLOAT, args).expect("a float type")
     }

@@ -51,7 +51,7 @@ pub fn decode_target(context: &Context, expr: ExprId) -> Option<Successor> {
     let ir = context.view();
     match ir.expr(expr) {
         ExprView::Block(b) => Some((b, Vec::new())),
-        ExprView::Term { name, args } if context.resolve(name) == TARGET_TERM => {
+        ExprView::Term { name, args } if context.resolve_eq(name, TARGET_TERM) => {
             let ExprView::Block(b) = ir.expr(*args.first()?) else {
                 return None;
             };

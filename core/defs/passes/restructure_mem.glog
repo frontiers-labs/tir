@@ -1,0 +1,1187 @@
+// Relational memory-state threading for unthreaded `Nodes` regions.
+//
+// Threads `!state<memory>` tokens directly in-place on `Context`'s live `Table`
+// for every callable `Nodes` body region containing unthreaded memory/effect ops:
+// 1. Identifies non-escaping `PromotableAllocation` slots across the entire subtree.
+// 2. Assigns each unthreaded memory/effect op to a slot chain or the world chain.
+// 3. Propagates active chains across nested `Gamma`, `Theta`, and `CountedLoop` regions.
+// 4. Computes per-region, per-chain barrier segments with read-barrier batching
+//    (`state.join` when >= 2 reads share a barrier segment).
+// 5. Emits `state.entry_state`, optional `state.split`, read-batch `state.join`s,
+//    final `state.join`, and splices state operands/results/ports/yields in-place.
+
+use std::{Nat, Int, Merge};
+use dialects::state;
+use ir::{
+    OperationId, RegionId, ValueId, TypeId, ExprId,
+    op_kind, op_reg, op_ord, op_arg, op_res, op_meta,
+    val_ty, reg_mode, reg_owner, reg_port, reg_yield,
+    e_val, e_some, e_list, e_list_item, e_term_arg,
+    kind_is_callable, kind_is_counted_loop, kind_is_gamma, kind_is_theta,
+    kind_is_mem_read, kind_is_mem_write, kind_is_apply,
+    kind_is_promotable_alloc, kind_has_resource_effects,
+    ty_is_state, builtin_ty, mem_world_chain,
+};
+
+// Scoped callable op feed populated by `restructure.glog`:
+pub let mt_scoped_fn(fn_op: OperationId): Prop;
+
+// ── Analysis relations ───────────────────────────────────────────────────────
+
+pub let mt_fn_reg(fn_reg: RegionId): Prop;
+pub let mt_reg_of(r: RegionId, fn_reg: RegionId): Prop;
+pub let mt_op_in(o: OperationId, r: RegionId, fn_reg: RegionId): Prop;
+pub let mt_top_ancestor(o: OperationId, top_op: OperationId): Prop;
+
+pub let mt_expr_in_op(o: OperationId, sl: Nat, e: ExprId): Prop;
+pub let mt_expr_in_yield(r: RegionId, e: ExprId): Prop;
+pub let mt_op_has_state(o: OperationId): Prop;
+pub let mt_unthreaded_op(o: OperationId): Prop;
+
+pub let mt_alloc_slot(fn_reg: RegionId, p: ValueId): Prop;
+pub let mt_slot_escapes(p: ValueId): Prop;
+pub let mt_non_esc_slot(fn_reg: RegionId, p: ValueId): Prop;
+
+pub let mt_op_chain(o: OperationId, ch: ValueId): Prop;
+pub let mt_reg_touches(r: RegionId, ch: ValueId): Prop;
+pub let mt_ctrl_touches(ctrl: OperationId, ch: ValueId): Prop;
+pub let mt_op_touches(o: OperationId, ch: ValueId): Prop;
+pub let mt_reg_active(r: RegionId, ch: ValueId): Prop;
+pub let mt_fn_needs_thread(fn_reg: RegionId): Prop;
+
+// Chain ordering & dense 0-based ranking per region:
+pub let mt_chain_first_ord(fn_reg: RegionId, ch: ValueId): Int;
+pub let mt_chain_lt(r: RegionId, c1: ValueId, c2: ValueId): Prop;
+pub let mt_chain_rank(r: RegionId, ch: ValueId): Nat;
+pub let mt_reg_n_chains(r: RegionId): Nat;
+pub let mt_ctrl_lt(ctrl: OperationId, c1: ValueId, c2: ValueId): Prop;
+pub let mt_ctrl_rank(ctrl: OperationId, ch: ValueId): Nat;
+pub let mt_ctrl_n_chains(ctrl: OperationId): Nat;
+
+// Region & op arity snapshots taken BEFORE any mutation:
+pub let mt_reg_min_ord(r: RegionId): Int;
+pub let mt_reg_max_ord(r: RegionId): Int;
+pub let mt_reg_has_ops(r: RegionId): Prop;
+pub let mt_reg_has_ports(r: RegionId): Prop;
+pub let mt_reg_max_port(r: RegionId): Nat;
+pub let mt_reg_n_ports(r: RegionId): Nat;
+pub let mt_reg_has_yields(r: RegionId): Prop;
+pub let mt_reg_max_yield(r: RegionId): Nat;
+pub let mt_reg_n_yields(r: RegionId): Nat;
+
+pub let mt_op_has_args(o: OperationId): Prop;
+pub let mt_op_max_arg(o: OperationId): Nat;
+pub let mt_op_n_args(o: OperationId): Nat;
+pub let mt_op_last_arg(o: OperationId, last_sl: Nat, last_e: ExprId): Prop;
+pub let mt_op_has_res(o: OperationId): Prop;
+pub let mt_op_max_res(o: OperationId): Nat;
+pub let mt_op_n_res(o: OperationId): Nat;
+
+// Snapshot of Theta (`scf.loop`) old exit yields before shifting:
+pub let mt_theta_old_exit(r: RegionId, sl: Nat, e: ExprId): Prop;
+
+// Barrier segments & read-barrier batching per `(r, ch)`:
+pub let mt_barrier(r: RegionId, ch: ValueId, b: OperationId): Prop;
+pub let mt_read(r: RegionId, ch: ValueId, rd: OperationId): Prop;
+pub let mt_bar_lt(r: RegionId, ch: ValueId, b1: OperationId, b2: OperationId): Prop;
+pub let mt_bar_rank(r: RegionId, ch: ValueId, b: OperationId): Nat;
+pub let mt_bar_at(r: RegionId, ch: ValueId, k: Nat): OperationId;
+pub let mt_n_barriers(r: RegionId, ch: ValueId): Nat;
+pub let mt_read_seg(r: RegionId, ch: ValueId, rd: OperationId): Nat;
+pub let mt_read_lt_in_seg(r: RegionId, ch: ValueId, seg: Nat, r1: OperationId, r2: OperationId): Prop;
+pub let mt_read_rank_in_seg(r: RegionId, ch: ValueId, rd: OperationId): Nat;
+pub let mt_seg_read_cnt(r: RegionId, ch: ValueId, seg: Nat): Nat;
+pub let mt_seg_last_read_ord(r: RegionId, ch: ValueId, seg: Nat): Int;
+pub let mt_seg_exists(r: RegionId, ch: ValueId, seg: Nat): Prop;
+
+// Computed state values flowing through each `(r, ch)`:
+pub let mt_reg_init_st(r: RegionId, ch: ValueId): ValueId;
+pub let mt_op_out_st(o: OperationId, ch: ValueId): ValueId;
+pub let mt_seg_in_st(r: RegionId, ch: ValueId, seg: Nat): ValueId;
+pub let mt_seg_after_st(r: RegionId, ch: ValueId, seg: Nat): ValueId;
+pub let mt_reg_final_st(r: RegionId, ch: ValueId): ValueId;
+pub let mt_fn_final_st(fn_reg: RegionId): ValueId;
+
+// Fresh ID allocators wired to `Table::seqs`:
+// 0 = SEQ_OP, 3 = SEQ_VAL, 4 = SEQ_EXPR.
+pub let mt_f_entry_op(r: RegionId): OperationId;
+pub let mt_f_entry_val(r: RegionId): ValueId;
+pub let mt_f_split_op(r: RegionId): OperationId;
+pub let mt_f_split_e(r: RegionId): ExprId;
+pub let mt_f_split_val(r: RegionId, rk: Nat): ValueId;
+pub let mt_f_port_val(r: RegionId, rk: Nat): ValueId;
+pub let mt_f_leaf_val(o: OperationId): ValueId;
+pub let mt_f_ctrl_val(o: OperationId, rk: Nat): ValueId;
+pub let mt_f_seg_join_op(r: RegionId, ch: ValueId, seg: Nat): OperationId;
+pub let mt_f_seg_join_val(r: RegionId, ch: ValueId, seg: Nat): ValueId;
+pub let mt_f_seg_join_list(r: RegionId, ch: ValueId, seg: Nat): ExprId;
+pub let mt_f_fn_join_op(r: RegionId): OperationId;
+pub let mt_f_fn_join_val(r: RegionId): ValueId;
+pub let mt_f_op_e(o: OperationId, tag: Nat): ExprId;
+pub let mt_f_reg_e(r: RegionId, tag: Nat): ExprId;
+
+// Named allocated entities:
+pub let mt_entry_op(fn_reg: RegionId): OperationId;
+pub let mt_entry_val(fn_reg: RegionId): ValueId;
+pub let mt_split_op(fn_reg: RegionId): OperationId;
+pub let mt_final_join_op(fn_reg: RegionId): OperationId;
+pub let mt_seg_join_op(r: RegionId, ch: ValueId, seg: Nat): OperationId;
+pub let mt_seg_join_val(r: RegionId, ch: ValueId, seg: Nat): ValueId;
+pub let mt_seg_join_list(r: RegionId, ch: ValueId, seg: Nat): ExprId;
+pub let mt_final_join_list(fn_reg: RegionId): ExprId;
+pub let mt_child_port_val(r: RegionId, ch: ValueId): ValueId;
+
+// ── Phase A: Subtree & unthreaded memory discovery ───────────────────────────
+
+pub let r_mt_fn_reg = |fn_op: OperationId, k: OperationKind, r: RegionId| {
+    Rewrite::InferCond(
+        mt_scoped_fn(fn_op)
+            && op_kind(fn_op) == k
+            && kind_is_callable(k)
+            && reg_owner(r) == fn_op
+            && reg_mode(r) == 1,
+        mt_fn_reg(r) && mt_reg_of(r, r),
+    )
+};
+
+pub let r_mt_op_top = |r: RegionId, o: OperationId| {
+    Rewrite::InferCond(
+        mt_fn_reg(r) && op_reg(o) == r,
+        mt_op_in(o, r, r) && mt_top_ancestor(o, o),
+    )
+};
+
+pub let r_mt_child_reg = |o: OperationId, r: RegionId, fn_reg: RegionId, cr: RegionId| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg) && reg_owner(cr) == o && reg_mode(cr) == 1,
+        mt_reg_of(cr, fn_reg),
+    )
+};
+
+pub let r_mt_child_op = |
+    parent_o: OperationId,
+    top_o: OperationId,
+    cr: RegionId,
+    fn_reg: RegionId,
+    o: OperationId,
+| {
+    Rewrite::InferCond(
+        mt_reg_of(cr, fn_reg)
+            && reg_owner(cr) == parent_o
+            && mt_top_ancestor(parent_o, top_o)
+            && op_reg(o) == cr,
+        mt_op_in(o, cr, fn_reg) && mt_top_ancestor(o, top_o),
+    )
+};
+
+pub let r_mt_op_expr_0 = |o: OperationId, r: RegionId, fn_reg: RegionId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(mt_op_in(o, r, fn_reg) && op_arg(o, sl) == e, mt_expr_in_op(o, sl, e))
+};
+
+pub let r_mt_op_expr_some = |o: OperationId, sl: Nat, e: ExprId, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_op(o, sl, e) && e_some(e) == c, mt_expr_in_op(o, sl, c))
+};
+
+pub let r_mt_op_expr_list = |o: OperationId, sl: Nat, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_op(o, sl, e) && e_list_item(e, i) == c, mt_expr_in_op(o, sl, c))
+};
+
+pub let r_mt_op_expr_term = |o: OperationId, sl: Nat, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_op(o, sl, e) && e_term_arg(e, i) == c, mt_expr_in_op(o, sl, c))
+};
+
+pub let r_mt_yield_0 = |r: RegionId, fn_reg: RegionId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(mt_reg_of(r, fn_reg) && reg_yield(r, sl) == e, mt_expr_in_yield(r, e))
+};
+
+pub let r_mt_yield_some = |r: RegionId, e: ExprId, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_yield(r, e) && e_some(e) == c, mt_expr_in_yield(r, c))
+};
+
+pub let r_mt_yield_list = |r: RegionId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_yield(r, e) && e_list_item(e, i) == c, mt_expr_in_yield(r, c))
+};
+
+pub let r_mt_yield_term = |r: RegionId, e: ExprId, i: Nat, c: ExprId| {
+    Rewrite::InferCond(mt_expr_in_yield(r, e) && e_term_arg(e, i) == c, mt_expr_in_yield(r, c))
+};
+
+pub let r_mt_has_state_arg = |o: OperationId, sl: Nat, e: ExprId, v: ValueId, ty: TypeId| {
+    Rewrite::InferCond(
+        mt_expr_in_op(o, sl, e) && e_val(e) == v && val_ty(v) == ty && ty_is_state(ty),
+        mt_op_has_state(o),
+    )
+};
+
+pub let r_mt_has_state_res = |o: OperationId, r: RegionId, fn_reg: RegionId, sl: Nat, v: ValueId, ty: TypeId| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg) && op_res(o, sl) == v && val_ty(v) == ty && ty_is_state(ty),
+        mt_op_has_state(o),
+    )
+};
+
+pub let r_mt_alloc_slot = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind, p: ValueId| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && kind_is_promotable_alloc(k)
+            && op_res(o, 0) == p,
+        mt_alloc_slot(fn_reg, p),
+    )
+};
+
+pub let r_mt_slot_esc_yield = |fn_reg: RegionId, p: ValueId, r: RegionId, e: ExprId| {
+    Rewrite::InferCond(
+        mt_alloc_slot(fn_reg, p) && mt_expr_in_yield(r, e) && e_val(e) == p,
+        mt_slot_escapes(p),
+    )
+};
+
+pub let r_mt_slot_esc_op = |fn_reg: RegionId, p: ValueId, u: OperationId, k: OperationKind, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        mt_alloc_slot(fn_reg, p)
+            && mt_expr_in_op(u, sl, e)
+            && e_val(e) == p
+            && op_kind(u) == k
+            && !kind_is_mem_read(k)
+            && !kind_is_mem_write(k),
+        mt_slot_escapes(p),
+    )
+};
+
+pub let r_mt_slot_esc_read_sl = |fn_reg: RegionId, p: ValueId, u: OperationId, k: OperationKind, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        mt_alloc_slot(fn_reg, p)
+            && mt_expr_in_op(u, sl, e)
+            && e_val(e) == p
+            && op_kind(u) == k
+            && kind_is_mem_read(k)
+            && sl != 0,
+        mt_slot_escapes(p),
+    )
+};
+
+pub let r_mt_slot_esc_write_sl = |fn_reg: RegionId, p: ValueId, u: OperationId, k: OperationKind, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        mt_alloc_slot(fn_reg, p)
+            && mt_expr_in_op(u, sl, e)
+            && e_val(e) == p
+            && op_kind(u) == k
+            && kind_is_mem_write(k)
+            && sl != 1,
+        mt_slot_escapes(p),
+    )
+};
+
+pub let r_mt_non_esc = |fn_reg: RegionId, p: ValueId| {
+    Rewrite::InferCond(mt_alloc_slot(fn_reg, p) && !mt_slot_escapes(p), mt_non_esc_slot(fn_reg, p))
+};
+
+pub let r_mt_unthreaded_mr = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && !kind_is_promotable_alloc(k)
+            && !mt_op_has_state(o)
+            && kind_is_mem_read(k),
+        mt_unthreaded_op(o),
+    )
+};
+
+pub let r_mt_unthreaded_mw = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && !kind_is_promotable_alloc(k)
+            && !mt_op_has_state(o)
+            && kind_is_mem_write(k),
+        mt_unthreaded_op(o),
+    )
+};
+
+pub let r_mt_unthreaded_ap = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && !kind_is_promotable_alloc(k)
+            && !mt_op_has_state(o)
+            && kind_is_apply(k),
+        mt_unthreaded_op(o),
+    )
+};
+
+pub let r_mt_unthreaded_re = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && !kind_is_promotable_alloc(k)
+            && !mt_op_has_state(o)
+            && kind_has_resource_effects(k),
+        mt_unthreaded_op(o),
+    )
+};
+
+// ── Phase B: Assign chains & propagate across structured ops ─────────────────
+
+pub let r_mt_chain_read_slot = |
+    o: OperationId,
+    r: RegionId,
+    fn_reg: RegionId,
+    k: OperationKind,
+    e: ExprId,
+    p: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_unthreaded_op(o)
+            && mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && kind_is_mem_read(k)
+            && op_arg(o, 0) == e
+            && e_val(e) == p
+            && mt_non_esc_slot(fn_reg, p),
+        mt_op_chain(o, p) && mt_op_touches(o, p) && mt_reg_touches(r, p),
+    )
+};
+
+pub let r_mt_chain_write_slot = |
+    o: OperationId,
+    r: RegionId,
+    fn_reg: RegionId,
+    k: OperationKind,
+    e: ExprId,
+    p: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_unthreaded_op(o)
+            && mt_op_in(o, r, fn_reg)
+            && op_kind(o) == k
+            && kind_is_mem_write(k)
+            && op_arg(o, 1) == e
+            && e_val(e) == p
+            && mt_non_esc_slot(fn_reg, p),
+        mt_op_chain(o, p) && mt_op_touches(o, p) && mt_reg_touches(r, p),
+    )
+};
+
+pub let mt_has_slot_chain(o: OperationId): Prop;
+
+pub let r_mt_mark_slot_chain = |o: OperationId, ch: ValueId| {
+    Rewrite::InferCond(mt_op_chain(o, ch), mt_has_slot_chain(o))
+};
+
+pub let r_mt_chain_world = |o: OperationId, r: RegionId, fn_reg: RegionId, w: ValueId| {
+    Rewrite::InferCond(
+        mt_unthreaded_op(o)
+            && mt_op_in(o, r, fn_reg)
+            && !mt_has_slot_chain(o)
+            && mem_world_chain(w),
+        mt_op_chain(o, w) && mt_op_touches(o, w) && mt_reg_touches(r, w),
+    )
+};
+
+pub let r_mt_prop_ctrl_gamma = |
+    cr: RegionId,
+    ctrl: OperationId,
+    k: OperationKind,
+    pr: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_reg_touches(cr, ch)
+            && reg_owner(cr) == ctrl
+            && mt_op_in(ctrl, pr, fn_reg)
+            && op_kind(ctrl) == k
+            && kind_is_gamma(k),
+        mt_ctrl_touches(ctrl, ch) && mt_op_touches(ctrl, ch) && mt_reg_touches(pr, ch),
+    )
+};
+
+pub let r_mt_prop_ctrl_theta = |
+    cr: RegionId,
+    ctrl: OperationId,
+    k: OperationKind,
+    pr: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_reg_touches(cr, ch)
+            && reg_owner(cr) == ctrl
+            && mt_op_in(ctrl, pr, fn_reg)
+            && op_kind(ctrl) == k
+            && kind_is_theta(k),
+        mt_ctrl_touches(ctrl, ch) && mt_op_touches(ctrl, ch) && mt_reg_touches(pr, ch),
+    )
+};
+
+pub let r_mt_prop_ctrl_for = |
+    cr: RegionId,
+    ctrl: OperationId,
+    k: OperationKind,
+    pr: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_reg_touches(cr, ch)
+            && reg_owner(cr) == ctrl
+            && mt_op_in(ctrl, pr, fn_reg)
+            && op_kind(ctrl) == k
+            && kind_is_counted_loop(k),
+        mt_ctrl_touches(ctrl, ch) && mt_op_touches(ctrl, ch) && mt_reg_touches(pr, ch),
+    )
+};
+
+pub let r_mt_active_fn = |fn_reg: RegionId, ch: ValueId| {
+    Rewrite::InferCond(
+        mt_fn_reg(fn_reg) && mt_reg_touches(fn_reg, ch),
+        mt_reg_active(fn_reg, ch) && mt_fn_needs_thread(fn_reg),
+    )
+};
+
+pub let r_mt_active_child = |ctrl: OperationId, cr: RegionId, fn_reg: RegionId, ch: ValueId| {
+    Rewrite::InferCond(
+        mt_ctrl_touches(ctrl, ch) && reg_owner(cr) == ctrl && mt_reg_of(cr, fn_reg),
+        mt_reg_active(cr, ch),
+    )
+};
+
+pub let r_mt_chain_first = |
+    o: OperationId,
+    r: RegionId,
+    fn_reg: RegionId,
+    top_o: OperationId,
+    ord: Int,
+    ch: ValueId,
+| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && mt_op_chain(o, ch)
+            && mt_top_ancestor(o, top_o)
+            && op_ord(top_o) == ord,
+        mt_chain_first_ord(fn_reg, ch) == ord,
+    )
+};
+
+// ── Phase C: Snapshots, chain ordering, and barrier segmentation ─────────────
+
+pub let r_mt_chain_lt_ord = |
+    r: RegionId,
+    fn_reg: RegionId,
+    c1: ValueId,
+    c2: ValueId,
+    o1: Int,
+    o2: Int,
+| {
+    Rewrite::InferCond(
+        mt_reg_of(r, fn_reg)
+            && mt_reg_active(r, c1)
+            && mt_reg_active(r, c2)
+            && mt_chain_first_ord(fn_reg, c1) == o1
+            && mt_chain_first_ord(fn_reg, c2) == o2
+            && o1 < o2,
+        mt_chain_lt(r, c1, c2),
+    )
+};
+
+pub let r_mt_chain_lt_tie = |
+    r: RegionId,
+    fn_reg: RegionId,
+    c1: ValueId,
+    c2: ValueId,
+    o1: Int,
+| {
+    Rewrite::InferCond(
+        mt_reg_of(r, fn_reg)
+            && mt_reg_active(r, c1)
+            && mt_reg_active(r, c2)
+            && mt_chain_first_ord(fn_reg, c1) == o1
+            && mt_chain_first_ord(fn_reg, c2) == o1
+            && c1 < c2,
+        mt_chain_lt(r, c1, c2),
+    )
+};
+
+pub let r_mt_ctrl_lt_ord = |
+    ctrl: OperationId,
+    pr: RegionId,
+    fn_reg: RegionId,
+    c1: ValueId,
+    c2: ValueId,
+    o1: Int,
+    o2: Int,
+| {
+    Rewrite::InferCond(
+        mt_op_in(ctrl, pr, fn_reg)
+            && mt_ctrl_touches(ctrl, c1)
+            && mt_ctrl_touches(ctrl, c2)
+            && mt_chain_first_ord(fn_reg, c1) == o1
+            && mt_chain_first_ord(fn_reg, c2) == o2
+            && o1 < o2,
+        mt_ctrl_lt(ctrl, c1, c2),
+    )
+};
+
+pub let r_mt_ctrl_lt_tie = |
+    ctrl: OperationId,
+    pr: RegionId,
+    fn_reg: RegionId,
+    c1: ValueId,
+    c2: ValueId,
+    o1: Int,
+| {
+    Rewrite::InferCond(
+        mt_op_in(ctrl, pr, fn_reg)
+            && mt_ctrl_touches(ctrl, c1)
+            && mt_ctrl_touches(ctrl, c2)
+            && mt_chain_first_ord(fn_reg, c1) == o1
+            && mt_chain_first_ord(fn_reg, c2) == o1
+            && c1 < c2,
+        mt_ctrl_lt(ctrl, c1, c2),
+    )
+};
+
+pub let r_mt_snap_reg_ord = |o: OperationId, r: RegionId, fn_reg: RegionId, ord: Int| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && mt_op_in(o, r, fn_reg) && op_ord(o) == ord,
+        mt_reg_has_ops(r) && mt_reg_min_ord(r) == ord && mt_reg_max_ord(r) == ord,
+    )
+};
+
+pub let r_mt_snap_reg_port = |r: RegionId, fn_reg: RegionId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && mt_reg_of(r, fn_reg) && reg_port(r, sl) == v,
+        mt_reg_has_ports(r) && mt_reg_max_port(r) == sl,
+    )
+};
+
+pub let r_mt_snap_reg_yield = |r: RegionId, fn_reg: RegionId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && mt_reg_of(r, fn_reg) && reg_yield(r, sl) == e,
+        mt_reg_has_yields(r) && mt_reg_max_yield(r) == sl,
+    )
+};
+
+pub let r_mt_snap_op_arg = |o: OperationId, r: RegionId, fn_reg: RegionId, sl: Nat, e: ExprId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && mt_op_in(o, r, fn_reg) && op_arg(o, sl) == e,
+        mt_op_has_args(o) && mt_op_max_arg(o) == sl,
+    )
+};
+
+pub let r_mt_snap_op_res = |o: OperationId, r: RegionId, fn_reg: RegionId, sl: Nat, v: ValueId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && mt_op_in(o, r, fn_reg) && op_res(o, sl) == v,
+        mt_op_has_res(o) && mt_op_max_res(o) == sl,
+    )
+};
+
+pub let r_mt_finalize_counts_reg_p1 = |r: RegionId, m: Nat| {
+    Rewrite::InferCond(mt_reg_max_port(r) == m, mt_reg_n_ports(r) == m + 1)
+};
+
+pub let r_mt_finalize_counts_reg_p0 = |r: RegionId, fn_reg: RegionId| {
+    Rewrite::InferCond(mt_fn_needs_thread(fn_reg) && mt_reg_of(r, fn_reg) && !mt_reg_has_ports(r), mt_reg_n_ports(r) == 0)
+};
+
+pub let r_mt_finalize_counts_reg_y1 = |r: RegionId, m: Nat| {
+    Rewrite::InferCond(mt_reg_max_yield(r) == m, mt_reg_n_yields(r) == m + 1)
+};
+
+pub let r_mt_finalize_counts_reg_y0 = |r: RegionId, fn_reg: RegionId| {
+    Rewrite::InferCond(mt_fn_needs_thread(fn_reg) && mt_reg_of(r, fn_reg) && !mt_reg_has_yields(r), mt_reg_n_yields(r) == 0)
+};
+
+pub let r_mt_finalize_counts_op_a1 = |o: OperationId, m: Nat, e: ExprId| {
+    Rewrite::InferCond(mt_op_max_arg(o) == m && op_arg(o, m) == e, mt_op_n_args(o) == m + 1 && mt_op_last_arg(o, m, e))
+};
+
+pub let r_mt_finalize_counts_op_a0 = |o: OperationId, r: RegionId, fn_reg: RegionId| {
+    Rewrite::InferCond(mt_fn_needs_thread(fn_reg) && mt_op_in(o, r, fn_reg) && !mt_op_has_args(o), mt_op_n_args(o) == 0)
+};
+
+pub let r_mt_finalize_counts_op_r1 = |o: OperationId, m: Nat| {
+    Rewrite::InferCond(mt_op_max_res(o) == m, mt_op_n_res(o) == m + 1)
+};
+
+pub let r_mt_finalize_counts_op_r0 = |o: OperationId, r: RegionId, fn_reg: RegionId| {
+    Rewrite::InferCond(mt_fn_needs_thread(fn_reg) && mt_op_in(o, r, fn_reg) && !mt_op_has_res(o), mt_op_n_res(o) == 0)
+};
+
+pub let r_mt_snap_theta_exit = |
+    ctrl: OperationId,
+    k: OperationKind,
+    cr: RegionId,
+    np: Nat,
+    sl: Nat,
+    e: ExprId,
+| {
+    Rewrite::InferCond(
+        op_kind(ctrl) == k
+            && kind_is_theta(k)
+            && !kind_is_counted_loop(k)
+            && reg_owner(cr) == ctrl
+            && mt_reg_n_ports(cr) == np
+            && reg_yield(cr, sl) == e
+            && sl >= 1 + np,
+        mt_theta_old_exit(cr, sl, e),
+    )
+};
+
+// Classify reads vs barriers per `(r, ch)`:
+pub let r_mt_mark_read = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind, ch: ValueId| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && mt_reg_active(r, ch)
+            && mt_op_touches(o, ch)
+            && op_kind(o) == k
+            && kind_is_mem_read(k),
+        mt_read(r, ch, o),
+    )
+};
+
+pub let r_mt_mark_barrier = |o: OperationId, r: RegionId, fn_reg: RegionId, k: OperationKind, ch: ValueId| {
+    Rewrite::InferCond(
+        mt_op_in(o, r, fn_reg)
+            && mt_reg_active(r, ch)
+            && mt_op_touches(o, ch)
+            && op_kind(o) == k
+            && !kind_is_mem_read(k),
+        mt_barrier(r, ch, o),
+    )
+};
+
+pub let r_mt_bar_lt_ord = |r: RegionId, ch: ValueId, b1: OperationId, b2: OperationId, o1: Int, o2: Int| {
+    Rewrite::InferCond(
+        mt_barrier(r, ch, b1) && mt_barrier(r, ch, b2) && op_ord(b1) == o1 && op_ord(b2) == o2 && o1 < o2,
+        mt_bar_lt(r, ch, b1, b2),
+    )
+};
+
+pub let r_mt_bar_lt_tie = |r: RegionId, ch: ValueId, b1: OperationId, b2: OperationId, o1: Int| {
+    Rewrite::InferCond(
+        mt_barrier(r, ch, b1) && mt_barrier(r, ch, b2) && op_ord(b1) == o1 && op_ord(b2) == o1 && b1 < b2,
+        mt_bar_lt(r, ch, b1, b2),
+    )
+};
+
+// Dense counting (`run_once` with `Merge::Sum`):
+pub let r_mt_rank_chain_0 = |r: RegionId, ch: ValueId| {
+    Rewrite::InferCond(mt_reg_active(r, ch), mt_chain_rank(r, ch) == 0 && mt_reg_n_chains(r) == 1)
+};
+
+pub let r_mt_rank_chain_1 = |r: RegionId, c1: ValueId, c2: ValueId| {
+    Rewrite::InferCond(mt_chain_lt(r, c1, c2), mt_chain_rank(r, c2) == 1)
+};
+
+pub let r_mt_rank_ctrl_0 = |ctrl: OperationId, ch: ValueId| {
+    Rewrite::InferCond(mt_ctrl_touches(ctrl, ch), mt_ctrl_rank(ctrl, ch) == 0 && mt_ctrl_n_chains(ctrl) == 1)
+};
+
+pub let r_mt_rank_ctrl_1 = |ctrl: OperationId, c1: ValueId, c2: ValueId| {
+    Rewrite::InferCond(mt_ctrl_lt(ctrl, c1, c2), mt_ctrl_rank(ctrl, c2) == 1)
+};
+
+pub let r_mt_bar_rank_0 = |r: RegionId, ch: ValueId| {
+    Rewrite::InferCond(mt_reg_active(r, ch), mt_n_barriers(r, ch) == 0 && mt_seg_exists(r, ch, 0))
+};
+
+pub let r_mt_bar_rank_b = |r: RegionId, ch: ValueId, b: OperationId| {
+    Rewrite::InferCond(mt_barrier(r, ch, b), mt_bar_rank(r, ch, b) == 0 && mt_n_barriers(r, ch) == 1)
+};
+
+pub let r_mt_bar_rank_lt = |r: RegionId, ch: ValueId, b1: OperationId, b2: OperationId| {
+    Rewrite::InferCond(mt_bar_lt(r, ch, b1, b2), mt_bar_rank(r, ch, b2) == 1)
+};
+
+pub let r_mt_read_seg_0 = |r: RegionId, ch: ValueId, rd: OperationId| {
+    Rewrite::InferCond(mt_read(r, ch, rd), mt_read_seg(r, ch, rd) == 0)
+};
+
+pub let r_mt_read_seg_lt = |
+    r: RegionId,
+    ch: ValueId,
+    rd: OperationId,
+    b: OperationId,
+    ord_b: Int,
+    ord_r: Int,
+| {
+    Rewrite::InferCond(
+        mt_read(r, ch, rd) && mt_barrier(r, ch, b) && op_ord(b) == ord_b && op_ord(rd) == ord_r && ord_b < ord_r,
+        mt_read_seg(r, ch, rd) == 1,
+    )
+};
+
+pub let r_mt_read_seg_tie = |
+    r: RegionId,
+    ch: ValueId,
+    rd: OperationId,
+    b: OperationId,
+    ord_b: Int,
+| {
+    Rewrite::InferCond(
+        mt_read(r, ch, rd) && mt_barrier(r, ch, b) && op_ord(b) == ord_b && op_ord(rd) == ord_b && b < rd,
+        mt_read_seg(r, ch, rd) == 1,
+    )
+};
+
+// Materialize barrier index map & per-segment read ordering:
+pub let r_mt_bar_at = |r: RegionId, ch: ValueId, b: OperationId, k: Nat| {
+    Rewrite::InferCond(
+        mt_bar_rank(r, ch, b) == k,
+        mt_bar_at(r, ch, k) == b && mt_seg_exists(r, ch, k + 1),
+    )
+};
+
+pub let r_mt_read_in_seg_lt_ord = |
+    r: RegionId,
+    ch: ValueId,
+    seg: Nat,
+    r1: OperationId,
+    r2: OperationId,
+    o1: Int,
+    o2: Int,
+| {
+    Rewrite::InferCond(
+        mt_read_seg(r, ch, r1) == seg
+            && mt_read_seg(r, ch, r2) == seg
+            && op_ord(r1) == o1
+            && op_ord(r2) == o2
+            && o1 < o2,
+        mt_read_lt_in_seg(r, ch, seg, r1, r2),
+    )
+};
+
+pub let r_mt_read_in_seg_lt_tie = |
+    r: RegionId,
+    ch: ValueId,
+    seg: Nat,
+    r1: OperationId,
+    r2: OperationId,
+    o1: Int,
+| {
+    Rewrite::InferCond(
+        mt_read_seg(r, ch, r1) == seg
+            && mt_read_seg(r, ch, r2) == seg
+            && op_ord(r1) == o1
+            && op_ord(r2) == o1
+            && r1 < r2,
+        mt_read_lt_in_seg(r, ch, seg, r1, r2),
+    )
+};
+
+pub let r_mt_seg_read_cnt_0 = |r: RegionId, ch: ValueId, seg: Nat| {
+    Rewrite::InferCond(mt_seg_exists(r, ch, seg), mt_seg_read_cnt(r, ch, seg) == 0)
+};
+
+pub let r_mt_seg_read_cnt_1 = |r: RegionId, ch: ValueId, rd: OperationId, seg: Nat, ord: Int| {
+    Rewrite::InferCond(
+        mt_read_seg(r, ch, rd) == seg && op_ord(rd) == ord,
+        mt_seg_read_cnt(r, ch, seg) == 1
+            && mt_read_rank_in_seg(r, ch, rd) == 0
+            && mt_seg_last_read_ord(r, ch, seg) == ord,
+    )
+};
+
+pub let r_mt_seg_read_rank_lt = |
+    r: RegionId,
+    ch: ValueId,
+    seg: Nat,
+    r1: OperationId,
+    r2: OperationId,
+| {
+    Rewrite::InferCond(
+        mt_read_lt_in_seg(r, ch, seg, r1, r2),
+        mt_read_rank_in_seg(r, ch, r2) == 1,
+    )
+};
+
+// ── Phase D: Allocate fresh ops, values, and expressions ─────────────────────
+
+pub let r_mt_alloc_entry = |fn_reg: RegionId, mem_ty: TypeId, min_ord: Int| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg) && builtin_ty("memory") == mem_ty && mt_reg_min_ord(fn_reg) == min_ord,
+        mt_entry_op(fn_reg) == mt_f_entry_op(fn_reg)
+            && mt_entry_val(fn_reg) == mt_f_entry_val(fn_reg)
+            && val_ty(mt_f_entry_val(fn_reg)) == mem_ty
+            && op_kind(mt_f_entry_op(fn_reg)) == kind_of(state::entry_state)
+            && op_reg(mt_f_entry_op(fn_reg)) == fn_reg
+            && op_ord(mt_f_entry_op(fn_reg)) == min_ord - 2097152
+            && op_res(mt_f_entry_op(fn_reg), 0) == mt_f_entry_val(fn_reg),
+    )
+};
+
+pub let r_mt_alloc_split = |fn_reg: RegionId, nc: Nat, min_ord: Int, ev: ValueId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_n_chains(fn_reg) == nc
+            && nc > 1
+            && mt_reg_min_ord(fn_reg) == min_ord
+            && mt_entry_val(fn_reg) == ev,
+        mt_split_op(fn_reg) == mt_f_split_op(fn_reg)
+            && e_val(mt_f_split_e(fn_reg)) == ev
+            && op_kind(mt_f_split_op(fn_reg)) == kind_of(state::split)
+            && op_reg(mt_f_split_op(fn_reg)) == fn_reg
+            && op_ord(mt_f_split_op(fn_reg)) == min_ord - 1048576
+            && op_arg(mt_f_split_op(fn_reg), 0) == mt_f_split_e(fn_reg),
+    )
+};
+
+pub let r_mt_init_fn_1 = |fn_reg: RegionId, ch: ValueId, ev: ValueId| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_n_chains(fn_reg) == 1
+            && mt_reg_active(fn_reg, ch)
+            && mt_entry_val(fn_reg) == ev,
+        mt_reg_init_st(fn_reg, ch) == ev,
+    )
+};
+
+pub let r_mt_init_fn_multi = |
+    fn_reg: RegionId,
+    ch: ValueId,
+    nc: Nat,
+    rk: Nat,
+    mem_ty: TypeId,
+    sp_op: OperationId,
+| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_n_chains(fn_reg) == nc
+            && nc > 1
+            && mt_chain_rank(fn_reg, ch) == rk
+            && builtin_ty("memory") == mem_ty
+            && mt_split_op(fn_reg) == sp_op,
+        mt_reg_init_st(fn_reg, ch) == mt_f_split_val(fn_reg, rk)
+            && val_ty(mt_f_split_val(fn_reg, rk)) == mem_ty
+            && op_res(sp_op, rk) == mt_f_split_val(fn_reg, rk),
+    )
+};
+
+pub let r_mt_init_child_port = |
+    r: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+    rk: Nat,
+    np: Nat,
+    mem_ty: TypeId,
+| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_of(r, fn_reg)
+            && r != fn_reg
+            && mt_chain_rank(r, ch) == rk
+            && mt_reg_n_ports(r) == np
+            && builtin_ty("memory") == mem_ty,
+        mt_child_port_val(r, ch) == mt_f_port_val(r, rk)
+            && mt_reg_init_st(r, ch) == mt_f_port_val(r, rk)
+            && val_ty(mt_f_port_val(r, rk)) == mem_ty
+            && reg_port(r, np + rk) == mt_f_port_val(r, rk),
+    )
+};
+
+pub let r_mt_alloc_leaf_out = |
+    o: OperationId,
+    r: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+    nr: Nat,
+    mem_ty: TypeId,
+| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_op_in(o, r, fn_reg)
+            && mt_op_chain(o, ch)
+            && mt_op_n_res(o) == nr
+            && builtin_ty("memory") == mem_ty,
+        mt_op_out_st(o, ch) == mt_f_leaf_val(o)
+            && val_ty(mt_f_leaf_val(o)) == mem_ty
+            && op_res(o, nr) == mt_f_leaf_val(o),
+    )
+};
+
+pub let r_mt_alloc_ctrl_out = |
+    ctrl: OperationId,
+    r: RegionId,
+    fn_reg: RegionId,
+    ch: ValueId,
+    rk: Nat,
+    nr: Nat,
+    mem_ty: TypeId,
+| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_op_in(ctrl, r, fn_reg)
+            && mt_ctrl_rank(ctrl, ch) == rk
+            && mt_op_n_res(ctrl) == nr
+            && builtin_ty("memory") == mem_ty,
+        mt_op_out_st(ctrl, ch) == mt_f_ctrl_val(ctrl, rk)
+            && val_ty(mt_f_ctrl_val(ctrl, rk)) == mem_ty
+            && op_res(ctrl, nr + rk) == mt_f_ctrl_val(ctrl, rk),
+    )
+};
+
+pub let r_mt_alloc_seg_join = |
+    r: RegionId,
+    ch: ValueId,
+    seg: Nat,
+    cnt: Nat,
+    last_ord: Int,
+    mem_ty: TypeId,
+| {
+    Rewrite::InferCond(
+        mt_seg_read_cnt(r, ch, seg) == cnt
+            && cnt >= 2
+            && mt_seg_last_read_ord(r, ch, seg) == last_ord
+            && builtin_ty("memory") == mem_ty,
+        mt_seg_join_op(r, ch, seg) == mt_f_seg_join_op(r, ch, seg)
+            && mt_seg_join_val(r, ch, seg) == mt_f_seg_join_val(r, ch, seg)
+            && mt_seg_join_list(r, ch, seg) == mt_f_seg_join_list(r, ch, seg)
+            && val_ty(mt_f_seg_join_val(r, ch, seg)) == mem_ty
+            && e_list(mt_f_seg_join_list(r, ch, seg))
+            && op_kind(mt_f_seg_join_op(r, ch, seg)) == kind_of(state::join)
+            && op_reg(mt_f_seg_join_op(r, ch, seg)) == r
+            && op_ord(mt_f_seg_join_op(r, ch, seg)) == last_ord + 1
+            && op_arg(mt_f_seg_join_op(r, ch, seg), 0) == mt_f_seg_join_list(r, ch, seg)
+            && op_res(mt_f_seg_join_op(r, ch, seg), 0) == mt_f_seg_join_val(r, ch, seg),
+    )
+};
+
+// ── Phase E: Wire segment states & splice inputs/yields in-place ─────────────
+
+pub let r_mt_seg_in_0 = |r: RegionId, ch: ValueId, st: ValueId| {
+    Rewrite::InferCond(mt_reg_init_st(r, ch) == st, mt_seg_in_st(r, ch, 0) == st)
+};
+
+pub let r_mt_seg_in_bar = |r: RegionId, ch: ValueId, k: Nat, b: OperationId, st: ValueId| {
+    Rewrite::InferCond(
+        mt_bar_at(r, ch, k) == b && mt_op_out_st(b, ch) == st,
+        mt_seg_in_st(r, ch, k + 1) == st,
+    )
+};
+
+pub let r_mt_seg_after_0 = |r: RegionId, ch: ValueId, seg: Nat, st: ValueId| {
+    Rewrite::InferCond(
+        mt_seg_read_cnt(r, ch, seg) == 0 && mt_seg_in_st(r, ch, seg) == st,
+        mt_seg_after_st(r, ch, seg) == st,
+    )
+};
+
+pub let r_mt_seg_after_1 = |r: RegionId, ch: ValueId, seg: Nat, rd: OperationId, st: ValueId| {
+    Rewrite::InferCond(
+        mt_seg_read_cnt(r, ch, seg) == 1
+            && mt_read_seg(r, ch, rd) == seg
+            && mt_op_out_st(rd, ch) == st,
+        mt_seg_after_st(r, ch, seg) == st,
+    )
+};
+
+pub let r_mt_seg_after_multi = |r: RegionId, ch: ValueId, seg: Nat, jv: ValueId| {
+    Rewrite::InferCond(mt_seg_join_val(r, ch, seg) == jv, mt_seg_after_st(r, ch, seg) == jv)
+};
+
+pub let r_mt_wire_seg_join_item = |
+    r: RegionId,
+    ch: ValueId,
+    seg: Nat,
+    rd: OperationId,
+    rk: Nat,
+    st: ValueId,
+    jl: ExprId,
+| {
+    Rewrite::InferCond(
+        mt_read_seg(r, ch, rd) == seg
+            && mt_read_rank_in_seg(r, ch, rd) == rk
+            && mt_op_out_st(rd, ch) == st
+            && mt_seg_join_list(r, ch, seg) == jl,
+        e_val(mt_f_op_e(rd, 1)) == st && e_list_item(jl, rk) == mt_f_op_e(rd, 1),
+    )
+};
+
+pub let r_mt_wire_read_arg = |
+    r: RegionId,
+    ch: ValueId,
+    rd: OperationId,
+    seg: Nat,
+    st: ValueId,
+    na: Nat,
+| {
+    Rewrite::InferCond(
+        mt_read_seg(r, ch, rd) == seg
+            && mt_seg_in_st(r, ch, seg) == st
+            && mt_op_n_args(rd) == na,
+        e_val(mt_f_op_e(rd, 0)) == st && op_arg(rd, na) == mt_f_op_e(rd, 0),
+    )
+};
+
+pub let r_mt_wire_leaf_bar_arg = |
+    r: RegionId,
+    ch: ValueId,
+    b: OperationId,
+    k: Nat,
+    st: ValueId,
+    na: Nat,
+| {
+    Rewrite::InferCond(
+        mt_op_chain(b, ch)
+            && mt_bar_rank(r, ch, b) == k
+            && mt_seg_after_st(r, ch, k) == st
+            && mt_op_n_args(b) == na,
+        e_val(mt_f_op_e(b, 0)) == st && op_arg(b, na) == mt_f_op_e(b, 0),
+    )
+};
+
+pub let r_mt_wire_ctrl_shift_last = |
+    ctrl: OperationId,
+    nc: Nat,
+    last_sl: Nat,
+    last_e: ExprId,
+| {
+    Rewrite::InferCond(
+        mt_ctrl_n_chains(ctrl) == nc && mt_op_last_arg(ctrl, last_sl, last_e),
+        op_arg(ctrl, last_sl + nc) == last_e,
+    )
+};
+
+pub let r_mt_wire_ctrl_arg = |
+    r: RegionId,
+    ch: ValueId,
+    ctrl: OperationId,
+    k: Nat,
+    rk: Nat,
+    st: ValueId,
+    last_sl: Nat,
+    last_e: ExprId,
+| {
+    Rewrite::InferCond(
+        mt_ctrl_rank(ctrl, ch) == rk
+            && mt_bar_rank(r, ch, ctrl) == k
+            && mt_seg_after_st(r, ch, k) == st
+            && mt_op_last_arg(ctrl, last_sl, last_e),
+        e_val(mt_f_op_e(ctrl, rk + 10)) == st
+            && op_arg(ctrl, last_sl + rk) == mt_f_op_e(ctrl, rk + 10),
+    )
+};
+
+// Region final states & yields:
+pub let r_mt_reg_final = |r: RegionId, ch: ValueId, nb: Nat, st: ValueId| {
+    Rewrite::InferCond(
+        mt_n_barriers(r, ch) == nb && mt_seg_after_st(r, ch, nb) == st,
+        mt_reg_final_st(r, ch) == st,
+    )
+};
+
+pub let r_mt_fn_final_1 = |fn_reg: RegionId, ch: ValueId, st: ValueId, ny: Nat| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_n_chains(fn_reg) == 1
+            && mt_reg_final_st(fn_reg, ch) == st
+            && mt_reg_n_yields(fn_reg) == ny,
+        mt_fn_final_st(fn_reg) == st
+            && e_val(mt_f_reg_e(fn_reg, 0)) == st
+            && reg_yield(fn_reg, ny) == mt_f_reg_e(fn_reg, 0),
+    )
+};
+
+pub let r_mt_alloc_fn_join = |fn_reg: RegionId, nc: Nat, max_ord: Int, mem_ty: TypeId, ny: Nat| {
+    Rewrite::InferCond(
+        mt_fn_needs_thread(fn_reg)
+            && mt_reg_n_chains(fn_reg) == nc
+            && nc > 1
+            && mt_reg_max_ord(fn_reg) == max_ord
+            && builtin_ty("memory") == mem_ty
+            && mt_reg_n_yields(fn_reg) == ny,
+        mt_final_join_op(fn_reg) == mt_f_fn_join_op(fn_reg)
+            && mt_fn_final_st(fn_reg) == mt_f_fn_join_val(fn_reg)
+            && mt_final_join_list(fn_reg) == mt_f_reg_e(fn_reg, 1)
+            && val_ty(mt_f_fn_join_val(fn_reg)) == mem_ty
+            && e_list(mt_f_reg_e(fn_reg, 1))
+            && op_kind(mt_f_fn_join_op(fn_reg)) == kind_of(state::join)
+            && op_reg(mt_f_fn_join_op(fn_reg)) == fn_reg
+            && op_ord(mt_f_fn_join_op(fn_reg)) == max_ord + 1048576
+            && op_arg(mt_f_fn_join_op(fn_reg), 0) == mt_f_reg_e(fn_reg, 1)
+            && op_res(mt_f_fn_join_op(fn_reg), 0) == mt_f_fn_join_val(fn_reg)
+            && e_val(mt_f_reg_e(fn_reg, 2)) == mt_f_fn_join_val(fn_reg)
+            && reg_yield(fn_reg, ny) == mt_f_reg_e(fn_reg, 2),
+    )
+};
+
+pub let r_mt_wire_fn_join_item = |fn_reg: RegionId, ch: ValueId, rk: Nat, st: ValueId, jl: ExprId| {
+    Rewrite::InferCond(
+        mt_final_join_list(fn_reg) == jl
+            && mt_chain_rank(fn_reg, ch) == rk
+            && mt_reg_final_st(fn_reg, ch) == st,
+        e_val(mt_f_reg_e(fn_reg, 100 + rk)) == st
+            && e_list_item(jl, rk) == mt_f_reg_e(fn_reg, 100 + rk),
+    )
+};
+
+// Child region yields for `Gamma` and `CountedLoop` (single yield pass):
+pub let r_mt_child_yield_single = |
+    ctrl: OperationId,
+    k: OperationKind,
+    cr: RegionId,
+    ch: ValueId,
+    rk: Nat,
+    st: ValueId,
+    ny: Nat,
+| {
+    Rewrite::InferCond(
+        reg_owner(cr) == ctrl
+            && op_kind(ctrl) == k
+            && kind_is_gamma(k)
+            && mt_chain_rank(cr, ch) == rk
+            && mt_reg_final_st(cr, ch) == st
+            && mt_reg_n_yields(cr) == ny,
+        e_val(mt_f_reg_e(cr, 200 + rk)) == st && reg_yield(cr, ny + rk) == mt_f_reg_e(cr, 200 + rk),
+    )
+};
+
+pub let r_mt_child_yield_for = |
+    ctrl: OperationId,
+    k: OperationKind,
+    cr: RegionId,
+    ch: ValueId,
+    rk: Nat,
+    st: ValueId,
+    ny: Nat,
+| {
+    Rewrite::InferCond(
+        reg_owner(cr) == ctrl
+            && op_kind(ctrl) == k
+            && kind_is_counted_loop(k)
+            && mt_chain_rank(cr, ch) == rk
+            && mt_reg_final_st(cr, ch) == st
+            && mt_reg_n_yields(cr) == ny,
+        e_val(mt_f_reg_e(cr, 200 + rk)) == st && reg_yield(cr, ny + rk) == mt_f_reg_e(cr, 200 + rk),
+    )
+};
+
+// Child region yields for `Theta` (`scf.loop`, NOT `CountedLoop`):
+// Layout: `[pred, val_ports..., val_res..., state_ports..., state_res...]`.
+pub let r_mt_theta_yield_states = |
+    ctrl: OperationId,
+    k: OperationKind,
+    cr: RegionId,
+    ch: ValueId,
+    rk: Nat,
+    st: ValueId,
+    ny: Nat,
+    nc: Nat,
+| {
+    Rewrite::InferCond(
+        reg_owner(cr) == ctrl
+            && op_kind(ctrl) == k
+            && kind_is_theta(k)
+            && !kind_is_counted_loop(k)
+            && mt_chain_rank(cr, ch) == rk
+            && mt_reg_final_st(cr, ch) == st
+            && mt_reg_n_yields(cr) == ny
+            && mt_reg_n_chains(cr) == nc,
+        e_val(mt_f_reg_e(cr, 300 + rk * 2)) == st
+            && reg_yield(cr, ny + rk) == mt_f_reg_e(cr, 300 + rk * 2)
+            && e_val(mt_f_reg_e(cr, 301 + rk * 2)) == st
+            && reg_yield(cr, ny + nc + rk) == mt_f_reg_e(cr, 301 + rk * 2),
+    )
+};

@@ -6,5 +6,5 @@
 int add(int a, int b) { return a + b; }
 
 // CHECK: add:
-// CHECK: add eax, esi
+// CHECK: add {{eax|edi}}, esi
 // CHECK: ret

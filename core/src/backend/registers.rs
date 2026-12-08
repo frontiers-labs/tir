@@ -58,8 +58,14 @@ pub fn phys_expr(context: &Context, (class, index): PhysReg) -> ExprId {
 
 /// Decode a `Term("asm.phys_reg", [String(dialect), String(class), Int(index)])` expression.
 pub fn decode_phys_expr(context: &Context, expr: ExprId) -> Option<PhysReg> {
-    let view = context.view().expr(expr);
-    decode_phys_view(context, &view)
+    let (d_sid, c_sid, idx) = context
+        .view()
+        .decode_phys_term_parts(expr, PHYS_REG_TERM)?;
+    let index = u16::try_from(idx).ok()?;
+    let class = context
+        .registry()
+        .find_reg_class_str_ids(context.table_cell(), d_sid, c_sid)?;
+    Some((class, index))
 }
 
 /// Decode a decoded [`ExprView`] representing `asm.phys_reg`.
@@ -67,7 +73,7 @@ pub fn decode_phys_view(context: &Context, view: &ExprView) -> Option<PhysReg> {
     let ExprView::Term { name, args } = view else {
         return None;
     };
-    if context.resolve(*name) != PHYS_REG_TERM || args.len() != 3 {
+    if args.len() != 3 || !context.resolve_eq(*name, PHYS_REG_TERM) {
         return None;
     }
     let v = context.view();
@@ -81,11 +87,9 @@ pub fn decode_phys_view(context: &Context, view: &ExprView) -> Option<PhysReg> {
         return None;
     };
     let index = u16::try_from(index).ok()?;
-    let dialect_name = context.terms().name(&context.resolve(dialect_sym));
-    let class_name = context.terms().name(&context.resolve(class_sym));
     let class = context
         .registry()
-        .find_reg_class(dialect_name, class_name)?;
+        .find_reg_class_syms(dialect_sym, class_sym)?;
     Some((class, index))
 }
 
@@ -171,6 +175,106 @@ pub fn execution_regs(op: &OpHandle) -> OpRegs {
             .filter(|(class, _)| class.view.merge),
     );
     regs
+}
+
+fn collect_instr_phys_regs(
+    op: &OpHandle,
+    info: &'static InstrInfo,
+    expr_ops: &[ExprId],
+    has_meta: bool,
+    need_uses: bool,
+    phys_defs: &mut Vec<PhysReg>,
+    phys_uses: &mut Vec<PhysReg>,
+) {
+    if !info.register_operands.is_empty() {
+        let view = op.context.view();
+        let any_term = expr_ops.iter().any(|&e| view.is_term_expr(e))
+            || (has_meta && op.meta().iter().any(|m| view.is_term_expr(m.value)));
+        if any_term {
+            for &(name, role) in info.register_operands {
+                if let Some(register) = register_operand(op, name) {
+                    if matches!(role, RegRole::Def | RegRole::ReadWrite) {
+                        phys_defs.push(register);
+                    }
+                    if need_uses && matches!(role, RegRole::Use | RegRole::ReadWrite) {
+                        phys_uses.push(register);
+                    }
+                }
+            }
+        }
+    }
+    for implicit in info.implicit_regs {
+        let register = (implicit.class, implicit.index);
+        match implicit.role {
+            RegRole::None => {}
+            RegRole::Def | RegRole::Clobber => phys_defs.push(register),
+            RegRole::Use => {
+                if need_uses {
+                    phys_uses.push(register);
+                }
+            }
+            RegRole::ReadWrite => {
+                if need_uses {
+                    phys_uses.push(register);
+                }
+                phys_defs.push(register);
+            }
+        }
+    }
+}
+
+// Fast-path physical register extraction reusing caller buffers and a pre-fetched
+// `InstrInfo` without allocating SSA `defs`/`uses` vectors or boxing `MachineInstruction`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execution_phys_regs_into(
+    op: &OpHandle,
+    kind: crate::NativeIdentity,
+    expr_ops: &[ExprId],
+    info: Option<&'static InstrInfo>,
+    has_meta: bool,
+    need_uses: bool,
+    phys_defs: &mut Vec<PhysReg>,
+    phys_uses: &mut Vec<PhysReg>,
+) {
+    phys_defs.clear();
+    phys_uses.clear();
+    if let Some(info) = info {
+        collect_instr_phys_regs(op, info, expr_ops, has_meta, need_uses, phys_defs, phys_uses);
+    }
+    if (kind == <crate::backend::VcallOp as crate::Operation>::native_identity()
+        || kind == <crate::backend::VcallIndirectOp as crate::Operation>::native_identity())
+        && let Some(ExprView::List(items)) = op.field_view(CLOBBERS_KEY)
+    {
+        for &item in items.iter() {
+            if let Some(reg) = decode_phys_expr(&op.context, item) {
+                phys_defs.push(reg);
+            }
+        }
+    }
+    if has_meta {
+        if let Some(ExprView::List(items)) = op.meta_view(CLOBBERS_KEY) {
+            for &item in items.iter() {
+                if let Some(reg) = decode_phys_expr(&op.context, item) {
+                    phys_defs.push(reg);
+                }
+            }
+        }
+        if need_uses && let Some(ExprView::List(items)) = op.meta_view(USES_KEY) {
+            for &item in items.iter() {
+                if let Some(reg) = decode_phys_expr(&op.context, item) {
+                    phys_uses.push(reg);
+                }
+            }
+        }
+    }
+    if need_uses {
+        phys_uses.extend(
+            phys_defs
+                .iter()
+                .copied()
+                .filter(|(class, _)| class.view.merge),
+        );
+    }
 }
 
 static REG: Ctor = Ctor::new(TypeCtor {
@@ -280,7 +384,7 @@ pub fn type_class(context: &Context, ty: TypeId) -> Option<RegClassId> {
 
 /// The register each SSA value was allocated to, stored in `assignment` metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RegAssignment(HashMap<ValueId, PhysReg>);
+pub struct RegAssignment(HashMap<ValueId, PhysReg, tir_adt::FxBuildHasher>);
 
 /// Parse `spill_slots` metadata from `op`, validating each `asm.spill_slot(%v, slot)` entry.
 pub fn spill_slots_of(op: &OpHandle) -> Result<Vec<(ValueId, i64)>, Error> {
@@ -303,7 +407,7 @@ pub fn spill_slots_of(op: &OpHandle) -> Result<Vec<(ValueId, i64)>, Error> {
                 op.name().as_str()
             )));
         };
-        if ctx.resolve(name) != SPILL_SLOT_TERM || args.len() != 2 {
+        if args.len() != 2 || !ctx.resolve_eq(name, SPILL_SLOT_TERM) {
             return Err(Error::VerificationError(format!(
                 "{} has malformed term in '{SPILL_SLOTS_KEY}'",
                 op.name().as_str()
@@ -341,10 +445,10 @@ pub fn slot_pin(op: &OpHandle, name: &str) -> Option<PhysReg> {
     let ir = ctx.view();
     for &entry in pins.iter() {
         if let ExprView::Term { name: ctor, args } = ir.expr(entry)
-            && ctx.resolve(ctor) == SLOT_PIN_TERM
             && args.len() == 2
+            && ctx.resolve_eq(ctor, SLOT_PIN_TERM)
             && let ExprView::String(slot_sym) = ir.expr(args[0])
-            && ctx.resolve(slot_sym) == name
+            && ctx.resolve_eq(slot_sym, name)
         {
             return decode_phys_expr(ctx, args[1]);
         }
@@ -383,7 +487,7 @@ impl RegAssignment {
                     let ExprView::Term { name, args } = ir.expr(entry) else {
                         return None;
                     };
-                    if ctx.resolve(name) != REG_ASSIGN_TERM || args.len() != 2 {
+                    if args.len() != 2 || !ctx.resolve_eq(name, REG_ASSIGN_TERM) {
                         return None;
                     }
                     let ExprView::Val(value) = ir.expr(args[0]) else {

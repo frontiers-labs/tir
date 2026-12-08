@@ -3,8 +3,9 @@
 //! construct with no TIR equivalent today — produce an error rather than a
 //! silent drop.
 
-use std::collections::HashMap;
 use tir::BlockHandle;
+
+type HashMap<K, V> = std::collections::HashMap<K, V, tir_adt::FxBuildHasher>;
 
 use tir::builtin::{
     self, FloatType, FnType, IntegerType, Predicate, UnitType, VarArgsType, ops as bops,
@@ -13,7 +14,7 @@ use tir::cfg::{ops as cbops, target_expr};
 use tir::fp::{self, BinaryOp};
 use tir::func::ops as func_ops;
 use tir::ptr::{PtrType, ops as pops};
-use tir::{Context, ExprId, ExprView, InsertionPoint, Operation, RegionHandle, TypeId, ValueId};
+use tir::{Context, ExprId, ExprView, InsertionPoint, RegionHandle, TypeId, ValueId};
 
 use crate::ast::{self, BinOp, CastOp, Inst, Type};
 use crate::error::Error;
@@ -139,7 +140,7 @@ impl Callees {
     fn new(module_body: BlockHandle) -> Self {
         Self {
             module_body,
-            by_name: HashMap::new(),
+            by_name: HashMap::default(),
         }
     }
 
@@ -186,7 +187,7 @@ fn lower_globals(
     body: &BlockHandle,
     layout: &Layout,
 ) -> Result<HashMap<String, ValueId>, Error> {
-    let mut values = HashMap::new();
+    let mut values = HashMap::default();
     for global in &module.globals {
         let size = type_size(&global.ty, layout)?;
         let mut builder = match &global.initializer {
@@ -334,7 +335,7 @@ fn lower_function(
     layout: &Layout,
     function_types: &HashMap<String, (Vec<Type>, Type, bool)>,
 ) -> Result<(), Error> {
-    let mut values: HashMap<String, ValueId> = HashMap::new();
+    let mut values: HashMap<String, ValueId> = HashMap::default();
     for (param, value) in func.params.iter().zip(&entry_args) {
         values.insert(param.name.clone(), value.id());
     }
@@ -342,7 +343,7 @@ fn lower_function(
     // Pre-create every block and phi result so branches and phis can resolve
     // targets and phi values without back-patching.
     let mut blocks: Vec<BlockHandle> = Vec::new();
-    let mut by_label: HashMap<String, BlockHandle> = HashMap::new();
+    let mut by_label: HashMap<String, BlockHandle> = HashMap::default();
     for (i, block) in func.blocks.iter().enumerate() {
         let mut args = if i == 0 {
             std::mem::take(&mut entry_args)
@@ -389,6 +390,7 @@ fn lower_function(
         .max()
         .map_or(0, |value| value + 1)
         .to_string();
+    let mut gep_displacements: HashMap<ValueId, (ValueId, i64)> = HashMap::default();
     // Visit blocks in RPO so dominating definitions populate `values` before
     // any dominated use or predecessor phi edge reads them.
     for index in rpo_order(&func.blocks) {
@@ -415,6 +417,7 @@ fn lower_function(
                 &current_label,
                 &phis,
                 &definitions,
+                &mut gep_displacements,
             )?;
         }
     }
@@ -644,6 +647,7 @@ fn lower_inst(
     current_label: &str,
     phis: &HashMap<String, &Vec<Inst>>,
     definitions: &HashMap<&str, &Inst>,
+    gep_displacements: &mut HashMap<ValueId, (ValueId, i64)>,
 ) -> Result<(), Error> {
     // Resolve an operand to a value, materialising a `builtin.constant` for
     // inline integer literals (TIR has no inline constants).
@@ -712,6 +716,7 @@ fn lower_inst(
                         values,
                         layout,
                         definitions,
+                        gep_displacements,
                     )?
                 }
             }
@@ -836,6 +841,7 @@ fn lower_inst(
                 values,
                 layout,
                 definitions,
+                gep_displacements,
             )?;
             values.insert(result.clone(), address);
         }
@@ -954,29 +960,29 @@ fn lower_inst(
                 }
                 _ => {}
             }
-            let arg_types: Vec<_> = arg_ids
-                .iter()
-                .map(|&arg| context.view().get_value(arg).ty())
-                .collect();
-            let signature = FnType::new(context, &arg_types, ret_ty);
             let callee = match callee {
                 ast::Operand::Global(name) => {
                     let declared = function_types.get(name);
-                    let mut params = declared
-                        .map(|(params, _, _)| {
-                            params
-                                .iter()
-                                .map(|ty| lower_type(context, ty))
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                        .transpose()?
-                        .unwrap_or_else(|| arg_types.clone());
+                    let mut params = match declared {
+                        Some((params, _, _)) => params
+                            .iter()
+                            .map(|ty| lower_type(context, ty))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => {
+                            let view = context.view();
+                            arg_ids.iter().map(|&arg| view.value_type(arg)).collect()
+                        }
+                    };
                     if declared.is_some_and(|(_, _, variadic)| *variadic) {
                         params.push(VarArgsType::new(context));
                     }
                     callees.value(context, name.as_str(), &params, ret_ty)
                 }
                 ast::Operand::Ref(name) => {
+                    let view = context.view();
+                    let arg_types: Vec<_> =
+                        arg_ids.iter().map(|&arg| view.value_type(arg)).collect();
+                    let signature = FnType::new(context, &arg_types, ret_ty);
                     let address = *values
                         .get(name)
                         .ok_or_else(|| Error::UndefinedValue(name.clone()))?;
@@ -1075,8 +1081,8 @@ fn lower_binary(
     };
     let view = context.view();
     if FloatType::view(context, ty).is_none()
-        || view.get_value(lhs).ty() != ty
-        || view.get_value(rhs).ty() != ty
+        || view.value_type(lhs) != ty
+        || view.value_type(rhs) != ty
     {
         return Err(Error::Parse(
             "floating arithmetic operands must match their declared float type".into(),
@@ -1086,7 +1092,7 @@ fn lower_binary(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_br(
+fn resolve_branch_target(
     context: &Context,
     body: &BlockHandle,
     destination: &str,
@@ -1095,7 +1101,7 @@ fn lower_br(
     values: &HashMap<String, ValueId>,
     globals: &HashMap<String, ValueId>,
     by_label: &HashMap<String, BlockHandle>,
-) -> Result<(), Error> {
+) -> Result<ExprId, Error> {
     let target = by_label
         .get(destination)
         .ok_or_else(|| Error::UndefinedBlock(destination.into()))?
@@ -1109,9 +1115,31 @@ fn lower_br(
         values,
         globals,
     )?;
-    cbops::br(context)
-        .operand(target_expr(context, target, &args))
-        .build(body.end());
+    Ok(target_expr(context, target, &args))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_br(
+    context: &Context,
+    body: &BlockHandle,
+    destination: &str,
+    current_label: &str,
+    phis: &HashMap<String, &Vec<Inst>>,
+    values: &HashMap<String, ValueId>,
+    globals: &HashMap<String, ValueId>,
+    by_label: &HashMap<String, BlockHandle>,
+) -> Result<(), Error> {
+    let target = resolve_branch_target(
+        context,
+        body,
+        destination,
+        current_label,
+        phis,
+        values,
+        globals,
+        by_label,
+    )?;
+    cbops::br(context).operand(target).build(body.end());
     Ok(())
 }
 
@@ -1128,16 +1156,17 @@ fn lower_cond_br(
     globals: &HashMap<String, ValueId>,
     by_label: &HashMap<String, BlockHandle>,
 ) -> Result<(), Error> {
-    let true_block = by_label
-        .get(if_true)
-        .ok_or_else(|| Error::UndefinedBlock(if_true.into()))?
-        .id();
-    let false_block = by_label
-        .get(if_false)
-        .ok_or_else(|| Error::UndefinedBlock(if_false.into()))?
-        .id();
-    let true_args = phi_arguments(context, body, if_true, current_label, phis, values, globals)?;
-    let false_args = phi_arguments(
+    let true_target = resolve_branch_target(
+        context,
+        body,
+        if_true,
+        current_label,
+        phis,
+        values,
+        globals,
+        by_label,
+    )?;
+    let false_target = resolve_branch_target(
         context,
         body,
         if_false,
@@ -1145,11 +1174,12 @@ fn lower_cond_br(
         phis,
         values,
         globals,
+        by_label,
     )?;
     cbops::cond_br(context)
         .val(condition)
-        .operand(target_expr(context, true_block, &true_args))
-        .operand(target_expr(context, false_block, &false_args))
+        .operand(true_target)
+        .operand(false_target)
         .build(body.end());
     Ok(())
 }
@@ -1286,7 +1316,7 @@ fn resize_integer(
     signed: bool,
 ) -> ValueId {
     let width = |ty| IntegerType::view(context, ty).map(|integer| integer.width());
-    match width(context.view().get_value(value).ty()).cmp(&width(ty)) {
+    match width(context.view().value_type(value)).cmp(&width(ty)) {
         std::cmp::Ordering::Less if signed => bops::extsi(context)
             .val(value)
             .result_type(ty)
@@ -1413,7 +1443,7 @@ fn lower_select(
         Type::Int(_) => result_ty,
         _ => return Err(Error::Unsupported("aggregate select".into())),
     };
-    let mask = if context.view().get_value(cond).ty() == work_ty {
+    let mask = if context.view().value_type(cond) == work_ty {
         cond
     } else {
         bops::extsi(context)
@@ -1559,7 +1589,7 @@ fn lower_cast(
                     .build(body.end())
                     .result()
             } else if layout.pointer_width == 64
-                && IntegerType::view(context, context.view().get_value(input).ty())
+                && IntegerType::view(context, context.view().value_type(input))
                     .is_some_and(|ty| ty.width() < 64)
             {
                 let wide = bops::extui(context)
@@ -1625,7 +1655,7 @@ fn phi_arguments(
 ) -> Result<Vec<ValueId>, Error> {
     phis.get(destination)
         .into_iter()
-        .flat_map(|insts| insts.iter())
+        .flat_map(|insts| insts.iter().take_while(|inst| matches!(inst, Inst::Phi { .. })))
         .filter_map(|inst| match inst {
             Inst::Phi { ty, incoming, .. } => Some((ty, incoming)),
             _ => None,
@@ -1674,6 +1704,7 @@ fn lower_gep(
     values: &HashMap<String, ValueId>,
     layout: &Layout,
     definitions: &HashMap<&str, &Inst>,
+    gep_displacements: &mut HashMap<ValueId, (ValueId, i64)>,
 ) -> Result<ValueId, Error> {
     let offset_ty = IntegerType::new(context, u64::from(layout.pointer_width));
     let mut offset = None;
@@ -1746,16 +1777,9 @@ fn lower_gep(
     let mut address = base;
     // A previously lowered GEP leaves its literal byte displacement outermost.
     // Combine that displacement here so the next dynamic index precedes it.
-    let view = context.view();
-    if let Some(definition) = view.get_value(base).defining_op()
-        && let Some(add) = context.get_op(definition).as_op::<tir::ptr::PtrAddOp>()
-        && view.get_value(add.operands()[1]).ty() == offset_ty
-        && let Some(definition) = view.get_value(add.operands()[1]).defining_op()
-        && let Some(literal) = context.get_op(definition).as_op::<builtin::ConstantOp>()
-        && let Some(ExprView::Int(value)) = literal.handle().operand_view(0)
-    {
-        address = add.operands()[0];
-        literal_offset = literal_offset.wrapping_add(value);
+    if let Some(&(inner_base, prev_offset)) = gep_displacements.get(&base) {
+        address = inner_base;
+        literal_offset = literal_offset.wrapping_add(prev_offset);
     }
     if let Some(offset) = offset {
         address = pops::ptradd(context)
@@ -1766,13 +1790,15 @@ fn lower_gep(
             .result();
     }
     if literal_offset != 0 {
+        let base_before_lit = address;
         let literal = constant(context, body, literal_offset, offset_ty);
         address = pops::ptradd(context)
-            .val(address)
+            .val(base_before_lit)
             .val(literal)
             .result_type(PtrType::opaque(context))
             .build(body.end())
             .result();
+        gep_displacements.insert(address, (base_before_lit, literal_offset));
     }
     Ok(address)
 }

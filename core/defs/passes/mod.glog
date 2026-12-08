@@ -1,6 +1,14 @@
+pub mod abi_lower;
+pub mod block_layout;
+pub mod branch_prob;
 pub mod dce;
 pub mod destructure;
+pub mod insn_sched;
+pub mod lower_switches;
 pub mod memopt;
-pub mod native;
 pub mod regalloc;
+pub mod regalloc_prep;
+pub mod restructure_mem;
+pub mod restructure_norm;
 pub mod restructure;
+pub mod stack_lower;

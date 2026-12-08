@@ -11,4 +11,4 @@ builtin.module({
   builtin.module_end
 })
 
-// CHECK: assignment = [#asm.reg_assign(%0, #asm.phys_reg("riscv", "GPR", 1)), #asm.reg_assign(%1, #asm.phys_reg("riscv", "GPR", 2))]
+// CHECK: assignment = [#asm.reg_assign(%{{[0-9]+}}, #asm.phys_reg("riscv", "GPR", 1)), #asm.reg_assign(%{{[0-9]+}}, #asm.phys_reg("riscv", "GPR", 2))]

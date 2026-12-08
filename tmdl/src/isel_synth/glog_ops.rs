@@ -188,7 +188,7 @@ fn add_builtin_ops(
     }
     match full_name {
         "builtin.constant" => {
-            for &w in int_widths {
+            for &w in [1u32].iter().chain(int_widths.iter()) {
                 let dom = Domain::Bits(w);
                 push_op(
                     ops,
@@ -226,8 +226,10 @@ fn add_builtin_ops(
             }
         }
         "builtin.trunci" => {
+            let mut dst_ws = vec![1u32];
+            dst_ws.extend_from_slice(int_widths);
             for &sw in int_widths {
-                for &dw in int_widths {
+                for &dw in &dst_ws {
                     if sw > dw {
                         let (sdom, ddom) = (Domain::Bits(sw), Domain::Bits(dw));
                         push_op(
@@ -242,6 +244,29 @@ fn add_builtin_ops(
                         );
                     }
                 }
+            }
+        }
+        "builtin.bitcast" => {
+            for &w in &[32u32, 64] {
+                if !int_widths.contains(&w) {
+                    continue;
+                }
+                let idom = Domain::Bits(w);
+                let fdom = Domain::Float(w);
+                push_op(
+                    ops,
+                    format!("builtin_bitcast_i{w}_f{w}"),
+                    IrPat::op(dialect, op_name, fdom, vec![IrPat::Var(0, idom)]),
+                    Sem::op("Bitcast", vec![Sem::Param(0, idom)]),
+                    true,
+                );
+                push_op(
+                    ops,
+                    format!("builtin_bitcast_f{w}_i{w}"),
+                    IrPat::op(dialect, op_name, idom, vec![IrPat::Var(0, fdom)]),
+                    Sem::op("Bitcast", vec![Sem::Param(0, fdom)]),
+                    true,
+                );
             }
         }
         "builtin.cmpi" => {
@@ -324,6 +349,37 @@ fn add_cfg_ops(
                 num_successors: 2,
                 is_pure: false,
             });
+            for &(pred_name, sem_k) in &[
+                ("eq", "Eq"),
+                ("ne", "Ne"),
+                ("ult", "ULt"),
+                ("ule", "ULe"),
+                ("ugt", "UGt"),
+                ("uge", "UGe"),
+            ] {
+                let pdom = Domain::Ptr(64);
+                let cmp_pat = IrPat::Op(
+                    "ptr".to_owned(),
+                    "cmp".to_owned(),
+                    Some(("predicate".to_owned(), pred_name.to_owned())),
+                    None,
+                    Domain::Bits(1),
+                    vec![IrPat::Var(0, pdom), IrPat::Var(1, pdom)],
+                    false,
+                );
+                ops.push(SourceOp {
+                    id: format!("cfg_cond_br_ptr_cmp_{pred_name}_p64"),
+                    pat: IrPat::op(dialect, op_name, Domain::Ctrl, vec![cmp_pat]),
+                    sem: Sem::Branch(Box::new(Sem::op(
+                        sem_k,
+                        vec![Sem::Param(0, pdom), Sem::Param(1, pdom)],
+                    ))),
+                    has_state_in: false,
+                    has_state_out: false,
+                    num_successors: 2,
+                    is_pure: false,
+                });
+            }
         }
         _ => {}
     }
@@ -390,6 +446,39 @@ fn add_ptr_ops(
                             Box::new(Sem::Param(0, dom)),
                         ),
                         false,
+                    );
+                }
+            }
+            "ptr.null" => push_op(
+                ops,
+                format!("ptr_null_p{pw}"),
+                IrPat::op(dialect, op_name, pdom, Vec::new()),
+                Sem::Const(0, pw),
+                true,
+            ),
+            "ptr.cmp" => {
+                for &(pred_name, sem_k) in &[
+                    ("eq", "Eq"),
+                    ("ne", "Ne"),
+                    ("ult", "ULt"),
+                    ("ule", "ULe"),
+                    ("ugt", "UGt"),
+                    ("uge", "UGe"),
+                ] {
+                    push_op(
+                        ops,
+                        format!("ptr_cmp_{pred_name}_p{pw}"),
+                        IrPat::Op(
+                            dialect.to_owned(),
+                            op_name.to_owned(),
+                            Some(("predicate".to_owned(), pred_name.to_owned())),
+                            None,
+                            Domain::Bits(1),
+                            vec![IrPat::Var(0, pdom), IrPat::Var(1, pdom)],
+                            false,
+                        ),
+                        Sem::op(sem_k, vec![Sem::Param(0, pdom), Sem::Param(1, pdom)]),
+                        true,
                     );
                 }
             }

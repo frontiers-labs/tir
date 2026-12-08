@@ -218,14 +218,7 @@ fn isel_synth(args: IselSynthArgs) -> Result<(), TMDLError> {
     }
 
     if args.output.extension().and_then(|e| e.to_str()) == Some("rs") {
-        let glog_path = args.output.with_extension("glog");
-        fs::write(&glog_path, &synth.glog)?;
-        crate::isel_synth::compile_isel_glog(
-            &glog_path,
-            &glog_root,
-            &args.output,
-            &synth.rust_tables,
-        )?;
+        fs::write(&args.output, &synth.rust_tables)?;
     } else {
         fs::write(&args.output, &synth.glog)?;
     }
@@ -346,10 +339,8 @@ fn build_backend_package_inner(
         let op_globs: Vec<String> = globs.iter().map(|s| (*s).to_owned()).collect();
         let synth =
             crate::isel_synth::synthesize_isel_glog(&files, &dialect, &glog_root, &op_globs)?;
-        let glog_path = output.join(format!("{dialect}_isel.glog"));
         let rs_path = output.join(format!("{dialect}_isel.rs"));
-        fs::write(&glog_path, &synth.glog)?;
-        crate::isel_synth::compile_isel_glog(&glog_path, &glog_root, &rs_path, &synth.rust_tables)?;
+        fs::write(&rs_path, &synth.rust_tables)?;
     }
     Ok(())
 }

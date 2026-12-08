@@ -97,10 +97,19 @@ impl std::error::Error for TypeCheckError {}
 
 #[derive(Default)]
 struct Env {
-    nats: HashMap<u32, u64>,
-    strings: HashMap<u32, String>,
-    types: HashMap<u32, TypeId>,
-    type_lists: HashMap<u32, Vec<TypeId>>,
+    nats: HashMap<u32, u64, tir_adt::FxBuildHasher>,
+    strings: HashMap<u32, String, tir_adt::FxBuildHasher>,
+    types: HashMap<u32, TypeId, tir_adt::FxBuildHasher>,
+    type_lists: HashMap<u32, Vec<TypeId>, tir_adt::FxBuildHasher>,
+}
+
+impl Env {
+    fn clear(&mut self) {
+        self.nats.clear();
+        self.strings.clear();
+        self.types.clear();
+        self.type_lists.clear();
+    }
 }
 
 struct ExprCheckError {
@@ -135,14 +144,23 @@ impl ExprCheckError {
     }
 }
 
+type MiCache = HashMap<
+    crate::NativeIdentity,
+    Option<fn(crate::OpHandle) -> Box<dyn crate::backend::MachineInstruction>>,
+    tir_adt::FxBuildHasher,
+>;
+
 /// Check every live operation in `context` against its declared [`OpDesc`],
 /// operation interfaces, typed term schemas, and [`crate::ir_schema::MetaKeyDesc`]s.
 pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
     let mut diagnostics = Vec::new();
     let op_ids = context.view().all_live_ops();
+    let mut env = Env::default();
+    let mut mi_cache: MiCache = HashMap::default();
 
     for op_id in op_ids {
-        check_operation(context, op_id, &mut diagnostics);
+        env.clear();
+        check_operation(context, op_id, &mut env, &mut mi_cache, &mut diagnostics);
     }
 
     if let Some((first, rest)) = diagnostics.split_first() {
@@ -154,23 +172,43 @@ pub fn check_types(context: &Context) -> Result<(), TypeCheckError> {
     Ok(())
 }
 
-fn check_interfaces(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDiagnostic>) {
-    let op = context.get_op(op_id);
-    if let Some(apply) = op.clone().as_interface::<dyn crate::Apply>() {
+fn check_interfaces(
+    context: &Context,
+    op_id: OpId,
+    kind: crate::NativeIdentity,
+    desc: &'static crate::ir_schema::OpDesc,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
+    let ifaces = desc.interfaces;
+    let is_bitcast = kind == <crate::builtin::BitcastOp as crate::Operation>::native_identity();
+    if ifaces.is_empty() && !is_bitcast {
+        return;
+    }
+    let has = |d: InterfaceDesc| ifaces.contains(&d);
+    let need_apply = has(InterfaceDesc::Apply);
+    let need_callable = has(InterfaceDesc::Callable);
+    let need_counted = has(InterfaceDesc::CountedLoop);
+    let need_theta = !need_counted && has(InterfaceDesc::Theta);
+    let need_gamma = has(InterfaceDesc::Gamma);
+    if !is_bitcast && !need_apply && !need_callable && !need_counted && !need_theta && !need_gamma {
+        return;
+    }
+    let op = context.get_op_live(op_id);
+    if need_apply && let Some(apply) = op.clone().as_interface::<dyn crate::Apply>() {
         check_apply(context, op_id, &op, apply.as_ref(), diagnostics);
     }
-    if op.is::<crate::builtin::BitcastOp>() {
+    if is_bitcast {
         check_equal_width(context, op_id, &op, diagnostics);
     }
-    if let Some(callable) = op.clone().as_interface::<dyn crate::Callable>() {
+    if need_callable && let Some(callable) = op.clone().as_interface::<dyn crate::Callable>() {
         check_callable(context, op_id, callable.as_ref(), diagnostics);
     }
-    if let Some(counted) = op.clone().as_interface::<dyn crate::CountedLoop>() {
+    if need_counted && let Some(counted) = op.clone().as_interface::<dyn crate::CountedLoop>() {
         check_counted_loop(context, op_id, &op, counted.as_ref(), diagnostics);
-    } else if let Some(theta) = op.clone().as_interface::<dyn crate::Theta>() {
+    } else if need_theta && let Some(theta) = op.clone().as_interface::<dyn crate::Theta>() {
         check_theta(context, op_id, &op, theta.as_ref(), diagnostics);
     }
-    if let Some(gamma) = op.clone().as_interface::<dyn crate::Gamma>() {
+    if need_gamma && let Some(gamma) = op.clone().as_interface::<dyn crate::Gamma>() {
         check_gamma(context, op_id, &op, gamma.as_ref(), diagnostics);
     }
 }
@@ -195,7 +233,7 @@ fn check_apply(
         });
         return;
     }
-    let callee_ty = view.get_value(apply.callee()).ty();
+    let callee_ty = view.value_type(apply.callee());
     let Some(fn_ty) = crate::builtin::FnType::view(context, callee_ty) else {
         diagnostics.push(TypeDiagnostic {
             operation: op_id,
@@ -211,7 +249,7 @@ fn check_apply(
         .iter()
         .filter_map(|&e| match view.expr(e) {
             ExprView::Val(v)
-                if crate::builtin::StateType::view(view.get_value(v).ty()).is_none() =>
+                if crate::builtin::StateType::view(view.value_type(v)).is_none() =>
             {
                 Some(v)
             }
@@ -247,7 +285,7 @@ fn check_apply(
         });
     }
     for (idx, (&arg, &expected)) in call_args.iter().zip(fixed_params.iter()).enumerate() {
-        let actual = view.get_value(arg).ty();
+        let actual = view.value_type(arg);
         if actual != expected {
             diagnostics.push(TypeDiagnostic {
                 operation: op_id,
@@ -261,7 +299,7 @@ fn check_apply(
     }
     let val_res = op.value_results();
     if let Some(&res) = val_res.first() {
-        let actual = view.get_value(res).ty();
+        let actual = view.value_type(res);
         let expected = fn_ty.ret();
         if actual != expected {
             diagnostics.push(TypeDiagnostic {
@@ -284,8 +322,8 @@ fn check_equal_width(
 ) {
     if let (Some(&src), Some(&dst)) = (op.value_operands().first(), op.value_results().first()) {
         let view = context.view();
-        let src_ty = view.get_value(src).ty();
-        let dst_ty = view.get_value(dst).ty();
+        let src_ty = view.value_type(src);
+        let dst_ty = view.value_type(dst);
         if let (Some(sw), Some(dw)) = (
             scalar_bit_width(context, src_ty),
             scalar_bit_width(context, dst_ty),
@@ -320,13 +358,13 @@ fn check_callable(
         let value_yields: Vec<_> = body
             .results()
             .into_iter()
-            .filter(|&v| crate::builtin::StateType::view(view.get_value(v).ty()).is_none())
+            .filter(|&v| crate::builtin::StateType::view(view.value_type(v)).is_none())
             .collect();
         let ok = if ret_ty == unit_ty {
             value_yields.is_empty()
-                || (value_yields.len() == 1 && view.get_value(value_yields[0]).ty() == unit_ty)
+                || (value_yields.len() == 1 && view.value_type(value_yields[0]) == unit_ty)
         } else {
-            value_yields.len() == 1 && view.get_value(value_yields[0]).ty() == ret_ty
+            value_yields.len() == 1 && view.value_type(value_yields[0]) == ret_ty
         };
         if !ok {
             diagnostics.push(TypeDiagnostic {
@@ -343,7 +381,7 @@ fn check_callable(
             for inner in block.iter() {
                 let inner_id = inner.id;
                 if let Some(ret_op) = inner.as_op::<crate::func::ReturnOp>() {
-                    let returned = ret_op.returned_value().map(|v| view.get_value(v).ty());
+                    let returned = ret_op.returned_value().map(|v| view.value_type(v));
                     let ok = match returned {
                         None => ret_ty == unit_ty,
                         Some(ty) => ty == ret_ty,
@@ -389,7 +427,7 @@ fn check_theta(
         });
     } else {
         for (idx, (&init, port)) in inits.iter().zip(ports.iter()).enumerate() {
-            let init_ty = view.get_value(init).ty();
+            let init_ty = view.value_type(init);
             if init_ty != port.ty() {
                 diagnostics.push(TypeDiagnostic {
                     operation: op_id,
@@ -420,7 +458,7 @@ fn check_theta(
         return;
     }
     let i1_ty = crate::builtin::IntegerType::new(context, 1);
-    let pred_ty = view.get_value(yields[theta.predicate_slot()]).ty();
+    let pred_ty = view.value_type(yields[theta.predicate_slot()]);
     if pred_ty != i1_ty {
         diagnostics.push(TypeDiagnostic {
             operation: op_id,
@@ -436,7 +474,7 @@ fn check_theta(
                        label: &str,
                        diags: &mut Vec<TypeDiagnostic>| {
         for (&exp, &val) in expected_tys.iter().zip(actual_vals.iter()) {
-            let act = view.get_value(val).ty();
+            let act = view.value_type(val);
             if act != exp {
                 diags.push(TypeDiagnostic {
                     operation: op_id,
@@ -455,7 +493,7 @@ fn check_theta(
         .partition(|&ty| crate::builtin::StateType::view(ty).is_none());
     let (val_res, state_res): (Vec<TypeId>, Vec<TypeId>) = op_res
         .iter()
-        .map(|&r| view.get_value(r).ty())
+        .map(|&r| view.value_type(r))
         .partition(|&ty| crate::builtin::StateType::view(ty).is_none());
     let mut cursor = 1usize;
     check_group(
@@ -499,9 +537,9 @@ fn check_counted_loop(
     if val_ops.len() < 3 {
         return;
     }
-    let lb_ty = view.get_value(counted.lower_bound()).ty();
-    let ub_ty = view.get_value(counted.upper_bound()).ty();
-    let step_ty = view.get_value(counted.step()).ty();
+    let lb_ty = view.value_type(counted.lower_bound());
+    let ub_ty = view.value_type(counted.upper_bound());
+    let step_ty = view.value_type(counted.step());
     if lb_ty != ub_ty || lb_ty != step_ty {
         diagnostics.push(TypeDiagnostic {
             operation: op_id,
@@ -574,7 +612,7 @@ fn check_counted_loop(
         });
     } else {
         for (port, &y) in ports[1..].iter().zip(yields.iter()) {
-            let y_ty = view.get_value(y).ty();
+            let y_ty = view.value_type(y);
             if y_ty != port.ty() {
                 diagnostics.push(TypeDiagnostic {
                     operation: op_id,
@@ -623,8 +661,8 @@ fn check_gamma(
             });
         } else {
             for (&res, &y) in op_res.iter().zip(yields.iter()) {
-                let res_ty = view.get_value(res).ty();
-                let y_ty = view.get_value(y).ty();
+                let res_ty = view.value_type(res);
+                let y_ty = view.value_type(y);
                 if res_ty != y_ty {
                     diagnostics.push(TypeDiagnostic {
                         operation: op_id,
@@ -696,7 +734,7 @@ fn check_machine_instruction(
     let non_state_results: Vec<(usize, crate::ValueId)> = results
         .iter()
         .enumerate()
-        .filter(|&(_, &r)| crate::builtin::StateType::view(view.get_value(r).ty()).is_none())
+        .filter(|&(_, &r)| crate::builtin::StateType::view(view.value_type(r)).is_none())
         .map(|(i, &r)| (i, r))
         .collect();
     let has_variadic_res =
@@ -715,7 +753,7 @@ fn check_machine_instruction(
         });
     }
     for (idx, res) in non_state_results {
-        let ty = view.get_value(res).ty();
+        let ty = view.value_type(res);
         if crate::backend::RegClassType::view(context, ty).is_none() {
             diagnostics.push(TypeDiagnostic {
                 operation: op_id,
@@ -731,7 +769,7 @@ fn check_machine_instruction(
     if inside_symbol_op(context, op_id) {
         for (idx, &e) in operands.iter().enumerate() {
             if let ExprView::Val(v) = view.expr(e) {
-                let ty = view.get_value(v).ty();
+                let ty = view.value_type(v);
                 if crate::builtin::StateType::view(ty).is_none()
                     && crate::backend::RegClassType::view(context, ty).is_none()
                 {
@@ -753,7 +791,7 @@ fn check_machine_instruction(
         let non_state_ops = operands
             .iter()
             .filter(|&&e| {
-                !matches!(view.expr(e), ExprView::Val(v) if crate::builtin::StateType::view(view.get_value(v).ty()).is_some())
+                !matches!(view.expr(e), ExprView::Val(v) if crate::builtin::StateType::view(view.value_type(v)).is_some())
             })
             .count();
         let expected_full = desc.operands.len();
@@ -782,7 +820,13 @@ fn check_machine_instruction(
     check_op_metadata(context, op_id, full_name, diagnostics);
 }
 
-fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDiagnostic>) {
+fn check_operation(
+    context: &Context,
+    op_id: OpId,
+    env: &mut Env,
+    mi_cache: &mut MiCache,
+    diagnostics: &mut Vec<TypeDiagnostic>,
+) {
     let view = context.view();
     let Some(kind) = view.operation_kind(op_id) else {
         return;
@@ -793,10 +837,14 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
     // Machine instructions accept both SSA form (pure-Def register slots carried as SSA
     // results, remaining slots + optional memory states as operands) and finalized physical
     // form (all declared `OpDesc` operands with 0 SSA results).
-    if let Some(mi) = context
-        .get_op(op_id)
-        .as_interface::<dyn crate::backend::MachineInstruction>()
-    {
+    let mi_fn = *mi_cache.entry(kind).or_insert_with(|| {
+        schema.and_then(|s| s.machine_instruction).or_else(|| {
+            context
+                .registry()
+                .find_op_interface::<dyn crate::backend::MachineInstruction>(kind)
+        })
+    });
+    if let Some(mi) = mi_fn.map(|f| f(context.get_op_live(op_id))) {
         check_machine_instruction(
             context,
             op_id,
@@ -815,7 +863,6 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
     let full_name = desc.name;
     let operands = view.op_expr_operands(op_id);
     let results = view.op_results(op_id);
-    let mut env = Env::default();
 
     let has_variadic_port = desc
         .operands
@@ -854,7 +901,7 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
             });
         } else {
             for (idx, (port, &expr)) in fixed_ports.iter().zip(operands.iter()).enumerate() {
-                if let Err(err) = check_expr_ty(context, expr, &port.ty, &mut env) {
+                if let Err(err) = check_expr_ty(context, expr, &port.ty, env) {
                     diagnostics.push(TypeDiagnostic {
                         operation: op_id,
                         site: ObligationSite::Operand(OperandIndex(idx)),
@@ -871,10 +918,10 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
                     let idx = fixed_ports.len() + offset;
                     let ok = match state_ty {
                         ExprTyDesc::List(inner) => {
-                            check_expr_ty(context, expr, state_ty, &mut env).is_ok()
-                                || check_expr_ty(context, expr, inner, &mut env).is_ok()
+                            check_expr_ty(context, expr, state_ty, env).is_ok()
+                                || check_expr_ty(context, expr, inner, env).is_ok()
                         }
-                        other => check_expr_ty(context, expr, other, &mut env).is_ok(),
+                        other => check_expr_ty(context, expr, other, env).is_ok(),
                     };
                     if !ok {
                         diagnostics.push(TypeDiagnostic {
@@ -928,8 +975,8 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
             });
         } else {
             for (idx, (expected_ty, &res_id)) in fixed_res.iter().zip(results.iter()).enumerate() {
-                let actual_ty = view.get_value(res_id).ty();
-                if let Err(msg) = unify_type(context, actual_ty, expected_ty, &mut env) {
+                let actual_ty = view.value_type(res_id);
+                if let Err(msg) = unify_type(context, actual_ty, expected_ty, env) {
                     diagnostics.push(TypeDiagnostic {
                         operation: op_id,
                         site: ObligationSite::Result(ResultIndex(idx)),
@@ -944,8 +991,8 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
                 let state_ty = &desc.results[desc.results.len() - 1];
                 for (offset, &res_id) in results[fixed_res.len()..].iter().enumerate() {
                     let idx = fixed_res.len() + offset;
-                    let actual_ty = view.get_value(res_id).ty();
-                    if let Err(msg) = unify_type(context, actual_ty, state_ty, &mut env) {
+                    let actual_ty = view.value_type(res_id);
+                    if let Err(msg) = unify_type(context, actual_ty, state_ty, env) {
                         diagnostics.push(TypeDiagnostic {
                             operation: op_id,
                             site: ObligationSite::Result(ResultIndex(idx)),
@@ -961,7 +1008,7 @@ fn check_operation(context: &Context, op_id: OpId, diagnostics: &mut Vec<TypeDia
     }
 
     // Interface-driven checks across operand/result/region relationships.
-    check_interfaces(context, op_id, diagnostics);
+    check_interfaces(context, op_id, kind, desc, diagnostics);
 
     // Validate typed metadata entries against registered MetaKey schemas.
     check_op_metadata(context, op_id, full_name, diagnostics);
@@ -974,11 +1021,15 @@ fn check_op_metadata(
     diagnostics: &mut Vec<TypeDiagnostic>,
 ) {
     let view = context.view();
+    if !view.op_has_meta(op_id) {
+        return;
+    }
     for entry in view.op_meta(op_id) {
-        let key_name = context.resolve(entry.name);
-        if let Some(key_desc) = crate::registry::meta_key_for_name(&key_name) {
+        let key_desc = context.with_symbol(entry.name, crate::registry::meta_key_for_name);
+        if let Some(key_desc) = key_desc {
             let mut meta_env = Env::default();
             if let Err(err) = check_expr_ty(context, entry.value, &key_desc.ty, &mut meta_env) {
+                let key_name = context.resolve(entry.name);
                 let msg = match err.failure {
                     TypeFailure::Port(m) | TypeFailure::Contextual(m) => m,
                     _ => "type mismatch".into(),
@@ -1007,7 +1058,7 @@ fn check_expr_ty(
     let view = context.view().expr(expr);
     match (expected, view) {
         (ExprTyDesc::Ir(ty_desc), ExprView::Val(vid)) => {
-            let actual = context.view().get_value(vid).ty();
+            let actual = context.view().value_type(vid);
             unify_type(context, actual, ty_desc, env).map_err(ExprCheckError::port)
         }
         (ExprTyDesc::Int, ExprView::Int(_) | ExprView::Bits(_)) => Ok(()),
@@ -1028,8 +1079,8 @@ fn check_expr_ty(
             Ok(())
         }
         (ExprTyDesc::Term(expected_name), ExprView::Term { name, args }) => {
-            let actual_name = context.resolve(name);
-            if actual_name != *expected_name {
+            if !context.resolve_eq(name, expected_name) {
+                let actual_name = context.resolve(name);
                 return Err(ExprCheckError::port(format!(
                     "expected term #{expected_name}, got #{actual_name}"
                 )));
@@ -1058,10 +1109,9 @@ fn check_term_value(
             };
             let valid = args.len() == 1
                 && match view.expr(args[0]) {
-                    ExprView::String(sym) => {
-                        let s = context.resolve(sym);
-                        crate::builtin::Predicate::parse(&s).is_some_and(|p| allowed.contains(&p))
-                    }
+                    ExprView::String(sym) => context.with_symbol(sym, |s| {
+                        crate::builtin::Predicate::parse(s).is_some_and(|p| allowed.contains(&p))
+                    }),
                     _ => false,
                 };
             if valid {
@@ -1105,7 +1155,7 @@ fn check_term_value(
             }
             for (arg_e, blk_arg) in passed.iter().zip(block_args.iter()) {
                 if let ExprView::Val(v) = view.expr(*arg_e) {
-                    let actual = view.get_value(v).ty();
+                    let actual = view.value_type(v);
                     if actual != blk_arg.ty() {
                         return Err(ExprCheckError::contextual(
                             "branch argument",
@@ -1150,15 +1200,18 @@ fn unify_type(
             Ok(())
         }
         TypeDesc::Named(expected_name, expected_args) => {
-            let term = context.terms().term(actual);
-            let info = context.terms().ctor_info(term.ctor());
-            let actual_name = format!("{}.{}", info.dialect, info.name);
-            if actual_name != *expected_name {
-                return Err(format!("expected type {expected_name}, got {actual_name}"));
+            let terms = context.terms();
+            let info = terms.ctor_info(terms.ctor(actual));
+            if expected_name.split_once('.') != Some((info.dialect, info.name)) {
+                return Err(format!(
+                    "expected type {expected_name}, got {}.{}",
+                    info.dialect, info.name
+                ));
             }
             if expected_args.is_empty() {
                 return Ok(());
             }
+            let term = terms.term(actual);
             if term.args().len() != expected_args.len() {
                 return Err(format!(
                     "type {expected_name} expects {} args, got {}",

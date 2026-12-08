@@ -165,6 +165,198 @@ macro_rules! impl_target_machine {
                 )
             }
 
+            fn branch_inverses(
+                &self,
+            ) -> &'static [$crate::backend::isel::BranchInversePair] {
+                $isel.branch_inverses
+            }
+
+            fn target_helpers(&self) -> Option<&'static $crate::backend::isel::TargetHelpers> {
+                Some(&$isel.helpers)
+            }
+
+            fn native_return(&self) -> Option<$crate::NativeIdentity> {
+                $isel.helpers.native_return.map(|f| f())
+            }
+
+            fn native_branches(&self) -> Option<$crate::backend::target::NativeBranches> {
+                let jmp = $isel.helpers.uncond_jump?;
+                let condition_class = $isel.helpers.condition_class?;
+                Some($crate::backend::target::NativeBranches {
+                    jump: $crate::backend::target::SymbolInstruction {
+                        kind: (jmp.op)(),
+                        symbol_operand: jmp.operand,
+                    },
+                    condition_class,
+                })
+            }
+
+            fn stack_address(&self) -> Option<$crate::backend::target::StackAddress> {
+                let addr = $isel.helpers.stack_address?;
+                let abi_sp_class = self.selected_abi.sp.0;
+                let spill = $isel
+                    .helpers
+                    .spill_accesses
+                    .iter()
+                    .find(|s| s.class == abi_sp_class)
+                    .or_else(|| $isel.helpers.spill_accesses.first())?;
+                Some($crate::backend::target::StackAddress {
+                    kind: (addr.op)(),
+                    store: (spill.save)(),
+                    load: (spill.restore)(),
+                    destination: addr.destination,
+                    base: addr.base,
+                    displacement: addr.displacement,
+                })
+            }
+
+            fn return_extension(
+                &self,
+                class: $crate::backend::regalloc::RegClassId,
+                signed: bool,
+            ) -> Option<($crate::backend::target::RegisterCopy, $crate::backend::PhysReg)> {
+                let ext = $isel
+                    .helpers
+                    .return_extensions
+                    .iter()
+                    .find(|e| e.src_class == class && e.signed == signed)?;
+                let &(_, index) = self
+                    .selected_abi
+                    .rets
+                    .iter()
+                    .find(|seq| seq.kind == $crate::backend::abi::ValueKind::Int)?
+                    .regs
+                    .first()?;
+                Some((
+                    $crate::backend::target::RegisterCopy {
+                        kind: (ext.op)(),
+                        source: ext.source,
+                        destination: ext.destination,
+                    },
+                    (ext.dst_class, index),
+                ))
+            }
+
+            fn parallel_copy_stack(&self) -> Option<$crate::backend::target::ParallelCopyStack> {
+                if $isel.helpers.spill_accesses.is_empty() {
+                    return None;
+                }
+                let accesses = $isel
+                    .helpers
+                    .spill_accesses
+                    .iter()
+                    .map(|s| $crate::backend::target::StackCopyAccess {
+                        class: s.class,
+                        save: (s.save)(),
+                        restore: (s.restore)(),
+                        source: s.source,
+                        destination: s.destination,
+                        base: s.base,
+                        displacement: s.displacement,
+                    })
+                    .collect();
+                Some($crate::backend::target::ParallelCopyStack {
+                    slot_size: self.selected_abi.stack.align,
+                    accesses,
+                })
+            }
+
+            fn register_copy(
+                &self,
+                class: $crate::backend::regalloc::RegClassId,
+            ) -> Option<$crate::backend::target::RegisterCopy> {
+                let cp = $isel.helpers.reg_copies.iter().find(|c| c.class == class)?;
+                Some($crate::backend::target::RegisterCopy {
+                    kind: (cp.op)(),
+                    source: cp.source,
+                    destination: cp.destination,
+                })
+            }
+
+            fn native_call(
+                &self,
+                context: &$crate::Context,
+            ) -> Option<$crate::backend::target::NativeCall> {
+                let call = $isel.helpers.direct_call?;
+                let indirect = $isel.helpers.indirect_call?;
+                let address = $isel.helpers.symbol_address?;
+                let sub_sp = $isel.helpers.sp_sub_imm?;
+                let add_sp = $isel.helpers.sp_add_imm?;
+
+                let abi = self.selected_abi;
+                let adjustment = i64::from(abi.stack.align.saturating_sub(abi.stack.slot_size));
+                let stack_adjust = |h: $crate::backend::isel::HelperImmOp| {
+                    $crate::backend::target::AbiInstruction {
+                        kind: (h.op)(),
+                        operands: vec![
+                            (h.dst, $crate::backend::phys_expr(context, abi.sp)),
+                            (h.imm, context.expr($crate::ExprView::Int(adjustment))),
+                        ],
+                    }
+                };
+                // Pick a caller-saved scratch GPR not used by ABI args, rets, sp, fp, callee_saved, or reserved.
+                let sp_class = abi.sp.0;
+                let reg_info = register_info();
+                let sp_info = reg_info.classes.iter().find(|c| {
+                    $crate::backend::regalloc::RegClassId::new(c) == sp_class
+                })?;
+                let scratch_idx = sp_info
+                    .registers
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&idx| {
+                        let reg = (sp_class, idx);
+                        reg != abi.sp
+                            && abi.fp != Some(reg)
+                            && abi.ra != Some(reg)
+                            && !abi.callee_saved.contains(&reg)
+                            && !abi.reserved.contains(&reg)
+                            && !abi.args.iter().any(|s| s.regs.contains(&reg))
+                            && !abi.rets.iter().any(|s| s.regs.contains(&reg))
+                    })?;
+
+                let vector_count = $isel.helpers.imm32_load.and_then(|imm32| {
+                    let dst_cls = imm32.dst_class?;
+                    let &(_, index) = abi
+                        .rets
+                        .iter()
+                        .find(|s| s.kind == $crate::backend::abi::ValueKind::Int)?
+                        .regs
+                        .first()?;
+                    Some($crate::backend::target::VectorCountInstruction {
+                        instruction: $crate::backend::target::AbiInstruction {
+                            kind: (imm32.op)(),
+                            operands: vec![(
+                                imm32.dst,
+                                $crate::backend::phys_expr(context, (dst_cls, index)),
+                            )],
+                        },
+                        count_operand: imm32.imm,
+                    })
+                });
+
+                Some($crate::backend::target::NativeCall {
+                    call: $crate::backend::target::SymbolInstruction {
+                        kind: (call.op)(),
+                        symbol_operand: call.operand,
+                    },
+                    indirect: $crate::backend::target::IndirectCallInstruction {
+                        kind: (indirect.op)(),
+                        target_operand: indirect.operand,
+                        register: (sp_class, scratch_idx),
+                    },
+                    address: $crate::backend::target::SymbolInstruction {
+                        kind: (address.op)(),
+                        symbol_operand: address.operand,
+                    },
+                    align_stack: stack_adjust(sub_sp),
+                    restore_stack: stack_adjust(add_sp),
+                    vector_count,
+                    memset: Some("memset"),
+                })
+            }
+
             fn register_info(&self) -> $crate::backend::regalloc::RegisterInfo {
                 register_info()
             }
