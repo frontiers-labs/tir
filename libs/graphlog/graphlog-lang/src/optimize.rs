@@ -41,17 +41,34 @@ pub struct OptStats {
     pub shared_trie_nodes: usize,
 }
 
+fn collect_saturated_rulesets(ops: &[RawSchedule], out: &mut HashSet<usize>) {
+    for op in ops {
+        match op {
+            RawSchedule::Saturate { ruleset, max_iters } if *max_iters != 1 => {
+                out.insert(*ruleset);
+            }
+            RawSchedule::Repeat { body, .. } | RawSchedule::SmtAssume { body, .. } => {
+                collect_saturated_rulesets(body, out)
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Optimizes a [`LoweredProgram`] into portable, validated [`Program`] VM bitcode.
 pub fn optimize_program(lowered: &LoweredProgram) -> Result<(Program, OptStats), Error> {
     let mut stats = OptStats::default();
+    let mut saturated = HashSet::new();
+    collect_saturated_rulesets(&lowered.schedule, &mut saturated);
     let mut rulesets = Vec::with_capacity(lowered.rulesets.len());
 
-    for raw_rs in &lowered.rulesets {
+    for (idx, raw_rs) in lowered.rulesets.iter().enumerate() {
         let td = lowered
             .tables
             .get(raw_rs.table.0 as usize)
             .ok_or_else(|| Error(format!("invalid table {}", raw_rs.table.0)))?;
-        let plan = optimize_ruleset(raw_rs, td, &mut stats)?;
+        let needs_deltas = saturated.contains(&idx);
+        let plan = optimize_ruleset(raw_rs, td, needs_deltas, &mut stats)?;
         rulesets.push(plan);
     }
 
@@ -61,7 +78,7 @@ pub fn optimize_program(lowered: &LoweredProgram) -> Result<(Program, OptStats),
         .map(lower_schedule_op)
         .collect::<Vec<_>>();
 
-    let prog = Program {
+    let mut prog = Program {
         ints: lowered.ints.clone(),
         strings: lowered.strings.clone(),
         extern_slots: vec![0u32; lowered.extern_consts.len()],
@@ -71,6 +88,7 @@ pub fn optimize_program(lowered: &LoweredProgram) -> Result<(Program, OptStats),
         n_args: lowered.n_args,
         schedule,
     };
+    prog.prune_unused_schema();
     prog.validate()?;
     Ok((prog, stats))
 }
@@ -137,14 +155,14 @@ fn lower_schedule_op(op: &RawSchedule) -> ScheduleOp {
         RawSchedule::ComputeDomTree {
             table,
             edge_ctor,
-            root_reg,
+            root,
             idom_ctor,
             df_ctor,
             euler_ctor,
         } => ScheduleOp::ComputeDomTree {
             table: *table,
             edge_ctor: *edge_ctor,
-            root: VmTerm::Reg(*root_reg),
+            root: root.clone(),
             idom_ctor: *idom_ctor,
             df_ctor: *df_ctor,
             euler_ctor: *euler_ctor,
@@ -213,6 +231,23 @@ fn lower_schedule_op(op: &RawSchedule) -> ScheduleOp {
             affinity_ctor: *affinity_ctor,
             output_ctor: *output_ctor,
         },
+        RawSchedule::SolveMilp {
+            table,
+            var_ctor,
+            obj_ctor,
+            row_ctor,
+            coeff_ctor,
+            node_budget,
+            output_ctor,
+        } => ScheduleOp::SolveMilp {
+            table: *table,
+            var_ctor: *var_ctor,
+            obj_ctor: *obj_ctor,
+            row_ctor: *row_ctor,
+            coeff_ctor: *coeff_ctor,
+            node_budget: *node_budget,
+            output_ctor: *output_ctor,
+        },
     }
 }
 
@@ -220,6 +255,7 @@ fn lower_schedule_op(op: &RawSchedule) -> ScheduleOp {
 pub fn optimize_ruleset(
     raw_rs: &RawRuleset,
     table: &TableDecl,
+    needs_deltas: bool,
     stats: &mut OptStats,
 ) -> Result<RulesetPlan, Error> {
     stats.input_rules += raw_rs.rules.len();
@@ -258,25 +294,30 @@ pub fn optimize_ruleset(
     }
     let full_plan = merge_plans_into_trie(&full_linear_plans, stats);
 
-    // 2. Seminaive per-partition DeltaPlans grouped by `delta_ctor`.
-    let mut delta_groups: BTreeMap<CtorId, Vec<Vec<PlanOp>>> = BTreeMap::new();
-    for variant in &simplified_variants {
-        for delta_idx in 0..variant.atoms.len() {
-            let delta_ctor = variant.atoms[delta_idx].ctor;
-            if let Some(plan) =
-                plan_rule_linear(variant, table, Some(delta_idx), &mut chosen_indexes, stats)
-            {
-                delta_groups.entry(delta_ctor).or_default().push(plan);
+    // 2. Seminaive per-partition DeltaPlans grouped by `delta_ctor` (only for `Saturate` rulesets;
+    //    `RunOnce` rulesets always run a single `force_full` iteration and never touch `delta_plans`).
+    let delta_plans = if needs_deltas {
+        let mut delta_groups: BTreeMap<CtorId, Vec<Vec<PlanOp>>> = BTreeMap::new();
+        for variant in &simplified_variants {
+            for delta_idx in 0..variant.atoms.len() {
+                let delta_ctor = variant.atoms[delta_idx].ctor;
+                if let Some(plan) =
+                    plan_rule_linear(variant, table, Some(delta_idx), &mut chosen_indexes, stats)
+                {
+                    delta_groups.entry(delta_ctor).or_default().push(plan);
+                }
             }
         }
-    }
-    let delta_plans = delta_groups
-        .into_iter()
-        .map(|(delta_ctor, plans)| DeltaPlan {
-            delta_ctor,
-            trie: merge_plans_into_trie(&plans, stats),
-        })
-        .collect();
+        delta_groups
+            .into_iter()
+            .map(|(delta_ctor, plans)| DeltaPlan {
+                delta_ctor,
+                trie: merge_plans_into_trie(&plans, stats),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(RulesetPlan {
         name: raw_rs.name.clone(),
@@ -360,6 +401,17 @@ fn simplify_and_chase_fds(
                 RawGuard::NotExists { ctor, keys } => next_guards.push(RawGuard::NotExists {
                     ctor,
                     keys: keys.iter().map(|t| resolve_term(t, &subst)).collect(),
+                }),
+                RawGuard::ScalarCmp {
+                    op,
+                    is_int,
+                    lhs,
+                    rhs,
+                } => next_guards.push(RawGuard::ScalarCmp {
+                    op,
+                    is_int,
+                    lhs: resolve_term(&lhs, &subst),
+                    rhs: resolve_term(&rhs, &subst),
                 }),
             }
         }
@@ -482,6 +534,17 @@ macro_rules! map_guard_terms {
                 ctor: *ctor,
                 keys: keys.iter().map(|x| f(x)).collect(),
             },
+            RawGuard::ScalarCmp {
+                op,
+                is_int,
+                lhs,
+                rhs,
+            } => $out_ty::ScalarCmp {
+                op: *op,
+                is_int: *is_int,
+                lhs: f(lhs),
+                rhs: f(rhs),
+            },
         }
     }};
 }
@@ -506,6 +569,10 @@ macro_rules! visit_guard_terms {
                 assumptions.iter().for_each(|a| visit(a));
             }
             $ty::NotExists { keys, .. } => keys.iter().for_each(|k| visit(k)),
+            $ty::ScalarCmp { lhs, rhs, .. } => {
+                visit(lhs);
+                visit(rhs);
+            }
         }
     }};
 }
@@ -543,6 +610,21 @@ fn subst_action(a: &RawAction, subst: &HashMap<u32, RawTerm>) -> RawAction {
             bind: *bind,
         },
         RawAction::Guard(g) => RawAction::Guard(subst_guard(g, subst)),
+        RawAction::ScalarArith {
+            op,
+            is_int,
+            args,
+            bind,
+        } => RawAction::ScalarArith {
+            op: *op,
+            is_int: *is_int,
+            args: args.iter().map(|x| resolve_term(x, subst)).collect(),
+            bind: *bind,
+        },
+        RawAction::Delete { ctor, keys } => RawAction::Delete {
+            ctor: *ctor,
+            keys: keys.iter().map(|k| resolve_term(k, subst)).collect(),
+        },
     }
 }
 
@@ -727,6 +809,18 @@ fn canonical_rule_signature(rule: &RawRule, table: &TableDecl) -> String {
                 }
                 s.push(')');
             }
+            RawGuard::ScalarCmp {
+                op,
+                is_int,
+                lhs,
+                rhs,
+            } => {
+                s.push_str(&format!("cmp{}_{}(", *op as u8, *is_int as u8));
+                append_canon_term(lhs, &mut map_var, &mut s);
+                s.push(',');
+                append_canon_term(rhs, &mut map_var, &mut s);
+                s.push(')');
+            }
         }
     }
     for act in &rule.actions {
@@ -795,6 +889,27 @@ fn canonical_rule_signature(rule: &RawRule, table: &TableDecl) -> String {
                 s.push_str("ag:");
                 append_canon_guard(g, &mut map_var, &mut s);
             }
+            RawAction::ScalarArith {
+                op,
+                is_int,
+                args,
+                bind,
+            } => {
+                s.push_str(&format!("sa{}_{}(", *op as u8, *is_int as u8));
+                for a in args {
+                    append_canon_term(a, &mut map_var, &mut s);
+                    s.push(',');
+                }
+                s.push_str(&format!("->v{})", map_var(*bind)));
+            }
+            RawAction::Delete { ctor, keys } => {
+                s.push_str(&format!("del{}(", ctor.0));
+                for k in keys {
+                    append_canon_term(k, &mut map_var, &mut s);
+                    s.push(',');
+                }
+                s.push(')');
+            }
         }
     }
     s
@@ -850,6 +965,18 @@ fn append_canon_guard(g: &RawGuard, map_var: &mut impl FnMut(u32) -> u32, s: &mu
                 append_canon_term(k, map_var, s);
                 s.push(',');
             }
+            s.push(')');
+        }
+        RawGuard::ScalarCmp {
+            op,
+            is_int,
+            lhs,
+            rhs,
+        } => {
+            s.push_str(&format!("cmp{}_{}(", *op as u8, *is_int as u8));
+            append_canon_term(lhs, map_var, s);
+            s.push(',');
+            append_canon_term(rhs, map_var, s);
             s.push(')');
         }
     }
@@ -1222,14 +1349,23 @@ fn score_next_atom(
             return false;
         };
         let n_keys = ocd.key_types.len();
-        other.cols.len() >= n_keys
-            && other.cols[..n_keys]
+        if other.cols.len() < n_keys
+            || !other.cols[..n_keys]
                 .iter()
                 .all(|k| term_vars_bound(k, &after_bound))
+        {
+            return false;
+        }
+        // Only count as unlocking a lookup if `other` is a function or had no non-scalar bound cols
+        // yet (otherwise expanding `other` directly is preferable to a wide scan that binds its key).
+        ocd.out_type.is_some()
+            || !other.cols.iter().any(|t| {
+                matches!(t, RawTerm::Var(v) if bound_vars.contains(v) && !scalar_vars.contains(v))
+            })
     });
 
-    let mut score = -(atom.cols.len() as i64) * 200;
     if batch_is_scalar {
+        let mut score = -(atom.cols.len() as i64) * 200;
         if unlocks_guard {
             score += 5_000;
         }
@@ -1242,9 +1378,20 @@ fn score_next_atom(
         return score;
     }
 
+    let unbound_vars = seen_local.len() as i64;
+    let mut score = -unbound_vars * 200 - (atom.cols.len() as i64) * 20;
     if !non_scalar_bound_cols.is_empty() {
         score += 10_000;
-        score += (non_scalar_bound_cols.len().min(2) as i64) * 1_000;
+        score += (non_scalar_bound_cols.len().min(2) as i64) * 1_500;
+        if non_scalar_bound_cols.contains(&0) {
+            score += 1_500;
+        }
+        if unbound_vars <= 1 {
+            score += 2_000;
+        }
+        if has_static_filter {
+            score += 1_000;
+        }
         if let Some(cd) = cd
             && cd.out_type.is_some()
             && non_scalar_bound_cols.contains(&(cd.key_types.len() as u8))
@@ -1364,15 +1511,22 @@ fn emit_expand_atom(
     {
         reused.clone()
     } else {
-        // Prefer bound variable columns over constants, capped at 2 columns.
+        // Prefer bound variable columns first, then constant columns, capped at 2 columns.
         let mut chosen: Vec<u8> = bound_candidates
             .iter()
             .filter(|(_, t)| matches!(t, RawTerm::Var(_)))
             .map(|(c, _)| *c)
             .take(2)
             .collect();
-        if chosen.is_empty() {
-            chosen.extend(bound_candidates.iter().map(|(c, _)| *c).take(2));
+        if chosen.len() < 2 {
+            let need = 2 - chosen.len();
+            chosen.extend(
+                bound_candidates
+                    .iter()
+                    .filter(|(_, t)| matches!(t, RawTerm::Const(_)))
+                    .map(|(c, _)| *c)
+                    .take(need),
+            );
         }
         chosen
     };
@@ -1557,6 +1711,10 @@ fn compute_live_vars(rule: &RawRule) -> HashSet<u32> {
                     count_term_vars(k, &mut counts, 2);
                 }
             }
+            RawGuard::ScalarCmp { lhs, rhs, .. } => {
+                count_term_vars(lhs, &mut counts, 2);
+                count_term_vars(rhs, &mut counts, 2);
+            }
         }
     }
     for act in &rule.actions {
@@ -1588,6 +1746,16 @@ fn compute_live_vars(rule: &RawRule) -> HashSet<u32> {
                 }
             }
             RawAction::Guard(g) => count_guard_vars(g, &mut counts),
+            RawAction::ScalarArith { args, .. } => {
+                for a in args {
+                    count_term_vars(a, &mut counts, 2);
+                }
+            }
+            RawAction::Delete { keys, .. } => {
+                for k in keys {
+                    count_term_vars(k, &mut counts, 2);
+                }
+            }
         }
     }
     counts
@@ -1623,6 +1791,10 @@ fn count_guard_vars(g: &RawGuard, counts: &mut HashMap<u32, usize>) {
             for k in keys {
                 count_term_vars(k, counts, 2);
             }
+        }
+        RawGuard::ScalarCmp { lhs, rhs, .. } => {
+            count_term_vars(lhs, counts, 2);
+            count_term_vars(rhs, counts, 2);
         }
     }
 }
@@ -1678,6 +1850,10 @@ fn max_var_in_rule(rule: &RawRule) -> u32 {
                     collect_max_var(k, &mut m);
                 }
             }
+            RawGuard::ScalarCmp { lhs, rhs, .. } => {
+                collect_max_var(lhs, &mut m);
+                collect_max_var(rhs, &mut m);
+            }
         }
     }
     for a in &rule.actions {
@@ -1717,6 +1893,17 @@ fn max_var_in_rule(rule: &RawRule) -> u32 {
                 m = m.max(*bind);
             }
             RawAction::Guard(g) => collect_guard_max_var(g, &mut m),
+            RawAction::ScalarArith { args, bind, .. } => {
+                for a in args {
+                    collect_max_var(a, &mut m);
+                }
+                m = m.max(*bind);
+            }
+            RawAction::Delete { keys, .. } => {
+                for k in keys {
+                    collect_max_var(k, &mut m);
+                }
+            }
         }
     }
     m
@@ -1870,6 +2057,26 @@ fn alpha_rename_plan(steps: &[RawStep]) -> Vec<PlanOp> {
                         RawAction::Guard(g) => {
                             vacts.push(VmAction::Guard(map_raw_guard(g, &mut reg_of)));
                         }
+                        RawAction::ScalarArith {
+                            op,
+                            is_int,
+                            args,
+                            bind,
+                        } => {
+                            let mapped_args =
+                                args.iter().map(|x| map_raw_term(x, &mut reg_of)).collect();
+                            let b = reg_of(*bind);
+                            vacts.push(VmAction::ScalarArith {
+                                op: *op,
+                                is_int: *is_int,
+                                args: mapped_args,
+                                bind: b,
+                            });
+                        }
+                        RawAction::Delete { ctor, keys } => vacts.push(VmAction::Delete {
+                            ctor: *ctor,
+                            keys: keys.iter().map(|k| map_raw_term(k, &mut reg_of)).collect(),
+                        }),
                     }
                 }
                 out.push(PlanOp::Emit(vacts));
@@ -1935,6 +2142,9 @@ fn guard_vars_bound(g: &RawGuard, bound: &BTreeSet<u32>) -> bool {
             query, assumptions, ..
         } => term_vars_bound(query, bound) && assumptions.iter().all(|a| term_vars_bound(a, bound)),
         RawGuard::NotExists { keys, .. } => keys.iter().all(|k| term_vars_bound(k, bound)),
+        RawGuard::ScalarCmp { lhs, rhs, .. } => {
+            term_vars_bound(lhs, bound) && term_vars_bound(rhs, bound)
+        }
     }
 }
 
@@ -1950,6 +2160,7 @@ fn merge_plans_into_trie(plans: &[Vec<PlanOp>], stats: &mut OptStats) -> QueryTr
     }];
     let mut n_regs = 0u32;
     let mut req_set: BTreeSet<(CtorId, Vec<u8>)> = BTreeSet::new();
+    let mut child_index: HashMap<(PlanNodeId, PlanOp), PlanNodeId> = HashMap::new();
 
     for plan in plans {
         let mut cur = PlanNodeId(0);
@@ -1957,11 +2168,7 @@ fn merge_plans_into_trie(plans: &[Vec<PlanOp>], stats: &mut OptStats) -> QueryTr
             record_op_resources(op, &mut n_regs, &mut req_set);
             let can_share = !matches!(op, PlanOp::Emit(_));
             let existing = if can_share {
-                nodes[cur.0 as usize]
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|&ch| nodes[ch.0 as usize].op == *op)
+                child_index.get(&(cur, op.clone())).copied()
             } else {
                 None
             };
@@ -1975,6 +2182,9 @@ fn merge_plans_into_trie(plans: &[Vec<PlanOp>], stats: &mut OptStats) -> QueryTr
                     children: Vec::new(),
                 });
                 nodes[cur.0 as usize].children.push(new_id);
+                if can_share {
+                    child_index.insert((cur, op.clone()), new_id);
+                }
                 cur = new_id;
             }
         }
@@ -2076,6 +2286,17 @@ fn record_op_resources(op: &PlanOp, n_regs: &mut u32, req_set: &mut BTreeSet<(Ct
                         *n_regs = (*n_regs).max(*bind_val + 1);
                     }
                     VmAction::Guard(g) => record_guard_regs(g, n_regs),
+                    VmAction::ScalarArith { args, bind, .. } => {
+                        for a in args {
+                            record_term_regs(a, n_regs);
+                        }
+                        *n_regs = (*n_regs).max(*bind + 1);
+                    }
+                    VmAction::Delete { keys, .. } => {
+                        for k in keys {
+                            record_term_regs(k, n_regs);
+                        }
+                    }
                 }
             }
         }

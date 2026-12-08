@@ -1089,6 +1089,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 1,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "const".into(),
@@ -1099,6 +1100,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 1,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "addi".into(),
@@ -1109,6 +1111,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 2,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "muli".into(),
@@ -1119,6 +1122,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 4,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "defined".into(),
@@ -1129,6 +1133,7 @@ fn vm_bitcode_roundtrip_and_prefix_shared_trie_execution() {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 1,
+                    alloc_seq: None,
                 },
             ],
             externs: vec![],
@@ -1590,6 +1595,7 @@ fn vm_graph_schedule_ops_roundtrip_and_materialize_relations() {
         payload_types: vec![],
         merge: MergeKind::Old,
         cost: 1,
+        alloc_seq: None,
     };
 
     let ins = |ctor: CtorId, a: u32, b: u32| ScheduleOp::Insert {
@@ -2029,6 +2035,7 @@ fn vm_interval_overlap_and_wcsp_bitcode_roundtrip() {
         payload_types: vec![],
         merge: MergeKind::Old,
         cost: 1,
+        alloc_seq: None,
     };
     let ins = |ctor: CtorId, ks: &[u32]| ScheduleOp::Insert {
         table: TableId(0),
@@ -2956,6 +2963,7 @@ fn vm_smt_bitcode_roundtrip_guards_scopes_and_cegis_loop() {
         payload_types: vec![],
         merge: MergeKind::Old,
         cost: 1,
+        alloc_seq: None,
     };
 
     // Ruleset 0: scan `bv_uadd_no_ovf(r0, r1) = r2`, check `SmtCheck(Valid)` on `r2`,
@@ -3239,4 +3247,192 @@ fn vm_smt_bitcode_roundtrip_guards_scopes_and_cegis_loop() {
             ap.to_u64()
         );
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+    #[test]
+    fn milp_solver_matches_exhaustive_oracle_on_random_integer_and_binary_models(
+        n_vars in 2usize..=5,
+        n_rows in 1usize..=6,
+        var_specs in prop::collection::vec((0u8..=1, -3i64..=3, 0i64..=3, -10i64..=10), 5),
+        row_senses in prop::collection::vec(0u8..=2, 6),
+        coeff_mat in prop::collection::vec(-5i64..=5, 30),
+        rhss in prop::collection::vec(-12i64..=15, 6),
+    ) {
+        use graphlog_core::ops::milp;
+        use graphlog_core::{MilpProblem, MilpRow, MilpStatus, MilpVar, RowSense, VarKind};
+
+        let mut vars = Vec::with_capacity(n_vars);
+        for (j, &(is_bin, raw_lb, raw_span, obj)) in var_specs.iter().enumerate().take(n_vars) {
+            let (kind, lb, ub) = if is_bin == 0 {
+                (VarKind::Binary, 0, 1)
+            } else {
+                (VarKind::Integer, raw_lb, raw_lb + raw_span)
+            };
+            vars.push(MilpVar {
+                id: j as u32,
+                lb,
+                ub,
+                kind,
+                obj,
+            });
+        }
+
+        let mut rows = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            let sense = match row_senses[r] {
+                0 => RowSense::Le,
+                1 => RowSense::Eq,
+                _ => RowSense::Ge,
+            };
+            let mut coeffs = Vec::new();
+            for j in 0..n_vars {
+                let c = coeff_mat[r * 5 + j];
+                if c != 0 {
+                    coeffs.push((j, c));
+                }
+            }
+            rows.push(MilpRow {
+                coeffs,
+                sense,
+                rhs: rhss[r],
+            });
+        }
+
+        // Brute-force exact oracle over all integer assignments in [lb, ub].
+        let mut oracle_best: Option<i64> = None;
+        let mut cur = vec![0i64; n_vars];
+        fn enumerate(
+            idx: usize,
+            vars: &[MilpVar],
+            rows: &[MilpRow],
+            cur: &mut [i64],
+            best: &mut Option<i64>,
+        ) {
+            if idx == vars.len() {
+                for row in rows {
+                    let lhs: i64 = row.coeffs.iter().map(|&(j, c)| c * cur[j]).sum();
+                    let ok = match row.sense {
+                        RowSense::Le => lhs <= row.rhs,
+                        RowSense::Eq => lhs == row.rhs,
+                        RowSense::Ge => lhs >= row.rhs,
+                    };
+                    if !ok {
+                        return;
+                    }
+                }
+                let obj: i64 = vars.iter().enumerate().map(|(j, v)| v.obj * cur[j]).sum();
+                *best = Some(best.map_or(obj, |b| b.min(obj)));
+                return;
+            }
+            for v in vars[idx].lb..=vars[idx].ub {
+                cur[idx] = v;
+                enumerate(idx + 1, vars, rows, cur, best);
+            }
+        }
+        enumerate(0, &vars, &rows, &mut cur, &mut oracle_best);
+
+        let prob = MilpProblem {
+            vars: vars.clone(),
+            rows: rows.clone(),
+            node_budget: 8_192,
+        };
+        let res = milp::solve_problem(&prob);
+
+        match oracle_best {
+            None => {
+                prop_assert_eq!(res.status, MilpStatus::Infeasible);
+            }
+            Some(opt_obj) => {
+                prop_assert_eq!(res.status, MilpStatus::Optimal);
+                prop_assert_eq!(res.objective, opt_obj);
+                // Independently verify every constraint and bound.
+                let mut x = vec![0i64; n_vars];
+                for j in 0..n_vars {
+                    let val = res.get(j as u32).expect("var assigned");
+                    prop_assert!(val >= vars[j].lb && val <= vars[j].ub);
+                    x[j] = val;
+                }
+                for row in &rows {
+                    let lhs: i64 = row.coeffs.iter().map(|&(j, c)| c * x[j]).sum();
+                    match row.sense {
+                        RowSense::Le => prop_assert!(lhs <= row.rhs),
+                        RowSense::Eq => prop_assert_eq!(lhs, row.rhs),
+                        RowSense::Ge => prop_assert!(lhs >= row.rhs),
+                    }
+                }
+                let check_obj: i64 = vars.iter().enumerate().map(|(j, v)| v.obj * x[j]).sum();
+                prop_assert_eq!(check_obj, opt_obj);
+            }
+        }
+    }
+}
+
+#[test]
+fn milp_mixed_integer_and_knapsack_cuts_solve_optimally() {
+    use graphlog_core::ops::milp;
+    use graphlog_core::{MilpProblem, MilpRow, MilpStatus, MilpVar, RowSense, VarKind};
+
+    // Classic fractional-LP mixed-integer problem requiring cuts/branching:
+    // min -10 x0 - 11 x1 - 12 x2 - 9 x3 + 2 y (y continuous >= 0)
+    // s.t. 4 x0 + 5 x1 + 6 x2 + 4 x3 - y <= 9, x_i in {0,1}, y in [0, 2]
+    let prob = MilpProblem {
+        vars: vec![
+            MilpVar {
+                id: 0,
+                lb: 0,
+                ub: 1,
+                kind: VarKind::Binary,
+                obj: -10,
+            },
+            MilpVar {
+                id: 1,
+                lb: 0,
+                ub: 1,
+                kind: VarKind::Binary,
+                obj: -11,
+            },
+            MilpVar {
+                id: 2,
+                lb: 0,
+                ub: 1,
+                kind: VarKind::Binary,
+                obj: -12,
+            },
+            MilpVar {
+                id: 3,
+                lb: 0,
+                ub: 1,
+                kind: VarKind::Binary,
+                obj: -9,
+            },
+            MilpVar {
+                id: 4,
+                lb: 0,
+                ub: 2,
+                kind: VarKind::Continuous,
+                obj: 2,
+            },
+        ],
+        rows: vec![MilpRow {
+            coeffs: vec![(0, 4), (1, 5), (2, 6), (3, 4), (4, -1)],
+            sense: RowSense::Le,
+            rhs: 9,
+        }],
+        node_budget: 0,
+    };
+    let res = milp::solve_problem(&prob);
+    assert_eq!(res.status, MilpStatus::Optimal);
+    // Picking x0=1 (4), x1=1 (5), y=0 gives weight 9, obj = -21;
+    // picking x0=1 (4), x2=1 (6), y=1 gives weight 9, obj = -10 - 12 + 2 = -20;
+    // picking x1=1 (5), x2=1 (6), y=2 gives weight 9, obj = -11 - 12 + 4 = -19;
+    // picking x0=1 (4), x1=1 (5), x3=1 (4) needs y=4 (>2, infeasible).
+    // So optimal objective is -21!
+    assert_eq!(res.objective, -21);
+    assert_eq!(res.get(0), Some(1));
+    assert_eq!(res.get(1), Some(1));
+    assert_eq!(res.get(2), Some(0));
+    assert_eq!(res.get(3), Some(0));
+    assert!((res.get_f64(4).unwrap() - 0.0).abs() < 1e-6);
 }

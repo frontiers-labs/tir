@@ -12,7 +12,7 @@ use crate::uf::UnionFind;
 ///
 /// Receives a read-only view of the [`Table`] and resolved `u32` arguments, returning
 /// `Some(result)` or `None` to abort the match.
-pub type ExternFn = Arc<dyn Fn(&Table, &[u32]) -> Option<u32>>;
+pub type ExternFn = Arc<dyn Fn(&Table, &[u32]) -> Option<u32> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HashSlot {
@@ -98,6 +98,16 @@ impl HashIndex {
         key_cols: &[Vec<u32>],
     ) -> Result<RowId, usize> {
         self.ensure_capacity(self.count + 1);
+        self.find_or_empty_slot_prealloc(hash, keys, key_cols)
+    }
+
+    #[inline]
+    pub(crate) fn find_or_empty_slot_prealloc(
+        &self,
+        hash: u32,
+        keys: &[u32],
+        key_cols: &[Vec<u32>],
+    ) -> Result<RowId, usize> {
         let mask = self.slots.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
@@ -110,6 +120,84 @@ impl HashIndex {
             }
             idx = (idx + 1) & mask;
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_or_empty_slot_fixed<const N: usize>(
+        &self,
+        hash: u32,
+        keys: [u32; N],
+        cols: [&[u32]; N],
+    ) -> Result<RowId, usize> {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.is_empty() {
+                return Err(idx);
+            }
+            if slot.hash == hash {
+                let r = slot.row.0 as usize;
+                let mut eq = true;
+                for i in 0..N {
+                    if cols[i][r] != keys[i] {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
+                    return Ok(slot.row);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_room_for_one(&self) -> bool {
+        !self.slots.is_empty() && self.slots.len() * 7 >= (self.count + 1) * 10
+    }
+
+    #[inline]
+    pub(crate) fn put_or_grow(
+        &mut self,
+        slot_idx: usize,
+        hash: u32,
+        row: RowId,
+        hint_extra: usize,
+    ) {
+        if self.slots.len() * 7 >= (self.count + 1) * 10 {
+            debug_assert!(self.slots[slot_idx].is_empty());
+            self.slots[slot_idx] = HashSlot { hash, row };
+            self.count += 1;
+            return;
+        }
+        self.ensure_capacity(self.count + hint_extra.max(1));
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        while !self.slots[idx].is_empty() {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = HashSlot { hash, row };
+        self.count += 1;
+    }
+
+    #[inline]
+    pub(crate) fn replace_row(&mut self, hash: u32, old_row: RowId, new_row: RowId) {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.is_empty() {
+                break;
+            }
+            if slot.row == old_row {
+                self.slots[idx].row = new_row;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+        debug_assert!(false, "replace_row called for absent row");
     }
 
     #[inline]
@@ -213,6 +301,27 @@ impl HashIndex {
         }
         let slots = self.slots.as_slice();
         let mask = slots.len() - 1;
+        if len < 16 || slots.len() <= 512 {
+            for q in 0..len {
+                let h = hashes[q];
+                let mut b = (h as usize) & mask;
+                loop {
+                    let slot = slots[b];
+                    if slot.is_empty() {
+                        out[q] = None;
+                        break;
+                    }
+                    if slot.hash == h
+                        && query_row_matches(q, slot.row.0 as usize, query_cols, table_cols)
+                    {
+                        out[q] = Some(slot.row);
+                        break;
+                    }
+                    b = (b + 1) & mask;
+                }
+            }
+            return;
+        }
         let mut candidates = [(0u32, 0u32, 0u32); CHUNK];
         let mut chunk_start = 0usize;
 
@@ -321,15 +430,26 @@ fn query_row_matches(q: usize, r: usize, query_cols: &[&[u32]], table_cols: &[Ve
     }
 }
 
-#[inline]
+#[inline(always)]
 fn row_keys_match(row: RowId, keys: &[u32], key_cols: &[Vec<u32>]) -> bool {
     let r = row.0 as usize;
-    for (col, &k) in key_cols.iter().zip(keys.iter()) {
-        if col[r] != k {
-            return false;
+    match key_cols.len() {
+        1 => key_cols[0][r] == keys[0],
+        2 => key_cols[0][r] == keys[0] && key_cols[1][r] == keys[1],
+        3 => {
+            key_cols[0][r] == keys[0]
+                && key_cols[1][r] == keys[1]
+                && key_cols[2][r] == keys[2]
+        }
+        _ => {
+            for (col, &k) in key_cols.iter().zip(keys.iter()) {
+                if col[r] != k {
+                    return false;
+                }
+            }
+            true
         }
     }
-    true
 }
 
 #[inline]
@@ -347,14 +467,14 @@ fn rows_keys_equal(a: RowId, b: RowId, key_cols: &[Vec<u32>]) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct Interner<T: Eq + Hash + Clone> {
     values: Vec<T>,
-    index: HashMap<T, u32>,
+    index: HashMap<T, u32, tir_adt::FxBuildHasher>,
 }
 
 impl<T: Eq + Hash + Clone> Default for Interner<T> {
     fn default() -> Self {
         Self {
             values: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
         }
     }
 }
@@ -386,70 +506,149 @@ impl<T: Eq + Hash + Clone> Interner<T> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContainerInterner {
-    values: Vec<Vec<u32>>,
-    index: HashMap<Vec<u32>, u32, tir_adt::FxBuildHasher>,
+    pool: Vec<u32>,
+    ranges: Vec<(u32, u32)>,
+    // Open-addressed hash table storing `(hash, id)` with `id == TOMBSTONE` for empty slots.
+    slots: Vec<(u32, u32)>,
+    empty_id: Option<u32>,
 }
 
 impl ContainerInterner {
-    pub(crate) fn intern(&mut self, elems: Vec<u32>) -> u32 {
-        if let Some(&id) = self.index.get(&elems) {
-            return id;
+    #[inline(always)]
+    fn hash_slice(elems: &[u32]) -> u32 {
+        let mut h = 0x9e37_79b9u32.wrapping_mul(elems.len() as u32 ^ 0x85eb_ca6b);
+        for &x in elems {
+            h = (h ^ x).wrapping_mul(0x9e37_79b1);
+            h ^= h >> 16;
         }
-        let id = self.values.len() as u32;
-        self.index.insert(elems.clone(), id);
-        self.values.push(elems);
-        id
+        h
     }
 
+    fn ensure_capacity(&mut self, needed: usize) {
+        if self.slots.len() * 7 >= needed * 10 && !self.slots.is_empty() {
+            return;
+        }
+        let new_cap = ((needed * 10) / 7 + 1).next_power_of_two().max(16);
+        let old = std::mem::replace(&mut self.slots, vec![(0, TOMBSTONE); new_cap]);
+        let mask = new_cap - 1;
+        for (h, id) in old {
+            if id == TOMBSTONE {
+                continue;
+            }
+            let mut idx = (h as usize) & mask;
+            while self.slots[idx].1 != TOMBSTONE {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = (h, id);
+        }
+    }
+
+    #[inline]
+    fn slice_of(&self, id: u32) -> &[u32] {
+        let (start, len) = self.ranges[id as usize];
+        let s = start as usize;
+        &self.pool[s..s + len as usize]
+    }
+
+    pub(crate) fn intern(&mut self, elems: Vec<u32>) -> u32 {
+        self.intern_slice(&elems)
+    }
+
+    pub(crate) fn intern_slice(&mut self, elems: &[u32]) -> u32 {
+        if elems.is_empty()
+            && let Some(id) = self.empty_id
+        {
+            return id;
+        }
+        self.ensure_capacity(self.ranges.len() + 1);
+        let h = Self::hash_slice(elems);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (sh, id) = self.slots[idx];
+            if id == TOMBSTONE {
+                let new_id = self.ranges.len() as u32;
+                let start = self.pool.len() as u32;
+                self.pool.extend_from_slice(elems);
+                self.ranges.push((start, elems.len() as u32));
+                if elems.is_empty() {
+                    self.empty_id = Some(new_id);
+                }
+                self.slots[idx] = (h, new_id);
+                return new_id;
+            }
+            if sh == h && self.slice_of(id) == elems {
+                return id;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
     pub(crate) fn get(&self, id: u32) -> Option<&[u32]> {
-        self.values.get(id as usize).map(Vec::as_slice)
+        let &(start, len) = self.ranges.get(id as usize)?;
+        let s = start as usize;
+        Some(&self.pool[s..s + len as usize])
     }
 
     pub(crate) fn lookup(&self, elems: &[u32]) -> Option<u32> {
-        self.index.get(elems).copied()
+        if elems.is_empty() {
+            return self.empty_id;
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let h = Self::hash_slice(elems);
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let (sh, id) = self.slots[idx];
+            if id == TOMBSTONE {
+                return None;
+            }
+            if sh == h && self.slice_of(id) == elems {
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.values.len()
+        self.ranges.len()
     }
 
     pub(crate) fn rebuild(&mut self, elem_map: &[u32]) -> (Vec<u32>, bool) {
-        let len = self.values.len();
+        let len = self.ranges.len();
         let mut remap = Vec::with_capacity(len);
         let mut any_changed = false;
         let mut scratch = Vec::new();
         for id in 0..len {
-            let old = &self.values[id];
-            let moved = old
+            let (start, elen) = self.ranges[id];
+            let s = start as usize;
+            let e = s + elen as usize;
+            let moved = self.pool[s..e]
                 .iter()
-                .any(|&e| (e as usize) < elem_map.len() && elem_map[e as usize] != e);
+                .any(|&x| (x as usize) < elem_map.len() && elem_map[x as usize] != x);
             if !moved {
                 remap.push(id as u32);
                 continue;
             }
             scratch.clear();
-            scratch.extend(old.iter().map(|&e| {
-                if (e as usize) < elem_map.len() {
-                    elem_map[e as usize]
+            scratch.extend(self.pool[s..e].iter().map(|&x| {
+                if (x as usize) < elem_map.len() {
+                    elem_map[x as usize]
                 } else {
-                    e
+                    x
                 }
             }));
-            let new_id = if let Some(&existing) = self.index.get(&scratch) {
-                existing
-            } else {
-                let next = self.values.len() as u32;
-                self.index.insert(scratch.clone(), next);
-                self.values.push(scratch.clone());
-                next
-            };
+            let new_id = self.intern_slice(&scratch);
             if new_id != id as u32 {
                 any_changed = true;
             }
             remap.push(new_id);
         }
-        while remap.len() < self.values.len() {
+        while remap.len() < self.ranges.len() {
             remap.push(remap.len() as u32);
         }
         (remap, any_changed)
@@ -482,7 +681,7 @@ pub(crate) struct CachedDeltaTrie {
 /// incremental [`DenseTrie::merge`] updates.
 #[derive(Clone)]
 pub struct Partition {
-    pub(crate) schema: CtorSchema,
+    pub(crate) schema: std::sync::Arc<CtorSchema>,
     pub(crate) key_cols: Vec<Vec<u32>>,
     pub(crate) out_col: Vec<u32>,
     pub(crate) payload_cols: Vec<Vec<u32>>,
@@ -498,6 +697,11 @@ pub struct Partition {
     pub(crate) version: u64,
     pub(crate) generation: u64,
     pub(crate) max_timestamp: u32,
+    // Fast-path direct lookup array (`dense_map[key] -> row_id`, `TOMBSTONE` if absent) for
+    // 1-key `Nat` partitions with bounded keys. Gives O(1) lookup without hashing or
+    // `HashIndex` probes (works for 0-based, 1-based, erased, updated, and compacted rows).
+    pub(crate) dense_direct: bool,
+    pub(crate) dense_map: Vec<u32>,
 }
 
 impl std::fmt::Debug for Partition {
@@ -514,8 +718,19 @@ impl std::fmt::Debug for Partition {
 impl Partition {
     /// Creates an empty partition for `schema`.
     pub fn new(schema: CtorSchema) -> Self {
+        Self::new_arc(std::sync::Arc::new(schema))
+    }
+
+    /// Creates an empty partition sharing `schema` with zero schema-vector clones.
+    pub fn new_arc(schema: std::sync::Arc<CtorSchema>) -> Self {
         let n_keys = schema.key_types.len();
         let n_payload = schema.payload_types.len();
+        let dense_direct = n_keys == 1
+            && matches!(
+                schema.key_types[0],
+                crate::types::Type::Nat | crate::types::Type::Node
+            )
+            && schema.commutative.is_none();
         Self {
             schema,
             key_cols: vec![Vec::new(); n_keys],
@@ -532,6 +747,8 @@ impl Partition {
             version: 0,
             generation: 0,
             max_timestamp: 0,
+            dense_direct,
+            dense_map: Vec::new(),
         }
     }
 
@@ -589,6 +806,21 @@ impl Partition {
         self.timestamp[row.0 as usize]
     }
 
+    /// Fast O(1) lookup for a 1-key `Nat` partition (3 instructions in `dense_direct` mode).
+    #[inline(always)]
+    pub fn lookup_nat(&self, key: u32) -> Option<RowId> {
+        if self.dense_direct {
+            let r = *self.dense_map.get(key as usize)?;
+            return (r != TOMBSTONE).then_some(RowId(r));
+        }
+        self.lookup_nat_cold(key)
+    }
+
+    fn lookup_nat_cold(&self, key: u32) -> Option<RowId> {
+        let hash = tir_adt::simd::hash_row(&[key]);
+        self.hash_index.find(hash, &[key], &self.key_cols)
+    }
+
     // Returns joinable column `col` (`0..n_keys` for keys, `n_keys` for output).
     #[inline]
     pub(crate) fn join_col(&self, col: usize) -> &[u32] {
@@ -617,28 +849,37 @@ impl Partition {
             .filter_map(|(i, &alive)| (alive != 0).then_some(RowId(i as u32)))
     }
 
-    /// Returns a previously cached [`DenseTrie`] matching `order`, if current.
+    /// Returns a previously cached [`DenseTrie`] whose column order starts with `order`, if current.
     pub fn get_trie(&self, order: &[usize]) -> Option<&DenseTrie> {
         self.tries
             .iter()
-            .find(|c| c.order == order && c.built_ver == self.version)
+            .find(|c| c.order.starts_with(order) && c.built_ver == self.version)
             .map(|c| &c.trie)
     }
 
-    /// Builds or incrementally merges a [`DenseTrie`] ordered by `order`.
+    /// Builds or incrementally merges a [`DenseTrie`] whose column order starts with `order`.
     pub fn ensure_trie(&mut self, order: &[usize]) -> &DenseTrie {
-        if let Some(pos) = self.tries.iter().position(|c| c.order == order) {
+        if let Some(pos) = self.tries.iter().position(|c| c.order.starts_with(order)) {
             if self.tries[pos].built_ver == self.version {
                 return &self.tries[pos].trie;
             }
-            let cols = ordered_cols(&self.key_cols, &self.out_col, Some(&self.row_ids), order);
+            let cached_order = &self.tries[pos].order;
+            let cols = ordered_cols(
+                &self.key_cols,
+                &self.out_col,
+                Some(&self.row_ids),
+                cached_order,
+            );
             let live = &self.live;
+            let has_dead = self.live_count < live.len();
             let entry = &mut self.tries[pos];
             if entry.built_gen == self.generation
                 && entry.built_len > 0
                 && entry.built_len <= live.len()
             {
-                entry.trie.merge(&cols, entry.built_len, |r| live[r] != 0);
+                entry
+                    .trie
+                    .merge_with_dead_hint(&cols, entry.built_len, has_dead, |r| live[r] != 0);
             } else {
                 entry.trie.rebuild(&cols, |r| live[r] != 0);
             }
@@ -751,7 +992,63 @@ impl Partition {
         self.delta_tries.clear();
     }
 
-    // Marks `row` dead, removes it from `hash_index`, and zeroes joinable cells so
+    // Materializes `hash_index` for all currently live rows and leaves dense-direct mode.
+    pub(crate) fn fallback_to_hash_index(&mut self) {
+        if !self.dense_direct {
+            return;
+        }
+        self.dense_direct = false;
+        self.dense_map.clear();
+        self.dense_map.shrink_to_fit();
+        if self.live_count == 0 {
+            return;
+        }
+        self.hash_index.ensure_capacity(self.live_count);
+        for r in 0..self.live.len() {
+            if self.live[r] != 0 {
+                let k = self.key_cols[0][r];
+                let h = tir_adt::simd::hash_row(&[k]);
+                self.row_hashes[r] = h;
+                let _ = self
+                    .hash_index
+                    .insert_or_find(h, RowId(r as u32), &self.key_cols);
+            }
+        }
+    }
+
+    // Appends a live row and records `dense_map[key] = row_num` in dense-direct mode (zero hashing).
+    #[inline]
+    pub(crate) fn push_dense_row(
+        &mut self,
+        key: u32,
+        out_val: Option<u32>,
+        payload: &[u32],
+        ts: u32,
+    ) -> RowId {
+        let row_num = self.live.len() as u32;
+        let ku = key as usize;
+        if ku >= self.dense_map.len() {
+            self.dense_map.resize(ku + 1, TOMBSTONE);
+        }
+        self.dense_map[ku] = row_num;
+        self.key_cols[0].push(key);
+        if let Some(v) = out_val {
+            self.out_col.push(v);
+        }
+        for (col, &p) in self.payload_cols.iter_mut().zip(payload.iter()) {
+            col.push(p);
+        }
+        self.timestamp.push(ts);
+        self.row_hashes.push(0);
+        self.row_ids.push(row_num);
+        self.live.push(1);
+        self.live_count += 1;
+        self.max_timestamp = self.max_timestamp.max(ts);
+        self.version = self.version.wrapping_add(1);
+        RowId(row_num)
+    }
+
+    // Marks `row` dead, removes it from `dense_map`/`hash_index`, and zeroes joinable cells so
     // `select_moved` never emits tombstoned rows (`uf[0] == 0` under min-root invariant).
     #[inline]
     pub(crate) fn kill_row(&mut self, row: RowId) {
@@ -759,7 +1056,14 @@ impl Partition {
         if self.live[r] != 0 {
             self.live[r] = 0;
             self.live_count -= 1;
-            self.hash_index.remove(self.row_hashes[r], row);
+            if self.dense_direct {
+                let ku = self.key_cols[0][r] as usize;
+                if ku < self.dense_map.len() {
+                    self.dense_map[ku] = TOMBSTONE;
+                }
+            } else {
+                self.hash_index.remove(self.row_hashes[r], row);
+            }
             for col in &mut self.key_cols {
                 col[r] = 0;
             }
@@ -787,6 +1091,50 @@ impl Partition {
         self.live.reserve(additional);
         self.hash_index
             .ensure_capacity(self.live_count + additional);
+    }
+
+    // Replaces an existing row's output/payload at the tail while updating its hash slot
+    // (or `dense_map` entry) in place without backward-shift removal + re-probing.
+    pub(crate) fn replace_row_out(
+        &mut self,
+        old_row: RowId,
+        keys: &[u32],
+        out_val: Option<u32>,
+        payload: &[u32],
+        hash: u32,
+        ts: u32,
+    ) -> RowId {
+        let old_r = old_row.0 as usize;
+        self.live[old_r] = 0;
+        for col in &mut self.key_cols {
+            col[old_r] = 0;
+        }
+        if self.schema.out_type.is_some() {
+            self.out_col[old_r] = 0;
+        }
+        let row_num = self.live.len() as u32;
+        let new_row = RowId(row_num);
+        for (col, &k) in self.key_cols.iter_mut().zip(keys.iter()) {
+            col.push(k);
+        }
+        if let Some(v) = out_val {
+            self.out_col.push(v);
+        }
+        for (col, &p) in self.payload_cols.iter_mut().zip(payload.iter()) {
+            col.push(p);
+        }
+        self.timestamp.push(ts);
+        self.row_hashes.push(hash);
+        self.row_ids.push(row_num);
+        self.live.push(1);
+        if self.dense_direct {
+            self.dense_map[keys[0] as usize] = row_num;
+        } else {
+            self.hash_index.replace_row(hash, old_row, new_row);
+        }
+        self.max_timestamp = self.max_timestamp.max(ts);
+        self.version = self.version.wrapping_add(1);
+        new_row
     }
 
     // Appends a live row at the tail and writes directly into a pre-probed empty hash slot.
@@ -822,38 +1170,6 @@ impl Partition {
         row_id
     }
 
-    // Appends a live row at the tail with monotonic timestamp `ts`.
-    #[inline]
-    pub(crate) fn push_row(
-        &mut self,
-        keys: &[u32],
-        out_val: Option<u32>,
-        payload: &[u32],
-        hash: u32,
-        ts: u32,
-    ) -> RowId {
-        let row_num = self.live.len() as u32;
-        let row_id = RowId(row_num);
-        for (col, &k) in self.key_cols.iter_mut().zip(keys.iter()) {
-            col.push(k);
-        }
-        if let Some(v) = out_val {
-            self.out_col.push(v);
-        }
-        for (col, &p) in self.payload_cols.iter_mut().zip(payload.iter()) {
-            col.push(p);
-        }
-        self.timestamp.push(ts);
-        self.row_hashes.push(hash);
-        self.row_ids.push(row_num);
-        self.live.push(1);
-        self.live_count += 1;
-        let _ = self.hash_index.insert_or_find(hash, row_id, &self.key_cols);
-        self.max_timestamp = self.max_timestamp.max(ts);
-        self.version = self.version.wrapping_add(1);
-        row_id
-    }
-
     fn compact_live_rows(&mut self) -> usize {
         let raw_len = self.live.len();
         let mut dst = 0usize;
@@ -874,6 +1190,9 @@ impl Partition {
                 self.timestamp[dst] = self.timestamp[src];
                 self.row_hashes[dst] = self.row_hashes[src];
                 self.live[dst] = 1;
+            }
+            if self.dense_direct {
+                self.dense_map[self.key_cols[0][dst] as usize] = dst as u32;
             }
             self.row_ids[dst] = dst as u32;
             dst += 1;
@@ -928,7 +1247,9 @@ impl Partition {
             return;
         }
         let dst = self.compact_live_rows();
-        self.hash_index.insert_unique_batch(&self.row_hashes, dst);
+        if !self.dense_direct {
+            self.hash_index.insert_unique_batch(&self.row_hashes, dst);
+        }
     }
 }
 
@@ -1006,13 +1327,16 @@ pub struct Table {
     pub(crate) refinements: RefinementGraph,
     pub(crate) partitions: Vec<Partition>,
     pub(crate) ints: Interner<i64>,
+    pub(crate) small_ints: Vec<u32>,
     pub(crate) strings: Interner<String>,
     pub(crate) bits: Interner<APInt>,
     pub(crate) models: Vec<SmtModel>,
     pub(crate) node_lists: ContainerInterner,
     pub(crate) node_options: ContainerInterner,
     pub(crate) scalar_options: ContainerInterner,
+    pub(crate) scalar_lists: ContainerInterner,
     pub(crate) externs: Vec<ExternFn>,
+    pub(crate) seqs: Vec<u32>,
     pub(crate) timestamp: u32,
 }
 
@@ -1047,14 +1371,124 @@ impl Table {
     }
 
     /// Returns partition `ctor`.
+    #[inline(always)]
     pub fn partition(&self, ctor: CtorId) -> Result<&Partition, Error> {
         self.partitions
             .get(ctor.0 as usize)
             .ok_or(Error::UnknownCtor(ctor))
     }
 
+    /// Returns partition `ctor` as `Option<&Partition>` without constructing an error.
+    #[inline(always)]
+    pub fn partition_ref(&self, ctor: CtorId) -> Option<&Partition> {
+        self.partitions.get(ctor.0 as usize)
+    }
+
+    /// Returns mutable partition `ctor` as `Option<&mut Partition>`.
+    #[inline(always)]
+    pub fn partition_mut(&mut self, ctor: CtorId) -> Option<&mut Partition> {
+        self.partitions.get_mut(ctor.0 as usize)
+    }
+
+    /// Pre-reserves storage for `additional` rows in partition `ctor` to avoid repeated resizes.
+    pub fn reserve_ctor(&mut self, ctor: CtorId, additional: usize) {
+        if let Some(part) = self.partitions.get_mut(ctor.0 as usize) {
+            if part.dense_direct {
+                for col in &mut part.key_cols {
+                    col.reserve(additional);
+                }
+                if part.schema.out_type.is_some() {
+                    part.out_col.reserve(additional);
+                }
+                for col in &mut part.payload_cols {
+                    col.reserve(additional);
+                }
+                part.timestamp.reserve(additional);
+                part.row_hashes.reserve(additional);
+                part.row_ids.reserve(additional);
+                part.live.reserve(additional);
+            } else {
+                part.reserve_additional(additional);
+            }
+        }
+    }
+
+    /// Appends a new constructor/relation partition and returns its [`CtorId`].
+    pub fn push_ctor(&mut self, schema: CtorSchema) -> CtorId {
+        let id = CtorId(self.partitions.len() as u32);
+        self.partitions.push(Partition::new(schema));
+        id
+    }
+
+    /// Appends a new constructor/relation partition sharing `schema` without cloning its metadata.
+    pub fn push_ctor_arc(&mut self, schema: std::sync::Arc<CtorSchema>) -> CtorId {
+        let id = CtorId(self.partitions.len() as u32);
+        self.partitions.push(Partition::new_arc(schema));
+        id
+    }
+
+    /// Updates payload column `col` at an already-resolved `row` in O(1) without key lookup.
+    #[inline]
+    pub fn set_payload_col_by_row(&mut self, ctor: CtorId, row: RowId, col: usize, value: u32) {
+        if let Some(part) = self.partitions.get_mut(ctor.0 as usize)
+            && let Some(pcol) = part.payload_cols.get_mut(col)
+        {
+            let r = row.0 as usize;
+            if let Some(slot) = pcol.get_mut(r)
+                && *slot != value
+            {
+                *slot = value;
+                part.version = part.version.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Truncates transient partitions back to `keep_len` and clears transient extern bindings.
+    pub fn truncate_ctors(&mut self, keep_len: usize) {
+        self.partitions.truncate(keep_len);
+        self.externs.clear();
+    }
+
+    /// Detaches and returns transient partitions `keep_len..` in O(1) without copying rows,
+    /// and clears transient extern bindings.
+    pub fn drain_ctors_from(&mut self, keep_len: usize) -> Vec<Partition> {
+        self.externs.clear();
+        self.partitions.drain(keep_len..).collect()
+    }
+
+    /// Replaces the bound host extern functions on this table.
+    pub fn set_externs(&mut self, externs: Vec<ExternFn>) {
+        self.externs = externs;
+    }
+
+    /// Truncates transient e-graph union-find entries back to `uf_len` and clears
+    /// transient refinements and SMT models while preserving base e-classes (e.g., types)
+    /// and all permanent relational partitions and interners.
+    pub fn truncate_egraph_state(&mut self, uf_len: usize) {
+        self.uf.truncate(uf_len);
+        self.refinements = RefinementGraph::default();
+        self.models.clear();
+    }
+
     /// Interns a signed 64-bit integer into this table's integer pool.
+    #[inline]
     pub fn intern_int(&mut self, value: i64) -> u32 {
+        const SMALL_LIMIT: usize = 4096;
+        if value >= 0 && (value as usize) < SMALL_LIMIT {
+            let idx = value as usize;
+            if let Some(&id) = self.small_ints.get(idx)
+                && id != u32::MAX
+            {
+                return id;
+            }
+            let id = self.ints.intern(value);
+            if idx >= self.small_ints.len() {
+                let new_len = (idx + 1).next_power_of_two().clamp(64, SMALL_LIMIT);
+                self.small_ints.resize(new_len, u32::MAX);
+            }
+            self.small_ints[idx] = id;
+            return id;
+        }
         self.ints.intern(value)
     }
 
@@ -1068,9 +1502,14 @@ impl Table {
         self.ints.lookup(&value)
     }
 
-    /// Interns a UTF-8 string into this table's string pool.
-    pub fn intern_string(&mut self, value: impl Into<String>) -> u32 {
-        self.strings.intern(value.into())
+    /// Interns a UTF-8 string into this table's string pool without allocating on cache hit.
+    #[inline]
+    pub fn intern_string(&mut self, value: impl AsRef<str>) -> u32 {
+        let s = value.as_ref();
+        if let Some(&id) = self.strings.index.get(s) {
+            return id;
+        }
+        self.strings.intern(s.to_owned())
     }
 
     /// Resolves an interned string ID back to `&str`.
@@ -1163,6 +1602,49 @@ impl Table {
         self.scalar_options.get(id).map(|s| s.first().copied())
     }
 
+    /// Interns a non-e-graph `List<u32>` value (untouched by union-find rebuilds).
+    pub fn intern_scalar_list(&mut self, elems: Vec<u32>) -> u32 {
+        self.scalar_lists.intern(elems)
+    }
+
+    /// Interns a non-e-graph `&[u32]` slice without heap allocation on cache hit.
+    pub fn intern_scalar_list_slice(&mut self, elems: &[u32]) -> u32 {
+        self.scalar_lists.intern_slice(elems)
+    }
+
+    /// Resolves a non-e-graph `List<u32>` ID back to its slice.
+    pub fn resolve_scalar_list(&self, id: u32) -> Option<&[u32]> {
+        self.scalar_lists.get(id)
+    }
+
+    /// Allocates and returns the next monotonic `u32` ID from sequence counter `seq`.
+    #[inline]
+    pub fn alloc_seq(&mut self, seq: u16) -> u32 {
+        let idx = seq as usize;
+        if idx >= self.seqs.len() {
+            self.seqs.resize(idx + 1, 0);
+        }
+        let id = self.seqs[idx];
+        self.seqs[idx] = id + 1;
+        id
+    }
+
+    /// Returns the next `u32` ID that sequence counter `seq` will allocate without advancing it.
+    #[inline]
+    pub fn seq_next(&self, seq: u16) -> u32 {
+        self.seqs.get(seq as usize).copied().unwrap_or(0)
+    }
+
+    /// Sets sequence counter `seq` to at least `next`.
+    #[inline]
+    pub fn set_seq(&mut self, seq: u16, next: u32) {
+        let idx = seq as usize;
+        if idx >= self.seqs.len() {
+            self.seqs.resize(idx + 1, 0);
+        }
+        self.seqs[idx] = next;
+    }
+
     /// Invokes a registered external host function.
     pub fn call_extern(&self, func: ExternId, args: &[u32]) -> Result<Option<u32>, Error> {
         let f = self
@@ -1212,13 +1694,16 @@ impl TableBuilder {
             refinements: RefinementGraph::default(),
             partitions: self.schemas.into_iter().map(Partition::new).collect(),
             ints: Interner::default(),
+            small_ints: Vec::new(),
             strings: Interner::default(),
             bits: Interner::default(),
             models: Vec::new(),
             node_lists: ContainerInterner::default(),
             node_options: ContainerInterner::default(),
             scalar_options: ContainerInterner::default(),
+            scalar_lists: ContainerInterner::default(),
             externs: self.externs,
+            seqs: Vec::new(),
             timestamp: 1,
         }
     }

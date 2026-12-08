@@ -6,6 +6,7 @@ pub type Int;
 pub type Bool;
 pub type State;
 pub type Any;
+pub type EClass;
 pub type Bits<w: Nat>;
 pub type Pass<T: Set>;
 
@@ -33,11 +34,26 @@ pub fn append<A: Set>(xs: List<A>, ys: List<A>) -> List<A> {
     }
 }
 
+pub enum Merge {
+    Old,
+    New,
+    AssertEq,
+    Min,
+    Max,
+    Sum,
+}
+
+pub let merge_policy<F: Type_1>(f: F, policy: Merge): Pass<()>;
+pub let alloc_seq<F: Type_1>(f: F, seq: Nat): Pass<()>;
 pub let saturate<R: Type_1>(rules: List<R>): Pass<()>;
 pub let run_once<R: Type_1>(rules: List<R>): Pass<()>;
 pub let repeat<T: Set>(count: Nat, body: Pass<T>): Pass<T>;
 pub let extract<T: Set>(root: T): Pass<T>;
 pub let refine<T: Set>(spec: T, refined: T): Prop;
+pub let delete<T: Type_1>(fact: T): Prop;
+pub let nat_to_int(n: Nat): Int;
+pub let int_to_nat(i: Int): Nat;
+pub let id_to_nat<T: Set>(x: T): Nat;
 
 // Rust-style operator traits resolved automatically by `graphlog-lang` on `+`, `-`, `*`, `/`,
 // `%`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`.
@@ -461,6 +477,32 @@ pub mod wcsp {
         equal: Option<E>,
         affinity: Option<A>,
         output: O,
+    ): Pass<()>;
+}
+
+// Sparse dual-simplex + Branch-and-Cut MILP optimization schedule operator.
+pub mod opt {
+    use std::{Nat, Pass};
+
+    pub enum VarKind {
+        Continuous,
+        Integer,
+        Binary,
+    }
+
+    pub enum Sense {
+        Le,
+        Eq,
+        Ge,
+    }
+
+    pub let solve_milp<V: Type_1, O: Type_1, R: Type_1, C: Type_1, S: Type_1>(
+        vars: V,
+        obj: O,
+        rows: R,
+        coeffs: C,
+        budget: Nat,
+        sol: S,
     ): Pass<()>;
 }
 

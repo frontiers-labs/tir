@@ -67,7 +67,7 @@ impl Type {
 ///
 /// Receives `(old_payload, new_payload, out_payload)` and returns `true` if
 /// `out_payload` differs from `old_payload`.
-pub type CustomMergeFn = Arc<dyn Fn(&[u32], &[u32], &mut [u32]) -> bool>;
+pub type CustomMergeFn = Arc<dyn Fn(&[u32], &[u32], &mut [u32]) -> bool + Send + Sync>;
 
 /// Merge policy for non-key payload columns on a `HashCons` key collision.
 #[derive(Clone, Default)]
@@ -83,6 +83,8 @@ pub enum MergePolicy {
     Min,
     /// Component-wise maximum (monotone lattice join).
     Max,
+    /// Component-wise sum (additive accumulation).
+    Sum,
     /// User-supplied merge function implementing `HashCons::merge`.
     Custom(CustomMergeFn),
 }
@@ -95,6 +97,7 @@ impl fmt::Debug for MergePolicy {
             Self::AssertEq => f.write_str("AssertEq"),
             Self::Min => f.write_str("Min"),
             Self::Max => f.write_str("Max"),
+            Self::Sum => f.write_str("Sum"),
             Self::Custom(_) => f.write_str("Custom(..)"),
         }
     }
@@ -132,6 +135,9 @@ pub struct CtorSchema {
     pub merge: MergePolicy,
     /// Extraction cost for this constructor (Graphlog `Interface::OpCost`, default 1).
     pub cost: u32,
+    /// Optional monotonic sequence ID on [`crate::Table`] used to allocate fresh `Type::Nat`
+    /// output IDs on key miss when `out` is omitted.
+    pub alloc_seq: Option<u16>,
 }
 
 impl CtorSchema {
@@ -147,6 +153,7 @@ impl CtorSchema {
             payload_types: Vec::new(),
             merge: MergePolicy::Old,
             cost: 1,
+            alloc_seq: None,
         }
     }
 
@@ -162,6 +169,7 @@ impl CtorSchema {
             payload_types: Vec::new(),
             merge: MergePolicy::Old,
             cost: 1,
+            alloc_seq: None,
         }
     }
 
@@ -177,6 +185,7 @@ impl CtorSchema {
             payload_types: Vec::new(),
             merge: MergePolicy::Old,
             cost: 1,
+            alloc_seq: None,
         }
     }
 
@@ -217,6 +226,12 @@ impl CtorSchema {
     /// Sets the extraction cost for this constructor.
     pub fn with_cost(mut self, cost: u32) -> Self {
         self.cost = cost;
+        self
+    }
+
+    /// Sets the table sequence counter used to allocate fresh `Type::Nat` outputs on key miss.
+    pub fn with_alloc_seq(mut self, seq: u16) -> Self {
+        self.alloc_seq = Some(seq);
         self
     }
 }

@@ -851,6 +851,12 @@ fn types_compatible(
     {
         return Ok(true);
     }
+    // `Bool` coerces to `Prop` (scalar comparison guards such as `a < b`).
+    if matches!(got.as_ref(), Value::Ind(g, _) if *g == sig.sym_bool)
+        && matches!(expected.as_ref(), Value::Sort(Sort::Prop))
+    {
+        return Ok(true);
+    }
     // `Any` accepts any computational value.
     if matches!(expected.as_ref(), Value::Ind(e, _) if sig.interner.resolve(*e) == "std::Any") {
         return Ok(true);

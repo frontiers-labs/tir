@@ -21,6 +21,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
+use tir_adt::FxBuildHasher;
+
 use crate::node::Table;
 use crate::ops::table as table_ops;
 use crate::types::{CtorId, Error, Type};
@@ -188,7 +190,7 @@ fn add_cost(a: i64, b: i64) -> i64 {
 struct IdInterner {
     ext: Vec<u32>,
     dense: Option<Vec<u32>>,
-    sparse: HashMap<u32, u32>,
+    sparse: HashMap<u32, u32, FxBuildHasher>,
 }
 
 impl IdInterner {
@@ -219,10 +221,11 @@ impl IdInterner {
             Self {
                 ext,
                 dense: Some(lut),
-                sparse: HashMap::new(),
+                sparse: HashMap::default(),
             }
         } else {
-            let mut map = HashMap::with_capacity(count.min(1024));
+            let mut map =
+                HashMap::with_capacity_and_hasher(count.min(1024), FxBuildHasher::default());
             for id in ids {
                 map.entry(id).or_insert_with(|| {
                     ext.push(id);
@@ -325,21 +328,101 @@ fn read_weighted_triple(table: &Table, ctor: CtorId) -> Result<Vec<(u32, u32, i6
     Ok(out)
 }
 
+fn for_each_binary_u32(
+    table: &Table,
+    ctor: CtorId,
+    mut f: impl FnMut(u32, u32),
+) -> Result<(), Error> {
+    let part = table.partition(ctor)?;
+    if part.key_cols.len() < 2 {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: 2,
+            got: part.key_cols.len(),
+        });
+    }
+    let c0 = &part.key_cols[0];
+    let c1 = &part.key_cols[1];
+    if part.live_count == part.live.len() {
+        for (&a, &b) in c0.iter().zip(c1.iter()) {
+            f(a, b);
+        }
+    } else {
+        for (r, &alive) in part.live.iter().enumerate() {
+            if alive != 0 {
+                f(c0[r], c1[r]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn for_each_weighted_triple(
+    table: &Table,
+    ctor: CtorId,
+    mut f: impl FnMut(u32, u32, i64),
+) -> Result<(), Error> {
+    let part = table.partition(ctor)?;
+    let (c0, c1, cost_col, cost_ty) = if part.key_cols.len() >= 3 {
+        (
+            &part.key_cols[0],
+            &part.key_cols[1],
+            &part.key_cols[2],
+            part.schema.key_types[2],
+        )
+    } else if part.key_cols.len() == 2 && part.schema.out_type.is_some() {
+        (
+            &part.key_cols[0],
+            &part.key_cols[1],
+            &part.out_col,
+            part.schema.out_type.expect("checked"),
+        )
+    } else {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: 3,
+            got: part.key_cols.len(),
+        });
+    };
+    let resolve_int = cost_ty == Type::Int;
+    if part.live_count == part.live.len() {
+        if resolve_int {
+            for r in 0..part.live.len() {
+                let cost = table.resolve_int(cost_col[r]).unwrap_or(cost_col[r] as i64);
+                f(c0[r], c1[r], cost);
+            }
+        } else {
+            for r in 0..part.live.len() {
+                f(c0[r], c1[r], cost_col[r] as i64);
+            }
+        }
+    } else {
+        for (r, &alive) in part.live.iter().enumerate() {
+            if alive != 0 {
+                let cost = if resolve_int {
+                    table.resolve_int(cost_col[r]).unwrap_or(cost_col[r] as i64)
+                } else {
+                    cost_col[r] as i64
+                };
+                f(c0[r], c1[r], cost);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ingest(table: &Table, spec: WcspSpec) -> Result<Option<Problem>, Error> {
     let explicit_doms = match spec.domain_ctor {
         Some(c) => read_weighted_triple(table, c)?,
         None => Vec::new(),
     };
-    let (var_classes, class_doms, forbids) = match spec.class_domain {
+    let (var_classes, class_doms, forbid_ctor) = match spec.class_domain {
         Some(cd) => (
             read_binary_u32(table, cd.var_class_ctor)?,
             read_weighted_triple(table, cd.class_domain_ctor)?,
-            match cd.forbid_ctor {
-                Some(fc) => read_binary_u32(table, fc)?,
-                None => Vec::new(),
-            },
+            cd.forbid_ctor,
         ),
-        None => (Vec::new(), Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), None),
     };
 
     if explicit_doms.is_empty() && var_classes.is_empty() {
@@ -356,51 +439,59 @@ fn ingest(table: &Table, spec: WcspSpec) -> Result<Option<Problem>, Error> {
         }));
     }
 
-    let conf_rows = read_binary_u32(table, spec.conflict_ctor)?;
-    let vconf_rows = read_binary_u32(table, spec.val_conflict_ctor)?;
-    let eq_rows = match spec.equal_ctor {
-        Some(c) => read_binary_u32(table, c)?,
-        None => Vec::new(),
-    };
-    let aff_rows = match spec.affinity_ctor {
-        Some(c) => read_weighted_triple(table, c)?,
-        None => Vec::new(),
-    };
-
+    let vconf_part = table.partition(spec.val_conflict_ctor)?;
+    if vconf_part.key_cols.len() < 2 {
+        return Err(Error::KeyArityMismatch {
+            ctor: vconf_part.schema.name.clone(),
+            expected: 2,
+            got: vconf_part.key_cols.len(),
+        });
+    }
     let var_interner = IdInterner::from_iter(
         explicit_doms
             .iter()
             .map(|&(v, _, _)| v)
             .chain(var_classes.iter().map(|&(v, _)| v)),
     );
+    let vc0 = &vconf_part.key_cols[0];
+    let vc1 = &vconf_part.key_cols[1];
+    let vc_live = &vconf_part.live;
     let val_interner = IdInterner::from_iter(
         explicit_doms
             .iter()
             .map(|&(_, val, _)| val)
             .chain(class_doms.iter().map(|&(_, val, _)| val))
-            .chain(vconf_rows.iter().flat_map(|&(a, b)| [a, b])),
+            .chain(
+                vc_live
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &a)| a != 0)
+                    .flat_map(|(r, _)| [vc0[r], vc1[r]]),
+            ),
     );
 
     let n_orig_vars = var_interner.ext.len();
     let n_orig_vals = val_interner.ext.len();
 
-    let var_dom = build_var_domains(
+    let mut var_dom = build_var_domains(
+        table,
         n_orig_vars,
+        n_orig_vals,
         &var_interner,
         &val_interner,
         &var_classes,
         &class_doms,
-        &forbids,
+        forbid_ctor,
         &explicit_doms,
-    );
+    )?;
 
     let mut val_conflicts: Vec<Vec<u32>> = vec![Vec::new(); n_orig_vals];
-    for &(a, b) in &vconf_rows {
+    for_each_binary_u32(table, spec.val_conflict_ctor, |a, b| {
         if let (Some(ia), Some(ib)) = (val_interner.get(a), val_interner.get(b)) {
             val_conflicts[ia].push(ib as u32);
             val_conflicts[ib].push(ia as u32);
         }
-    }
+    })?;
     for vc in &mut val_conflicts {
         vc.sort_unstable();
         vc.dedup();
@@ -412,56 +503,77 @@ fn ingest(table: &Table, spec: WcspSpec) -> Result<Option<Problem>, Error> {
         .map(|(v, vc)| vc.len() == 1 && vc[0] == v as u32)
         .collect();
 
-    let Some((var_group, mut orig_dom)) =
-        collapse_equalities(n_orig_vars, &var_interner, &eq_rows, &var_dom)
+    let Some((var_group, mut orig_dom)) = collapse_equalities(
+        table,
+        n_orig_vars,
+        &var_interner,
+        spec.equal_ctor,
+        &mut var_dom,
+    )?
     else {
         return Ok(None);
     };
     let n_groups = orig_dom.len();
 
     let mut conflict_adj: Vec<Vec<u32>> = vec![Vec::new(); n_groups];
-    for &(a, b) in &conf_rows {
+    let mut unsat = false;
+    for_each_binary_u32(table, spec.conflict_ctor, |a, b| {
+        if unsat {
+            return;
+        }
         if let (Some(ia), Some(ib)) = (var_interner.get(a), var_interner.get(b)) {
             let (ga, gb) = (var_group[ia], var_group[ib]);
             if ga == gb {
                 orig_dom[ga].retain(|&(v, _)| val_conflicts[v as usize].binary_search(&v).is_err());
                 if orig_dom[ga].is_empty() {
-                    return Ok(None);
+                    unsat = true;
                 }
             } else {
                 conflict_adj[ga].push(gb as u32);
                 conflict_adj[gb].push(ga as u32);
             }
         }
+    })?;
+    if unsat {
+        return Ok(None);
     }
     for adj in &mut conflict_adj {
-        adj.sort_unstable();
-        adj.dedup();
+        if adj.len() > 1 && !adj.windows(2).all(|w| w[0] < w[1]) {
+            adj.sort_unstable();
+            adj.dedup();
+        }
     }
 
     let mut affinity_adj: Vec<Vec<(u32, i64)>> = vec![Vec::new(); n_groups];
-    for &(a, b, w) in &aff_rows {
-        if w > 0
-            && let (Some(ia), Some(ib)) = (var_interner.get(a), var_interner.get(b))
-        {
-            let (ga, gb) = (var_group[ia], var_group[ib]);
-            if ga != gb {
-                affinity_adj[ga].push((gb as u32, w));
-                affinity_adj[gb].push((ga as u32, w));
+    if let Some(aff_ctor) = spec.affinity_ctor {
+        for_each_weighted_triple(table, aff_ctor, |a, b, w| {
+            if w > 0
+                && let (Some(ia), Some(ib)) = (var_interner.get(a), var_interner.get(b))
+            {
+                let (ga, gb) = (var_group[ia], var_group[ib]);
+                if ga != gb {
+                    affinity_adj[ga].push((gb as u32, w));
+                    affinity_adj[gb].push((ga as u32, w));
+                }
             }
-        }
+        })?;
     }
     for adj in &mut affinity_adj {
+        if adj.len() <= 1 {
+            continue;
+        }
         adj.sort_unstable_by_key(|&(g, _)| g);
-        let mut merged: Vec<(u32, i64)> = Vec::with_capacity(adj.len());
-        for &(g, w) in adj.iter() {
-            if let Some(last) = merged.last_mut().filter(|l| l.0 == g) {
-                last.1 = last.1.saturating_add(w);
+        let mut write = 0usize;
+        for read in 0..adj.len() {
+            let (g, w) = adj[read];
+            if write > 0 && adj[write - 1].0 == g {
+                adj[write - 1].1 = adj[write - 1].1.saturating_add(w);
             } else {
-                merged.push((g, w));
+                adj[write] = (g, w);
+                write += 1;
             }
         }
-        *adj = merged;
+        adj.truncate(write);
     }
 
     Ok(Some(Problem {
@@ -477,39 +589,61 @@ fn ingest(table: &Table, spec: WcspSpec) -> Result<Option<Problem>, Error> {
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_var_domains(
+    table: &Table,
     n_orig_vars: usize,
+    n_orig_vals: usize,
     var_interner: &IdInterner,
     val_interner: &IdInterner,
     var_classes: &[(u32, u32)],
     class_doms: &[(u32, u32, i64)],
-    forbids: &[(u32, u32)],
+    forbid_ctor: Option<CtorId>,
     explicit_doms: &[(u32, u32, i64)],
-) -> Vec<DomEntries> {
+) -> Result<Vec<DomEntries>, Error> {
     let mut var_dom: Vec<DomEntries> = vec![Vec::new(); n_orig_vars];
+    let mut needs_sort = vec![false; n_orig_vars];
     if !var_classes.is_empty() {
-        let mut class_map: HashMap<u32, DomEntries> = HashMap::new();
+        let mut class_map: HashMap<u32, DomEntries, FxBuildHasher> = HashMap::default();
         for &(cls, val, cost) in class_doms {
             if let Some(vi) = val_interner.get(val) {
                 class_map.entry(cls).or_default().push((vi as u32, cost));
             }
         }
-        let mut forbid_by_var: Vec<Vec<u32>> = vec![Vec::new(); n_orig_vars];
-        for &(var, val) in forbids {
-            if let (Some(u), Some(vi)) = (var_interner.get(var), val_interner.get(val)) {
-                forbid_by_var[u].push(vi as u32);
+        for entries in class_map.values_mut() {
+            entries.sort_unstable();
+            entries.dedup_by_key(|e| e.0);
+        }
+        let has_forbids =
+            forbid_ctor.is_some_and(|fc| table.partition(fc).is_ok_and(|p| p.live_count > 0));
+        let forbid_masks: Vec<ValMask> = if has_forbids {
+            let mut masks = vec![ValMask::zeros(n_orig_vals); n_orig_vars];
+            if let Some(fc) = forbid_ctor {
+                for_each_binary_u32(table, fc, |var, val| {
+                    if let (Some(u), Some(vi)) = (var_interner.get(var), val_interner.get(val)) {
+                        masks[u].set(vi);
+                    }
+                })?;
             }
-        }
-        for fl in &mut forbid_by_var {
-            fl.sort_unstable();
-            fl.dedup();
-        }
+            masks
+        } else {
+            Vec::new()
+        };
         for &(var, cls) in var_classes {
             if let (Some(u), Some(entries)) = (var_interner.get(var), class_map.get(&cls)) {
-                let fl = &forbid_by_var[u];
-                for &(vi, cost) in entries {
-                    if fl.binary_search(&vi).is_err() {
-                        var_dom[u].push((vi, cost));
+                let dst = &mut var_dom[u];
+                if !dst.is_empty() {
+                    needs_sort[u] = true;
+                }
+                if !has_forbids || forbid_masks[u].is_empty() {
+                    dst.extend_from_slice(entries);
+                } else {
+                    let fm = &forbid_masks[u];
+                    dst.reserve(entries.len());
+                    for &(vi, cost) in entries {
+                        if !fm.has(vi as usize) {
+                            dst.push((vi, cost));
+                        }
                     }
                 }
             }
@@ -518,28 +652,36 @@ fn build_var_domains(
     for &(var, val, cost) in explicit_doms {
         if let (Some(u), Some(vi)) = (var_interner.get(var), val_interner.get(val)) {
             var_dom[u].push((vi as u32, cost));
+            needs_sort[u] = true;
         }
     }
-    for d in &mut var_dom {
-        d.sort_unstable();
-        d.dedup_by_key(|e| e.0);
+    for (u, d) in var_dom.iter_mut().enumerate() {
+        if needs_sort[u] {
+            d.sort_unstable();
+            d.dedup_by_key(|e| e.0);
+        }
     }
-    var_dom
+    Ok(var_dom)
 }
 
+type CollapsedVars = (Vec<usize>, Vec<DomEntries>);
+
 fn collapse_equalities(
+    table: &Table,
     n_orig_vars: usize,
     var_interner: &IdInterner,
-    eq_rows: &[(u32, u32)],
-    var_dom: &[DomEntries],
-) -> Option<(Vec<usize>, Vec<DomEntries>)> {
+    equal_ctor: Option<CtorId>,
+    var_dom: &mut [DomEntries],
+) -> Result<Option<CollapsedVars>, Error> {
     let mut uf: Vec<usize> = (0..n_orig_vars).collect();
-    for &(a, b) in eq_rows {
-        if let (Some(ia), Some(ib)) = (var_interner.get(a), var_interner.get(b)) {
-            let ra = uf_find(&mut uf, ia);
-            let rb = uf_find(&mut uf, ib);
-            uf[ra.max(rb)] = ra.min(rb);
-        }
+    if let Some(ec) = equal_ctor {
+        for_each_binary_u32(table, ec, |a, b| {
+            if let (Some(ia), Some(ib)) = (var_interner.get(a), var_interner.get(b)) {
+                let ra = uf_find(&mut uf, ia);
+                let rb = uf_find(&mut uf, ib);
+                uf[ra.max(rb)] = ra.min(rb);
+            }
+        })?;
     }
     let mut root_to_group = vec![UNMAPPED; n_orig_vars];
     let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -560,13 +702,17 @@ fn collapse_equalities(
 
     let mut orig_dom: Vec<DomEntries> = Vec::with_capacity(groups.len());
     for members in &groups {
-        let d = intersect_domains(members, var_dom);
+        let d = if members.len() == 1 {
+            std::mem::take(&mut var_dom[members[0]])
+        } else {
+            intersect_domains(members, var_dom)
+        };
         if d.is_empty() {
-            return None;
+            return Ok(None);
         }
         orig_dom.push(d);
     }
-    Some((var_group, orig_dom))
+    Ok(Some((var_group, orig_dom)))
 }
 
 #[inline]
@@ -729,6 +875,19 @@ impl ValMask {
     }
 
     #[inline]
+    fn and_count_ones(&self, other: &ValMask) -> usize {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => (*a & *b).count_ones() as usize,
+            (Self::Wide(a), Self::Wide(b)) => a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x & y).count_ones() as usize)
+                .sum(),
+            _ => unreachable!("mismatched ValMask widths"),
+        }
+    }
+
+    #[inline]
     fn for_each_bit(&self, mut f: impl FnMut(usize)) {
         match self {
             Self::Small(m) => {
@@ -862,6 +1021,7 @@ struct NodeMeta {
     min_reg: i64,
     min_free: i64,
     has_free: bool,
+    has_pref: bool,
     color_thresh: u32,
 }
 
@@ -882,9 +1042,11 @@ struct CompSolver {
     deg: Vec<u32>,
     conf_deg: Vec<u32>,
     mat_deg: Vec<u32>,
-    // O(1) Chaitin-Briggs colorable stacks + lazy min-heap for potential spills.
+    // O(1) Chaitin-Briggs colorable stacks (indifferent before preferred so preferred nodes
+    // color first on back-substitution) + lazy min-heap for potential spills.
     q_color_port: Vec<usize>,
     q_color_val: Vec<usize>,
+    q_color_pref: Vec<usize>,
     rn_heap: BinaryHeap<RnEntry>,
     rn_ver: Vec<u32>,
     q_unit: Vec<usize>,
@@ -936,6 +1098,12 @@ fn solve_all_components(prob: &Problem) -> Option<Vec<usize>> {
                     bfs_q.push(wi);
                 }
             }
+        }
+        if comp.len() == 1 {
+            let g = comp[0];
+            let best = prob.orig_dom[g].iter().min_by_key(|&&(v, c)| (c, v))?;
+            global_assign[g] = best.0 as usize;
+            continue;
         }
         comp.sort_unstable();
 
@@ -1108,6 +1276,7 @@ fn build_comp_solver(
                 min_reg: INF,
                 min_free: INF,
                 has_free: false,
+                has_pref: false,
                 color_thresh: 0,
             };
             n_nodes
@@ -1121,6 +1290,7 @@ fn build_comp_solver(
         mat_deg: vec![0u32; n_nodes],
         q_color_port: Vec::with_capacity(n_nodes),
         q_color_val: Vec::with_capacity(n_nodes),
+        q_color_pref: Vec::with_capacity(n_nodes),
         rn_heap: BinaryHeap::with_capacity(n_nodes),
         rn_ver: vec![0u32; n_nodes],
         q_unit,
@@ -1159,6 +1329,7 @@ impl CompSolver {
         }
         let has_free = self.dom[u].intersects(&self.conflict_free_mask);
         let mut min_reg = INF;
+        let mut min2_reg = INF;
         let mut min_free = INF;
         let mut n_reg = 0u32;
         let mut all_self_only = true;
@@ -1167,11 +1338,17 @@ impl CompSolver {
             if self.conflict_free_mask.has(v) {
                 min_free = min_free.min(c);
             } else {
-                min_reg = min_reg.min(c);
+                if c < min_reg {
+                    min2_reg = min_reg;
+                    min_reg = c;
+                } else if c < min2_reg {
+                    min2_reg = c;
+                }
                 n_reg += 1;
                 all_self_only &= self.self_only_conflict[v];
             }
         });
+        let has_pref = n_reg > 1 && min2_reg > min_reg;
         // Safe colorability threshold: every non-aliasing neighbor eliminates at most 1 value;
         // with register aliasing, each neighbor eliminates at most `max_alias_span` values.
         let color_thresh = if all_self_only {
@@ -1183,6 +1360,7 @@ impl CompSolver {
             min_reg,
             min_free,
             has_free,
+            has_pref,
             color_thresh,
         };
         if self.mat_deg[u] != 0 {
@@ -1190,7 +1368,9 @@ impl CompSolver {
         }
         let cdeg = self.conf_deg[u];
         if cdeg < color_thresh {
-            if has_free {
+            if has_pref {
+                self.q_color_pref.push(u);
+            } else if has_free {
                 self.q_color_val.push(u);
             } else {
                 self.q_color_port.push(u);
@@ -1211,6 +1391,12 @@ impl CompSolver {
             }
         }
         while let Some(u) = self.q_color_val.pop() {
+            if self.alive[u] && self.mat_deg[u] == 0 && self.conf_deg[u] < self.meta[u].color_thresh
+            {
+                return Some(u);
+            }
+        }
+        while let Some(u) = self.q_color_pref.pop() {
             if self.alive[u] && self.mat_deg[u] == 0 && self.conf_deg[u] < self.meta[u].color_thresh
             {
                 return Some(u);
@@ -1267,7 +1453,9 @@ impl CompSolver {
         }
         let m = self.meta[u];
         if self.mat_deg[u] == 0 && m.color_thresh > 0 && self.conf_deg[u] + 1 == m.color_thresh {
-            if m.has_free {
+            if m.has_pref {
+                self.q_color_pref.push(u);
+            } else if m.has_free {
                 self.q_color_val.push(u);
             } else {
                 self.q_color_port.push(u);
@@ -1390,20 +1578,23 @@ impl CompSolver {
         }
         for idx in 0..self.inc_buf.len() {
             let eid = self.inc_buf[idx];
-            let e = self.edges[eid].clone();
-            let w = e.other(u);
+            let (e_u, has_conflict, affinity, w) = {
+                let e = &self.edges[eid];
+                (e.u, e.has_conflict, e.affinity, e.other(u))
+            };
             self.remove_edge(eid);
+            let mat = self.edges[eid].matrix.take();
             if !self.alive[w] {
                 continue;
             }
-            if e.has_conflict {
+            if has_conflict {
                 self.dom[w].andnot_assign(&self.val_conflicts[val]);
             }
-            if e.affinity > 0 && self.dom[w].has(val) {
-                self.costs[w][val] = self.costs[w][val].saturating_sub(e.affinity);
+            if affinity > 0 && self.dom[w].has(val) {
+                self.costs[w][val] = self.costs[w][val].saturating_sub(affinity);
             }
-            if let Some(ref mat) = e.matrix {
-                let swap = u != e.u;
+            if let Some(ref mat) = mat {
+                let swap = u != e_u;
                 let mut to_clear = Vec::new();
                 self.dom[w].for_each_bit(|vw| {
                     let mc = mat.cost_oriented(swap, val, vw);
@@ -1429,13 +1620,55 @@ impl CompSolver {
         let Some(eid) = self.active_edges_of(u).next() else {
             return true;
         };
-        let edge = self.edges[eid].clone();
-        let w = edge.other(u);
+        let w = self.edges[eid].other(u);
         self.alive[u] = false;
         self.remove_edge(eid);
+        let edge = CompEdge {
+            u: self.edges[eid].u,
+            v: self.edges[eid].v,
+            has_conflict: self.edges[eid].has_conflict,
+            affinity: self.edges[eid].affinity,
+            matrix: self.edges[eid].matrix.take(),
+            alive: false,
+        };
 
         let u_dom = std::mem::replace(&mut self.dom[u], ValMask::zeros(self.n_vals));
         let u_costs = std::mem::take(&mut self.costs[u]);
+
+        if edge.matrix.is_none() && edge.affinity == 0 {
+            let mut c0 = INF;
+            u_dom.for_each_bit(|vu| {
+                let c = u_costs[vu];
+                if c < c0 {
+                    c0 = c;
+                }
+            });
+            if c0 < INF {
+                let mut min_mask = ValMask::zeros(self.n_vals);
+                u_dom.for_each_bit(|vu| {
+                    if u_costs[vu] == c0 {
+                        min_mask.set(vu);
+                    }
+                });
+                let m_cnt = min_mask.count_ones();
+                let mut k1 = 0usize;
+                if edge.has_conflict {
+                    self.dom[w].for_each_bit(|vw| {
+                        k1 = k1.max(self.val_conflicts[vw].and_count_ones(&min_mask));
+                    });
+                }
+                if k1 < m_cnt {
+                    self.elims.push(Elim::R1 {
+                        u,
+                        w,
+                        edge,
+                        u_dom,
+                        u_costs,
+                    });
+                    return true;
+                }
+            }
+        }
 
         let (min1, min2) = top2_in_mask(&u_dom, &u_costs);
 
@@ -1509,24 +1742,150 @@ impl CompSolver {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn r2_cell_best(
+        &self,
+        u: usize,
+        u_dom: &ValMask,
+        u_costs: &[i64],
+        top3: &[(usize, i64); 3],
+        u_sorted: &[(i64, usize)],
+        e1: &CompEdge,
+        e2: &CompEdge,
+        fast_non_mat: bool,
+        pure_conflict_no_aff: bool,
+        c1_mask: Option<&ValMask>,
+        v1: usize,
+        v2: usize,
+    ) -> i64 {
+        if fast_non_mat
+            && (!e1.has_conflict || self.self_only_conflict[v1])
+            && (!e2.has_conflict || self.self_only_conflict[v2])
+        {
+            return r2_fast_best(u_dom, u_costs, top3, e1, e2, v1, v2);
+        }
+        if pure_conflict_no_aff {
+            let c2_mask = e2.has_conflict.then_some(&self.val_conflicts[v2]);
+            for &(cu, vu) in u_sorted {
+                if !c1_mask.is_some_and(|m| m.has(vu)) && !c2_mask.is_some_and(|m| m.has(vu)) {
+                    return cu;
+                }
+            }
+            return INF;
+        }
+        let mut b = INF;
+        u_dom.for_each_bit(|vu| {
+            let c1 = e1.pair_cost(u, vu, v1, &self.val_conflicts);
+            if c1 >= INF {
+                return;
+            }
+            let c2 = e2.pair_cost(u, vu, v2, &self.val_conflicts);
+            if c2 >= INF {
+                return;
+            }
+            let tot = add_cost(u_costs[vu], add_cost(c1, c2));
+            if tot < b {
+                b = tot;
+            }
+        });
+        b
+    }
+
+    fn try_reduce_r2_const(
+        &mut self,
+        u: usize,
+        w1: usize,
+        w2: usize,
+        eid1: usize,
+        eid2: usize,
+    ) -> bool {
+        let mut c0 = INF;
+        self.dom[u].for_each_bit(|vu| {
+            let c = self.costs[u][vu];
+            if c < c0 {
+                c0 = c;
+            }
+        });
+        if c0 >= INF {
+            return false;
+        }
+        let mut min_mask = ValMask::zeros(self.n_vals);
+        self.dom[u].for_each_bit(|vu| {
+            if self.costs[u][vu] == c0 {
+                min_mask.set(vu);
+            }
+        });
+        let m_cnt = min_mask.count_ones();
+        let mut k1 = 0usize;
+        if self.edges[eid1].has_conflict {
+            self.dom[w1].for_each_bit(|v1| {
+                k1 = k1.max(self.val_conflicts[v1].and_count_ones(&min_mask));
+            });
+        }
+        let mut k2 = 0usize;
+        if self.edges[eid2].has_conflict && k1 < m_cnt {
+            self.dom[w2].for_each_bit(|v2| {
+                k2 = k2.max(self.val_conflicts[v2].and_count_ones(&min_mask));
+            });
+        }
+        if k1 + k2 >= m_cnt {
+            return false;
+        }
+        self.alive[u] = false;
+        self.remove_edge(eid1);
+        self.remove_edge(eid2);
+        let e1 = CompEdge {
+            u: self.edges[eid1].u,
+            v: self.edges[eid1].v,
+            has_conflict: self.edges[eid1].has_conflict,
+            affinity: 0,
+            matrix: None,
+            alive: false,
+        };
+        let e2 = CompEdge {
+            u: self.edges[eid2].u,
+            v: self.edges[eid2].v,
+            has_conflict: self.edges[eid2].has_conflict,
+            affinity: 0,
+            matrix: None,
+            alive: false,
+        };
+        let u_dom = std::mem::replace(&mut self.dom[u], ValMask::zeros(self.n_vals));
+        let u_costs = std::mem::take(&mut self.costs[u]);
+        self.elims.push(Elim::R2 {
+            u,
+            w1,
+            w2,
+            e1,
+            e2,
+            u_dom,
+            u_costs,
+        });
+        true
+    }
+
     fn reduce_r2(&mut self, u: usize) -> bool {
-        let (eid1, eid2) = {
+        let (mut eid1, mut eid2) = {
             let mut it = self.active_edges_of(u);
             let (Some(a), Some(b)) = (it.next(), it.next()) else {
                 return true;
             };
             (a, b)
         };
-        let e1 = self.edges[eid1].clone();
-        let e2 = self.edges[eid2].clone();
-        let mut w1 = e1.other(u);
-        let mut w2 = e2.other(u);
-        let (e1, e2) = if w1 < w2 {
-            (e1, e2)
-        } else {
+        let mut w1 = self.edges[eid1].other(u);
+        let mut w2 = self.edges[eid2].other(u);
+        if w1 > w2 {
             std::mem::swap(&mut w1, &mut w2);
-            (e2, e1)
-        };
+            std::mem::swap(&mut eid1, &mut eid2);
+        }
+
+        let pure_conflict_no_aff = self.edges[eid1].matrix.is_none()
+            && self.edges[eid2].matrix.is_none()
+            && self.edges[eid1].affinity == 0
+            && self.edges[eid2].affinity == 0;
+        if pure_conflict_no_aff && self.try_reduce_r2_const(u, w1, w2, eid1, eid2) {
+            return true;
+        }
 
         let d1 = self.dom[w1].count_ones();
         let d2 = self.dom[w2].count_ones();
@@ -1537,6 +1896,22 @@ impl CompSolver {
         self.alive[u] = false;
         self.remove_edge(eid1);
         self.remove_edge(eid2);
+        let e1 = CompEdge {
+            u: self.edges[eid1].u,
+            v: self.edges[eid1].v,
+            has_conflict: self.edges[eid1].has_conflict,
+            affinity: self.edges[eid1].affinity,
+            matrix: self.edges[eid1].matrix.take(),
+            alive: false,
+        };
+        let e2 = CompEdge {
+            u: self.edges[eid2].u,
+            v: self.edges[eid2].v,
+            has_conflict: self.edges[eid2].has_conflict,
+            affinity: self.edges[eid2].affinity,
+            matrix: self.edges[eid2].matrix.take(),
+            alive: false,
+        };
 
         let u_dom = std::mem::replace(&mut self.dom[u], ValMask::zeros(self.n_vals));
         let u_costs = std::mem::take(&mut self.costs[u]);
@@ -1552,44 +1927,66 @@ impl CompSolver {
         } else {
             [(usize::MAX, INF); 3]
         };
+        let u_sorted: Vec<(i64, usize)> = if pure_conflict_no_aff {
+            let mut v = Vec::new();
+            u_dom.for_each_bit(|vu| v.push((u_costs[vu], vu)));
+            v.sort_unstable();
+            v
+        } else {
+            Vec::new()
+        };
 
         let mut data = vec![INF; d1 * d2];
         let mut row_ok = vec![false; d1];
         let mut col_ok = vec![false; d2];
+        let mut all_const: Option<i64> = None;
+        let mut is_const = true;
 
         for (i, &v1_u32) in vals1.iter().enumerate() {
             let v1 = v1_u32 as usize;
+            let c1_mask = e1.has_conflict.then_some(&self.val_conflicts[v1]);
             for (j, &v2_u32) in vals2.iter().enumerate() {
                 let v2 = v2_u32 as usize;
-                let best = if fast_non_mat
-                    && (!e1.has_conflict || self.self_only_conflict[v1])
-                    && (!e2.has_conflict || self.self_only_conflict[v2])
-                {
-                    r2_fast_best(&u_dom, &u_costs, &top3, &e1, &e2, v1, v2)
-                } else {
-                    let mut b = INF;
-                    u_dom.for_each_bit(|vu| {
-                        let c1 = e1.pair_cost(u, vu, v1, &self.val_conflicts);
-                        if c1 >= INF {
-                            return;
-                        }
-                        let c2 = e2.pair_cost(u, vu, v2, &self.val_conflicts);
-                        if c2 >= INF {
-                            return;
-                        }
-                        let tot = add_cost(u_costs[vu], add_cost(c1, c2));
-                        if tot < b {
-                            b = tot;
-                        }
-                    });
-                    b
-                };
+                let best = self.r2_cell_best(
+                    u,
+                    &u_dom,
+                    &u_costs,
+                    &top3,
+                    &u_sorted,
+                    &e1,
+                    &e2,
+                    fast_non_mat,
+                    pure_conflict_no_aff,
+                    c1_mask,
+                    v1,
+                    v2,
+                );
                 if best < INF {
                     data[i * d2 + j] = best;
                     row_ok[i] = true;
                     col_ok[j] = true;
+                    match all_const {
+                        None => all_const = Some(best),
+                        Some(prev) if prev != best => is_const = false,
+                        _ => {}
+                    }
+                } else {
+                    is_const = false;
                 }
             }
+        }
+
+        if is_const && all_const.is_some() {
+            self.elims.push(Elim::R2 {
+                u,
+                w1,
+                w2,
+                e1,
+                e2,
+                u_dom,
+                u_costs,
+            });
+            return true;
         }
 
         let existing_eid = self
@@ -1747,7 +2144,7 @@ impl CompSolver {
     }
 
     fn pick_hard_var(&self, active_nodes: &[usize]) -> Option<usize> {
-        let mut best: Option<((usize, u32), usize)> = None;
+        let mut best: Option<((usize, i64, u32), usize)> = None;
         for &u in active_nodes {
             if self.assigned[u].is_some() {
                 continue;
@@ -1756,7 +2153,19 @@ impl CompSolver {
             if cnt <= 1 {
                 return Some(u);
             }
-            let key = (cnt, u32::MAX - self.deg[u]);
+            let mut min1 = INF;
+            let mut min2 = INF;
+            self.dom[u].for_each_bit(|v| {
+                let c = self.costs[u][v];
+                if c < min1 {
+                    min2 = min1;
+                    min1 = c;
+                } else if c < min2 {
+                    min2 = c;
+                }
+            });
+            let regret = min2.saturating_sub(min1);
+            let key = (cnt, -regret, u32::MAX - self.deg[u]);
             if best.is_none_or(|(bk, _)| key < bk) {
                 best = Some((key, u));
             }
@@ -1864,6 +2273,7 @@ impl CompSolver {
 
     fn back_substitute(&mut self) -> bool {
         let mut used = ValMask::zeros(self.n_vals);
+        let mut aff_saved = vec![0i64; self.n_vals];
         while let Some(elim) = self.elims.pop() {
             match elim {
                 Elim::R1 {
@@ -1930,28 +2340,44 @@ impl CompSolver {
                     u_costs,
                 } => {
                     used.clear_all();
-                    for &(w, has_conf, _) in &neighbors {
-                        if has_conf && let Some(vw) = self.assigned[w] {
-                            used.or_assign(&self.val_conflicts[vw]);
+                    let mut aff_total = 0i64;
+                    for &(w, has_conf, aff) in &neighbors {
+                        if let Some(vw) = self.assigned[w] {
+                            if has_conf {
+                                used.or_assign(&self.val_conflicts[vw]);
+                            }
+                            if aff > 0 {
+                                aff_total = add_cost(aff_total, aff);
+                                aff_saved[vw] = add_cost(aff_saved[vw], aff);
+                            }
                         }
                     }
                     u_dom.andnot_assign(&used);
                     let mut best: Option<(i64, usize)> = None;
-                    u_dom.for_each_bit(|vu| {
-                        let mut tot = u_costs[vu];
+                    if aff_total == 0 {
+                        u_dom.for_each_bit(|vu| {
+                            let cand = (u_costs[vu], vu);
+                            if best.is_none_or(|b| cand < b) {
+                                best = Some(cand);
+                            }
+                        });
+                    } else {
+                        u_dom.for_each_bit(|vu| {
+                            let tot =
+                                add_cost(u_costs[vu], aff_total.saturating_sub(aff_saved[vu]));
+                            let cand = (tot, vu);
+                            if best.is_none_or(|b| cand < b) {
+                                best = Some(cand);
+                            }
+                        });
                         for &(w, _, aff) in &neighbors {
                             if aff > 0
                                 && let Some(vw) = self.assigned[w]
-                                && vw != vu
                             {
-                                tot = add_cost(tot, aff);
+                                aff_saved[vw] = 0;
                             }
                         }
-                        let cand = (tot, vu);
-                        if best.is_none_or(|b| cand < b) {
-                            best = Some(cand);
-                        }
-                    });
+                    }
                     let Some((_, chosen)) = best else {
                         return false;
                     };
@@ -2054,6 +2480,21 @@ fn refine_one_opt(prob: &Problem, assigned: &mut [usize]) {
         }
     }
     let mut used = ValMask::zeros(n_vals);
+    let mut aff_saved = vec![0i64; n_vals];
+
+    let min_dom_cost: Vec<i64> = prob
+        .orig_dom
+        .iter()
+        .map(|d| d.iter().map(|&(_, c)| c).min().unwrap_or(INF))
+        .collect();
+    let mut cur_base_cost: Vec<i64> = (0..prob.orig_dom.len())
+        .map(|g| {
+            let cur = assigned[g] as u32;
+            prob.orig_dom[g]
+                .binary_search_by_key(&cur, |&(v, _)| v)
+                .map_or(INF, |i| prob.orig_dom[g][i].1)
+        })
+        .collect();
 
     for _ in 0..2 {
         let mut improved = false;
@@ -2061,29 +2502,46 @@ fn refine_one_opt(prob: &Problem, assigned: &mut [usize]) {
             if prob.orig_dom[g].len() <= 1 {
                 continue;
             }
+            let aff_adj = &prob.affinity_adj[g];
+            if aff_adj.is_empty() && cur_base_cost[g] <= min_dom_cost[g] {
+                continue;
+            }
             used.clear_all();
             for &w in &prob.conflict_adj[g] {
                 used.or_assign(&val_masks[assigned[w as usize]]);
             }
+            let mut aff_total = 0i64;
+            if !aff_adj.is_empty() {
+                for &(w, weight) in aff_adj {
+                    let vw = assigned[w as usize];
+                    aff_total = aff_total.saturating_add(weight);
+                    aff_saved[vw] = aff_saved[vw].saturating_add(weight);
+                }
+            }
             let cur = assigned[g];
-            let mut best = (i64::MAX, cur);
+            let mut best = (i64::MAX, cur, cur_base_cost[g]);
             for &(cand_u32, base) in &prob.orig_dom[g] {
                 let cand = cand_u32 as usize;
                 if used.has(cand) {
                     continue;
                 }
-                let mut tot = base;
-                for &(w, weight) in &prob.affinity_adj[g] {
-                    if assigned[w as usize] != cand {
-                        tot = tot.saturating_add(weight);
-                    }
+                let tot = if aff_adj.is_empty() {
+                    base
+                } else {
+                    base.saturating_add(aff_total - aff_saved[cand])
+                };
+                if (tot, cand) < (best.0, best.1) {
+                    best = (tot, cand, base);
                 }
-                if (tot, cand) < best {
-                    best = (tot, cand);
+            }
+            if !aff_adj.is_empty() {
+                for &(w, _) in aff_adj {
+                    aff_saved[assigned[w as usize]] = 0;
                 }
             }
             if best.1 != cur {
                 assigned[g] = best.1;
+                cur_base_cost[g] = best.2;
                 improved = true;
             }
         }

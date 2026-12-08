@@ -1420,6 +1420,51 @@ fn materialize_pair_slice(
     if pairs.is_empty() {
         return Ok(false);
     }
+    let idx = ctor.0 as usize;
+    if idx < table.partitions.len() {
+        let part = &mut table.partitions[idx];
+        if part.live_count == 0
+            && !part.dense_direct
+            && part.key_cols.len() == 2
+            && part.schema.out_type.is_none()
+            && part.payload_cols.is_empty()
+            && part.schema.commutative.is_none()
+        {
+            let len = pairs.len();
+            let ts = table.timestamp;
+            part.key_cols[0].reserve(len);
+            part.key_cols[1].reserve(len);
+            for &(a, b) in pairs {
+                part.key_cols[0].push(a);
+                part.key_cols[1].push(b);
+            }
+            let start = part.live.len() as u32;
+            part.live.resize(part.live.len() + len, 1);
+            part.row_ids.extend(start..start + len as u32);
+            part.timestamp.resize(part.timestamp.len() + len, ts);
+            part.live_count = len;
+            part.max_timestamp = part.max_timestamp.max(ts);
+            part.version = part.version.wrapping_add(1);
+            let mut hashes = vec![0u32; len];
+            let k0 = &part.key_cols[0][start as usize..];
+            let k1 = &part.key_cols[1][start as usize..];
+            tir_adt::simd::hash_rows(&[k0, k1], &mut hashes);
+            if start == 0 {
+                part.hash_index.insert_unique_batch(&hashes, len);
+            } else {
+                part.hash_index.ensure_capacity(len);
+                for (i, &h) in hashes.iter().enumerate() {
+                    let row = crate::RowId(start + i as u32);
+                    let _ = part.hash_index.insert_or_find(h, row, &part.key_cols);
+                }
+            }
+            if !table.refinements.is_empty() {
+                table.refinements.dirty = true;
+            }
+            return Ok(true);
+        }
+    }
+    table.reserve_ctor(ctor, pairs.len());
     let (col0, col1): (Vec<u32>, Vec<u32>) = pairs.iter().copied().unzip();
     materialize_binary_pairs(table, ctor, &col0, &col1)
 }
@@ -1487,9 +1532,15 @@ pub fn compute_interval_overlap(
     let mut point_hits: Vec<(u32, u32)> = Vec::new();
     let mut active: Vec<(u32, u32)> = Vec::new();
 
+    let mut single_scope = true;
+    let mut scope_count = 0usize;
     let mut i = 0usize;
     let mut p_cursor = 0usize;
     while i < intervals.len() {
+        scope_count += 1;
+        if scope_count > 1 {
+            single_scope = false;
+        }
         let scope = intervals[i].0;
         let scope_start = i;
         while i < intervals.len() && intervals[i].0 == scope {
@@ -1536,8 +1587,31 @@ pub fn compute_interval_overlap(
         }
     }
 
-    interval_pairs.sort_unstable();
-    interval_pairs.dedup();
+    // Check if any interval ID appeared more than once in the input; if every interval ID
+    // is unique across all scopes, each overlapping pair `(min, max)` was emitted once.
+    let all_ids_unique = if single_scope && intervals.len() <= 1 {
+        true
+    } else {
+        let max_id = intervals.iter().map(|x| x.3).max().unwrap_or(0) as usize;
+        if max_id < 65_536 || max_id <= intervals.len().saturating_mul(4) {
+            let mut seen = vec![false; max_id + 1];
+            let mut unique = true;
+            for &(_, _, _, id) in &intervals {
+                if seen[id as usize] {
+                    unique = false;
+                    break;
+                }
+                seen[id as usize] = true;
+            }
+            unique
+        } else {
+            false
+        }
+    };
+    if !all_ids_unique {
+        interval_pairs.sort_unstable();
+        interval_pairs.dedup();
+    }
     point_hits.sort_unstable();
     point_hits.dedup();
 

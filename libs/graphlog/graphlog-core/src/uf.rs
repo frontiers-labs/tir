@@ -54,6 +54,14 @@ impl UnionFind {
         id
     }
 
+    /// Truncates the union-find back to `len` e-classes (safe when no union merged an ID `< len`).
+    pub fn truncate(&mut self, len: usize) {
+        self.parent.truncate(len);
+        self.prev_flat.truncate(len);
+        self.displaced.clear();
+        self.dirty = false;
+    }
+
     /// Finds the canonical root of `x` without mutating `parent`.
     #[inline]
     pub fn find(&self, mut x: u32) -> u32 {

@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use graphlog_core::{
     ClassDomainSpec, ConstVal, CtorDecl, CtorId, ExternDecl, ExternId, MergeKind, PointMatch,
-    SmtBudget, SmtExpect, SmtOpKind, SmtSchema, TableDecl, TableId, Type, Variance,
+    ScalarArithOp, ScalarCmpOp, SmtBudget, SmtExpect, SmtOpKind, SmtSchema, TableDecl, TableId,
+    Type, Variance,
 };
 
 use crate::check::Signature;
@@ -75,6 +76,17 @@ pub enum RawGuard {
         /// Key terms.
         keys: Vec<RawTerm>,
     },
+    /// Scalar ordering comparison `lhs <op> rhs`.
+    ScalarCmp {
+        /// Comparison operator.
+        op: ScalarCmpOp,
+        /// `true` for interned `Int`, `false` for raw `Nat`.
+        is_int: bool,
+        /// Left-hand term.
+        lhs: RawTerm,
+        /// Right-hand term.
+        rhs: RawTerm,
+    },
 }
 
 /// RHS action inside a relational rule.
@@ -119,6 +131,24 @@ pub enum RawAction {
     /// Post-construction guard evaluated inside an action sequence (e.g. an SMT check
     /// over a freshly hash-consed semantic formula).
     Guard(RawGuard),
+    /// Scalar arithmetic operation binding result to `bind`.
+    ScalarArith {
+        /// Arithmetic operator.
+        op: ScalarArithOp,
+        /// `true` for interned `Int`, `false` for raw `Nat`.
+        is_int: bool,
+        /// Operand terms.
+        args: Vec<RawTerm>,
+        /// Destination variable ID.
+        bind: u32,
+    },
+    /// Remove live row matching `keys` from `ctor`.
+    Delete {
+        /// Target partition.
+        ctor: CtorId,
+        /// Key terms.
+        keys: Vec<RawTerm>,
+    },
 }
 
 /// One unoptimized relational rewrite/inference rule.
@@ -222,8 +252,8 @@ pub enum RawSchedule {
         table: TableId,
         /// Binary edge relation `(u, v)`.
         edge_ctor: CtorId,
-        /// Schedule register carrying entry root node.
-        root_reg: u32,
+        /// Schedule term carrying entry root node.
+        root: graphlog_core::VmTerm,
         /// Optional output `(node, idom)`.
         idom_ctor: Option<CtorId>,
         /// Optional output `(node, frontier)`.
@@ -295,6 +325,23 @@ pub enum RawSchedule {
         /// Output relation `(var, assigned_val)` or function `sol(var) -> val`.
         output_ctor: CtorId,
     },
+    /// Sparse dual-simplex + Branch-and-Cut MILP solver (`std::opt::solve_milp`).
+    SolveMilp {
+        /// Target table.
+        table: TableId,
+        /// Variable relation `(var_id, lb: Int, ub: Int, kind: VarKind)`.
+        var_ctor: CtorId,
+        /// Objective relation `(var_id, coeff: Int)` or 1-key function.
+        obj_ctor: CtorId,
+        /// Row relation `(row_id, sense: Sense, rhs: Int)`.
+        row_ctor: CtorId,
+        /// Coefficient relation `(row_id, var_id, coeff: Int)` or 2-key function.
+        coeff_ctor: CtorId,
+        /// Branch-and-bound node budget (`0` = default).
+        node_budget: u32,
+        /// Output relation `(var_id, val: Int)` or 1-key `Int` function.
+        output_ctor: CtorId,
+    },
 }
 
 /// Output of lowering a checked Graphlog pass before Oatlog optimization.
@@ -330,8 +377,10 @@ struct LowerCtx<'a> {
     ctor_by_name: HashMap<String, CtorId>,
     // Maps Graphlog `let addi` symbol -> (CtorId, Option<ExternId>, op_name)
     op_by_sym: HashMap<Sym, OpEntry>,
-    // Maps bodyless Prop relation symbol -> CtorId
+    // Maps bodyless Prop relation or scalar function symbol -> CtorId
     rel_by_sym: HashMap<Sym, CtorId>,
+    // Maps bodyless scalar-returning function symbol -> (CtorId, out_type)
+    func_by_sym: HashMap<Sym, (CtorId, Type)>,
     // Maps enum variant `(enum_sym, ctor_sym)` -> CtorId
     enum_ctor_map: HashMap<(Sym, Sym), CtorId>,
     // Maps tuple projection index `idx` -> `tuple::proj_{idx}` CtorId
@@ -367,6 +416,7 @@ impl<'a> LowerCtx<'a> {
             ctor_by_name: HashMap::new(),
             op_by_sym: HashMap::new(),
             rel_by_sym: HashMap::new(),
+            func_by_sym: HashMap::new(),
             enum_ctor_map: HashMap::new(),
             proj_ctor_map: HashMap::new(),
             externs: Vec::new(),
@@ -462,8 +512,12 @@ impl<'a> LowerCtx<'a> {
                 }
                 Decl::Axiom(sym, ty) => {
                     let name = self.sig.interner.resolve(*sym);
-                    if !name.starts_with("std::") && self.is_prop_axiom(ty) {
-                        self.register_relation(*sym, ty);
+                    if !name.starts_with("std::") {
+                        if self.is_prop_axiom(ty) {
+                            self.register_relation(*sym, ty);
+                        } else if let Some(out_ty) = self.scalar_func_ret_type(ty) {
+                            self.register_scalar_func(*sym, ty, out_ty);
+                        }
                     }
                 }
                 _ => {}
@@ -496,6 +550,81 @@ impl<'a> LowerCtx<'a> {
         matches!(cur, Term::Sort(crate::core::Sort::Prop))
     }
 
+    fn scalar_func_ret_type(&self, ty: &Term) -> Option<Type> {
+        let mut cur = ty;
+        let mut has_pi = false;
+        while let Term::Pi(_, _, cod) = cur {
+            has_pi = true;
+            cur = cod;
+        }
+        if !has_pi {
+            return None;
+        }
+        match cur {
+            Term::Ind(s, _) => match self.sig.interner.resolve(*s) {
+                "std::Int" => Some(Type::Int),
+                "std::Nat" => Some(Type::Nat),
+                "std::Bool" => Some(Type::Bool),
+                "std::String" => Some(Type::String),
+                "std::Bits" => Some(Type::Bits),
+                "std::EClass" => Some(Type::Node),
+                name if !name.starts_with("std::")
+                    && (self.sig.opaque_types.contains_key(s)
+                        || self.is_unit_enum(*s)
+                        || (self.sig.records.contains_key(s)
+                            && !self.sig.hash_cons.contains_key(s)
+                            && self.has_emit_rust(*s))) =>
+                {
+                    Some(Type::Nat)
+                }
+                name if !name.starts_with("std::")
+                    && self.sig.inds.contains_key(s)
+                    && !self.is_unit_enum(*s) =>
+                {
+                    Some(Type::Node)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn register_scalar_func(&mut self, sym: Sym, ty: &Term, out_ty: Type) {
+        let name = self.sig.interner.resolve(sym).to_owned();
+        let mut key_types = Vec::new();
+        let mut cur = ty;
+        while let Term::Pi(param_sym, dom, cod) = cur {
+            let is_ty_param = match dom.as_ref() {
+                Term::Sort(_) => true,
+                Term::Ind(s, _)
+                    if Some(*s) == self.sig.sym_type
+                        || self.sig.interner.resolve(*s) == "std::Nat" =>
+                {
+                    term_mentions_var(cod, *param_sym)
+                }
+                _ => false,
+            };
+            if !is_ty_param {
+                key_types.push(self.term_to_col_type(dom));
+            }
+            cur = cod;
+        }
+        let n = key_types.len();
+        let ctor = self.add_ctor(CtorDecl {
+            name,
+            key_types,
+            key_variance: vec![Variance::Invariant; n],
+            commutative: None,
+            out_type: Some(out_ty),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 1,
+            alloc_seq: None,
+        });
+        self.rel_by_sym.insert(sym, ctor);
+        self.func_by_sym.insert(sym, (ctor, out_ty));
+    }
+
     fn register_relation(&mut self, sym: Sym, ty: &Term) {
         let name = self.sig.interner.resolve(sym).to_owned();
         let mut key_types = Vec::new();
@@ -526,6 +655,7 @@ impl<'a> LowerCtx<'a> {
             payload_types: Vec::new(),
             merge: MergeKind::Old,
             cost: 1,
+            alloc_seq: None,
         });
         self.rel_by_sym.insert(sym, ctor);
     }
@@ -633,6 +763,7 @@ impl<'a> LowerCtx<'a> {
             payload_types: Vec::new(),
             merge: MergeKind::Old,
             cost,
+            alloc_seq: None,
         });
 
         if name == "builtin.constant" || name == "const" || name == "constant" {
@@ -747,6 +878,7 @@ impl<'a> LowerCtx<'a> {
                 "std::Bool" => Type::Bool,
                 "std::String" => Type::String,
                 "std::Bits" => Type::Bits,
+                "std::EClass" => Type::Node,
                 "std::smt::Model" => Type::Model,
                 _ if self.sig.opaque_types.contains_key(s)
                     || self.is_unit_enum(*s)
@@ -790,6 +922,7 @@ impl<'a> LowerCtx<'a> {
             payload_types: Vec::new(),
             merge: MergeKind::Old,
             cost: 1,
+            alloc_seq: None,
         });
         self.enum_ctor_map.insert((enum_sym, ctor_sym), id);
         id
@@ -808,6 +941,7 @@ impl<'a> LowerCtx<'a> {
             payload_types: Vec::new(),
             merge: MergeKind::Old,
             cost: 0,
+            alloc_seq: None,
         });
         self.proj_ctor_map.insert(idx, id);
         id
@@ -884,6 +1018,45 @@ impl<'a> LowerCtx<'a> {
                     return Err(Error("unsupported schedule call target".into()));
                 };
                 match self.sig.interner.resolve(*hsym) {
+                    "std::merge_policy" if args.len() >= 2 => {
+                        let n = args.len();
+                        let ctor = self.resolve_rel_arg(args[n - 2], "merge_policy target")?;
+                        let policy = self.resolve_enum_arg(
+                            args[n - 1],
+                            "std::Merge",
+                            &[
+                                ("Old", MergeKind::Old),
+                                ("New", MergeKind::New),
+                                ("AssertEq", MergeKind::AssertEq),
+                                ("Min", MergeKind::Min),
+                                ("Max", MergeKind::Max),
+                                ("Sum", MergeKind::Sum),
+                            ],
+                            "merge_policy requires a `std::Merge` variant",
+                        )?;
+                        if let Some(cd) = self.ctors.get_mut(ctor.0 as usize) {
+                            cd.merge = policy;
+                        }
+                        Ok(())
+                    }
+                    "std::alloc_seq" if args.len() >= 2 => {
+                        let n = args.len();
+                        let ctor = self.resolve_rel_arg(args[n - 2], "alloc_seq target")?;
+                        let seq = match args[n - 1] {
+                            Term::Lit(Lit::Int(v)) if *v >= 0 && *v <= i64::from(u16::MAX) => {
+                                *v as u16
+                            }
+                            _ => {
+                                return Err(Error(
+                                    "alloc_seq requires a non-negative Nat sequence ID".into(),
+                                ));
+                            }
+                        };
+                        if let Some(cd) = self.ctors.get_mut(ctor.0 as usize) {
+                            cd.alloc_seq = Some(seq);
+                        }
+                        Ok(())
+                    }
                     "std::saturate" => {
                         let list_arg = args
                             .last()
@@ -891,7 +1064,7 @@ impl<'a> LowerCtx<'a> {
                         let rs_idx = self.lower_ruleset_list("saturate", list_arg)?;
                         out.push(RawSchedule::Saturate {
                             ruleset: rs_idx,
-                            max_iters: 32,
+                            max_iters: 1024,
                         });
                         Ok(())
                     }
@@ -1006,9 +1179,14 @@ impl<'a> LowerCtx<'a> {
                     "std::graph::dom_tree" if args.len() >= 5 => {
                         let n = args.len();
                         let edge_ctor = self.resolve_rel_arg(args[n - 5], "dom_tree edges")?;
-                        let root_reg = match args[n - 4] {
-                            Term::Var(v) => arg_regs.get(v).copied().unwrap_or(0),
-                            _ => 0,
+                        let root = match args[n - 4] {
+                            Term::Var(v) => {
+                                graphlog_core::VmTerm::Reg(arg_regs.get(v).copied().unwrap_or(0))
+                            }
+                            Term::Lit(Lit::Int(v)) => graphlog_core::VmTerm::Const(ConstVal::Raw(
+                                u32::try_from(*v).unwrap_or(0),
+                            )),
+                            _ => graphlog_core::VmTerm::Reg(0),
                         };
                         let idom_ctor = self.resolve_opt_rel_arg(args[n - 3], "dom_tree idom")?;
                         let df_ctor = self.resolve_opt_rel_arg(args[n - 2], "dom_tree df")?;
@@ -1016,7 +1194,7 @@ impl<'a> LowerCtx<'a> {
                         out.push(RawSchedule::ComputeDomTree {
                             table: TableId(0),
                             edge_ctor,
-                            root_reg,
+                            root,
                             idom_ctor,
                             df_ctor,
                             euler_ctor,
@@ -1113,8 +1291,65 @@ impl<'a> LowerCtx<'a> {
                         });
                         Ok(())
                     }
-                    other => Err(Error(format!("unsupported schedule operation `{other}`"))),
+                    "std::opt::solve_milp" if args.len() >= 6 => {
+                        let n = args.len();
+                        let var_ctor = self.resolve_rel_arg(args[n - 6], "opt::solve_milp vars")?;
+                        let obj_ctor = self.resolve_rel_arg(args[n - 5], "opt::solve_milp obj")?;
+                        let row_ctor = self.resolve_rel_arg(args[n - 4], "opt::solve_milp rows")?;
+                        let coeff_ctor =
+                            self.resolve_rel_arg(args[n - 3], "opt::solve_milp coeffs")?;
+                        let node_budget = match args[n - 2] {
+                            Term::Lit(Lit::Int(v)) => u32::try_from(*v).unwrap_or(0),
+                            _ => 0,
+                        };
+                        let output_ctor =
+                            self.resolve_rel_arg(args[n - 1], "opt::solve_milp sol")?;
+                        out.push(RawSchedule::SolveMilp {
+                            table: TableId(0),
+                            var_ctor,
+                            obj_ctor,
+                            row_ctor,
+                            coeff_ctor,
+                            node_budget,
+                            output_ctor,
+                        });
+                        Ok(())
+                    }
+                    other => {
+                        let helper_body = self.sig.decl_order.iter().find_map(|d| match d {
+                            Decl::Def(s, _, b) if *s == *hsym => Some(b.clone()),
+                            _ => None,
+                        });
+                        if let Some(body) = helper_body {
+                            let inner = match &body {
+                                Term::Lam(_, _, b)
+                                    if args.len() == 1
+                                        && matches!(args[0], Term::Lit(Lit::Unit)) =>
+                                {
+                                    b.as_ref()
+                                }
+                                _ if args.is_empty() => &body,
+                                _ => {
+                                    return Err(Error(format!(
+                                        "unsupported schedule operation `{other}`"
+                                    )));
+                                }
+                            };
+                            return self.lower_schedule_term(inner, arg_regs, out);
+                        }
+                        Err(Error(format!("unsupported schedule operation `{other}`")))
+                    }
                 }
+            }
+            Term::Global(hsym) => {
+                let helper_body = self.sig.decl_order.iter().find_map(|d| match d {
+                    Decl::Def(s, _, b) if *s == *hsym => Some(b.clone()),
+                    _ => None,
+                });
+                if let Some(body) = helper_body {
+                    return self.lower_schedule_term(&body, arg_regs, out);
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -1218,7 +1453,11 @@ impl<'a> LowerCtx<'a> {
                         .as_deref()
                         .is_some_and(|t| matches!(t, Term::Sort(_)));
                     if !is_sort_param {
-                        env.insert(*x, RuleBinding::Var(next_var));
+                        let col_ty = ty_opt
+                            .as_deref()
+                            .map(|t| self.term_to_col_type(t))
+                            .unwrap_or(Type::Node);
+                        env.insert(*x, RuleBinding::Var(next_var, col_ty));
                         next_var += 1;
                     }
                     cur = inner;
@@ -1487,15 +1726,94 @@ impl<'a> LowerCtx<'a> {
                 )))
             }
             Term::Prim(crate::core::PrimOp::Neq, args) if args.len() == 2 => {
-                let va = self.flatten_lhs(&args[0], env, next_var, atoms)?;
-                let vb = self.flatten_lhs(&args[1], env, next_var, atoms)?;
+                let is_int = self.infer_scalar_is_int(&args[0], env)
+                    || self.infer_scalar_is_int(&args[1], env);
+                let col_ty = if is_int { Type::Int } else { Type::Nat };
+                let va = self.flatten_lhs_typed(&args[0], col_ty, env, next_var, atoms)?;
+                let vb = self.flatten_lhs_typed(&args[1], col_ty, env, next_var, atoms)?;
                 guards.push(RawGuard::Neq(va, vb));
                 Ok(())
             }
+            Term::Prim(
+                op @ (crate::core::PrimOp::Lt
+                | crate::core::PrimOp::Le
+                | crate::core::PrimOp::Gt
+                | crate::core::PrimOp::Ge),
+                args,
+            ) if args.len() == 2 => {
+                let cmp_op = match op {
+                    crate::core::PrimOp::Lt => ScalarCmpOp::Lt,
+                    crate::core::PrimOp::Le => ScalarCmpOp::Le,
+                    crate::core::PrimOp::Gt => ScalarCmpOp::Gt,
+                    crate::core::PrimOp::Ge => ScalarCmpOp::Ge,
+                    _ => unreachable!(),
+                };
+                let is_int = self.infer_scalar_is_int(&args[0], env)
+                    || self.infer_scalar_is_int(&args[1], env);
+                let col_ty = if is_int { Type::Int } else { Type::Nat };
+                let has_arith = term_has_scalar_arith(&args[0]) || term_has_scalar_arith(&args[1]);
+                if has_arith {
+                    let va =
+                        self.flatten_rhs_typed(&args[0], col_ty, env, next_var, pre_actions)?;
+                    let vb =
+                        self.flatten_rhs_typed(&args[1], col_ty, env, next_var, pre_actions)?;
+                    pre_actions.push(RawAction::Guard(RawGuard::ScalarCmp {
+                        op: cmp_op,
+                        is_int,
+                        lhs: va,
+                        rhs: vb,
+                    }));
+                } else {
+                    let va = self.flatten_lhs_typed(&args[0], col_ty, env, next_var, atoms)?;
+                    let vb = self.flatten_lhs_typed(&args[1], col_ty, env, next_var, atoms)?;
+                    guards.push(RawGuard::ScalarCmp {
+                        op: cmp_op,
+                        is_int,
+                        lhs: va,
+                        rhs: vb,
+                    });
+                }
+                Ok(())
+            }
             Term::Eq(a, b) => {
-                let va = self.flatten_lhs(a, env, next_var, atoms)?;
-                let vb = self.flatten_lhs(b, env, next_var, atoms)?;
-                guards.push(RawGuard::Eq(va, vb));
+                if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(a) {
+                    let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let mut cols = Vec::with_capacity(val_args.len() + 1);
+                    for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
+                        cols.push(self.flatten_lhs_typed(arg, ty, env, next_var, atoms)?);
+                    }
+                    let vb = self.flatten_lhs_typed(b, out_ty, env, next_var, atoms)?;
+                    cols.push(vb);
+                    atoms.push(RawAtom { ctor: f_ctor, cols });
+                    return Ok(());
+                }
+                if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(b) {
+                    let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let mut cols = Vec::with_capacity(val_args.len() + 1);
+                    for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
+                        cols.push(self.flatten_lhs_typed(arg, ty, env, next_var, atoms)?);
+                    }
+                    let va = self.flatten_lhs_typed(a, out_ty, env, next_var, atoms)?;
+                    cols.push(va);
+                    atoms.push(RawAtom { ctor: f_ctor, cols });
+                    return Ok(());
+                }
+                if term_has_scalar_arith(a) || term_has_scalar_arith(b) {
+                    let is_int =
+                        self.infer_scalar_is_int(a, env) || self.infer_scalar_is_int(b, env);
+                    let col_ty = if is_int { Type::Int } else { Type::Nat };
+                    let va = self.flatten_rhs_typed(a, col_ty, env, next_var, pre_actions)?;
+                    let vb = self.flatten_rhs_typed(b, col_ty, env, next_var, pre_actions)?;
+                    pre_actions.push(RawAction::Guard(RawGuard::Eq(va, vb)));
+                } else {
+                    let va = self.flatten_lhs(a, env, next_var, atoms)?;
+                    let vb = self.flatten_lhs(b, env, next_var, atoms)?;
+                    guards.push(RawGuard::Eq(va, vb));
+                }
                 Ok(())
             }
             Term::App(_, _) => {
@@ -1557,7 +1875,29 @@ impl<'a> LowerCtx<'a> {
         actions: &mut Vec<RawAction>,
     ) -> Result<(), Error> {
         match prop {
+            Term::Prim(crate::core::PrimOp::And, args) if args.len() == 2 => {
+                self.lower_prop_rhs(&args[0], env, next_var, actions)?;
+                self.lower_prop_rhs(&args[1], env, next_var, actions)
+            }
             Term::Eq(a, b) => {
+                if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(a) {
+                    let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let mut keys = Vec::with_capacity(val_args.len());
+                    for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
+                        keys.push(self.flatten_rhs_typed(arg, ty, env, next_var, actions)?);
+                    }
+                    let vb = self.flatten_rhs_typed(b, out_ty, env, next_var, actions)?;
+                    actions.push(RawAction::Insert {
+                        ctor: f_ctor,
+                        keys,
+                        out: Some(vb),
+                        payload: Vec::new(),
+                        bind_out: None,
+                    });
+                    return Ok(());
+                }
                 let va = self.flatten_rhs(a, env, next_var, actions)?;
                 let vb = self.flatten_rhs(b, env, next_var, actions)?;
                 actions.push(RawAction::Union { lhs: va, rhs: vb });
@@ -1574,6 +1914,33 @@ impl<'a> LowerCtx<'a> {
                     actions.push(RawAction::Refine {
                         spec: s,
                         refined: r,
+                    });
+                    return Ok(());
+                }
+                if self.sig.interner.resolve(*hsym) == "std::delete" && !args.is_empty() {
+                    let target = args[args.len() - 1];
+                    let (thead, targs) = peel_app(target);
+                    let Term::Global(tsym) = thead else {
+                        return Err(Error(
+                            "delete requires a relation or function application".into(),
+                        ));
+                    };
+                    let Some(&rel_ctor) = self.rel_by_sym.get(tsym) else {
+                        return Err(Error(format!(
+                            "unknown relation `{}` in delete",
+                            self.sig.interner.resolve(*tsym)
+                        )));
+                    };
+                    let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
+                    let arity = key_types.len();
+                    let val_args = &targs[targs.len().saturating_sub(arity)..];
+                    let mut keys = Vec::with_capacity(val_args.len());
+                    for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                        keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
+                    }
+                    actions.push(RawAction::Delete {
+                        ctor: rel_ctor,
+                        keys,
                     });
                     return Ok(());
                 }
@@ -1612,7 +1979,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<RawTerm, Error> {
         match term {
             Term::Var(s) => match env.get(s) {
-                Some(RuleBinding::Var(v)) => Ok(RawTerm::Var(*v)),
+                Some(RuleBinding::Var(v, _)) => Ok(RawTerm::Var(*v)),
                 Some(RuleBinding::InlineTerm(inlined)) => {
                     let cloned = inlined.clone();
                     self.flatten_lhs(&cloned, env, next_var, atoms)
@@ -1696,6 +2063,20 @@ impl<'a> LowerCtx<'a> {
                     if let Some(sem_kind) = sem_op_of_name(self.sig.interner.resolve(*op_sym)) {
                         return self.flatten_sem_lhs(sem_kind, &args, env, next_var, atoms);
                     }
+                    if let Some((f_ctor, _)) = self.func_by_sym.get(op_sym).copied() {
+                        let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
+                        let arity = key_types.len();
+                        let val_args = &args[args.len().saturating_sub(arity)..];
+                        let mut cols = Vec::with_capacity(val_args.len() + 1);
+                        for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                            cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
+                        }
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        cols.push(RawTerm::Var(out_v));
+                        atoms.push(RawAtom { ctor: f_ctor, cols });
+                        return Ok(RawTerm::Var(out_v));
+                    }
                     if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
                         let n_skip = args.len().saturating_sub(entry.n_keys);
                         let mut op_args = &args[n_skip..];
@@ -1727,6 +2108,9 @@ impl<'a> LowerCtx<'a> {
                 *next_var += 1;
                 Ok(RawTerm::Var(v))
             }
+            Term::Prim(op, _) => Err(Error(format!(
+                "scalar operator `{op:?}` cannot appear inside a pattern atom argument; bind a variable and equate it separately"
+            ))),
             _ => {
                 let v = *next_var;
                 *next_var += 1;
@@ -1744,7 +2128,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<RawTerm, Error> {
         match term {
             Term::Var(s) => match env.get(s) {
-                Some(RuleBinding::Var(v)) => Ok(RawTerm::Var(*v)),
+                Some(RuleBinding::Var(v, _)) => Ok(RawTerm::Var(*v)),
                 Some(RuleBinding::InlineTerm(inlined)) => {
                     let cloned = inlined.clone();
                     self.flatten_rhs(&cloned, env, next_var, actions)
@@ -1754,6 +2138,11 @@ impl<'a> LowerCtx<'a> {
                     self.sig.interner.resolve(*s)
                 ))),
             },
+            Term::Prim(op, args) => {
+                let is_int = args.iter().any(|a| self.infer_scalar_is_int(a, env))
+                    || args.iter().all(|a| matches!(a, Term::Lit(Lit::Int(_))));
+                self.flatten_scalar_arith_rhs(*op, args, is_int, env, next_var, actions)
+            }
             Term::Lit(Lit::Int(n)) => Ok(RawTerm::Const(self.intern_int(*n))),
             Term::Lit(Lit::Bool(b)) => Ok(RawTerm::Const(ConstVal::Raw(u32::from(*b)))),
             Term::Lit(Lit::Str(s)) => Ok(RawTerm::Const(self.intern_str(s))),
@@ -1830,8 +2219,73 @@ impl<'a> LowerCtx<'a> {
             Term::App(_, _) => {
                 let (head, args) = peel_app(term);
                 if let Term::Global(op_sym) = head {
-                    if let Some(sem_kind) = sem_op_of_name(self.sig.interner.resolve(*op_sym)) {
+                    let hname = self.sig.interner.resolve(*op_sym);
+                    if hname == "std::id_to_nat" && !args.is_empty() {
+                        return self.flatten_rhs_typed(
+                            args[args.len() - 1],
+                            Type::Nat,
+                            env,
+                            next_var,
+                            actions,
+                        );
+                    }
+                    if hname == "std::nat_to_int" && !args.is_empty() {
+                        let a = self.flatten_rhs_typed(
+                            args[args.len() - 1],
+                            Type::Nat,
+                            env,
+                            next_var,
+                            actions,
+                        )?;
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        actions.push(RawAction::ScalarArith {
+                            op: ScalarArithOp::NatToInt,
+                            is_int: true,
+                            args: vec![a],
+                            bind: out_v,
+                        });
+                        return Ok(RawTerm::Var(out_v));
+                    }
+                    if hname == "std::int_to_nat" && !args.is_empty() {
+                        let a = self.flatten_rhs_typed(
+                            args[args.len() - 1],
+                            Type::Int,
+                            env,
+                            next_var,
+                            actions,
+                        )?;
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        actions.push(RawAction::ScalarArith {
+                            op: ScalarArithOp::IntToNat,
+                            is_int: false,
+                            args: vec![a],
+                            bind: out_v,
+                        });
+                        return Ok(RawTerm::Var(out_v));
+                    }
+                    if let Some(sem_kind) = sem_op_of_name(hname) {
                         return self.flatten_sem_rhs(sem_kind, &args, env, next_var, actions);
+                    }
+                    if let Some((f_ctor, _)) = self.func_by_sym.get(op_sym).copied() {
+                        let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
+                        let arity = key_types.len();
+                        let val_args = &args[args.len().saturating_sub(arity)..];
+                        let mut keys = Vec::with_capacity(val_args.len());
+                        for (a, &ty) in val_args.iter().zip(key_types.iter()) {
+                            keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
+                        }
+                        let out_v = *next_var;
+                        *next_var += 1;
+                        actions.push(RawAction::Insert {
+                            ctor: f_ctor,
+                            keys,
+                            out: None,
+                            payload: Vec::new(),
+                            bind_out: Some(out_v),
+                        });
+                        return Ok(RawTerm::Var(out_v));
                     }
                     if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
                         let n_skip = args.len().saturating_sub(entry.n_keys);
@@ -2134,10 +2588,83 @@ impl<'a> LowerCtx<'a> {
         next_var: &mut u32,
         actions: &mut Vec<RawAction>,
     ) -> Result<RawTerm, Error> {
-        match self.eval_closed_const(term, expected) {
-            Some(c) => Ok(c),
-            None => self.flatten_rhs(term, env, next_var, actions),
+        if let Some(c) = self.eval_closed_const(term, expected) {
+            return Ok(c);
         }
+        if let Term::Prim(op, args) = term {
+            let is_int = match expected {
+                Type::Int => true,
+                Type::Nat => false,
+                _ => args.iter().any(|a| self.infer_scalar_is_int(a, env)),
+            };
+            return self.flatten_scalar_arith_rhs(*op, args, is_int, env, next_var, actions);
+        }
+        self.flatten_rhs(term, env, next_var, actions)
+    }
+
+    fn match_scalar_func_app<'b>(&self, term: &'b Term) -> Option<(CtorId, Type, Vec<&'b Term>)> {
+        if !matches!(term, Term::App(_, _)) {
+            return None;
+        }
+        let (head, args) = peel_app(term);
+        let Term::Global(sym) = head else {
+            return None;
+        };
+        let (ctor, out_ty) = self.func_by_sym.get(sym).copied()?;
+        Some((ctor, out_ty, args))
+    }
+
+    fn infer_scalar_is_int(&self, term: &Term, env: &HashMap<Sym, RuleBinding>) -> bool {
+        match term {
+            Term::Var(s) => match env.get(s) {
+                Some(RuleBinding::Var(_, Type::Int)) => true,
+                Some(RuleBinding::InlineTerm(inner)) => self.infer_scalar_is_int(inner, env),
+                _ => false,
+            },
+            Term::Prim(_, args) => args.iter().any(|a| self.infer_scalar_is_int(a, env)),
+            Term::App(_, _) => self
+                .match_scalar_func_app(term)
+                .is_some_and(|(_, ty, _)| ty == Type::Int),
+            _ => false,
+        }
+    }
+
+    fn flatten_scalar_arith_rhs(
+        &mut self,
+        op: crate::core::PrimOp,
+        args: &[Term],
+        is_int: bool,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        actions: &mut Vec<RawAction>,
+    ) -> Result<RawTerm, Error> {
+        let arith_op = match op {
+            crate::core::PrimOp::Add => ScalarArithOp::Add,
+            crate::core::PrimOp::Sub => ScalarArithOp::Sub,
+            crate::core::PrimOp::Mul => ScalarArithOp::Mul,
+            crate::core::PrimOp::Div => ScalarArithOp::Div,
+            crate::core::PrimOp::Rem => ScalarArithOp::Rem,
+            crate::core::PrimOp::Neg => ScalarArithOp::Neg,
+            other => {
+                return Err(Error(format!(
+                    "unsupported scalar operator `{other:?}` in rule RHS"
+                )));
+            }
+        };
+        let col_ty = if is_int { Type::Int } else { Type::Nat };
+        let mut r_args = Vec::with_capacity(args.len());
+        for a in args {
+            r_args.push(self.flatten_rhs_typed(a, col_ty, env, next_var, actions)?);
+        }
+        let bind = *next_var;
+        *next_var += 1;
+        actions.push(RawAction::ScalarArith {
+            op: arith_op,
+            is_int,
+            args: r_args,
+            bind,
+        });
+        Ok(RawTerm::Var(bind))
     }
 
     fn ensure_sem_ctor(&mut self, kind: SmtOpKind, sym_tag_ty: Option<Type>) -> CtorId {
@@ -2192,6 +2719,7 @@ impl<'a> LowerCtx<'a> {
             payload_types: Vec::new(),
             merge: MergeKind::Old,
             cost: 1,
+            alloc_seq: None,
         });
         self.smt_schema.bind(kind, id);
         self.sem_ctor_map.insert((kind, sym_tag_ty), id);
@@ -2341,8 +2869,23 @@ fn term_mentions_var(t: &Term, sym: Sym) -> bool {
 }
 
 enum RuleBinding {
-    Var(u32),
+    Var(u32, Type),
     InlineTerm(Term),
+}
+
+fn term_has_scalar_arith(term: &Term) -> bool {
+    matches!(
+        term,
+        Term::Prim(
+            crate::core::PrimOp::Add
+                | crate::core::PrimOp::Sub
+                | crate::core::PrimOp::Mul
+                | crate::core::PrimOp::Div
+                | crate::core::PrimOp::Rem
+                | crate::core::PrimOp::Neg,
+            _,
+        )
+    )
 }
 
 fn peel_app(mut t: &Term) -> (&Term, Vec<&Term>) {

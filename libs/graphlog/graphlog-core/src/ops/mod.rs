@@ -4,6 +4,8 @@ pub mod egraph;
 pub mod graph;
 /// EmptyHeaded WCOJ pattern compilation and trie-intersection matching.
 pub mod join;
+/// Pure-Rust sparse dual-simplex + Branch-and-Cut MILP solver (`solve_milp`).
+pub mod milp;
 /// Philip Zucker refinement e-graph operations (`refine`, `refines`, refinement closure).
 pub mod refine;
 /// Scoped assumption forks and inductive loop-carried hypothesis proving.

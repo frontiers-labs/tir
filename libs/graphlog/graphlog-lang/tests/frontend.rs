@@ -249,6 +249,7 @@ proptest! {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 1,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "const".into(),
@@ -259,6 +260,7 @@ proptest! {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 1,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "add".into(),
@@ -269,6 +271,7 @@ proptest! {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 2,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "sub".into(),
@@ -279,6 +282,7 @@ proptest! {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 2,
+                    alloc_seq: None,
                 },
                 CtorDecl {
                     name: "mul".into(),
@@ -289,6 +293,7 @@ proptest! {
                     payload_types: vec![],
                     merge: MergeKind::Old,
                     cost: 4,
+                    alloc_seq: None,
                 },
             ],
             externs: vec![],
@@ -433,7 +438,7 @@ proptest! {
         };
 
         let mut stats = OptStats::default();
-        let rs_plan = optimize_ruleset(&raw_rs, &table_decl, &mut stats).expect("optimize");
+        let rs_plan = optimize_ruleset(&raw_rs, &table_decl, true, &mut stats).expect("optimize");
         let prog = Program {
             ints: vec![0, 1],
             strings: vec![],
@@ -831,4 +836,334 @@ fn std_graph_interval_overlap_and_wcsp_solve_end_to_end() {
     assert_eq!(s12, s13, "vars 12 and 13 are tied");
     let spills = [s10, s11, s12].into_iter().filter(|&r| r == 99).count();
     assert_eq!(spills, 1, "expected optimal 1-spill solution");
+}
+
+#[test]
+fn scalar_merge_policies_arith_cmp_and_graph_passes_end_to_end() {
+    let src = r#"
+        use std::{Nat, Int, Option, Pass, Merge, merge_policy, saturate};
+        use std::graph::{Direction, Meet, dom_tree, scc, dataflow};
+
+        pub enum Rewrite {
+            InferCond(cond: Prop, fact: Prop),
+        }
+
+        pub let item(k: Nat, v: Int): Prop;
+        pub let best_min(k: Nat): Int;
+        pub let best_max(k: Nat): Int;
+        pub let total_sum(k: Nat): Int;
+        pub let positive_scaled(k: Nat, v: Int): Prop;
+        pub let tag_a(k: Nat): Prop;
+        pub let tag_b(k: Nat): Prop;
+
+        pub let edge(u: Nat, v: Nat): Prop;
+        pub let idom(n: Nat, p: Nat): Prop;
+        pub let scc_id(n: Nat, c: Nat): Prop;
+        pub let gen_set(n: Nat, f: Nat): Prop;
+        pub let kill_set(n: Nat, f: Nat): Prop;
+        pub let live_in(n: Nat, f: Nat): Prop;
+        pub let live_out(n: Nat, f: Nat): Prop;
+
+        pub let agg = |k: Nat, v: Int|
+            Rewrite::InferCond(
+                item(k, v),
+                (best_min(k) == v) && (best_max(k) == v) && (total_sum(k) == v),
+            );
+
+        pub let scale_pos = |k: Nat, v: Int|
+            Rewrite::InferCond(
+                item(k, v) && (v > 0),
+                positive_scaled(k, v * 2 + 1) && tag_a(k) && tag_b(k),
+            );
+
+        pub fn run_all() -> Pass<()> {
+            merge_policy(best_min, Merge::Min);
+            merge_policy(best_max, Merge::Max);
+            merge_policy(total_sum, Merge::Sum);
+            saturate([agg, scale_pos]);
+            dom_tree(edge, 0, Option::Some(idom), Option::None, Option::None);
+            scc(edge, Option::Some(scc_id), Option::None);
+            dataflow(
+                edge,
+                gen_set,
+                Option::Some(kill_set),
+                Direction::Backward,
+                Meet::Union,
+                Option::Some(live_in),
+                Option::Some(live_out),
+            )
+        }
+    "#;
+
+    let checked = compile_source(src).expect("scalar merge + graph passes should typecheck");
+    let (prog, _) = checked
+        .compile_program("run_all")
+        .expect("run_all should lower and validate");
+    let decoded = Program::from_bytes(&prog.to_bytes()).expect("decode run_all");
+    assert_eq!(decoded, prog);
+
+    let ctor_id = |name: &str| -> CtorId {
+        decoded.tables[0]
+            .ctors
+            .iter()
+            .position(|c| c.name == name)
+            .map(|i| CtorId(i as u32))
+            .unwrap_or_else(|| panic!("missing ctor `{name}`"))
+    };
+    let c_item = ctor_id("item");
+    let c_min = ctor_id("best_min");
+    let c_max = ctor_id("best_max");
+    let c_sum = ctor_id("total_sum");
+    let c_pos = ctor_id("positive_scaled");
+    let c_tag_a = ctor_id("tag_a");
+    let c_tag_b = ctor_id("tag_b");
+    let c_edge = ctor_id("edge");
+    let c_idom = ctor_id("idom");
+    let c_scc = ctor_id("scc_id");
+    let c_gen = ctor_id("gen_set");
+    let c_kill = ctor_id("kill_set");
+    let c_live_in = ctor_id("live_in");
+
+    let mut db = vm::instantiate(&decoded, &ExternRegistry::new()).expect("instantiate VM");
+    {
+        let tbl = db.table_mut(TableId(0)).expect("table 0");
+        let neg5 = tbl.intern_int(-5);
+        let pos3 = tbl.intern_int(3);
+        let pos10 = tbl.intern_int(10);
+        table_ops::insert(tbl, c_item, &[1, neg5], None, &[]).unwrap();
+        table_ops::insert(tbl, c_item, &[1, pos3], None, &[]).unwrap();
+        table_ops::insert(tbl, c_item, &[1, pos10], None, &[]).unwrap();
+
+        // Loop CFG: 0 -> 1 -> 2 -> 1, 2 -> 3
+        table_ops::insert(tbl, c_edge, &[0, 1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_edge, &[1, 2], None, &[]).unwrap();
+        table_ops::insert(tbl, c_edge, &[2, 1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_edge, &[2, 3], None, &[]).unwrap();
+
+        // Fact 7 used in block 3, killed in block 1.
+        table_ops::insert(tbl, c_gen, &[3, 7], None, &[]).unwrap();
+        table_ops::insert(tbl, c_kill, &[1, 7], None, &[]).unwrap();
+    }
+
+    vm::execute(&mut db, &decoded, &[]).expect("execute run_all");
+    let tbl = db.table(TableId(0)).expect("table 0");
+
+    let read_int_out = |ctor: CtorId, key: u32| -> i64 {
+        let row = table_ops::lookup(tbl, ctor, &[key])
+            .unwrap()
+            .expect("expected row");
+        let part = tbl.partition(ctor).unwrap();
+        let raw = part.output(row).unwrap();
+        tbl.resolve_int(raw).expect("interned int")
+    };
+    assert_eq!(read_int_out(c_min, 1), -5);
+    assert_eq!(read_int_out(c_max, 1), 10);
+    assert_eq!(read_int_out(c_sum, 1), 8);
+
+    // positive_scaled should have (1, 7) for 3*2+1 and (1, 21) for 10*2+1, not for -5.
+    let v7 = tbl.lookup_int(7).expect("interned 7");
+    let v21 = tbl.lookup_int(21).expect("interned 21");
+    assert!(table_ops::lookup(tbl, c_pos, &[1, v7]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_pos, &[1, v21]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_tag_a, &[1]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_tag_b, &[1]).unwrap().is_some());
+
+    // Dominator tree: idom(1) = 0, idom(2) = 1, idom(3) = 2
+    assert!(table_ops::lookup(tbl, c_idom, &[1, 0]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_idom, &[2, 1]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_idom, &[3, 2]).unwrap().is_some());
+
+    // SCC: nodes 1 and 2 share an SCC.
+    let mut scc1 = None;
+    let mut scc2 = None;
+    for c in 0..4u32 {
+        if table_ops::lookup(tbl, c_scc, &[1, c]).unwrap().is_some() {
+            scc1 = Some(c);
+        }
+        if table_ops::lookup(tbl, c_scc, &[2, c]).unwrap().is_some() {
+            scc2 = Some(c);
+        }
+    }
+    assert!(
+        scc1.is_some() && scc1 == scc2,
+        "1 and 2 must be in same SCC"
+    );
+
+    // Backward liveness: 7 is live_in at 3 and 2, killed before live_in at 1.
+    assert!(
+        table_ops::lookup(tbl, c_live_in, &[3, 7])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        table_ops::lookup(tbl, c_live_in, &[2, 7])
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        table_ops::lookup(tbl, c_live_in, &[1, 7])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn std_opt_solve_milp_end_to_end_scheduling_dag() {
+    let src = r#"
+        use std::{Nat, Int, Pass};
+        use std::opt::{VarKind, Sense, solve_milp};
+
+        pub let var_spec(v: Nat, lb: Int, ub: Int, kind: VarKind): Prop;
+        pub let obj_coeff(v: Nat, c: Int): Prop;
+        pub let row_spec(r: Nat, sense: Sense, rhs: Int): Prop;
+        pub let mat_coeff(r: Nat, v: Nat, c: Int): Prop;
+        pub let sol(v: Nat): Int;
+
+        pub fn schedule_dag() -> Pass<()> {
+            solve_milp(var_spec, obj_coeff, row_spec, mat_coeff, 1024, sol)
+        }
+    "#;
+
+    let checked = compile_source(src).expect("opt::solve_milp pass should typecheck");
+    let (prog, _) = checked
+        .compile_program("schedule_dag")
+        .expect("schedule_dag should lower and validate");
+    let decoded = Program::from_bytes(&prog.to_bytes()).expect("decode schedule_dag");
+    assert_eq!(decoded, prog);
+
+    let ctor_id = |name: &str| -> CtorId {
+        decoded.tables[0]
+            .ctors
+            .iter()
+            .position(|c| c.name == name)
+            .map(|i| CtorId(i as u32))
+            .unwrap_or_else(|| panic!("missing ctor `{name}`"))
+    };
+    let c_var = ctor_id("var_spec");
+    let c_obj = ctor_id("obj_coeff");
+    let c_row = ctor_id("row_spec");
+    let c_mat = ctor_id("mat_coeff");
+    let c_sol = ctor_id("sol");
+
+    let mut db = vm::instantiate(&decoded, &ExternRegistry::new()).expect("instantiate VM");
+    {
+        let tbl = db.table_mut(TableId(0)).expect("table 0");
+        // Minimize makespan t3 subject to:
+        // t0 >= 0, t1 - t0 >= 3, t2 - t0 >= 2, t3 - t1 >= 2, t3 - t2 >= 4.
+        // Optimal: t0 = 0, t1 = 3, t2 = 2, t3 = 6.
+        let i0 = tbl.intern_int(0);
+        let i20 = tbl.intern_int(20);
+        let i1 = tbl.intern_int(1);
+        let im1 = tbl.intern_int(-1);
+        let i2 = tbl.intern_int(2);
+        let i3 = tbl.intern_int(3);
+        let i4 = tbl.intern_int(4);
+
+        for v in 0..4u32 {
+            // VarKind::Integer = 1
+            table_ops::insert(tbl, c_var, &[v, i0, i20, 1], None, &[]).unwrap();
+        }
+        table_ops::insert(tbl, c_obj, &[3, i1], None, &[]).unwrap();
+
+        // Sense::Ge = 2
+        table_ops::insert(tbl, c_row, &[0, 2, i3], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[0, 1, i1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[0, 0, im1], None, &[]).unwrap();
+
+        table_ops::insert(tbl, c_row, &[1, 2, i2], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[1, 2, i1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[1, 0, im1], None, &[]).unwrap();
+
+        table_ops::insert(tbl, c_row, &[2, 2, i2], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[2, 3, i1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[2, 1, im1], None, &[]).unwrap();
+
+        table_ops::insert(tbl, c_row, &[3, 2, i4], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[3, 3, i1], None, &[]).unwrap();
+        table_ops::insert(tbl, c_mat, &[3, 2, im1], None, &[]).unwrap();
+    }
+
+    vm::execute(&mut db, &decoded, &[]).expect("execute schedule_dag");
+    let tbl = db.table(TableId(0)).expect("table 0");
+    let read_sol = |v: u32| -> i64 {
+        let row = table_ops::lookup(tbl, c_sol, &[v])
+            .unwrap()
+            .expect("sol row");
+        let raw = tbl.partition(c_sol).unwrap().output(row).unwrap();
+        tbl.resolve_int(raw).unwrap()
+    };
+    assert_eq!(read_sol(3), 6);
+    assert!(read_sol(1) - read_sol(0) >= 3);
+    assert!(read_sol(2) - read_sol(0) >= 2);
+    assert!(read_sol(3) - read_sol(1) >= 2);
+    assert!(read_sol(3) - read_sol(2) >= 4);
+}
+
+#[test]
+fn delete_and_alloc_seq_mutate_live_table_in_place() {
+    let src = r#"
+        use std::{Nat, Pass, Merge, merge_policy, alloc_seq, run_once, delete};
+
+        pub enum Rewrite {
+            InferCond(cond: Prop, fact: Prop),
+        }
+
+        let op_kind(op: Nat): Nat;
+        let dead(op: Nat): Prop;
+        let fresh_op(anchor: Nat, tag: Nat): Nat;
+
+        let mark_dead = |o: Nat| Rewrite::InferCond(op_kind(o) == 99, dead(o));
+        let rewrite_dead = |o: Nat| Rewrite::InferCond(
+            dead(o),
+            delete(op_kind(o))
+                && delete(dead(o))
+                && (op_kind(fresh_op(o, 1)) == 42)
+                && (op_kind(fresh_op(o, 2)) == 43)
+        );
+
+        pub fn run() -> Pass<()> {
+            merge_policy(op_kind, Merge::New);
+            alloc_seq(fresh_op, 0);
+            run_once([mark_dead]);
+            run_once([rewrite_dead])
+        }
+    "#;
+    let checked = compile_source(src).expect("typecheck delete + alloc_seq");
+    let (prog, _) = checked
+        .compile_program("run")
+        .expect("lower delete + alloc_seq");
+    let bytes = prog.to_bytes();
+    let decoded = Program::from_bytes(&bytes).expect("decode bitcode");
+    let ctor_id = |name: &str| {
+        decoded.tables[0]
+            .ctors
+            .iter()
+            .position(|c| c.name == name)
+            .map(|i| CtorId(i as u32))
+            .expect(name)
+    };
+    let c_op_kind = ctor_id("op_kind");
+    let c_dead = ctor_id("dead");
+
+    let mut db = vm::instantiate(&decoded, &ExternRegistry::new()).expect("instantiate");
+    {
+        let tbl = db.table_mut(TableId(0)).unwrap();
+        tbl.set_seq(0, 100);
+        table_ops::insert(tbl, c_op_kind, &[1], Some(7), &[]).unwrap();
+        table_ops::insert(tbl, c_op_kind, &[2], Some(99), &[]).unwrap();
+    }
+    vm::execute(&mut db, &decoded, &[]).expect("execute");
+    let tbl = db.table(TableId(0)).unwrap();
+    assert!(table_ops::lookup(tbl, c_op_kind, &[1]).unwrap().is_some());
+    assert!(table_ops::lookup(tbl, c_op_kind, &[2]).unwrap().is_none());
+    assert_eq!(tbl.partition(c_dead).unwrap().len(), 0);
+    assert_eq!(tbl.seq_next(0), 102);
+    let r100 = table_ops::lookup(tbl, c_op_kind, &[100]).unwrap().unwrap();
+    let r101 = table_ops::lookup(tbl, c_op_kind, &[101]).unwrap().unwrap();
+    let mut vals = vec![
+        tbl.partition(c_op_kind).unwrap().output(r100).unwrap(),
+        tbl.partition(c_op_kind).unwrap().output(r101).unwrap(),
+    ];
+    vals.sort_unstable();
+    assert_eq!(vals, vec![42, 43]);
 }

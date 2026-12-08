@@ -12,14 +12,17 @@ pub mod vm;
 
 pub use bytecode::{
     Assumption, ColBind, ColFilter, ConstVal, CtorDecl, DeltaPlan, ExternDecl, MergeKind, PlanNode,
-    PlanNodeId, PlanOp, Program, QueryTrie, RulesetId, RulesetPlan, ScheduleOp, TableDecl,
-    VmAction, VmGuard, VmTerm,
+    PlanNodeId, PlanOp, Program, QueryTrie, RulesetId, RulesetPlan, ScalarArithOp, ScalarCmpOp,
+    ScheduleOp, TableDecl, VmAction, VmGuard, VmTerm,
 };
 pub use database::{Database, DatabaseBuilder};
 pub use node::{ExternFn, Partition, Table, TableBuilder};
 pub use ops::graph::{
     DataflowDirection, DataflowMeet, DataflowResult, DomTree, IntervalOverlapResult, PointMatch,
     SccGraph, SccReachability,
+};
+pub use ops::milp::{
+    MilpProblem, MilpResult, MilpRow, MilpSpec, MilpStatus, MilpVar, RowSense, VarKind,
 };
 pub use ops::smt::{
     CheckObligationsReport, SatResult, SmtBudget, SmtEngine, SmtExpect, SmtModel, SmtOpKind,

@@ -8,13 +8,13 @@ use std::ops::Range;
 
 use crate::bytecode::{
     Assumption, ColBind, ColFilter, ConstVal, PlanNodeId, PlanOp, Program, QueryTrie, RulesetId,
-    RulesetPlan, ScheduleOp, VmAction, VmGuard, VmTerm,
+    RulesetPlan, ScalarArithOp, ScalarCmpOp, ScheduleOp, VmAction, VmGuard, VmTerm,
 };
 use crate::database::Database;
 use crate::node::{ExternFn, Partition, Table};
 use crate::ops::{
-    egraph, graph as graph_ops, refine as refine_ops, scope as scope_ops, smt as smt_ops,
-    table as table_ops, wcsp as wcsp_ops,
+    egraph, graph as graph_ops, milp as milp_ops, refine as refine_ops, scope as scope_ops,
+    smt as smt_ops, table as table_ops, wcsp as wcsp_ops,
 };
 use crate::types::{CtorId, Error, ExtractedTerm, RowId, SaturateReport, TableId, Type};
 
@@ -107,7 +107,92 @@ pub fn execute_on_table(
     args: &[u32],
 ) -> Result<VmResult, Error> {
     let mut result = init_vm_result(program, args)?;
-    exec_schedule_list_single(table, program, &program.schedule, &[], &mut result)?;
+    thread_local! {
+        static VM_SCRATCH: std::cell::RefCell<Option<(TrieOutput, EvalScratch)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (mut out, mut scratch) = VM_SCRATCH
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    out.clear_into(&mut scratch.pool);
+    scratch.consts.initialized = false;
+    scratch.smt_assumptions.clear();
+    if let Some(td) = program.tables.first()
+        && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
+    {
+        scratch.smt_schema = td.smt_schema.clone();
+    } else if !scratch.smt_schema.ops.is_empty() || !scratch.smt_schema.uf_ctors.is_empty() {
+        scratch.smt_schema = Default::default();
+    }
+    let exec_res = exec_schedule_list_single(
+        table,
+        program,
+        &program.schedule,
+        &[],
+        &mut out,
+        &mut scratch,
+        &mut result,
+    );
+    out.clear_into(&mut scratch.pool);
+    VM_SCRATCH.with(|c| {
+        *c.borrow_mut() = Some((out, scratch));
+    });
+    exec_res?;
+    Ok(result)
+}
+
+/// Executes a pre-validated, host-bound single-table [`Program`] directly on `table`
+/// without re-running bytecode validation.
+pub fn execute_on_table_bound(
+    table: &mut Table,
+    program: &Program,
+    args: &[u32],
+) -> Result<VmResult, Error> {
+    if args.len() != program.n_args as usize {
+        return Err(Error::InvalidBytecode(format!(
+            "program expected {} args, got {}",
+            program.n_args,
+            args.len()
+        )));
+    }
+    let mut regs = vec![0u32; program.n_schedule_regs as usize];
+    regs[..args.len()].copy_from_slice(args);
+    let mut result = VmResult {
+        regs,
+        extracted: Vec::new(),
+        reports: Vec::new(),
+    };
+    thread_local! {
+        static VM_SCRATCH: std::cell::RefCell<Option<(TrieOutput, EvalScratch)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (mut out, mut scratch) = VM_SCRATCH
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    out.clear_into(&mut scratch.pool);
+    scratch.consts.initialized = false;
+    scratch.smt_assumptions.clear();
+    if let Some(td) = program.tables.first()
+        && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
+    {
+        scratch.smt_schema = td.smt_schema.clone();
+    } else if !scratch.smt_schema.ops.is_empty() || !scratch.smt_schema.uf_ctors.is_empty() {
+        scratch.smt_schema = Default::default();
+    }
+    let exec_res = exec_schedule_list_single(
+        table,
+        program,
+        &program.schedule,
+        &[],
+        &mut out,
+        &mut scratch,
+        &mut result,
+    );
+    out.clear_into(&mut scratch.pool);
+    VM_SCRATCH.with(|c| {
+        *c.borrow_mut() = Some((out, scratch));
+    });
+    exec_res?;
     Ok(result)
 }
 
@@ -128,16 +213,39 @@ fn saturate_ruleset_with_smt(
     max_iters: usize,
     smt_assumptions: &[u32],
 ) -> Result<SaturateReport, Error> {
+    let mut out = TrieOutput::default();
+    let mut scratch = EvalScratch::default();
+    if let Some(td) = program.tables.get(ruleset.table.0 as usize)
+        && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
+    {
+        scratch.smt_schema = td.smt_schema.clone();
+    }
+    saturate_ruleset_with_scratch(
+        table,
+        program,
+        ruleset,
+        max_iters,
+        smt_assumptions,
+        &mut out,
+        &mut scratch,
+    )
+}
+
+fn saturate_ruleset_with_scratch(
+    table: &mut Table,
+    program: &Program,
+    ruleset: &RulesetPlan,
+    max_iters: usize,
+    smt_assumptions: &[u32],
+    out: &mut TrieOutput,
+    scratch: &mut EvalScratch,
+) -> Result<SaturateReport, Error> {
     table_ops::rebuild(table)?;
 
     let mut iterations = 0usize;
     let mut since_ts = 0u32;
     let mut refines_changed = true;
-    let mut out = TrieOutput::default();
-    let mut scratch = EvalScratch::default();
-    if let Some(td) = program.tables.get(ruleset.table.0 as usize) {
-        scratch.smt_schema = td.smt_schema.clone();
-    }
+    scratch.smt_assumptions.clear();
     scratch.smt_assumptions.extend_from_slice(smt_assumptions);
 
     while iterations < max_iters {
@@ -148,21 +256,14 @@ fn saturate_ruleset_with_smt(
         let force_full = since_ts == 0 || (ruleset.has_refines_guard && refines_changed);
         if force_full {
             if !ruleset.full_plan.is_empty() {
-                eval_query_trie(table, &ruleset.full_plan, None, 0, &mut scratch, &mut out)?;
+                eval_query_trie(table, &ruleset.full_plan, None, 0, scratch, out)?;
             }
         } else {
             for (dp_idx, dp) in ruleset.delta_plans.iter().enumerate() {
                 if !table.partition(dp.delta_ctor)?.has_delta(since_ts) || dp.trie.is_empty() {
                     continue;
                 }
-                eval_query_trie(
-                    table,
-                    &dp.trie,
-                    Some(dp_idx),
-                    since_ts,
-                    &mut scratch,
-                    &mut out,
-                )?;
+                eval_query_trie(table, &dp.trie, Some(dp_idx), since_ts, scratch, out)?;
             }
         }
 
@@ -170,7 +271,7 @@ fn saturate_ruleset_with_smt(
         table.timestamp = table.timestamp.saturating_add(1);
         let next_since_ts = table.timestamp;
 
-        let changed = commit_output(table, program, ruleset, &mut out, &mut scratch)?;
+        let changed = commit_output(table, program, ruleset, out, scratch)?;
         let rebuilt = table_ops::rebuild(table)?;
         if rebuilt {
             scratch.smt_engine.clear_cache();
@@ -293,7 +394,22 @@ fn exec_schedule_op(
                 &result.regs,
                 &mut child_smt,
             )?;
-            exec_schedule_list_single(&mut child, program, body, &child_smt, result)?;
+            let mut child_out = TrieOutput::default();
+            let mut child_scratch = EvalScratch::default();
+            if let Some(td) = program.tables.get(table.0 as usize)
+                && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
+            {
+                child_scratch.smt_schema = td.smt_schema.clone();
+            }
+            exec_schedule_list_single(
+                &mut child,
+                program,
+                body,
+                &child_smt,
+                &mut child_out,
+                &mut child_scratch,
+                result,
+            )?;
         }
         ScheduleOp::ProveInductive {
             table,
@@ -330,7 +446,8 @@ fn exec_schedule_op(
         | ScheduleOp::SolveWcsp { table, .. }
         | ScheduleOp::EvalFingerprint { table, .. }
         | ScheduleOp::CheckObligations { table, .. }
-        | ScheduleOp::AddSamplesFromModels { table, .. } => {
+        | ScheduleOp::AddSamplesFromModels { table, .. }
+        | ScheduleOp::SolveMilp { table, .. } => {
             let tbl = db.table_mut(*table)?;
             exec_graph_schedule_op(tbl, program, *table, op, &result.regs)?;
         }
@@ -343,6 +460,8 @@ fn exec_schedule_list_single(
     program: &Program,
     ops: &[ScheduleOp],
     smt_assumptions: &[u32],
+    out: &mut TrieOutput,
+    scratch: &mut EvalScratch,
     result: &mut VmResult,
 ) -> Result<(), Error> {
     for op in ops {
@@ -394,24 +513,46 @@ fn exec_schedule_list_single(
             ScheduleOp::Saturate { ruleset, max_iters } => {
                 let rs = get_ruleset(program, *ruleset)?;
                 check_single_table(rs.table)?;
-                let rep = saturate_ruleset_with_smt(
+                let rep = saturate_ruleset_with_scratch(
                     table,
                     program,
                     rs,
                     *max_iters as usize,
                     smt_assumptions,
+                    out,
+                    scratch,
                 )?;
                 result.reports.push(rep);
             }
             ScheduleOp::RunOnce { ruleset } => {
                 let rs = get_ruleset(program, *ruleset)?;
                 check_single_table(rs.table)?;
-                let rep = saturate_ruleset_with_smt(table, program, rs, 1, smt_assumptions)?;
+                let rep = saturate_ruleset_with_scratch(
+                    table,
+                    program,
+                    rs,
+                    1,
+                    smt_assumptions,
+                    out,
+                    scratch,
+                )?;
                 result.reports.push(rep);
             }
             ScheduleOp::Repeat { count, body } => {
                 for _ in 0..*count {
-                    exec_schedule_list_single(table, program, body, smt_assumptions, result)?;
+                    let before = table_fingerprint(table);
+                    exec_schedule_list_single(
+                        table,
+                        program,
+                        body,
+                        smt_assumptions,
+                        out,
+                        scratch,
+                        result,
+                    )?;
+                    if table_fingerprint(table) == before {
+                        break;
+                    }
                 }
             }
             ScheduleOp::Scope {
@@ -429,7 +570,20 @@ fn exec_schedule_list_single(
                     &result.regs,
                     &mut child_smt,
                 )?;
-                exec_schedule_list_single(&mut child, program, body, &child_smt, result)?;
+                let mut child_out = TrieOutput::default();
+                let mut child_scratch = EvalScratch {
+                    smt_schema: scratch.smt_schema.clone(),
+                    ..Default::default()
+                };
+                exec_schedule_list_single(
+                    &mut child,
+                    program,
+                    body,
+                    &child_smt,
+                    &mut child_out,
+                    &mut child_scratch,
+                    result,
+                )?;
             }
             ScheduleOp::ProveInductive {
                 table: tid,
@@ -458,9 +612,15 @@ fn exec_schedule_list_single(
                     result.extracted.push(term);
                 }
             }
-            ScheduleOp::Seq(body) => {
-                exec_schedule_list_single(table, program, body, smt_assumptions, result)?
-            }
+            ScheduleOp::Seq(body) => exec_schedule_list_single(
+                table,
+                program,
+                body,
+                smt_assumptions,
+                out,
+                scratch,
+                result,
+            )?,
             ScheduleOp::ComputeDomTree { table: tid, .. }
             | ScheduleOp::ComputeScc { table: tid, .. }
             | ScheduleOp::BitsetDataflow { table: tid, .. }
@@ -468,7 +628,8 @@ fn exec_schedule_list_single(
             | ScheduleOp::SolveWcsp { table: tid, .. }
             | ScheduleOp::EvalFingerprint { table: tid, .. }
             | ScheduleOp::CheckObligations { table: tid, .. }
-            | ScheduleOp::AddSamplesFromModels { table: tid, .. } => {
+            | ScheduleOp::AddSamplesFromModels { table: tid, .. }
+            | ScheduleOp::SolveMilp { table: tid, .. } => {
                 check_single_table(*tid)?;
                 exec_graph_schedule_op(table, program, *tid, op, &result.regs)?;
             }
@@ -477,6 +638,8 @@ fn exec_schedule_list_single(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 fn exec_graph_schedule_op(
     table: &mut Table,
     program: &Program,
@@ -621,9 +784,43 @@ fn exec_graph_schedule_op(
         } => {
             smt_ops::add_samples_from_models(table, *model_ctor, *sample_ctor)?;
         }
+        ScheduleOp::SolveMilp {
+            var_ctor,
+            obj_ctor,
+            row_ctor,
+            coeff_ctor,
+            node_budget,
+            output_ctor,
+            ..
+        } => {
+            table_ops::rebuild(table)?;
+            let spec = milp_ops::MilpSpec {
+                var_ctor: *var_ctor,
+                obj_ctor: *obj_ctor,
+                row_ctor: *row_ctor,
+                coeff_ctor: *coeff_ctor,
+                node_budget: *node_budget,
+            };
+            let res = milp_ops::solve_milp(table, spec)?;
+            res.materialize(table, *output_ctor)?;
+        }
         _ => unreachable!("only graph/smt schedule ops dispatched here"),
     }
     Ok(())
+}
+
+#[inline]
+fn table_fingerprint(table: &Table) -> (u64, u32, usize, u64) {
+    let ver_sum = table
+        .partitions
+        .iter()
+        .fold(0u64, |acc, p| acc.wrapping_add(p.version));
+    (
+        ver_sum,
+        table.timestamp,
+        table.uf.len(),
+        table.refinements.version,
+    )
 }
 
 fn check_single_table(tid: TableId) -> Result<(), Error> {
@@ -722,6 +919,7 @@ struct ConstCache {
     node_opts_len: usize,
     node_lists_len: usize,
     ints: Vec<Option<u32>>,
+    int_vals: Vec<i64>,
     strings: Vec<Option<u32>>,
     extern_slots: Vec<u32>,
     scalar_none: Option<u32>,
@@ -750,19 +948,37 @@ impl ConstCache {
             self.extern_slots.clear();
             self.extern_slots.extend_from_slice(&program.extern_slots);
         }
-        if !self.initialized || self.ints_len != il {
+        if !self.initialized {
+            self.int_vals.clear();
+            self.int_vals.extend_from_slice(&program.ints);
+        }
+        if !self.initialized {
             self.ints.clear();
             self.ints.reserve(program.ints.len());
             for &v in &program.ints {
                 self.ints.push(table.lookup_int(v));
             }
             self.ints_len = il;
+        } else if self.ints_len != il {
+            for (slot, &v) in self.ints.iter_mut().zip(program.ints.iter()) {
+                if slot.is_none() {
+                    *slot = table.lookup_int(v);
+                }
+            }
+            self.ints_len = il;
         }
-        if !self.initialized || self.strs_len != sl {
+        if !self.initialized {
             self.strings.clear();
             self.strings.reserve(program.strings.len());
             for s in &program.strings {
                 self.strings.push(table.lookup_string(s));
+            }
+            self.strs_len = sl;
+        } else if self.strs_len != sl {
+            for (slot, s) in self.strings.iter_mut().zip(program.strings.iter()) {
+                if slot.is_none() {
+                    *slot = table.lookup_string(s);
+                }
             }
             self.strs_len = sl;
         }
@@ -801,7 +1017,7 @@ fn eval_const_mut(table: &mut Table, program: &Program, cv: ConstVal) -> u32 {
     match cv {
         ConstVal::Raw(v) => v,
         ConstVal::IntPool(idx) => table.intern_int(program.ints[idx as usize]),
-        ConstVal::StrPool(idx) => table.intern_string(program.strings[idx as usize].clone()),
+        ConstVal::StrPool(idx) => table.intern_string(program.strings[idx as usize].as_str()),
         ConstVal::ScalarOptionNone => table.intern_scalar_option(None),
         ConstVal::ScalarOptionSome(v) => table.intern_scalar_option(Some(v)),
         ConstVal::NodeOptionNone => table.intern_node_option(None),
@@ -904,6 +1120,15 @@ impl<'b> TermCol<'b> {
             TermCol::Owned(v) => v[i],
         }
     }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[u32]> {
+        match self {
+            TermCol::Scalar(_) => None,
+            TermCol::Slice(s) => Some(s),
+            TermCol::Owned(v) => Some(v.as_slice()),
+        }
+    }
 }
 
 impl Batch {
@@ -997,6 +1222,8 @@ impl Batch {
         pool: &mut VecPool,
     ) -> Self {
         let len = sel.len();
+        let is_identity =
+            len == self.len && len > 1 && sel.iter().enumerate().all(|(k, &v)| v == k as u32);
         let mut slots: Vec<ColSlot> = self
             .slots
             .iter()
@@ -1006,11 +1233,13 @@ impl Batch {
                 ColSlot::Col(c) => {
                     if len == 1 {
                         ColSlot::Broadcast(c[sel[0] as usize])
+                    } else if is_identity {
+                        let mut out = pool.pop(len);
+                        out.extend_from_slice(c);
+                        ColSlot::Col(out)
                     } else {
                         let mut out = pool.pop(len);
-                        for &i in sel {
-                            out.push(c[i as usize]);
-                        }
+                        out.extend(sel.iter().map(|&i| c[i as usize]));
                         ColSlot::Col(out)
                     }
                 }
@@ -1173,14 +1402,14 @@ fn eval_query_trie(
     if trie.nodes.is_empty() {
         return Ok(());
     }
-    let root = Batch::root(trie.n_regs as usize);
+    let mut root = Batch::root(trie.n_regs as usize);
     exec_node(
         table,
         trie,
         plan_idx,
         PlanNodeId(0),
         since_ts,
-        &root,
+        &mut root,
         scratch,
         out,
     )
@@ -1193,7 +1422,7 @@ fn exec_node(
     plan_idx: Option<usize>,
     node_id: PlanNodeId,
     since_ts: u32,
-    input: &Batch,
+    input: &mut Batch,
     scratch: &mut EvalScratch,
     out: &mut TrieOutput,
 ) -> Result<(), Error> {
@@ -1381,6 +1610,33 @@ fn row_matches_filters(
     true
 }
 
+fn scan_indexed_eq(
+    part: &Partition,
+    col: usize,
+    val: u32,
+    rfilters: &[ResolvedFilter],
+    primary: usize,
+    has_secondary: bool,
+    row_sel: &mut Vec<u32>,
+) {
+    let Some(dense) = part.get_trie(&[col]) else {
+        return;
+    };
+    let mut one_range = 0u32..0u32;
+    dense.ranges(&[&[val]], std::slice::from_mut(&mut one_range));
+    let row_ids = dense.last_column();
+    let matched = &row_ids[one_range.start as usize..one_range.end as usize];
+    if has_secondary {
+        for &rid in matched {
+            if row_matches_static(part, rid as usize, rfilters, primary) {
+                row_sel.push(rid);
+            }
+        }
+    } else {
+        row_sel.extend_from_slice(matched);
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn exec_scan(
     table: &mut Table,
@@ -1392,34 +1648,41 @@ fn exec_scan(
     filters: &[ColFilter],
     binds: &[ColBind],
     children: &[PlanNodeId],
-    input: &Batch,
+    input: &mut Batch,
     scratch: &mut EvalScratch,
     out: &mut TrieOutput,
 ) -> Result<(), Error> {
-    let child_batch = {
-        let part = table.partition(ctor)?;
-        if part.is_empty() {
+    let mut child_batch = {
+        let idx = ctor.0 as usize;
+        if idx >= table.partitions.len() {
+            return Err(Error::UnknownCtor(ctor));
+        }
+        if table.partitions[idx].is_empty() {
             return Ok(());
         }
-        let row_start = if use_delta {
-            if !part.has_delta(since_ts) {
+        let (row_start, row_end) = {
+            let part = &table.partitions[idx];
+            let rs = if use_delta {
+                if !part.has_delta(since_ts) {
+                    return Ok(());
+                }
+                part.delta_start(since_ts)
+            } else {
+                0
+            };
+            let re = part.live.len();
+            if rs >= re {
                 return Ok(());
             }
-            part.delta_start(since_ts)
-        } else {
-            0
+            (rs, re)
         };
-        let row_end = part.live.len();
-        if row_start >= row_end {
-            return Ok(());
-        }
 
         let mut rfilters = Vec::with_capacity(filters.len());
         if !resolve_filters(table, &scratch.consts, filters, input, &mut rfilters) {
             return Ok(());
         }
 
-        // Choose the most selective SIMD kernel as primary row filter.
+        // Choose the most selective filter as primary row filter.
         let primary = rfilters
             .iter()
             .position(|f| matches!(f, ResolvedFilter::EqVal { .. }))
@@ -1430,6 +1693,24 @@ fn exec_scan(
             })
             .unwrap_or(usize::MAX);
 
+        let use_dense_direct_eq = !use_delta
+            && primary != usize::MAX
+            && matches!(rfilters[primary], ResolvedFilter::EqVal { col: 0, .. })
+            && table.partitions[idx].dense_direct;
+        let use_indexed_eq = !use_delta
+            && !use_dense_direct_eq
+            && primary != usize::MAX
+            && matches!(rfilters[primary], ResolvedFilter::EqVal { .. })
+            && if let ResolvedFilter::EqVal { col, .. } = rfilters[primary] {
+                row_end >= 512 || table.partitions[idx].get_trie(&[col]).is_some()
+            } else {
+                false
+            };
+        if use_indexed_eq && let ResolvedFilter::EqVal { col, .. } = rfilters[primary] {
+            table.partitions[idx].ensure_trie(&[col]);
+        }
+
+        let part = &table.partitions[idx];
         let all_live = part.live_count == part.live.len();
         let has_secondary = rfilters
             .iter()
@@ -1437,7 +1718,24 @@ fn exec_scan(
             .any(|(i, f)| i != primary && !matches!(f, ResolvedFilter::EqBatchReg { .. }));
 
         scratch.row_sel.clear();
-        if primary != usize::MAX {
+        if use_dense_direct_eq && let ResolvedFilter::EqVal { val, .. } = rfilters[primary] {
+            if let Some(row) = part.lookup_nat(val) {
+                let ru = row.0 as usize;
+                if !has_secondary || row_matches_static(part, ru, &rfilters, primary) {
+                    scratch.row_sel.push(row.0);
+                }
+            }
+        } else if use_indexed_eq && let ResolvedFilter::EqVal { col, val } = rfilters[primary] {
+            scan_indexed_eq(
+                part,
+                col,
+                val,
+                &rfilters,
+                primary,
+                has_secondary,
+                &mut scratch.row_sel,
+            );
+        } else if primary != usize::MAX {
             match rfilters[primary] {
                 ResolvedFilter::EqVal { col, val } => {
                     let slice = &part.join_col(col)[row_start..row_end];
@@ -1547,7 +1845,7 @@ fn exec_scan(
             plan_idx,
             ch,
             since_ts,
-            &child_batch,
+            &mut child_batch,
             scratch,
             out,
         )?;
@@ -1709,6 +2007,272 @@ fn row_matches_batch_eq(
     true
 }
 
+enum DenseExpandOutcome {
+    Empty,
+    Passthrough,
+    Matched,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn expand_dense_direct(
+    table: &Table,
+    part_idx: usize,
+    key_term: &VmTerm,
+    rfilters: &[ResolvedFilter],
+    binds: &[ColBind],
+    input: &Batch,
+    scratch: &mut EvalScratch,
+    added: &mut [Vec<u32>],
+) -> DenseExpandOutcome {
+    let Some(tc) = input.eval_term_col(table, &scratch.consts, key_term) else {
+        return DenseExpandOutcome::Empty;
+    };
+    let n = input.len;
+    let has_filters = !rfilters.is_empty();
+    let part = &table.partitions[part_idx];
+    let mut bind_slices = [[].as_slice(); 8];
+    let mut bind_slices_heap = Vec::new();
+    let bslices: &[&[u32]] = if binds.len() <= 8 {
+        for (i, b) in binds.iter().enumerate() {
+            bind_slices[i] = part.join_col(b.col as usize);
+        }
+        &bind_slices[..binds.len()]
+    } else {
+        bind_slices_heap.extend(binds.iter().map(|b| part.join_col(b.col as usize)));
+        &bind_slices_heap
+    };
+    match tc {
+        TermCol::Scalar(k) => {
+            let Some(row) = part.lookup_nat(k) else {
+                return DenseExpandOutcome::Empty;
+            };
+            let ru = row.0 as usize;
+            if !has_filters {
+                if binds.is_empty() {
+                    return DenseExpandOutcome::Passthrough;
+                }
+                scratch.sel.extend(0..n as u32);
+                for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                    dst.resize(n, bcol[ru]);
+                }
+            } else {
+                for bi in 0..n {
+                    if row_matches_filters(part, ru, input, bi, rfilters, usize::MAX) {
+                        scratch.sel.push(bi as u32);
+                        for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                            dst.push(bcol[ru]);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let ks = tc.as_slice().unwrap();
+            let dmap = &part.dense_map;
+            let dlen = dmap.len();
+            scratch.sel.reserve(ks.len());
+            for dst in added.iter_mut() {
+                dst.reserve(ks.len());
+            }
+            if !has_filters {
+                match bslices {
+                    [] => {
+                        for (bi, &k) in ks.iter().enumerate() {
+                            let ku = k as usize;
+                            if ku < dlen && dmap[ku] != crate::TOMBSTONE {
+                                scratch.sel.push(bi as u32);
+                            }
+                        }
+                    }
+                    [b0] => {
+                        let d0 = &mut added[0];
+                        for (bi, &k) in ks.iter().enumerate() {
+                            let ku = k as usize;
+                            if ku < dlen {
+                                let row_id = dmap[ku];
+                                if row_id != crate::TOMBSTONE {
+                                    scratch.sel.push(bi as u32);
+                                    d0.push(b0[row_id as usize]);
+                                }
+                            }
+                        }
+                    }
+                    [b0, b1] => {
+                        let (left, right) = added.split_at_mut(1);
+                        let (d0, d1) = (&mut left[0], &mut right[0]);
+                        for (bi, &k) in ks.iter().enumerate() {
+                            let ku = k as usize;
+                            if ku < dlen {
+                                let row_id = dmap[ku];
+                                if row_id != crate::TOMBSTONE {
+                                    let ru = row_id as usize;
+                                    scratch.sel.push(bi as u32);
+                                    d0.push(b0[ru]);
+                                    d1.push(b1[ru]);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (bi, &k) in ks.iter().enumerate() {
+                            let ku = k as usize;
+                            if ku < dlen {
+                                let row_id = dmap[ku];
+                                if row_id != crate::TOMBSTONE {
+                                    let ru = row_id as usize;
+                                    scratch.sel.push(bi as u32);
+                                    for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                                        dst.push(bcol[ru]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (bi, &k) in ks.iter().enumerate() {
+                    let ku = k as usize;
+                    if ku >= dlen {
+                        continue;
+                    }
+                    let row_id = dmap[ku];
+                    if row_id == crate::TOMBSTONE {
+                        continue;
+                    }
+                    let ru = row_id as usize;
+                    if !row_matches_filters(part, ru, input, bi, rfilters, usize::MAX) {
+                        continue;
+                    }
+                    scratch.sel.push(bi as u32);
+                    for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                        dst.push(bcol[ru]);
+                    }
+                }
+            }
+        }
+    }
+    if binds.is_empty() && scratch.sel.len() == n {
+        DenseExpandOutcome::Passthrough
+    } else {
+        DenseExpandOutcome::Matched
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn scatter_expand_ranges(
+    part: &Partition,
+    row_ids: &[u32],
+    ranges: &[Range<u32>],
+    rfilters: &[ResolvedFilter],
+    binds: &[ColBind],
+    input: &Batch,
+    sel: &mut Vec<u32>,
+    added: &mut [Vec<u32>],
+) {
+    let has_filters = !rfilters.is_empty();
+    let total: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+    if total == 0 {
+        return;
+    }
+    sel.reserve(total);
+    for dst in added.iter_mut() {
+        dst.reserve(total);
+    }
+    let mut bind_slices = [[].as_slice(); 8];
+    let mut bind_slices_heap = Vec::new();
+    let bslices: &[&[u32]] = if binds.len() <= 8 {
+        for (i, b) in binds.iter().enumerate() {
+            bind_slices[i] = part.join_col(b.col as usize);
+        }
+        &bind_slices[..binds.len()]
+    } else {
+        bind_slices_heap.extend(binds.iter().map(|b| part.join_col(b.col as usize)));
+        &bind_slices_heap
+    };
+
+    if !has_filters {
+        match bslices {
+            [] => {
+                for (bi, range) in ranges.iter().enumerate() {
+                    let count = (range.end - range.start) as usize;
+                    if count > 0 {
+                        sel.resize(sel.len() + count, bi as u32);
+                    }
+                }
+            }
+            [b0] => {
+                let d0 = &mut added[0];
+                for (bi, range) in ranges.iter().enumerate() {
+                    let rs = range.start as usize;
+                    let re = range.end as usize;
+                    if rs == re {
+                        continue;
+                    }
+                    let bi32 = bi as u32;
+                    for &row_id in &row_ids[rs..re] {
+                        sel.push(bi32);
+                        d0.push(b0[row_id as usize]);
+                    }
+                }
+            }
+            [b0, b1] => {
+                let (left, right) = added.split_at_mut(1);
+                let (d0, d1) = (&mut left[0], &mut right[0]);
+                for (bi, range) in ranges.iter().enumerate() {
+                    let rs = range.start as usize;
+                    let re = range.end as usize;
+                    if rs == re {
+                        continue;
+                    }
+                    let bi32 = bi as u32;
+                    for &row_id in &row_ids[rs..re] {
+                        let ru = row_id as usize;
+                        sel.push(bi32);
+                        d0.push(b0[ru]);
+                        d1.push(b1[ru]);
+                    }
+                }
+            }
+            _ => {
+                for (bi, range) in ranges.iter().enumerate() {
+                    let rs = range.start as usize;
+                    let re = range.end as usize;
+                    if rs == re {
+                        continue;
+                    }
+                    let bi32 = bi as u32;
+                    for &row_id in &row_ids[rs..re] {
+                        let ru = row_id as usize;
+                        sel.push(bi32);
+                        for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                            dst.push(bcol[ru]);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (bi, range) in ranges.iter().enumerate() {
+        let rs = range.start as usize;
+        let re = range.end as usize;
+        if rs == re {
+            continue;
+        }
+        for &row_id in &row_ids[rs..re] {
+            let ru = row_id as usize;
+            if !row_matches_filters(part, ru, input, bi, rfilters, usize::MAX) {
+                continue;
+            }
+            sel.push(bi as u32);
+            for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                dst.push(bcol[ru]);
+            }
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn exec_expand(
     table: &mut Table,
@@ -1720,7 +2284,7 @@ fn exec_expand(
     filters: &[ColFilter],
     binds: &[ColBind],
     children: &[PlanNodeId],
-    input: &Batch,
+    input: &mut Batch,
     since_ts: u32,
     scratch: &mut EvalScratch,
     out: &mut TrieOutput,
@@ -1745,27 +2309,60 @@ fn exec_expand(
         &kcols_heap
     };
 
-    // Adaptive probe: for tiny single-key batches when no DenseTrie is cached yet,
-    // a direct SIMD `select_eq` scan beats building a full O(N) DenseTrie by ~10-50x.
-    let use_simd_probe =
-        key_cols.len() == 1 && input.len <= 16 && table.partitions[idx].get_trie(kcols).is_none();
+    let mut rfilters = Vec::with_capacity(filters.len());
+    if !resolve_filters(table, &scratch.consts, filters, input, &mut rfilters) {
+        return Ok(());
+    }
 
-    if !use_simd_probe {
+    // Fast paths avoiding DenseTrie construction:
+    // 1. O(1) direct array lookup for 1-key `Nat`/`Node` partitions in `dense_direct` mode.
+    // 2. Linear SIMD probe for small batch * partition work with no cached trie.
+    let use_dense_direct =
+        key_cols.len() == 1 && kcols[0] == 0 && table.partitions[idx].dense_direct;
+    let use_simd_probe = !use_dense_direct
+        && key_cols.len() == 1
+        && input.len <= 16
+        && input.len.saturating_mul(table.partitions[idx].live_count) <= 2048
+        && table.partitions[idx].get_trie(kcols).is_none();
+
+    if !use_dense_direct && !use_simd_probe {
         table.partitions[idx].ensure_trie(kcols);
     }
 
-    let child_batch = {
-        let mut rfilters = Vec::with_capacity(filters.len());
-        if !resolve_filters(table, &scratch.consts, filters, input, &mut rfilters) {
-            return Ok(());
-        }
-
+    let mut child_batch = {
         let n = input.len;
-        let has_filters = !rfilters.is_empty();
         scratch.sel.clear();
         let mut added: Vec<Vec<u32>> = (0..binds.len()).map(|_| scratch.pool.pop(0)).collect();
 
-        if use_simd_probe {
+        if use_dense_direct {
+            match expand_dense_direct(
+                table,
+                idx,
+                &key_terms[0],
+                &rfilters,
+                binds,
+                input,
+                scratch,
+                &mut added,
+            ) {
+                DenseExpandOutcome::Empty => {
+                    for v in added {
+                        scratch.pool.push(v);
+                    }
+                    return Ok(());
+                }
+                DenseExpandOutcome::Passthrough => {
+                    for v in added {
+                        scratch.pool.push(v);
+                    }
+                    for &ch in children {
+                        exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)?;
+                    }
+                    return Ok(());
+                }
+                DenseExpandOutcome::Matched => {}
+            }
+        } else if use_simd_probe {
             if !expand_simd_probe(
                 table,
                 idx,
@@ -1796,7 +2393,7 @@ fn exec_expand(
                 }
                 return Ok(());
             };
-            let row_ids = dense.column(key_cols.len());
+            let row_ids = dense.last_column();
 
             // Fused `Expand -> Emit(Union)` zero-allocation fast path.
             if children.len() == 1
@@ -1820,37 +2417,16 @@ fn exec_expand(
                 return Ok(());
             }
 
-            let mut bind_slices = [[].as_slice(); 8];
-            let mut bind_slices_heap = Vec::new();
-            let bslices: &[&[u32]] = if binds.len() <= 8 {
-                for (i, b) in binds.iter().enumerate() {
-                    bind_slices[i] = part.join_col(b.col as usize);
-                }
-                &bind_slices[..binds.len()]
-            } else {
-                bind_slices_heap.extend(binds.iter().map(|b| part.join_col(b.col as usize)));
-                &bind_slices_heap
-            };
-
-            for (bi, range) in scratch.ranges[..n].iter().enumerate() {
-                let rs = range.start as usize;
-                let re = range.end as usize;
-                if rs == re {
-                    continue;
-                }
-                for &row_id in &row_ids[rs..re] {
-                    let ru = row_id as usize;
-                    if has_filters
-                        && !row_matches_filters(part, ru, input, bi, &rfilters, usize::MAX)
-                    {
-                        continue;
-                    }
-                    scratch.sel.push(bi as u32);
-                    for (dst, &bcol) in added.iter_mut().zip(bslices) {
-                        dst.push(bcol[ru]);
-                    }
-                }
-            }
+            scatter_expand_ranges(
+                part,
+                row_ids,
+                &scratch.ranges[..n],
+                &rfilters,
+                binds,
+                input,
+                &mut scratch.sel,
+                &mut added,
+            );
         }
 
         if scratch.sel.is_empty() {
@@ -1858,6 +2434,43 @@ fn exec_expand(
                 scratch.pool.push(v);
             }
             return Ok(());
+        }
+        let is_identity = scratch.sel.len() == n
+            && (use_dense_direct || scratch.sel.iter().enumerate().all(|(k, &v)| v == k as u32));
+        if is_identity {
+            if binds.is_empty() {
+                for &ch in children {
+                    exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)?;
+                }
+                return Ok(());
+            }
+            let mut saved: Vec<(usize, ColSlot)> = Vec::with_capacity(binds.len());
+            for (b, col) in binds.iter().zip(added) {
+                let reg = b.reg as usize;
+                let new_slot = if n == 1 {
+                    let v = col[0];
+                    scratch.pool.push(col);
+                    ColSlot::Broadcast(v)
+                } else {
+                    ColSlot::Col(col)
+                };
+                saved.push((reg, std::mem::replace(&mut input.slots[reg], new_slot)));
+            }
+            let mut res = Ok(());
+            for &ch in children {
+                if let Err(e) = exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)
+                {
+                    res = Err(e);
+                    break;
+                }
+            }
+            for (reg, prev) in saved {
+                let installed = std::mem::replace(&mut input.slots[reg], prev);
+                if let ColSlot::Col(v) = installed {
+                    scratch.pool.push(v);
+                }
+            }
+            return res;
         }
         input.select_pooled(&scratch.sel, binds, added, &mut scratch.pool)
     };
@@ -1869,7 +2482,7 @@ fn exec_expand(
             plan_idx,
             ch,
             since_ts,
-            &child_batch,
+            &mut child_batch,
             scratch,
             out,
         )?;
@@ -2300,12 +2913,12 @@ fn exec_lookup(
     out_reg: Option<u32>,
     check_out: bool,
     children: &[PlanNodeId],
-    input: &Batch,
+    input: &mut Batch,
     since_ts: u32,
     scratch: &mut EvalScratch,
     out: &mut TrieOutput,
 ) -> Result<(), Error> {
-    let child_batch = if input.len == 1 {
+    let mut child_batch = if input.len == 1 {
         scratch.key_scratch.clear();
         for k in keys {
             let Some(v) = input.eval_term_row(table, &scratch.consts, k, 0) else {
@@ -2435,6 +3048,39 @@ fn exec_lookup(
             }
             return Ok(());
         }
+        if scratch.sel.len() == n {
+            if let Some(r) = out_reg
+                && !check_out
+            {
+                let reg = r as usize;
+                let new_slot = if n == 1 {
+                    let v = out_col[0];
+                    scratch.pool.push(out_col);
+                    ColSlot::Broadcast(v)
+                } else {
+                    ColSlot::Col(out_col)
+                };
+                let prev = std::mem::replace(&mut input.slots[reg], new_slot);
+                let mut res = Ok(());
+                for &ch in children {
+                    if let Err(e) =
+                        exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)
+                    {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                let installed = std::mem::replace(&mut input.slots[reg], prev);
+                if let ColSlot::Col(v) = installed {
+                    scratch.pool.push(v);
+                }
+                return res;
+            }
+            for &ch in children {
+                exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)?;
+            }
+            return Ok(());
+        }
         if let Some(r) = out_reg
             && !check_out
         {
@@ -2452,13 +3098,319 @@ fn exec_lookup(
             plan_idx,
             ch,
             since_ts,
-            &child_batch,
+            &mut child_batch,
             scratch,
             out,
         )?;
     }
     child_batch.recycle(&mut scratch.pool);
     Ok(())
+}
+
+fn exec_scalar_cmp_int_guard(
+    table: &Table,
+    input: &Batch,
+    op: ScalarCmpOp,
+    lhs: &VmTerm,
+    rhs: &VmTerm,
+    scratch: &mut EvalScratch,
+) {
+    let lhs_const = match lhs {
+        VmTerm::Const(ConstVal::IntPool(idx)) => Some(scratch.consts.int_vals[*idx as usize]),
+        _ => None,
+    };
+    let rhs_const = match rhs {
+        VmTerm::Const(ConstVal::IntPool(idx)) => Some(scratch.consts.int_vals[*idx as usize]),
+        _ => None,
+    };
+    match (lhs_const, rhs_const) {
+        (Some(a), Some(b)) => {
+            if eval_i64_cmp(op, a, b) {
+                scratch.sel.extend(0..input.len as u32);
+            }
+        }
+        (None, Some(b)) => {
+            let Some(ta) = input.eval_term_col(table, &scratch.consts, lhs) else {
+                return;
+            };
+            match ta {
+                TermCol::Scalar(va) => {
+                    if let Some(a) = table.resolve_int(va)
+                        && eval_i64_cmp(op, a, b)
+                    {
+                        scratch.sel.extend(0..input.len as u32);
+                    }
+                }
+                _ => {
+                    for (i, &va) in ta.as_slice().unwrap().iter().enumerate() {
+                        if let Some(a) = table.resolve_int(va)
+                            && eval_i64_cmp(op, a, b)
+                        {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+            }
+        }
+        (Some(a), None) => {
+            let Some(tb) = input.eval_term_col(table, &scratch.consts, rhs) else {
+                return;
+            };
+            match tb {
+                TermCol::Scalar(vb) => {
+                    if let Some(b) = table.resolve_int(vb)
+                        && eval_i64_cmp(op, a, b)
+                    {
+                        scratch.sel.extend(0..input.len as u32);
+                    }
+                }
+                _ => {
+                    for (i, &vb) in tb.as_slice().unwrap().iter().enumerate() {
+                        if let Some(b) = table.resolve_int(vb)
+                            && eval_i64_cmp(op, a, b)
+                        {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+            }
+        }
+        (None, None) => {
+            let Some(ta) = input.eval_term_col(table, &scratch.consts, lhs) else {
+                return;
+            };
+            let Some(tb) = input.eval_term_col(table, &scratch.consts, rhs) else {
+                return;
+            };
+            for i in 0..input.len {
+                if let (Some(a), Some(b)) =
+                    (table.resolve_int(ta.at(i)), table.resolve_int(tb.at(i)))
+                    && eval_i64_cmp(op, a, b)
+                {
+                    scratch.sel.push(i as u32);
+                }
+            }
+        }
+    }
+}
+
+fn exec_scalar_cmp_guard(
+    table: &Table,
+    input: &Batch,
+    op: ScalarCmpOp,
+    is_int: bool,
+    lhs: &VmTerm,
+    rhs: &VmTerm,
+    scratch: &mut EvalScratch,
+) {
+    if is_int {
+        exec_scalar_cmp_int_guard(table, input, op, lhs, rhs, scratch);
+    } else {
+        let Some(ta) = input.eval_term_col(table, &scratch.consts, lhs) else {
+            return;
+        };
+        let Some(tb) = input.eval_term_col(table, &scratch.consts, rhs) else {
+            return;
+        };
+        match (ta, tb) {
+            (TermCol::Scalar(a), TermCol::Scalar(b)) => {
+                if eval_u32_cmp(op, a, b) {
+                    scratch.sel.extend(0..input.len as u32);
+                }
+            }
+            (TermCol::Slice(sa), TermCol::Scalar(b)) => {
+                for (i, &a) in sa.iter().enumerate() {
+                    if eval_u32_cmp(op, a, b) {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+            }
+            (TermCol::Scalar(a), TermCol::Slice(sb)) => {
+                for (i, &b) in sb.iter().enumerate() {
+                    if eval_u32_cmp(op, a, b) {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+            }
+            (TermCol::Slice(sa), TermCol::Slice(sb)) => {
+                for (i, (&a, &b)) in sa.iter().zip(sb.iter()).enumerate() {
+                    if eval_u32_cmp(op, a, b) {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+            }
+            (ta, tb) => {
+                for i in 0..input.len {
+                    if eval_u32_cmp(op, ta.at(i), tb.at(i)) {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn eval_u32_cmp(op: ScalarCmpOp, a: u32, b: u32) -> bool {
+    match op {
+        ScalarCmpOp::Lt => a < b,
+        ScalarCmpOp::Le => a <= b,
+        ScalarCmpOp::Gt => a > b,
+        ScalarCmpOp::Ge => a >= b,
+    }
+}
+
+fn exec_not_exists_guard(
+    table: &Table,
+    input: &Batch,
+    ctor: CtorId,
+    keys: &[VmTerm],
+    scratch: &mut EvalScratch,
+) -> Result<bool, Error> {
+    let n = input.len;
+    let part = table.partition(ctor)?;
+    if part.live_count == 0 {
+        return Ok(true);
+    }
+    if keys.len() == 1 && part.dense_direct {
+        return match input.eval_term_col(table, &scratch.consts, &keys[0]) {
+            None => Ok(true),
+            Some(TermCol::Scalar(v)) => Ok(part.lookup_nat(v).is_none()),
+            Some(tc) => {
+                let dmap = &part.dense_map;
+                let dlen = dmap.len();
+                for (i, &v) in tc.as_slice().unwrap().iter().enumerate() {
+                    let vu = v as usize;
+                    if vu >= dlen || dmap[vu] == crate::TOMBSTONE {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+                Ok(false)
+            }
+        };
+    }
+    if n >= 16
+        && !part.dense_direct
+        && keys.len() == part.key_cols.len()
+        && keys.len() <= 8
+        && part.schema.commutative.is_none()
+    {
+        let mut tcols: Vec<TermCol<'_>> = Vec::with_capacity(keys.len());
+        for k in keys {
+            let Some(tc) = input.eval_term_col(table, &scratch.consts, k) else {
+                return Ok(true);
+            };
+            tcols.push(tc);
+        }
+        while scratch.probe_bufs.len() < keys.len() {
+            scratch.probe_bufs.push(Vec::new());
+        }
+        let mut use_buf = [false; 8];
+        for (ki, tc) in tcols.iter().enumerate() {
+            if let TermCol::Scalar(v) = *tc {
+                let buf = &mut scratch.probe_bufs[ki];
+                buf.clear();
+                buf.resize(n, v);
+                use_buf[ki] = true;
+            }
+        }
+        let mut qslices = [[].as_slice(); 8];
+        for (ki, tc) in tcols.iter().enumerate() {
+            qslices[ki] = if use_buf[ki] {
+                scratch.probe_bufs[ki].as_slice()
+            } else {
+                match tc {
+                    TermCol::Slice(s) => s,
+                    TermCol::Owned(v) => v.as_slice(),
+                    TermCol::Scalar(_) => unreachable!(),
+                }
+            };
+        }
+        let qcols = &qslices[..keys.len()];
+        let mut hashes = scratch.pool.pop(n);
+        hashes.resize(n, 0);
+        tir_adt::simd::hash_rows(qcols, &mut hashes);
+        scratch.lookup_hits.clear();
+        scratch.lookup_hits.resize(n, None);
+        part.hash_index.find_batch_pipelined(
+            &hashes,
+            qcols,
+            &part.key_cols,
+            &mut scratch.lookup_hits,
+        );
+        scratch.pool.push(hashes);
+        for (i, hit) in scratch.lookup_hits.iter().enumerate() {
+            if hit.is_none() {
+                scratch.sel.push(i as u32);
+            }
+        }
+        return Ok(false);
+    }
+    for i in 0..n {
+        scratch.extern_scratch.clear();
+        let mut ok = true;
+        for k in keys {
+            let Some(v) = input.eval_term_row(table, &scratch.consts, k, i) else {
+                ok = false;
+                break;
+            };
+            scratch.extern_scratch.push(v);
+        }
+        if !ok || table_ops::lookup(table, ctor, &scratch.extern_scratch)?.is_none() {
+            scratch.sel.push(i as u32);
+        }
+    }
+    Ok(false)
+}
+
+fn exec_neq_guard(
+    table: &Table,
+    input: &Batch,
+    a: &VmTerm,
+    b: &VmTerm,
+    scratch: &mut EvalScratch,
+) -> Option<bool> {
+    match (
+        input.eval_term_col(table, &scratch.consts, a),
+        input.eval_term_col(table, &scratch.consts, b),
+    ) {
+        (Some(ta), Some(tb)) => {
+            match (ta, tb) {
+                (TermCol::Scalar(va), TermCol::Scalar(vb)) => return Some(va != vb),
+                (TermCol::Slice(sa), TermCol::Scalar(vb)) => {
+                    for (i, &va) in sa.iter().enumerate() {
+                        if va != vb {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+                (TermCol::Scalar(va), TermCol::Slice(sb)) => {
+                    for (i, &vb) in sb.iter().enumerate() {
+                        if va != vb {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+                (TermCol::Slice(sa), TermCol::Slice(sb)) => {
+                    for (i, (&va, &vb)) in sa.iter().zip(sb.iter()).enumerate() {
+                        if va != vb {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+                (ta, tb) => {
+                    for i in 0..input.len {
+                        if ta.at(i) != tb.at(i) {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        (None, None) => Some(false),
+        _ => Some(true),
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2468,7 +3420,7 @@ fn exec_guard(
     plan_idx: Option<usize>,
     guard: &VmGuard,
     children: &[PlanNodeId],
-    input: &Batch,
+    input: &mut Batch,
     since_ts: u32,
     scratch: &mut EvalScratch,
     out: &mut TrieOutput,
@@ -2518,12 +3470,11 @@ fn exec_guard(
             }
         }
         VmGuard::Neq(a, b) => {
-            for i in 0..n {
-                let va = input.eval_term_row(table, &scratch.consts, a, i);
-                let vb = input.eval_term_row(table, &scratch.consts, b, i);
-                if va != vb {
-                    scratch.sel.push(i as u32);
+            if let Some(pass) = exec_neq_guard(table, input, a, b, scratch) {
+                if !pass {
+                    return Ok(());
                 }
+                passthrough = true;
             }
         }
         VmGuard::Refines { spec, refined } => {
@@ -2608,21 +3559,14 @@ fn exec_guard(
             }
         }
         VmGuard::NotExists { ctor, keys } => {
-            for i in 0..n {
-                scratch.extern_scratch.clear();
-                let mut ok = true;
-                for k in keys {
-                    let Some(v) = input.eval_term_row(table, &scratch.consts, k, i) else {
-                        ok = false;
-                        break;
-                    };
-                    scratch.extern_scratch.push(v);
-                }
-                if !ok || table_ops::lookup(table, *ctor, &scratch.extern_scratch)?.is_none() {
-                    scratch.sel.push(i as u32);
-                }
-            }
+            passthrough = exec_not_exists_guard(table, input, *ctor, keys, scratch)?;
         }
+        VmGuard::ScalarCmp {
+            op,
+            is_int,
+            lhs,
+            rhs,
+        } => exec_scalar_cmp_guard(table, input, *op, *is_int, lhs, rhs, scratch),
     }
 
     if passthrough || scratch.sel.len() == n {
@@ -2634,9 +3578,18 @@ fn exec_guard(
     if scratch.sel.is_empty() {
         return Ok(());
     }
-    let filtered = input.select_pooled(&scratch.sel, &[], Vec::new(), &mut scratch.pool);
+    let mut filtered = input.select_pooled(&scratch.sel, &[], Vec::new(), &mut scratch.pool);
     for &ch in children {
-        exec_node(table, trie, plan_idx, ch, since_ts, &filtered, scratch, out)?;
+        exec_node(
+            table,
+            trie,
+            plan_idx,
+            ch,
+            since_ts,
+            &mut filtered,
+            scratch,
+            out,
+        )?;
     }
     filtered.recycle(&mut scratch.pool);
     Ok(())
@@ -2965,6 +3918,34 @@ fn commit_single_row(
                     break;
                 }
             }
+            VmAction::ScalarArith {
+                op,
+                is_int,
+                args,
+                bind,
+            } => {
+                eval_terms_mut_into(
+                    table,
+                    program,
+                    args,
+                    &scratch.commit_regs,
+                    &mut scratch.commit_keys,
+                )?;
+                let Some(res) = eval_scalar_arith(table, *op, *is_int, &scratch.commit_keys) else {
+                    break;
+                };
+                scratch.commit_regs[*bind as usize] = res;
+            }
+            VmAction::Delete { ctor, keys } => {
+                eval_terms_mut_into(
+                    table,
+                    program,
+                    keys,
+                    &scratch.commit_regs,
+                    &mut scratch.commit_keys,
+                )?;
+                changed |= table_ops::remove(table, *ctor, &scratch.commit_keys)?;
+            }
         }
     }
     Ok(changed)
@@ -3035,6 +4016,104 @@ fn eval_action_guard_single(
             )?;
             Ok(table_ops::lookup(table, *ctor, &scratch.commit_keys)?.is_none())
         }
+        VmGuard::ScalarCmp {
+            op,
+            is_int,
+            lhs,
+            rhs,
+        } => {
+            let va = eval_term_mut(table, program, lhs, &scratch.commit_regs)?;
+            let vb = eval_term_mut(table, program, rhs, &scratch.commit_regs)?;
+            Ok(eval_scalar_cmp(table, *op, *is_int, va, vb))
+        }
+    }
+}
+
+#[inline]
+fn eval_i64_cmp(op: ScalarCmpOp, va: i64, vb: i64) -> bool {
+    match op {
+        ScalarCmpOp::Lt => va < vb,
+        ScalarCmpOp::Le => va <= vb,
+        ScalarCmpOp::Gt => va > vb,
+        ScalarCmpOp::Ge => va >= vb,
+    }
+}
+
+#[inline]
+fn eval_scalar_cmp(table: &Table, op: ScalarCmpOp, is_int: bool, a: u32, b: u32) -> bool {
+    if is_int {
+        let Some(va) = table.resolve_int(a) else {
+            return false;
+        };
+        let Some(vb) = table.resolve_int(b) else {
+            return false;
+        };
+        eval_i64_cmp(op, va, vb)
+    } else {
+        match op {
+            ScalarCmpOp::Lt => a < b,
+            ScalarCmpOp::Le => a <= b,
+            ScalarCmpOp::Gt => a > b,
+            ScalarCmpOp::Ge => a >= b,
+        }
+    }
+}
+
+#[inline]
+fn eval_scalar_arith(
+    table: &mut Table,
+    op: ScalarArithOp,
+    is_int: bool,
+    args: &[u32],
+) -> Option<u32> {
+    if matches!(op, ScalarArithOp::NatToInt) {
+        return Some(table.intern_int(i64::from(*args.first()?)));
+    }
+    if matches!(op, ScalarArithOp::IntToNat) {
+        return u32::try_from(table.resolve_int(*args.first()?)?).ok();
+    }
+    if is_int {
+        let a = table.resolve_int(*args.first()?)?;
+        let res = match op {
+            ScalarArithOp::Neg => a.wrapping_neg(),
+            _ => {
+                let b = table.resolve_int(*args.get(1)?)?;
+                match op {
+                    ScalarArithOp::Add => a.wrapping_add(b),
+                    ScalarArithOp::Sub => a.wrapping_sub(b),
+                    ScalarArithOp::Mul => a.wrapping_mul(b),
+                    ScalarArithOp::Div => a.checked_div(b)?,
+                    ScalarArithOp::Rem => a.checked_rem(b)?,
+                    ScalarArithOp::Min => a.min(b),
+                    ScalarArithOp::Max => a.max(b),
+                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat => {
+                        unreachable!()
+                    }
+                }
+            }
+        };
+        Some(table.intern_int(res))
+    } else {
+        let a = *args.first()?;
+        let res = match op {
+            ScalarArithOp::Neg => a.wrapping_neg(),
+            _ => {
+                let b = *args.get(1)?;
+                match op {
+                    ScalarArithOp::Add => a.wrapping_add(b),
+                    ScalarArithOp::Sub => a.wrapping_sub(b),
+                    ScalarArithOp::Mul => a.wrapping_mul(b),
+                    ScalarArithOp::Div => a.checked_div(b)?,
+                    ScalarArithOp::Rem => a.checked_rem(b)?,
+                    ScalarArithOp::Min => a.min(b),
+                    ScalarArithOp::Max => a.max(b),
+                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat => {
+                        unreachable!()
+                    }
+                }
+            }
+        };
+        Some(res)
     }
 }
 
@@ -3133,17 +4212,37 @@ fn commit_batch_action(
                     &mut scratch.pool,
                 )?);
             }
-            let kslices: Vec<&[u32]> = kcols.iter().map(CommitCol::as_slice).collect();
+            let mut kslices_stack = [[].as_slice(); 8];
+            let mut kslices_heap = Vec::new();
+            let kslices: &[&[u32]] = if kcols.len() <= 8 {
+                for (i, c) in kcols.iter().enumerate() {
+                    kslices_stack[i] = c.as_slice();
+                }
+                &kslices_stack[..kcols.len()]
+            } else {
+                kslices_heap.extend(kcols.iter().map(CommitCol::as_slice));
+                &kslices_heap
+            };
             let oslices: Option<&[u32]> = ocol.as_ref().map(CommitCol::as_slice);
-            let pslices: Vec<&[u32]> = pcols.iter().map(CommitCol::as_slice).collect();
+            let mut pslices_stack = [[].as_slice(); 8];
+            let mut pslices_heap = Vec::new();
+            let pslices: &[&[u32]] = if pcols.len() <= 8 {
+                for (i, c) in pcols.iter().enumerate() {
+                    pslices_stack[i] = c.as_slice();
+                }
+                &pslices_stack[..pcols.len()]
+            } else {
+                pslices_heap.extend(pcols.iter().map(CommitCol::as_slice));
+                &pslices_heap
+            };
 
             let mut bound = bind_out.map(|_| scratch.pool.pop(batch.len));
             changed |= table_ops::insert_batch(
                 table,
                 *ctor,
-                &kslices,
+                kslices,
                 oslices,
-                &pslices,
+                pslices,
                 batch.len,
                 bound.as_mut(),
             )?;
@@ -3278,8 +4377,175 @@ fn commit_batch_action(
                 return Ok((changed, false));
             }
         }
+        VmAction::ScalarArith {
+            op,
+            is_int,
+            args,
+            bind,
+        } => {
+            if !commit_scalar_arith_action(
+                table, program, *op, *is_int, args, *bind, batch, scratch,
+            )? {
+                return Ok((changed, false));
+            }
+        }
+        VmAction::Delete { ctor, keys } => {
+            changed |= commit_batch_delete(table, program, *ctor, keys, batch, scratch)?;
+        }
     }
     Ok((changed, true))
+}
+
+fn commit_batch_delete(
+    table: &mut Table,
+    program: &Program,
+    ctor: CtorId,
+    keys: &[VmTerm],
+    batch: &Batch,
+    scratch: &mut EvalScratch,
+) -> Result<bool, Error> {
+    let mut kcols: Vec<CommitCol<'_>> = Vec::with_capacity(keys.len());
+    for k in keys {
+        kcols.push(materialize_term_col(
+            table,
+            program,
+            k,
+            batch,
+            &mut scratch.pool,
+        )?);
+    }
+    let mut kslices_stack = [[].as_slice(); 8];
+    let mut kslices_heap = Vec::new();
+    let kslices: &[&[u32]] = if kcols.len() <= 8 {
+        for (i, c) in kcols.iter().enumerate() {
+            kslices_stack[i] = c.as_slice();
+        }
+        &kslices_stack[..kcols.len()]
+    } else {
+        kslices_heap.extend(kcols.iter().map(CommitCol::as_slice));
+        &kslices_heap
+    };
+    let changed = table_ops::remove_batch(table, ctor, kslices, batch.len)?;
+    for c in kcols {
+        c.recycle(&mut scratch.pool);
+    }
+    Ok(changed)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn commit_scalar_arith_action(
+    table: &mut Table,
+    program: &Program,
+    op: ScalarArithOp,
+    is_int: bool,
+    args: &[VmTerm],
+    bind: u32,
+    batch: &mut Batch,
+    scratch: &mut EvalScratch,
+) -> Result<bool, Error> {
+    let n = batch.len;
+    let infallible = !matches!(op, ScalarArithOp::Div | ScalarArithOp::Rem);
+    if !infallible || args.len() != 2 {
+        let mut res_col = scratch.pool.pop(n);
+        scratch.sel.clear();
+        for i in 0..n {
+            scratch.commit_keys.clear();
+            for a in args {
+                scratch
+                    .commit_keys
+                    .push(eval_term_batch_row_mut(table, program, a, batch, i)?);
+            }
+            if let Some(res) = eval_scalar_arith(table, op, is_int, &scratch.commit_keys) {
+                scratch.sel.push(i as u32);
+                res_col.push(res);
+            }
+        }
+        return Ok(compact_batch_with_col(
+            batch,
+            &scratch.sel,
+            bind as usize,
+            res_col,
+            &mut scratch.pool,
+        ));
+    }
+    let mut res_col = scratch.pool.pop(n);
+    if !is_int {
+        let ac = materialize_term_col(table, program, &args[0], batch, &mut scratch.pool)?;
+        let bc = materialize_term_col(table, program, &args[1], batch, &mut scratch.pool)?;
+        for (&a, &b) in ac.as_slice().iter().zip(bc.as_slice().iter()) {
+            res_col.push(eval_u32_bin_arith(op, a, b));
+        }
+        ac.recycle(&mut scratch.pool);
+        bc.recycle(&mut scratch.pool);
+        set_batch_col(batch, bind as usize, res_col, &mut scratch.pool);
+        return Ok(true);
+    }
+    let const_b = match &args[1] {
+        VmTerm::Const(cv) => {
+            let id = eval_const_mut(table, program, *cv);
+            table.resolve_int(id)
+        }
+        _ => None,
+    };
+    let ac = materialize_term_col(table, program, &args[0], batch, &mut scratch.pool)?;
+    scratch.sel.clear();
+    if let Some(bv) = const_b {
+        let mut all_ok = true;
+        for (i, &aid) in ac.as_slice().iter().enumerate() {
+            if let Some(av) = table.resolve_int(aid) {
+                res_col.push(table.intern_int(eval_i64_bin_arith(op, av, bv)));
+                scratch.sel.push(i as u32);
+            } else {
+                all_ok = false;
+            }
+        }
+        ac.recycle(&mut scratch.pool);
+        if all_ok {
+            set_batch_col(batch, bind as usize, res_col, &mut scratch.pool);
+            return Ok(true);
+        }
+    } else {
+        let bc = materialize_term_col(table, program, &args[1], batch, &mut scratch.pool)?;
+        for (i, (&aid, &bid)) in ac.as_slice().iter().zip(bc.as_slice().iter()).enumerate() {
+            if let (Some(av), Some(bv)) = (table.resolve_int(aid), table.resolve_int(bid)) {
+                res_col.push(table.intern_int(eval_i64_bin_arith(op, av, bv)));
+                scratch.sel.push(i as u32);
+            }
+        }
+        ac.recycle(&mut scratch.pool);
+        bc.recycle(&mut scratch.pool);
+    }
+    Ok(compact_batch_with_col(
+        batch,
+        &scratch.sel,
+        bind as usize,
+        res_col,
+        &mut scratch.pool,
+    ))
+}
+
+#[inline(always)]
+fn eval_u32_bin_arith(op: ScalarArithOp, a: u32, b: u32) -> u32 {
+    match op {
+        ScalarArithOp::Add => a.wrapping_add(b),
+        ScalarArithOp::Sub => a.wrapping_sub(b),
+        ScalarArithOp::Mul => a.wrapping_mul(b),
+        ScalarArithOp::Min => a.min(b),
+        ScalarArithOp::Max => a.max(b),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn eval_i64_bin_arith(op: ScalarArithOp, a: i64, b: i64) -> i64 {
+    match op {
+        ScalarArithOp::Add => a.wrapping_add(b),
+        ScalarArithOp::Sub => a.wrapping_sub(b),
+        ScalarArithOp::Mul => a.wrapping_mul(b),
+        ScalarArithOp::Min => a.min(b),
+        ScalarArithOp::Max => a.max(b),
+        _ => unreachable!(),
+    }
 }
 
 fn compact_batch_with_col(
@@ -3392,6 +4658,20 @@ fn filter_batch_action_guard(
                         .push(eval_term_batch_row_mut(table, program, k, batch, i)?);
                 }
                 if table_ops::lookup(table, *ctor, &scratch.commit_keys)?.is_none() {
+                    scratch.sel.push(i as u32);
+                }
+            }
+        }
+        VmGuard::ScalarCmp {
+            op,
+            is_int,
+            lhs,
+            rhs,
+        } => {
+            for i in 0..n {
+                let va = eval_term_batch_row_mut(table, program, lhs, batch, i)?;
+                let vb = eval_term_batch_row_mut(table, program, rhs, batch, i)?;
+                if eval_scalar_cmp(table, *op, *is_int, va, vb) {
                     scratch.sel.push(i as u32);
                 }
             }

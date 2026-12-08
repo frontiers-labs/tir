@@ -38,6 +38,8 @@ pub enum MergeKind {
     Min,
     /// Component-wise maximum (`MergePolicy::Max`).
     Max,
+    /// Component-wise sum (`MergePolicy::Sum`).
+    Sum,
 }
 
 impl MergeKind {
@@ -50,6 +52,85 @@ impl MergeKind {
             Self::AssertEq => MergePolicy::AssertEq,
             Self::Min => MergePolicy::Min,
             Self::Max => MergePolicy::Max,
+            Self::Sum => MergePolicy::Sum,
+        }
+    }
+}
+
+/// Scalar integer/nat comparison operator for [`VmGuard::ScalarCmp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ScalarCmpOp {
+    /// `lhs < rhs`
+    Lt = 0,
+    /// `lhs <= rhs`
+    Le = 1,
+    /// `lhs > rhs`
+    Gt = 2,
+    /// `lhs >= rhs`
+    Ge = 3,
+}
+
+impl ScalarCmpOp {
+    /// Decodes a byte tag into a [`ScalarCmpOp`].
+    #[inline]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Lt),
+            1 => Some(Self::Le),
+            2 => Some(Self::Gt),
+            3 => Some(Self::Ge),
+            _ => None,
+        }
+    }
+}
+
+/// Scalar integer/nat arithmetic operator for [`VmAction::ScalarArith`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ScalarArithOp {
+    /// `a + b`
+    Add = 0,
+    /// `a - b`
+    Sub = 1,
+    /// `a * b`
+    Mul = 2,
+    /// `a / b` (aborts row on division by zero)
+    Div = 3,
+    /// `a % b` (aborts row on division by zero)
+    Rem = 4,
+    /// `-a`
+    Neg = 5,
+    /// `min(a, b)`
+    Min = 6,
+    /// `max(a, b)`
+    Max = 7,
+    /// `Nat` (`u32`) -> interned `Int` (`i64`)
+    NatToInt = 8,
+    /// interned non-negative `Int` (`i64`) -> `Nat` (`u32`)
+    IntToNat = 9,
+}
+
+impl ScalarArithOp {
+    /// Decodes a byte tag into a [`ScalarArithOp`].
+    #[inline]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        const TABLE: [ScalarArithOp; 10] = [
+            ScalarArithOp::Add,
+            ScalarArithOp::Sub,
+            ScalarArithOp::Mul,
+            ScalarArithOp::Div,
+            ScalarArithOp::Rem,
+            ScalarArithOp::Neg,
+            ScalarArithOp::Min,
+            ScalarArithOp::Max,
+            ScalarArithOp::NatToInt,
+            ScalarArithOp::IntToNat,
+        ];
+        if (tag as usize) < TABLE.len() {
+            Some(TABLE[tag as usize])
+        } else {
+            None
         }
     }
 }
@@ -73,6 +154,9 @@ pub struct CtorDecl {
     pub merge: MergeKind,
     /// Extraction cost (`Interface::OpCost`, default 1).
     pub cost: u32,
+    /// Optional monotonic sequence ID on [`crate::Table`] used to allocate fresh `Type::Nat`
+    /// outputs on key miss when `out` is omitted.
+    pub alloc_seq: Option<u16>,
 }
 
 impl CtorDecl {
@@ -91,6 +175,9 @@ impl CtorDecl {
             .with_payload(self.payload_types.clone())
             .with_merge(self.merge.to_policy())
             .with_cost(self.cost);
+        if let Some(seq) = self.alloc_seq {
+            schema = schema.with_alloc_seq(seq);
+        }
         schema
     }
 }
@@ -192,6 +279,17 @@ pub enum VmGuard {
         /// Key terms matching `ctor`'s `key_types`.
         keys: Vec<VmTerm>,
     },
+    /// Succeeds when scalar ordering `lhs <op> rhs` holds (`is_int` selects interned `i64` vs raw `u32`).
+    ScalarCmp {
+        /// Comparison operator.
+        op: ScalarCmpOp,
+        /// `true` for interned signed `Int`, `false` for raw unsigned `Nat`.
+        is_int: bool,
+        /// Left-hand scalar term.
+        lhs: VmTerm,
+        /// Right-hand scalar term.
+        rhs: VmTerm,
+    },
 }
 
 /// Action emitted at a [`QueryTrie`] leaf when a query match succeeds.
@@ -258,6 +356,24 @@ pub enum VmAction {
     /// Evaluates a post-construction [`VmGuard`] inside an action sequence (aborts remaining
     /// actions for any row that fails the guard).
     Guard(VmGuard),
+    /// Evaluates a scalar arithmetic operation and binds the result to `bind`.
+    ScalarArith {
+        /// Arithmetic operator.
+        op: ScalarArithOp,
+        /// `true` for interned signed `Int`, `false` for raw unsigned `Nat`.
+        is_int: bool,
+        /// Operand terms (1 for `Neg`, 2 for binary ops).
+        args: Vec<VmTerm>,
+        /// Destination register slot.
+        bind: u32,
+    },
+    /// Removes the live row matching `keys` from `ctor`, if present.
+    Delete {
+        /// Target constructor, function, or relation partition.
+        ctor: CtorId,
+        /// Key terms matching `ctor`'s `key_types`.
+        keys: Vec<VmTerm>,
+    },
 }
 
 /// Column predicate evaluated during a vectorized [`PlanOp::Scan`] or [`PlanOp::Expand`].
@@ -627,6 +743,24 @@ pub enum ScheduleOp {
         /// Target ternary `(sample_id, sym_node, val)` sample bank relation.
         sample_ctor: CtorId,
     },
+    /// Solves a sparse MILP problem via dual simplex + Branch-and-Cut and materializes
+    /// `(var_id, val: Int)` assignments into `output_ctor`.
+    SolveMilp {
+        /// Target table.
+        table: TableId,
+        /// Quaternary variable relation `(var_id, lb: Int, ub: Int, kind: VarKind)`.
+        var_ctor: CtorId,
+        /// Binary objective relation `(var_id, coeff: Int)` or 1-key function.
+        obj_ctor: CtorId,
+        /// Ternary constraint row relation `(row_id, sense: Sense, rhs: Int)`.
+        row_ctor: CtorId,
+        /// Ternary sparse coefficient relation `(row_id, var_id, coeff: Int)` or 2-key function.
+        coeff_ctor: CtorId,
+        /// Maximum branch-and-bound nodes (`0` uses default budget).
+        node_budget: u32,
+        /// Output relation `(var_id, val: Int)` or 1-key `Int` function.
+        output_ctor: CtorId,
+    },
 }
 
 /// Complete, self-contained Graphlog VM program (bitcode).
@@ -687,6 +821,14 @@ impl Program {
 
     /// Decodes and validates a [`Program`] from `GLOG` v1 binary bitcode.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let prog = Self::from_bytes_unchecked(bytes)?;
+        prog.validate()?;
+        Ok(prog)
+    }
+
+    /// Decodes a [`Program`] from trusted compile-time `GLOG` v1 bitcode without re-running
+    /// structural validation.
+    pub fn from_bytes_unchecked(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(bytes);
         let magic = r.fixed::<4>()?;
         if magic != BITCODE_MAGIC {
@@ -735,7 +877,7 @@ impl Program {
             )));
         }
 
-        let prog = Self {
+        Ok(Self {
             ints,
             strings,
             extern_slots,
@@ -744,9 +886,7 @@ impl Program {
             n_schedule_regs,
             n_args,
             schedule,
-        };
-        prog.validate()?;
-        Ok(prog)
+        })
     }
 
     /// Binds runtime host values to [`Self::extern_slots`].
@@ -1045,6 +1185,10 @@ impl Program {
                 }
                 Ok(())
             }
+            VmGuard::ScalarCmp { lhs, rhs, .. } => {
+                self.validate_term(lhs, n_regs)?;
+                self.validate_term(rhs, n_regs)
+            }
         }
     }
 
@@ -1124,6 +1268,43 @@ impl Program {
                 Ok(())
             }
             VmAction::Guard(g) => self.validate_guard(td, g, n_regs),
+            VmAction::ScalarArith { op, args, bind, .. } => {
+                let expected = if matches!(
+                    op,
+                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat
+                ) {
+                    1
+                } else {
+                    2
+                };
+                if args.len() != expected {
+                    return Err(Error::InvalidBytecode(
+                        "ScalarArith operand arity mismatch".into(),
+                    ));
+                }
+                for a in args {
+                    self.validate_term(a, n_regs)?;
+                }
+                if *bind >= n_regs {
+                    return Err(Error::InvalidRegister(*bind));
+                }
+                Ok(())
+            }
+            VmAction::Delete { ctor, keys } => {
+                let cd = td
+                    .ctors
+                    .get(ctor.0 as usize)
+                    .ok_or_else(|| Error::InvalidBytecode("delete ctor out of bounds".into()))?;
+                if keys.len() != cd.key_types.len() {
+                    return Err(Error::InvalidBytecode(
+                        "delete action key arity mismatch".into(),
+                    ));
+                }
+                for k in keys {
+                    self.validate_term(k, n_regs)?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1390,6 +1571,25 @@ impl Program {
                 validate_ctor_in(td, *model_ctor, "add_samples_from_models model_ctor")?;
                 validate_ctor_in(td, *sample_ctor, "add_samples_from_models sample_ctor")
             }
+            ScheduleOp::SolveMilp {
+                table,
+                var_ctor,
+                obj_ctor,
+                row_ctor,
+                coeff_ctor,
+                output_ctor,
+                ..
+            } => {
+                let td = self
+                    .tables
+                    .get(table.0 as usize)
+                    .ok_or_else(|| Error::InvalidBytecode("solve_milp invalid table".into()))?;
+                validate_ctor_in(td, *var_ctor, "solve_milp var_ctor")?;
+                validate_ctor_in(td, *obj_ctor, "solve_milp obj_ctor")?;
+                validate_ctor_in(td, *row_ctor, "solve_milp row_ctor")?;
+                validate_ctor_in(td, *coeff_ctor, "solve_milp coeff_ctor")?;
+                validate_ctor_in(td, *output_ctor, "solve_milp output_ctor")
+            }
         }
     }
 }
@@ -1406,6 +1606,568 @@ fn validate_opt_ctor_in(td: &TableDecl, ctor: Option<CtorId>, label: &str) -> Re
         validate_ctor_in(td, c, label)?;
     }
     Ok(())
+}
+
+impl Program {
+    /// Returns a bitmask (indexed by `CtorId.0`) of partitions in `Table(0)` that
+    /// are actually read by any query plan, guard, or schedule operator in `self`.
+    pub fn referenced_read_ctors(&self) -> Vec<bool> {
+        let n = self.tables.first().map_or(0, |t| t.ctors.len());
+        let mut used = vec![false; n];
+        let mark = |used: &mut [bool], c: CtorId| {
+            if let Some(slot) = used.get_mut(c.0 as usize) {
+                *slot = true;
+            }
+        };
+        let mark_opt = |used: &mut [bool], c: Option<CtorId>| {
+            if let Some(c) = c {
+                mark(used, c);
+            }
+        };
+        let visit_trie = |used: &mut [bool], trie: &QueryTrie| {
+            for node in &trie.nodes {
+                match &node.op {
+                    PlanOp::Scan { ctor, .. }
+                    | PlanOp::Expand { ctor, .. }
+                    | PlanOp::Lookup { ctor, .. } => mark(used, *ctor),
+                    PlanOp::Guard(VmGuard::NotExists { ctor, .. }) => mark(used, *ctor),
+                    _ => {}
+                }
+            }
+        };
+        for rs in &self.rulesets {
+            if rs.table != TableId(0) {
+                continue;
+            }
+            visit_trie(&mut used, &rs.full_plan);
+            for dp in &rs.delta_plans {
+                mark(&mut used, dp.delta_ctor);
+                visit_trie(&mut used, &dp.trie);
+            }
+        }
+        fn visit_sched(
+            ops: &[ScheduleOp],
+            used: &mut [bool],
+            mark: &impl Fn(&mut [bool], CtorId),
+            mark_opt: &impl Fn(&mut [bool], Option<CtorId>),
+        ) {
+            for op in ops {
+                match op {
+                    ScheduleOp::Seq(body)
+                    | ScheduleOp::Repeat { body, .. }
+                    | ScheduleOp::Scope { body, .. } => visit_sched(body, used, mark, mark_opt),
+                    ScheduleOp::ComputeDomTree { edge_ctor, .. }
+                    | ScheduleOp::ComputeScc { edge_ctor, .. } => mark(used, *edge_ctor),
+                    ScheduleOp::BitsetDataflow {
+                        edge_ctor,
+                        gen_ctor,
+                        kill_ctor,
+                        ..
+                    } => {
+                        mark(used, *edge_ctor);
+                        mark(used, *gen_ctor);
+                        mark_opt(used, *kill_ctor);
+                    }
+                    ScheduleOp::IntervalOverlap {
+                        interval_ctor,
+                        point_ctor,
+                        ..
+                    } => {
+                        mark(used, *interval_ctor);
+                        mark_opt(used, *point_ctor);
+                    }
+                    ScheduleOp::SolveWcsp {
+                        domain_ctor,
+                        class_domain,
+                        conflict_ctor,
+                        val_conflict_ctor,
+                        equal_ctor,
+                        affinity_ctor,
+                        ..
+                    } => {
+                        mark_opt(used, *domain_ctor);
+                        if let Some(cd) = class_domain {
+                            mark(used, cd.var_class_ctor);
+                            mark(used, cd.class_domain_ctor);
+                            mark_opt(used, cd.forbid_ctor);
+                        }
+                        mark(used, *conflict_ctor);
+                        mark(used, *val_conflict_ctor);
+                        mark_opt(used, *equal_ctor);
+                        mark_opt(used, *affinity_ctor);
+                    }
+                    ScheduleOp::SolveMilp {
+                        var_ctor,
+                        obj_ctor,
+                        row_ctor,
+                        coeff_ctor,
+                        ..
+                    } => {
+                        mark(used, *var_ctor);
+                        mark(used, *obj_ctor);
+                        mark(used, *row_ctor);
+                        mark(used, *coeff_ctor);
+                    }
+                    ScheduleOp::EvalFingerprint {
+                        root_ctor,
+                        sample_ctor,
+                        ..
+                    } => {
+                        mark(used, *root_ctor);
+                        mark_opt(used, *sample_ctor);
+                    }
+                    ScheduleOp::CheckObligations {
+                        obligation_ctor, ..
+                    } => {
+                        mark(used, *obligation_ctor);
+                    }
+                    ScheduleOp::AddSamplesFromModels { model_ctor, .. } => {
+                        mark(used, *model_ctor);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        visit_sched(&self.schedule, &mut used, &mark, &mark_opt);
+        used
+    }
+
+    /// Returns a cloned [`Program`] with every `Table(0)` [`CtorId`] remapped through `map`.
+    ///
+    /// Allows executing a compiled pass directly against a host-owned [`crate::Table`] whose
+    /// live partitions sit at fixed [`CtorId`] offsets, with pass-local partitions appended
+    /// at the tail — zero copying of live IR tables.
+    pub fn remap_ctors(&self, map: &[CtorId]) -> Self {
+        let mut out = self.clone();
+        out.remap_ctors_in_place(map);
+        out
+    }
+
+    /// Remaps all `TableId(0)` constructor IDs in place according to `map` without cloning.
+    pub fn remap_ctors_in_place(&mut self, map: &[CtorId]) {
+        let rc = |c: &mut CtorId| {
+            if let Some(&mapped) = map.get(c.0 as usize) {
+                *c = mapped;
+            }
+        };
+        let ro = |c: &mut Option<CtorId>| {
+            if let Some(inner) = c {
+                rc(inner);
+            }
+        };
+        let remap_trie = |t: &mut QueryTrie| {
+            for n in &mut t.nodes {
+                match &mut n.op {
+                    PlanOp::Root => {}
+                    PlanOp::Scan { ctor, .. }
+                    | PlanOp::Expand { ctor, .. }
+                    | PlanOp::Lookup { ctor, .. } => rc(ctor),
+                    PlanOp::Guard(VmGuard::NotExists { ctor, .. }) => rc(ctor),
+                    PlanOp::Guard(_) => {}
+                    PlanOp::Emit(acts) => {
+                        for a in acts {
+                            match a {
+                                VmAction::Insert { ctor, .. }
+                                | VmAction::Delete { ctor, .. }
+                                | VmAction::Guard(VmGuard::NotExists { ctor, .. }) => rc(ctor),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            for (c, _) in &mut t.required_tries {
+                rc(c);
+            }
+        };
+        fn remap_sched(
+            ops: &mut [ScheduleOp],
+            rc: &impl Fn(&mut CtorId),
+            ro: &impl Fn(&mut Option<CtorId>),
+        ) {
+            for op in ops {
+                match op {
+                    ScheduleOp::Insert { table, ctor, .. } if *table == TableId(0) => rc(ctor),
+                    ScheduleOp::Seq(body)
+                    | ScheduleOp::Repeat { body, .. }
+                    | ScheduleOp::Scope { body, .. } => remap_sched(body, rc, ro),
+                    ScheduleOp::ComputeDomTree {
+                        table,
+                        edge_ctor,
+                        idom_ctor,
+                        df_ctor,
+                        euler_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        rc(edge_ctor);
+                        ro(idom_ctor);
+                        ro(df_ctor);
+                        ro(euler_ctor);
+                    }
+                    ScheduleOp::ComputeScc {
+                        table,
+                        edge_ctor,
+                        scc_ctor,
+                        cyclic_ctor,
+                    } if *table == TableId(0) => {
+                        rc(edge_ctor);
+                        ro(scc_ctor);
+                        ro(cyclic_ctor);
+                    }
+                    ScheduleOp::BitsetDataflow {
+                        table,
+                        edge_ctor,
+                        gen_ctor,
+                        kill_ctor,
+                        out_in_ctor,
+                        out_out_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        rc(edge_ctor);
+                        rc(gen_ctor);
+                        ro(kill_ctor);
+                        ro(out_in_ctor);
+                        ro(out_out_ctor);
+                    }
+                    ScheduleOp::IntervalOverlap {
+                        table,
+                        interval_ctor,
+                        point_ctor,
+                        conflict_ctor,
+                        point_hit_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        rc(interval_ctor);
+                        ro(point_ctor);
+                        ro(conflict_ctor);
+                        ro(point_hit_ctor);
+                    }
+                    ScheduleOp::SolveWcsp {
+                        table,
+                        domain_ctor,
+                        class_domain,
+                        conflict_ctor,
+                        val_conflict_ctor,
+                        equal_ctor,
+                        affinity_ctor,
+                        output_ctor,
+                    } if *table == TableId(0) => {
+                        ro(domain_ctor);
+                        if let Some(cd) = class_domain {
+                            rc(&mut cd.var_class_ctor);
+                            rc(&mut cd.class_domain_ctor);
+                            ro(&mut cd.forbid_ctor);
+                        }
+                        rc(conflict_ctor);
+                        rc(val_conflict_ctor);
+                        ro(equal_ctor);
+                        ro(affinity_ctor);
+                        rc(output_ctor);
+                    }
+                    ScheduleOp::EvalFingerprint {
+                        table,
+                        root_ctor,
+                        sample_ctor,
+                        out_fp_ctor,
+                    } if *table == TableId(0) => {
+                        rc(root_ctor);
+                        ro(sample_ctor);
+                        rc(out_fp_ctor);
+                    }
+                    ScheduleOp::CheckObligations {
+                        table,
+                        obligation_ctor,
+                        verdict_ctor,
+                        model_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        rc(obligation_ctor);
+                        rc(verdict_ctor);
+                        ro(model_ctor);
+                    }
+                    ScheduleOp::AddSamplesFromModels {
+                        table,
+                        model_ctor,
+                        sample_ctor,
+                    } if *table == TableId(0) => {
+                        rc(model_ctor);
+                        rc(sample_ctor);
+                    }
+                    ScheduleOp::SolveMilp {
+                        table,
+                        var_ctor,
+                        obj_ctor,
+                        row_ctor,
+                        coeff_ctor,
+                        output_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        rc(var_ctor);
+                        rc(obj_ctor);
+                        rc(row_ctor);
+                        rc(coeff_ctor);
+                        rc(output_ctor);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some(t0) = self.tables.first_mut() {
+            for (_, c) in &mut t0.smt_schema.ops {
+                rc(c);
+            }
+            for (c, _) in &mut t0.smt_schema.uf_ctors {
+                rc(c);
+            }
+        }
+        for rs in &mut self.rulesets {
+            if rs.table != TableId(0) {
+                continue;
+            }
+            remap_trie(&mut rs.full_plan);
+            for dp in &mut rs.delta_plans {
+                rc(&mut dp.delta_ctor);
+                remap_trie(&mut dp.trie);
+            }
+        }
+        remap_sched(&mut self.schedule, &rc, &ro);
+    }
+
+    fn mark_ruleset_schema_uses(&self, used_ctors: &mut [bool], used_externs: &mut [bool]) {
+        for rs in &self.rulesets {
+            if rs.table != TableId(0) {
+                continue;
+            }
+            for trie in std::iter::once(&rs.full_plan).chain(rs.delta_plans.iter().map(|d| &d.trie))
+            {
+                for node in &trie.nodes {
+                    match &node.op {
+                        PlanOp::Guard(VmGuard::ExternPred { func, .. }) => {
+                            if let Some(s) = used_externs.get_mut(func.0 as usize) {
+                                *s = true;
+                            }
+                        }
+                        PlanOp::Emit(acts) => {
+                            for a in acts {
+                                match a {
+                                    VmAction::Insert { ctor, .. }
+                                    | VmAction::Delete { ctor, .. }
+                                    | VmAction::Guard(VmGuard::NotExists { ctor, .. }) => {
+                                        if let Some(s) = used_ctors.get_mut(ctor.0 as usize) {
+                                            *s = true;
+                                        }
+                                    }
+                                    VmAction::CallExtern { func, .. }
+                                    | VmAction::Guard(VmGuard::ExternPred { func, .. }) => {
+                                        if let Some(s) = used_externs.get_mut(func.0 as usize) {
+                                            *s = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (c, _) in &trie.required_tries {
+                    if let Some(s) = used_ctors.get_mut(c.0 as usize) {
+                        *s = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes unreferenced `TableId(0)` constructor/relation and extern declarations and compacts
+    /// their IDs in place, drastically shrinking bitcode size and decode/binding overhead.
+    pub fn prune_unused_schema(&mut self) {
+        if self.tables.len() != 1 {
+            return;
+        }
+        let n_ctors = self.tables[0].ctors.len();
+        let n_externs = self.tables[0].externs.len();
+        let mut used_ctors = self.referenced_read_ctors();
+        let mut used_externs = vec![false; n_externs];
+        let mut has_extract = false;
+
+        let mark_c = |used: &mut [bool], c: CtorId| {
+            if let Some(s) = used.get_mut(c.0 as usize) {
+                *s = true;
+            }
+        };
+        let mark_opt = |used: &mut [bool], c: Option<CtorId>| {
+            if let Some(c) = c {
+                mark_c(used, c);
+            }
+        };
+
+        for (_, c) in &self.tables[0].smt_schema.ops {
+            mark_c(&mut used_ctors, *c);
+        }
+        for (c, _) in &self.tables[0].smt_schema.uf_ctors {
+            mark_c(&mut used_ctors, *c);
+        }
+        self.mark_ruleset_schema_uses(&mut used_ctors, &mut used_externs);
+
+        fn mark_sched_writes(
+            ops: &[ScheduleOp],
+            used: &mut [bool],
+            has_extract: &mut bool,
+            mark_c: &impl Fn(&mut [bool], CtorId),
+            mark_opt: &impl Fn(&mut [bool], Option<CtorId>),
+        ) {
+            for op in ops {
+                match op {
+                    ScheduleOp::Seq(b)
+                    | ScheduleOp::Repeat { body: b, .. }
+                    | ScheduleOp::Scope { body: b, .. } => {
+                        mark_sched_writes(b, used, has_extract, mark_c, mark_opt);
+                    }
+                    ScheduleOp::Extract { .. } => *has_extract = true,
+                    ScheduleOp::Insert { table, ctor, .. } if *table == TableId(0) => {
+                        mark_c(used, *ctor);
+                    }
+                    ScheduleOp::ComputeDomTree {
+                        table,
+                        idom_ctor,
+                        df_ctor,
+                        euler_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        mark_opt(used, *idom_ctor);
+                        mark_opt(used, *df_ctor);
+                        mark_opt(used, *euler_ctor);
+                    }
+                    ScheduleOp::ComputeScc {
+                        table,
+                        scc_ctor,
+                        cyclic_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        mark_opt(used, *scc_ctor);
+                        mark_opt(used, *cyclic_ctor);
+                    }
+                    ScheduleOp::BitsetDataflow {
+                        table,
+                        out_in_ctor,
+                        out_out_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        mark_opt(used, *out_in_ctor);
+                        mark_opt(used, *out_out_ctor);
+                    }
+                    ScheduleOp::IntervalOverlap {
+                        table,
+                        conflict_ctor,
+                        point_hit_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        mark_opt(used, *conflict_ctor);
+                        mark_opt(used, *point_hit_ctor);
+                    }
+                    ScheduleOp::SolveWcsp {
+                        table, output_ctor, ..
+                    }
+                    | ScheduleOp::SolveMilp {
+                        table, output_ctor, ..
+                    } if *table == TableId(0) => mark_c(used, *output_ctor),
+                    ScheduleOp::EvalFingerprint {
+                        table, out_fp_ctor, ..
+                    } if *table == TableId(0) => mark_c(used, *out_fp_ctor),
+                    ScheduleOp::CheckObligations {
+                        table,
+                        verdict_ctor,
+                        model_ctor,
+                        ..
+                    } if *table == TableId(0) => {
+                        mark_c(used, *verdict_ctor);
+                        mark_opt(used, *model_ctor);
+                    }
+                    ScheduleOp::AddSamplesFromModels {
+                        table, sample_ctor, ..
+                    } if *table == TableId(0) => mark_c(used, *sample_ctor),
+                    _ => {}
+                }
+            }
+        }
+        mark_sched_writes(
+            &self.schedule,
+            &mut used_ctors,
+            &mut has_extract,
+            &mark_c,
+            &mark_opt,
+        );
+
+        // E-graph extraction passes load arbitrary `Type::Node` ops from live IR.
+        if has_extract {
+            for (i, decl) in self.tables[0].ctors.iter().enumerate() {
+                if decl.out_type == Some(Type::Node) {
+                    used_ctors[i] = true;
+                }
+            }
+        }
+
+        if used_ctors.iter().any(|&u| !u) {
+            let mut old_to_new = vec![CtorId(0); n_ctors];
+            let mut kept = Vec::new();
+            for (i, decl) in std::mem::take(&mut self.tables[0].ctors)
+                .into_iter()
+                .enumerate()
+            {
+                if used_ctors[i] {
+                    old_to_new[i] = CtorId(kept.len() as u32);
+                    kept.push(decl);
+                }
+            }
+            self.tables[0].ctors = kept;
+            self.remap_ctors_in_place(&old_to_new);
+        }
+
+        if used_externs.iter().any(|&u| !u) {
+            let mut ext_map = vec![ExternId(0); n_externs];
+            let mut kept = Vec::new();
+            for (i, decl) in std::mem::take(&mut self.tables[0].externs)
+                .into_iter()
+                .enumerate()
+            {
+                if used_externs[i] {
+                    ext_map[i] = ExternId(kept.len() as u32);
+                    kept.push(decl);
+                }
+            }
+            self.tables[0].externs = kept;
+            for rs in &mut self.rulesets {
+                if rs.table != TableId(0) {
+                    continue;
+                }
+                for trie in std::iter::once(&mut rs.full_plan)
+                    .chain(rs.delta_plans.iter_mut().map(|d| &mut d.trie))
+                {
+                    for node in &mut trie.nodes {
+                        match &mut node.op {
+                            PlanOp::Guard(VmGuard::ExternPred { func, .. }) => {
+                                *func = ext_map[func.0 as usize];
+                            }
+                            PlanOp::Emit(acts) => {
+                                for a in acts {
+                                    match a {
+                                        VmAction::CallExtern { func, .. }
+                                        | VmAction::Guard(VmGuard::ExternPred { func, .. }) => {
+                                            *func = ext_map[func.0 as usize];
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ── Binary encoder/decoder helpers ──────────────────────────────────────────
@@ -1552,26 +2314,26 @@ fn decode_variance(r: &mut Reader<'_>) -> Result<Variance, Error> {
     }
 }
 
+const MERGE_TABLE: [MergeKind; 6] = [
+    MergeKind::Old,
+    MergeKind::New,
+    MergeKind::AssertEq,
+    MergeKind::Min,
+    MergeKind::Max,
+    MergeKind::Sum,
+];
+
 fn encode_merge(w: &mut Writer, m: MergeKind) {
-    let tag = match m {
-        MergeKind::Old => 0,
-        MergeKind::New => 1,
-        MergeKind::AssertEq => 2,
-        MergeKind::Min => 3,
-        MergeKind::Max => 4,
-    };
-    w.u8(tag);
+    let idx = MERGE_TABLE.iter().position(|&k| k == m).unwrap_or(0) as u8;
+    w.u8(idx);
 }
 
 fn decode_merge(r: &mut Reader<'_>) -> Result<MergeKind, Error> {
-    match r.u8()? {
-        0 => Ok(MergeKind::Old),
-        1 => Ok(MergeKind::New),
-        2 => Ok(MergeKind::AssertEq),
-        3 => Ok(MergeKind::Min),
-        4 => Ok(MergeKind::Max),
-        t => Err(Error::InvalidBytecode(format!("invalid MergeKind tag {t}"))),
-    }
+    let t = r.u8()?;
+    MERGE_TABLE
+        .get(usize::from(t))
+        .copied()
+        .ok_or_else(|| Error::InvalidBytecode(format!("invalid MergeKind tag {t}")))
 }
 
 fn encode_table(w: &mut Writer, t: &TableDecl) {
@@ -1607,6 +2369,13 @@ fn encode_table(w: &mut Writer, t: &TableDecl) {
         }
         encode_merge(w, c.merge);
         w.u32(c.cost);
+        match c.alloc_seq {
+            None => w.u8(0),
+            Some(seq) => {
+                w.u8(1);
+                w.u16(seq);
+            }
+        }
     }
     w.u32(t.externs.len() as u32);
     for e in &t.externs {
@@ -1661,6 +2430,11 @@ fn decode_table(r: &mut Reader<'_>) -> Result<TableDecl, Error> {
         }
         let merge = decode_merge(r)?;
         let cost = r.u32()?;
+        let alloc_seq = match r.u8()? {
+            0 => None,
+            1 => Some(r.u16()?),
+            t => return Err(Error::InvalidBytecode(format!("invalid opt tag {t}"))),
+        };
         ctors.push(CtorDecl {
             name: cname,
             key_types,
@@ -1670,6 +2444,7 @@ fn decode_table(r: &mut Reader<'_>) -> Result<TableDecl, Error> {
             payload_types,
             merge,
             cost,
+            alloc_seq,
         });
     }
     let n_ext = r.u32()? as usize;
@@ -1867,6 +2642,18 @@ fn encode_guard(w: &mut Writer, g: &VmGuard) {
                 encode_term(w, k);
             }
         }
+        VmGuard::ScalarCmp {
+            op,
+            is_int,
+            lhs,
+            rhs,
+        } => {
+            w.u8(6);
+            w.u8(*op as u8);
+            w.u8(u8::from(*is_int));
+            encode_term(w, lhs);
+            encode_term(w, rhs);
+        }
     }
 }
 
@@ -1911,6 +2698,20 @@ fn decode_guard(r: &mut Reader<'_>) -> Result<VmGuard, Error> {
                 keys.push(decode_term(r)?);
             }
             Ok(VmGuard::NotExists { ctor, keys })
+        }
+        6 => {
+            let op_tag = r.u8()?;
+            let op = ScalarCmpOp::from_u8(op_tag)
+                .ok_or_else(|| Error::InvalidBytecode(format!("invalid ScalarCmpOp {op_tag}")))?;
+            let is_int = r.u8()? != 0;
+            let lhs = decode_term(r)?;
+            let rhs = decode_term(r)?;
+            Ok(VmGuard::ScalarCmp {
+                op,
+                is_int,
+                lhs,
+                rhs,
+            })
         }
         t => Err(Error::InvalidBytecode(format!("invalid VmGuard tag {t}"))),
     }
@@ -1998,6 +2799,29 @@ fn encode_action(w: &mut Writer, a: &VmAction) {
             w.u8(6);
             encode_guard(w, g);
         }
+        VmAction::ScalarArith {
+            op,
+            is_int,
+            args,
+            bind,
+        } => {
+            w.u8(7);
+            w.u8(*op as u8);
+            w.u8(u8::from(*is_int));
+            w.u32(args.len() as u32);
+            for a in args {
+                encode_term(w, a);
+            }
+            w.u32(*bind);
+        }
+        VmAction::Delete { ctor, keys } => {
+            w.u8(8);
+            w.u32(ctor.0);
+            w.u32(keys.len() as u32);
+            for k in keys {
+                encode_term(w, k);
+            }
+        }
     }
 }
 
@@ -2072,6 +2896,33 @@ fn decode_action(r: &mut Reader<'_>) -> Result<VmAction, Error> {
             bind_val: r.u32()?,
         }),
         6 => Ok(VmAction::Guard(decode_guard(r)?)),
+        7 => {
+            let op_tag = r.u8()?;
+            let op = ScalarArithOp::from_u8(op_tag)
+                .ok_or_else(|| Error::InvalidBytecode(format!("invalid ScalarArithOp {op_tag}")))?;
+            let is_int = r.u8()? != 0;
+            let n = r.u32()? as usize;
+            let mut args = Vec::with_capacity(n);
+            for _ in 0..n {
+                args.push(decode_term(r)?);
+            }
+            let bind = r.u32()?;
+            Ok(VmAction::ScalarArith {
+                op,
+                is_int,
+                args,
+                bind,
+            })
+        }
+        8 => {
+            let ctor = CtorId(r.u32()?);
+            let n = r.u32()? as usize;
+            let mut keys = Vec::with_capacity(n);
+            for _ in 0..n {
+                keys.push(decode_term(r)?);
+            }
+            Ok(VmAction::Delete { ctor, keys })
+        }
         t => Err(Error::InvalidBytecode(format!("invalid VmAction tag {t}"))),
     }
 }
@@ -2607,6 +3458,24 @@ fn encode_schedule(w: &mut Writer, op: &ScheduleOp) {
             w.u32(model_ctor.0);
             w.u32(sample_ctor.0);
         }
+        ScheduleOp::SolveMilp {
+            table,
+            var_ctor,
+            obj_ctor,
+            row_ctor,
+            coeff_ctor,
+            node_budget,
+            output_ctor,
+        } => {
+            w.u8(19);
+            w.u32(table.0);
+            w.u32(var_ctor.0);
+            w.u32(obj_ctor.0);
+            w.u32(row_ctor.0);
+            w.u32(coeff_ctor.0);
+            w.u32(*node_budget);
+            w.u32(output_ctor.0);
+        }
     }
 }
 
@@ -2886,6 +3755,15 @@ fn decode_schedule(r: &mut Reader<'_>) -> Result<ScheduleOp, Error> {
             table: TableId(r.u32()?),
             model_ctor: CtorId(r.u32()?),
             sample_ctor: CtorId(r.u32()?),
+        }),
+        19 => Ok(ScheduleOp::SolveMilp {
+            table: TableId(r.u32()?),
+            var_ctor: CtorId(r.u32()?),
+            obj_ctor: CtorId(r.u32()?),
+            row_ctor: CtorId(r.u32()?),
+            coeff_ctor: CtorId(r.u32()?),
+            node_budget: r.u32()?,
+            output_ctor: CtorId(r.u32()?),
         }),
         t => Err(Error::InvalidBytecode(format!(
             "invalid ScheduleOp tag {t}"
