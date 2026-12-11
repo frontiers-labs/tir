@@ -1,0 +1,35 @@
+[package]
+name = "graphlog-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fearless_simd = "1.1"
+tir-adt.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tir-bench.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "eqsat"
+harness = false
+
+[[bench]]
+name = "graph_ops"
+harness = false
+
+[[bench]]
+name = "regalloc_solver"
+harness = false
+
+[[bench]]
+name = "smt_ops"
+harness = false
