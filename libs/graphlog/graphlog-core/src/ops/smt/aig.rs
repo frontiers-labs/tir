@@ -5,6 +5,8 @@ use tir_adt::APInt;
 
 use super::cdcl::{CdclSolver, Lit};
 use super::dag::{DagNodeId, SmtDag, SmtNode};
+#[cfg(kani)]
+mod proofs;
 
 /// Signed AIG literal: `(node_id << 1) | inverted`.
 ///
@@ -407,10 +409,10 @@ impl Aig {
             let y = Lit::pos(v);
             let ll = self.aig_to_sat_lit(AigLit(l));
             let rl = self.aig_to_sat_lit(AigLit(r));
-            // `y <=> (ll & rl)`: two inline binary clauses + one ternary clause.
-            solver.add_binary(ll, y.negate());
-            solver.add_binary(rl, y.negate());
-            solver.add_ternary(ll.negate(), rl.negate(), y);
+            let (left, right, both) = and_clauses(y, ll, rl);
+            solver.add_binary(left.0, left.1);
+            solver.add_binary(right.0, right.1);
+            solver.add_ternary(both.0, both.1, both.2);
         }
 
         roots.iter().map(|&r| self.aig_to_sat_lit(r)).collect()
@@ -429,6 +431,18 @@ impl Aig {
         let raw = self.sat_vars[lit.node() as usize];
         (raw != u32::MAX).then(|| Lit::new(super::cdcl::Var(raw), lit.is_neg()))
     }
+}
+
+type BinaryClause = (Lit, Lit);
+
+// Tseitin encoding of y ↔ (l ∧ r).
+#[inline]
+fn and_clauses(y: Lit, l: Lit, r: Lit) -> (BinaryClause, BinaryClause, (Lit, Lit, Lit)) {
+    (
+        (l, y.negate()),
+        (r, y.negate()),
+        (l.negate(), r.negate(), y),
+    )
 }
 
 #[inline]
@@ -459,6 +473,8 @@ impl BlastedDag {
         let mut node_bits: Vec<Vec<AigLit>> = Vec::with_capacity(n);
         let mut node_defined: Vec<AigLit> = Vec::with_capacity(n);
         let mut sym_bits: Vec<(u32, u32, Vec<AigLit>)> = Vec::new();
+        let mut sym_map: std::collections::HashMap<u32, Vec<AigLit>> =
+            std::collections::HashMap::new();
 
         for i in 0..n {
             let width = dag.widths[i] as usize;
@@ -469,6 +485,7 @@ impl BlastedDag {
                 &node_bits,
                 &node_defined,
                 &mut sym_bits,
+                &mut sym_map,
             )?;
             let def = encode_defined(&mut aig, &dag.nodes[i], &node_bits, &node_defined)?;
             node_bits.push(bits);
@@ -487,6 +504,9 @@ impl BlastedDag {
     pub fn decode_model(&self, mut eval_lit: impl FnMut(AigLit) -> bool) -> Vec<(u32, APInt)> {
         let mut out = Vec::with_capacity(self.sym_bits.len());
         for (sym_id, width, lits) in &self.sym_bits {
+            if *width == 0 {
+                continue;
+            }
             let w = *width as usize;
             let n_limbs = w.div_ceil(64).max(1);
             let mut limbs = vec![0u64; n_limbs];
@@ -508,6 +528,7 @@ fn encode_node(
     node_bits: &[Vec<AigLit>],
     node_defined: &[AigLit],
     sym_bits: &mut Vec<(u32, u32, Vec<AigLit>)>,
+    sym_map: &mut std::collections::HashMap<u32, Vec<AigLit>>,
 ) -> Result<Vec<AigLit>, BlastError> {
     let get = |id: DagNodeId| &node_bits[id.0 as usize];
     match *node {
@@ -524,11 +545,20 @@ fn encode_node(
             Ok(out)
         }
         SmtNode::Sym { sym_id, width: w } => {
+            if let Some(existing) = sym_map.get(&sym_id) {
+                if existing.len() == w as usize {
+                    return Ok(existing.clone());
+                }
+                return Err(BlastError::Unsupported);
+            }
             let mut bits = Vec::with_capacity(w as usize);
             for _ in 0..w {
                 bits.push(aig.new_input()?);
             }
-            sym_bits.push((sym_id, w, bits.clone()));
+            if w > 0 {
+                sym_bits.push((sym_id, w, bits.clone()));
+            }
+            sym_map.insert(sym_id, bits.clone());
             Ok(bits)
         }
         SmtNode::Not(a) => Ok(get(a).iter().map(|l| l.negate()).collect()),
@@ -558,7 +588,13 @@ fn encode_node(
         SmtNode::BvSLe(a, b) => Ok(vec![slt_bits(aig, get(b), get(a))?.negate()]),
         SmtNode::BvSGt(a, b) => Ok(vec![slt_bits(aig, get(b), get(a))?]),
         SmtNode::BvSGe(a, b) => Ok(vec![slt_bits(aig, get(a), get(b))?.negate()]),
-        SmtNode::BvExtract { src, hi, lo } => Ok(get(src)[lo as usize..=hi as usize].to_vec()),
+        SmtNode::BvExtract { src, hi, lo } => {
+            let s = get(src);
+            if lo > hi || hi as usize >= s.len() {
+                return Err(BlastError::Unsupported);
+            }
+            Ok(s[lo as usize..=hi as usize].to_vec())
+        }
         SmtNode::BvConcat(hi, lo) => {
             let mut out = get(lo).clone();
             out.extend_from_slice(get(hi));
@@ -651,13 +687,18 @@ fn encode_defined(
         }
         _ => {
             let mut acc = AigLit::TRUE;
+            let mut err: Option<BlastError> = None;
             node.for_each_child(|c| {
-                if acc != AigLit::FALSE
-                    && let Ok(next) = aig.and(acc, node_defined[c.0 as usize])
-                {
-                    acc = next;
+                if err.is_none() && acc != AigLit::FALSE {
+                    match aig.and(acc, node_defined[c.0 as usize]) {
+                        Ok(next) => acc = next,
+                        Err(e) => err = Some(e),
+                    }
                 }
             });
+            if let Some(e) = err {
+                return Err(e);
+            }
             Ok(acc)
         }
     }
@@ -845,6 +886,9 @@ fn divrem(
         return Ok(if want_quot { q } else { r });
     }
     let w = a.len();
+    if w == 0 || b.len() != w {
+        return Err(BlastError::Unsupported);
+    }
     let sa = a[w - 1];
     let sb = b[w - 1];
     let neg_a = negate_bv(aig, a)?;

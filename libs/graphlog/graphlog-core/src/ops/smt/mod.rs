@@ -181,11 +181,30 @@ pub struct CheckObligationsReport {
 #[derive(Clone, Default)]
 pub struct SmtEngine {
     /// Cached outcomes keyed by `(canon_query, sorted_canon_assumptions, negate_query)`.
-    cache: HashMap<(u32, Vec<u32>, bool), SmtOutcome>,
-    /// Union-find merge version / table size stamp for invalidation when `uf` changes.
-    cached_uf_len: usize,
+    cache: HashMap<(u32, Vec<u32>, bool), (SmtBudget, SmtOutcome)>,
+    /// Table + schema mutation stamp for automatic cache invalidation.
+    cached_stamp: Option<CacheStamp>,
     /// Active CEGIS concrete sample bank carried across queries for Stage 1 fast falsification.
     extra_samples: Vec<HashMap<u32, u64>>,
+    /// Number of cache hits observed during the most recent `check_batch`.
+    last_batch_cache_hits: usize,
+}
+
+#[derive(Clone)]
+struct CacheStamp {
+    owner: std::sync::Weak<()>,
+    schema: SmtSchema,
+    timestamp: u32,
+    refinements: u64,
+    versions: Vec<u64>,
+    uf_len: usize,
+    dirty_parents: Vec<u32>,
+}
+
+fn cache_entry_valid(cached_budget: SmtBudget, outcome: &SmtOutcome, req: SmtBudget) -> bool {
+    outcome.verdict != SatResult::Unknown
+        || (cached_budget.max_conflicts >= req.max_conflicts
+            && cached_budget.max_aig_nodes >= req.max_aig_nodes)
 }
 
 impl SmtEngine {
@@ -197,6 +216,39 @@ impl SmtEngine {
     /// Clears all cached verdicts (called when `Table::uf` merges e-classes).
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.cached_stamp = None;
+    }
+
+    fn sync_stamp(&mut self, table: &Table, schema: &SmtSchema) {
+        let owner = table.cache_owner();
+        let versions = table.partitions.iter().map(|p| p.version);
+        // Rebuild advances the timestamp. Pending unions can change roots before then.
+        let dirty_parents = if table.uf.is_dirty() {
+            table.uf.flat()
+        } else {
+            &[]
+        };
+        if let Some(stamp) = &self.cached_stamp
+            && stamp.owner.ptr_eq(&owner)
+            && stamp.timestamp == table.timestamp
+            && stamp.refinements == table.refinements.version
+            && stamp.uf_len == table.uf.len()
+            && stamp.dirty_parents == dirty_parents
+            && stamp.schema == *schema
+            && stamp.versions.iter().copied().eq(versions.clone())
+        {
+            return;
+        }
+        self.cache.clear();
+        self.cached_stamp = Some(CacheStamp {
+            owner,
+            schema: schema.clone(),
+            timestamp: table.timestamp,
+            refinements: table.refinements.version,
+            versions: versions.collect(),
+            uf_len: table.uf.len(),
+            dirty_parents: dirty_parents.to_vec(),
+        });
     }
 
     /// Adds a concrete model to the Stage 1 CEGIS sample bank for subsequent queries.
@@ -222,6 +274,7 @@ impl SmtEngine {
         negate_query: bool,
         budget: SmtBudget,
     ) -> Result<SmtOutcome, Error> {
+        self.sync_stamp(table, schema);
         let q_canon = table.uf.find(query);
         let mut a_canon: Vec<u32> = assumptions.iter().map(|&a| table.uf.find(a)).collect();
         a_canon.sort_unstable();
@@ -229,7 +282,9 @@ impl SmtEngine {
 
         // Check Stage 0 cache.
         let key = (q_canon, a_canon.clone(), negate_query);
-        if let Some(hit) = self.cache.get(&key) {
+        if let Some((cb, hit)) = self.cache.get(&key)
+            && cache_entry_valid(*cb, hit, budget)
+        {
             return Ok(hit.clone());
         }
 
@@ -242,8 +297,7 @@ impl SmtEngine {
             budget,
             &self.extra_samples,
         )?;
-        self.cached_uf_len = table.uf.len();
-        self.cache.insert(key, outcome.clone());
+        self.cache.insert(key, (budget, outcome.clone()));
         Ok(outcome)
     }
 
@@ -257,6 +311,8 @@ impl SmtEngine {
         negate_query: bool,
         budget: SmtBudget,
     ) -> Result<Vec<SmtOutcome>, Error> {
+        self.sync_stamp(table, schema);
+        self.last_batch_cache_hits = 0;
         let mut results: Vec<Option<SmtOutcome>> = vec![None; queries.len()];
         // Group uncached queries by sorted canonical assumption prefix for incremental reuse.
         let mut groups: BTreeMap<Vec<u32>, Vec<(usize, u32)>> = BTreeMap::new();
@@ -267,7 +323,10 @@ impl SmtEngine {
             a_canon.sort_unstable();
             a_canon.dedup();
             let key = (q_canon, a_canon.clone(), negate_query);
-            if let Some(hit) = self.cache.get(&key) {
+            if let Some((cb, hit)) = self.cache.get(&key)
+                && cache_entry_valid(*cb, hit, budget)
+            {
+                self.last_batch_cache_hits += 1;
                 results[idx] = Some(hit.clone());
             } else {
                 groups.entry(a_canon).or_default().push((idx, q_canon));
@@ -281,6 +340,8 @@ impl SmtEngine {
             for (slot, qc) in items {
                 if !q_to_slots.contains_key(&qc) {
                     unique_qs.push(qc);
+                } else {
+                    self.last_batch_cache_hits += 1;
                 }
                 q_to_slots.entry(qc).or_default().push(slot);
             }
@@ -296,7 +357,8 @@ impl SmtEngine {
                     budget,
                     &self.extra_samples,
                 )?;
-                self.cache.insert((qc, a_canon, negate_query), out.clone());
+                self.cache
+                    .insert((qc, a_canon, negate_query), (budget, out.clone()));
                 for slot in q_to_slots.remove(&qc).unwrap_or_default() {
                     results[slot] = Some(out.clone());
                 }
@@ -312,7 +374,7 @@ impl SmtEngine {
                 )?;
                 for (qc, out) in unique_qs.into_iter().zip(outcomes) {
                     self.cache
-                        .insert((qc, a_canon.clone(), negate_query), out.clone());
+                        .insert((qc, a_canon.clone(), negate_query), (budget, out.clone()));
                     for slot in q_to_slots.remove(&qc).unwrap_or_default() {
                         results[slot] = Some(out.clone());
                     }
@@ -361,6 +423,7 @@ pub fn check_valid(
 
 /// Exports `assumptions /\ query` (or `assumptions /\ !query` when `negate_query` is true) as an
 /// SMT-LIB2 `QF_BV` script string for debugging or offline external solver cross-checking.
+/// Returns `Error::Unextractable` for terms outside the supported QF_BV lowering.
 pub fn export_smtlib(
     table: &Table,
     schema: &SmtSchema,
@@ -371,8 +434,7 @@ pub fn export_smtlib(
     let mut roots = Vec::with_capacity(assumptions.len() + 1);
     roots.push(query);
     roots.extend_from_slice(assumptions);
-    let (raw_dag, raw_roots) = SmtDag::extract_from_table(table, schema, &roots)?;
-    let (mut dag, mapped) = raw_dag.lower_arrays_and_uf(&raw_roots);
+    let (mut dag, mapped) = SmtDag::extract_qf_bv(table, schema, &roots)?;
     let q = if negate_query {
         dag.push(SmtNode::Not(mapped[0]), 1, u32::MAX)
     } else {
@@ -420,6 +482,7 @@ pub fn check_obligations(
 
     let mut report = CheckObligationsReport {
         total: ids.len(),
+        cache_hits: engine.last_batch_cache_hits,
         ..CheckObligationsReport::default()
     };
 
@@ -522,8 +585,10 @@ pub fn eval_fingerprint(
     };
 
     let (raw_dag, raw_roots) = SmtDag::extract_from_table(table, schema, &expr_nodes)?;
-    let (dag, mapped_roots) = raw_dag.lower_arrays_and_uf(&raw_roots);
-    let Some(fps) = eval::compute_fingerprints(&dag, &mapped_roots, &sample_bank) else {
+    if raw_dag.has_arrays_or_uf {
+        return Ok(0);
+    }
+    let Some(fps) = eval::compute_fingerprints(&raw_dag, &raw_roots, &sample_bank) else {
         return Ok(0);
     };
 
@@ -644,7 +709,7 @@ fn solve_single(
     roots.push(query);
     roots.extend_from_slice(assumptions);
 
-    let (raw_dag, raw_roots) = match SmtDag::extract_from_table(table, schema, &roots) {
+    let (mut dag, mapped) = match SmtDag::extract_qf_bv(table, schema, &roots) {
         Ok(extracted) => extracted,
         Err(Error::Unextractable { .. }) => {
             return Ok(SmtOutcome {
@@ -655,7 +720,6 @@ fn solve_single(
         Err(e) => return Err(e),
     };
 
-    let (mut dag, mapped) = raw_dag.lower_arrays_and_uf(&raw_roots);
     let q_id = if negate_query {
         dag.push(SmtNode::Not(mapped[0]), 1, u32::MAX)
     } else {
@@ -783,7 +847,7 @@ fn solve_prefix_group(
     roots.extend_from_slice(assumptions);
     roots.extend_from_slice(queries);
 
-    let (raw_dag, raw_roots) = match SmtDag::extract_from_table(table, schema, &roots) {
+    let (mut dag, mapped) = match SmtDag::extract_qf_bv(table, schema, &roots) {
         Ok(extracted) => extracted,
         Err(Error::Unextractable { .. }) => {
             // Fall back to per-query solving so one unextractable query does not taint siblings.
@@ -804,7 +868,6 @@ fn solve_prefix_group(
         Err(e) => return Err(e),
     };
 
-    let (mut dag, mapped) = raw_dag.lower_arrays_and_uf(&raw_roots);
     let n_a = assumptions.len();
     let a_ids = mapped[..n_a].to_vec();
     let q_ids: Vec<DagNodeId> = mapped[n_a..]
@@ -879,12 +942,11 @@ fn solve_prefix_group(
         let out = match solver.solve_assuming(&[q_sat], Some(budget.max_conflicts)) {
             CdclVerdict::Sat => {
                 let pairs = blasted.decode_model(|l| {
-                    let sv = blasted.aig.aig_to_sat_lit(l);
-                    if sv.var().index() < solver.num_vars() {
-                        solver.lit_value(sv)
-                    } else {
-                        l.is_neg()
-                    }
+                    blasted
+                        .aig
+                        .try_aig_to_sat_lit(l)
+                        .filter(|sv| sv.var().index() < solver.num_vars())
+                        .map_or(l.is_neg(), |sv| solver.lit_value(sv))
                 });
                 SmtOutcome {
                     verdict: SatResult::Sat,

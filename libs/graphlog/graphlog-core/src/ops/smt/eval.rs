@@ -343,12 +343,20 @@ fn eval_node_u64x8(
         }
         SmtNode::BvExtract { src, lo, .. } => {
             let sv = g(src);
-            std::array::from_fn(|l| (sv[l] >> lo) & mask)
+            if lo >= 64 {
+                [0u64; 8]
+            } else {
+                std::array::from_fn(|l| (sv[l] >> lo) & mask)
+            }
         }
         SmtNode::BvConcat(hi, lo) => {
             let lw = widths[lo.0 as usize];
             let (hv, lv) = (g(hi), g(lo));
-            std::array::from_fn(|l| ((hv[l] << lw) | lv[l]) & mask)
+            if lw >= 64 {
+                std::array::from_fn(|l| lv[l] & mask)
+            } else {
+                std::array::from_fn(|l| ((hv[l] << lw) | lv[l]) & mask)
+            }
         }
         SmtNode::BvZExt { src, .. } => *g(src),
         SmtNode::BvSExt { src, .. } => {
@@ -366,6 +374,9 @@ fn eval_node_u64x8(
         }
         SmtNode::BvSAddNoOvf(a, b) => {
             let aw = widths[a.0 as usize];
+            if aw == 0 {
+                return None;
+            }
             let (av, bv) = (g(a), g(b));
             let smin = -(1i128 << (aw - 1));
             let smax = (1i128 << (aw - 1)) - 1;
@@ -381,6 +392,9 @@ fn eval_node_u64x8(
         }
         SmtNode::BvSSubNoOvf(a, b) => {
             let aw = widths[a.0 as usize];
+            if aw == 0 {
+                return None;
+            }
             let (av, bv) = (g(a), g(b));
             let smin = -(1i128 << (aw - 1));
             let smax = (1i128 << (aw - 1)) - 1;
@@ -434,6 +448,29 @@ fn eval_srem(a: u64, b: u64, w: u32, mask: u64) -> u64 {
     r & mask
 }
 
+fn all_asserted(vals: &[[u64; 8]], ids: &[DagNodeId], lane: usize) -> bool {
+    let mut i = 0;
+    while i < ids.len() {
+        if vals[ids[i].0 as usize][lane] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn satisfies_lane(
+    vals: &[[u64; 8]],
+    query: DagNodeId,
+    axioms: &[DagNodeId],
+    assumptions: &[DagNodeId],
+    lane: usize,
+) -> bool {
+    vals[query.0 as usize][lane] != 0
+        && all_asserted(vals, axioms, lane)
+        && all_asserted(vals, assumptions, lane)
+}
+
 /// Attempts fast Stage 1 concrete falsification of `assumptions /\ query` across 32 boundary +
 /// deterministic pseudo-random input vectors (4 SIMD batches of 8 lanes).
 ///
@@ -449,7 +486,9 @@ pub fn simd_try_find_model(
     }
     let mut syms: Vec<(u32, u32)> = Vec::new();
     for node in &dag.nodes {
-        if let SmtNode::Sym { sym_id, width } = *node {
+        if let SmtNode::Sym { sym_id, width } = *node
+            && width > 0
+        {
             syms.push((sym_id, width));
         }
     }
@@ -510,15 +549,7 @@ pub fn simd_try_find_model(
     for batch in &batches {
         let (vals, _) = eval_dag_u64x8(dag, batch)?;
         for lane in 0..8 {
-            if vals[query.0 as usize][lane] == 0 {
-                continue;
-            }
-            let all_ok = dag
-                .extra_axioms
-                .iter()
-                .chain(assumptions.iter())
-                .all(|&a| vals[a.0 as usize][lane] != 0);
-            if all_ok {
+            if satisfies_lane(&vals, query, &dag.extra_axioms, assumptions, lane) {
                 let model = syms
                     .iter()
                     .map(|&(sid, w)| {
@@ -548,7 +579,9 @@ pub fn compute_fingerprints(
     }
     let mut syms: Vec<(u32, u32)> = Vec::new();
     for node in &dag.nodes {
-        if let SmtNode::Sym { sym_id, width } = *node {
+        if let SmtNode::Sym { sym_id, width } = *node
+            && width > 0
+        {
             syms.push((sym_id, width));
         }
     }

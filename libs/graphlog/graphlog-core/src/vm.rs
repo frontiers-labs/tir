@@ -75,8 +75,13 @@ pub fn instantiate(program: &Program, externs: &ExternRegistry) -> Result<Databa
     Ok(db.build())
 }
 
+fn schedule_registers(count: u32, args: &[u32]) -> Vec<u32> {
+    let mut regs = vec![0; count as usize];
+    regs[..args.len()].copy_from_slice(args);
+    regs
+}
+
 fn init_vm_result(program: &Program, args: &[u32]) -> Result<VmResult, Error> {
-    program.validate()?;
     if args.len() != program.n_args as usize {
         return Err(Error::InvalidBytecode(format!(
             "program expected {} args, got {}",
@@ -84,8 +89,7 @@ fn init_vm_result(program: &Program, args: &[u32]) -> Result<VmResult, Error> {
             args.len()
         )));
     }
-    let mut regs = vec![0u32; program.n_schedule_regs as usize];
-    regs[..args.len()].copy_from_slice(args);
+    let regs = schedule_registers(program.n_schedule_regs, args);
     Ok(VmResult {
         regs,
         extracted: Vec::new(),
@@ -95,8 +99,10 @@ fn init_vm_result(program: &Program, args: &[u32]) -> Result<VmResult, Error> {
 
 /// Executes `program.schedule` on `db` with `args` loaded into schedule registers `0..args.len()`.
 pub fn execute(db: &mut Database, program: &Program, args: &[u32]) -> Result<VmResult, Error> {
+    program.validate()?;
     let mut result = init_vm_result(program, args)?;
-    exec_schedule_list(db, program, &program.schedule, &[], &mut result)?;
+    let mut scopes = vec![Vec::new(); program.tables.len()];
+    exec_schedule_list(db, program, &program.schedule, &mut scopes, &mut result)?;
     Ok(result)
 }
 
@@ -106,6 +112,17 @@ pub fn execute_on_table(
     program: &Program,
     args: &[u32],
 ) -> Result<VmResult, Error> {
+    program.validate()?;
+    execute_on_table_bound(table, program, args)
+}
+
+/// Executes a pre-validated, host-bound single-table [`Program`] directly on `table`
+/// without re-running bytecode validation.
+pub fn execute_on_table_bound(
+    table: &mut Table,
+    program: &Program,
+    args: &[u32],
+) -> Result<VmResult, Error> {
     let mut result = init_vm_result(program, args)?;
     thread_local! {
         static VM_SCRATCH: std::cell::RefCell<Option<(TrieOutput, EvalScratch)>> =
@@ -117,6 +134,7 @@ pub fn execute_on_table(
     out.clear_into(&mut scratch.pool);
     scratch.consts.initialized = false;
     scratch.smt_assumptions.clear();
+    scratch.smt_engine = smt_ops::SmtEngine::new();
     if let Some(td) = program.tables.first()
         && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
     {
@@ -126,61 +144,7 @@ pub fn execute_on_table(
     }
     let exec_res = exec_schedule_list_single(
         table,
-        program,
-        &program.schedule,
-        &[],
-        &mut out,
-        &mut scratch,
-        &mut result,
-    );
-    out.clear_into(&mut scratch.pool);
-    VM_SCRATCH.with(|c| {
-        *c.borrow_mut() = Some((out, scratch));
-    });
-    exec_res?;
-    Ok(result)
-}
-
-/// Executes a pre-validated, host-bound single-table [`Program`] directly on `table`
-/// without re-running bytecode validation.
-pub fn execute_on_table_bound(
-    table: &mut Table,
-    program: &Program,
-    args: &[u32],
-) -> Result<VmResult, Error> {
-    if args.len() != program.n_args as usize {
-        return Err(Error::InvalidBytecode(format!(
-            "program expected {} args, got {}",
-            program.n_args,
-            args.len()
-        )));
-    }
-    let mut regs = vec![0u32; program.n_schedule_regs as usize];
-    regs[..args.len()].copy_from_slice(args);
-    let mut result = VmResult {
-        regs,
-        extracted: Vec::new(),
-        reports: Vec::new(),
-    };
-    thread_local! {
-        static VM_SCRATCH: std::cell::RefCell<Option<(TrieOutput, EvalScratch)>> =
-            const { std::cell::RefCell::new(None) };
-    }
-    let (mut out, mut scratch) = VM_SCRATCH
-        .with(|c| c.borrow_mut().take())
-        .unwrap_or_default();
-    out.clear_into(&mut scratch.pool);
-    scratch.consts.initialized = false;
-    scratch.smt_assumptions.clear();
-    if let Some(td) = program.tables.first()
-        && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
-    {
-        scratch.smt_schema = td.smt_schema.clone();
-    } else if !scratch.smt_schema.ops.is_empty() || !scratch.smt_schema.uf_ctors.is_empty() {
-        scratch.smt_schema = Default::default();
-    }
-    let exec_res = exec_schedule_list_single(
-        table,
+        TableId(0),
         program,
         &program.schedule,
         &[],
@@ -231,6 +195,11 @@ fn saturate_ruleset_with_smt(
     )
 }
 
+// A RunOnce plan can later be passed to saturate_ruleset without delta tries.
+fn full_scan(since: u32, no_deltas: bool, deleted: bool, refinements_changed: bool) -> bool {
+    since == 0 || no_deltas || deleted || refinements_changed
+}
+
 fn saturate_ruleset_with_scratch(
     table: &mut Table,
     program: &Program,
@@ -240,20 +209,26 @@ fn saturate_ruleset_with_scratch(
     out: &mut TrieOutput,
     scratch: &mut EvalScratch,
 ) -> Result<SaturateReport, Error> {
-    table_ops::rebuild(table)?;
+    if table_ops::rebuild(table)? {
+        scratch.smt_engine.clear_cache();
+    }
 
-    let mut iterations = 0usize;
     let mut since_ts = 0u32;
     let mut refines_changed = true;
+    let mut prev_deleted = false;
     scratch.smt_assumptions.clear();
     scratch.smt_assumptions.extend_from_slice(smt_assumptions);
 
-    while iterations < max_iters {
-        iterations += 1;
+    let report = egraph::run_rounds(max_iters, &mut || {
         out.clear_into(&mut scratch.pool);
         scratch.consts.refresh(table, program);
 
-        let force_full = since_ts == 0 || (ruleset.has_refines_guard && refines_changed);
+        let force_full = full_scan(
+            since_ts,
+            ruleset.delta_plans.is_empty(),
+            prev_deleted,
+            ruleset.has_refines_guard && refines_changed,
+        );
         if force_full {
             if !ruleset.full_plan.is_empty() {
                 eval_query_trie(table, &ruleset.full_plan, None, 0, scratch, out)?;
@@ -271,54 +246,57 @@ fn saturate_ruleset_with_scratch(
         table.timestamp = table.timestamp.saturating_add(1);
         let next_since_ts = table.timestamp;
 
+        scratch.deleted_any = false;
         let changed = commit_output(table, program, ruleset, out, scratch)?;
         let rebuilt = table_ops::rebuild(table)?;
-        if rebuilt {
+        if changed || rebuilt {
             scratch.smt_engine.clear_cache();
         }
         since_ts = next_since_ts;
         refines_changed = table.refinements.version != prev_refines_ver;
+        prev_deleted = scratch.deleted_any;
 
-        if !changed && !rebuilt {
-            for part in &mut table.partitions {
-                part.clear_deltas();
-            }
-            return Ok(SaturateReport {
-                iterations,
-                saturated: true,
-            });
-        }
-    }
-
+        Ok(changed || rebuilt)
+    })?;
     for part in &mut table.partitions {
         part.clear_deltas();
     }
-    Ok(SaturateReport {
-        iterations,
-        saturated: false,
-    })
+    Ok(report)
 }
 
 // ── Schedule execution ──────────────────────────────────────────────────────
+
+fn table_assumptions(scopes: &[Vec<u32>], table: TableId) -> &[u32] {
+    &scopes[table.0 as usize]
+}
+
+fn run_schedule<Op>(
+    ops: &[Op],
+    execute: &mut impl FnMut(&Op) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for op in ops {
+        execute(op)?;
+    }
+    Ok(())
+}
 
 fn exec_schedule_list(
     db: &mut Database,
     program: &Program,
     ops: &[ScheduleOp],
-    smt_assumptions: &[u32],
+    scopes: &mut [Vec<u32>],
     result: &mut VmResult,
 ) -> Result<(), Error> {
-    for op in ops {
-        exec_schedule_op(db, program, op, smt_assumptions, result)?;
-    }
-    Ok(())
+    run_schedule(ops, &mut |op| {
+        exec_schedule_op(db, program, op, scopes, result)
+    })
 }
 
 fn exec_schedule_op(
     db: &mut Database,
     program: &Program,
     op: &ScheduleOp,
-    smt_assumptions: &[u32],
+    scopes: &mut [Vec<u32>],
     result: &mut VmResult,
 ) -> Result<(), Error> {
     match op {
@@ -365,19 +343,30 @@ fn exec_schedule_op(
         ScheduleOp::Saturate { ruleset, max_iters } => {
             let rs = get_ruleset(program, *ruleset)?;
             let tbl = db.table_mut(rs.table)?;
-            let rep =
-                saturate_ruleset_with_smt(tbl, program, rs, *max_iters as usize, smt_assumptions)?;
+            let rep = saturate_ruleset_with_smt(
+                tbl,
+                program,
+                rs,
+                *max_iters as usize,
+                table_assumptions(scopes, rs.table),
+            )?;
             result.reports.push(rep);
         }
         ScheduleOp::RunOnce { ruleset } => {
             let rs = get_ruleset(program, *ruleset)?;
             let tbl = db.table_mut(rs.table)?;
-            let rep = saturate_ruleset_with_smt(tbl, program, rs, 1, smt_assumptions)?;
+            let rep = saturate_ruleset_with_smt(
+                tbl,
+                program,
+                rs,
+                1,
+                table_assumptions(scopes, rs.table),
+            )?;
             result.reports.push(rep);
         }
         ScheduleOp::Repeat { count, body } => {
             for _ in 0..*count {
-                exec_schedule_list(db, program, body, smt_assumptions, result)?;
+                exec_schedule_list(db, program, body, scopes, result)?;
             }
         }
         ScheduleOp::Scope {
@@ -386,30 +375,22 @@ fn exec_schedule_op(
             body,
         } => {
             let mut child = scope_ops::fork(db.table(*table)?);
-            let mut child_smt = smt_assumptions.to_vec();
+            let index = table.0 as usize;
+            let saved_len = scopes[index].len();
             apply_assumptions(
                 &mut child,
                 program,
                 assumptions,
                 &result.regs,
-                &mut child_smt,
+                &mut scopes[index],
             )?;
-            let mut child_out = TrieOutput::default();
-            let mut child_scratch = EvalScratch::default();
-            if let Some(td) = program.tables.get(table.0 as usize)
-                && (!td.smt_schema.ops.is_empty() || !td.smt_schema.uf_ctors.is_empty())
-            {
-                child_scratch.smt_schema = td.smt_schema.clone();
-            }
-            exec_schedule_list_single(
-                &mut child,
-                program,
-                body,
-                &child_smt,
-                &mut child_out,
-                &mut child_scratch,
-                result,
-            )?;
+            let saved_regs = result.regs.clone();
+            let saved_table = std::mem::replace(db.table_mut(*table)?, child);
+            let exec_res = exec_schedule_list(db, program, body, scopes, result);
+            scopes[index].truncate(saved_len);
+            *db.table_mut(*table)? = saved_table;
+            result.regs = saved_regs;
+            exec_res?;
         }
         ScheduleOp::ProveInductive {
             table,
@@ -418,6 +399,11 @@ fn exec_schedule_op(
             max_iters,
         } => {
             let rs = get_ruleset(program, *ruleset)?;
+            if rs.table != *table {
+                return Err(Error::InvalidBytecode(
+                    "prove_inductive ruleset table mismatch".into(),
+                ));
+            }
             let tbl = db.table_mut(*table)?;
             prove_inductive_ruleset(
                 tbl,
@@ -425,6 +411,7 @@ fn exec_schedule_op(
                 hypotheses,
                 rs,
                 *max_iters as usize,
+                table_assumptions(scopes, rs.table),
                 &result.regs,
             )?;
         }
@@ -438,7 +425,7 @@ fn exec_schedule_op(
                 result.extracted.push(term);
             }
         }
-        ScheduleOp::Seq(body) => exec_schedule_list(db, program, body, smt_assumptions, result)?,
+        ScheduleOp::Seq(body) => exec_schedule_list(db, program, body, scopes, result)?,
         ScheduleOp::ComputeDomTree { table, .. }
         | ScheduleOp::ComputeScc { table, .. }
         | ScheduleOp::BitsetDataflow { table, .. }
@@ -455,8 +442,10 @@ fn exec_schedule_op(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn exec_schedule_list_single(
     table: &mut Table,
+    expected_table: TableId,
     program: &Program,
     ops: &[ScheduleOp],
     smt_assumptions: &[u32],
@@ -464,7 +453,7 @@ fn exec_schedule_list_single(
     scratch: &mut EvalScratch,
     result: &mut VmResult,
 ) -> Result<(), Error> {
-    for op in ops {
+    run_schedule(ops, &mut |op| {
         match op {
             ScheduleOp::Insert {
                 table: tid,
@@ -474,7 +463,7 @@ fn exec_schedule_list_single(
                 payload,
                 bind_out,
             } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let rkeys = eval_terms_mut(table, program, keys, &result.regs)?;
                 let rout = match out {
                     Some(t) => Some(eval_term_mut(table, program, t, &result.regs)?),
@@ -482,6 +471,7 @@ fn exec_schedule_list_single(
                 };
                 let rpay = eval_terms_mut(table, program, payload, &result.regs)?;
                 let (_, val) = table_ops::insert(table, *ctor, &rkeys, rout, &rpay)?;
+                scratch.smt_engine.clear_cache();
                 if let Some(r) = *bind_out {
                     result.regs[r as usize] = val;
                 }
@@ -491,28 +481,32 @@ fn exec_schedule_list_single(
                 lhs,
                 rhs,
             } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let a = eval_term_mut(table, program, lhs, &result.regs)?;
                 let b = eval_term_mut(table, program, rhs, &result.regs)?;
                 table_ops::union(table, a, b);
+                scratch.smt_engine.clear_cache();
             }
             ScheduleOp::Refine {
                 table: tid,
                 spec,
                 refined,
             } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let s = eval_term_mut(table, program, spec, &result.regs)?;
                 let r = eval_term_mut(table, program, refined, &result.regs)?;
                 refine_ops::refine(table, s, r);
+                scratch.smt_engine.clear_cache();
             }
             ScheduleOp::Rebuild { table: tid } => {
-                check_single_table(*tid)?;
-                table_ops::rebuild(table)?;
+                check_single_table(*tid, expected_table)?;
+                if table_ops::rebuild(table)? {
+                    scratch.smt_engine.clear_cache();
+                }
             }
             ScheduleOp::Saturate { ruleset, max_iters } => {
                 let rs = get_ruleset(program, *ruleset)?;
-                check_single_table(rs.table)?;
+                check_single_table(rs.table, expected_table)?;
                 let rep = saturate_ruleset_with_scratch(
                     table,
                     program,
@@ -526,7 +520,7 @@ fn exec_schedule_list_single(
             }
             ScheduleOp::RunOnce { ruleset } => {
                 let rs = get_ruleset(program, *ruleset)?;
-                check_single_table(rs.table)?;
+                check_single_table(rs.table, expected_table)?;
                 let rep = saturate_ruleset_with_scratch(
                     table,
                     program,
@@ -540,9 +534,9 @@ fn exec_schedule_list_single(
             }
             ScheduleOp::Repeat { count, body } => {
                 for _ in 0..*count {
-                    let before = table_fingerprint(table);
                     exec_schedule_list_single(
                         table,
+                        expected_table,
                         program,
                         body,
                         smt_assumptions,
@@ -550,9 +544,6 @@ fn exec_schedule_list_single(
                         scratch,
                         result,
                     )?;
-                    if table_fingerprint(table) == before {
-                        break;
-                    }
                 }
             }
             ScheduleOp::Scope {
@@ -560,7 +551,7 @@ fn exec_schedule_list_single(
                 assumptions,
                 body,
             } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let mut child = scope_ops::fork(table);
                 let mut child_smt = smt_assumptions.to_vec();
                 apply_assumptions(
@@ -575,15 +566,19 @@ fn exec_schedule_list_single(
                     smt_schema: scratch.smt_schema.clone(),
                     ..Default::default()
                 };
-                exec_schedule_list_single(
+                let saved_regs = result.regs.clone();
+                let exec_res = exec_schedule_list_single(
                     &mut child,
+                    expected_table,
                     program,
                     body,
                     &child_smt,
                     &mut child_out,
                     &mut child_scratch,
                     result,
-                )?;
+                );
+                result.regs = saved_regs;
+                exec_res?;
             }
             ScheduleOp::ProveInductive {
                 table: tid,
@@ -591,19 +586,26 @@ fn exec_schedule_list_single(
                 ruleset,
                 max_iters,
             } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let rs = get_ruleset(program, *ruleset)?;
+                if rs.table != *tid {
+                    return Err(Error::InvalidBytecode(
+                        "prove_inductive ruleset table mismatch".into(),
+                    ));
+                }
                 prove_inductive_ruleset(
                     table,
                     program,
                     hypotheses,
                     rs,
                     *max_iters as usize,
+                    smt_assumptions,
                     &result.regs,
                 )?;
+                scratch.smt_engine.clear_cache();
             }
             ScheduleOp::Extract { table: tid, root } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 let r = eval_term_mut(table, program, root, &result.regs)?;
                 if let Some(term) = egraph::extract_many_bounded(table, &[r], 16_384)?
                     .pop()
@@ -614,6 +616,7 @@ fn exec_schedule_list_single(
             }
             ScheduleOp::Seq(body) => exec_schedule_list_single(
                 table,
+                expected_table,
                 program,
                 body,
                 smt_assumptions,
@@ -630,12 +633,13 @@ fn exec_schedule_list_single(
             | ScheduleOp::CheckObligations { table: tid, .. }
             | ScheduleOp::AddSamplesFromModels { table: tid, .. }
             | ScheduleOp::SolveMilp { table: tid, .. } => {
-                check_single_table(*tid)?;
+                check_single_table(*tid, expected_table)?;
                 exec_graph_schedule_op(table, program, *tid, op, &result.regs)?;
+                scratch.smt_engine.clear_cache();
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cold]
@@ -809,22 +813,8 @@ fn exec_graph_schedule_op(
     Ok(())
 }
 
-#[inline]
-fn table_fingerprint(table: &Table) -> (u64, u32, usize, u64) {
-    let ver_sum = table
-        .partitions
-        .iter()
-        .fold(0u64, |acc, p| acc.wrapping_add(p.version));
-    (
-        ver_sum,
-        table.timestamp,
-        table.uf.len(),
-        table.refinements.version,
-    )
-}
-
-fn check_single_table(tid: TableId) -> Result<(), Error> {
-    if tid.0 != 0 {
+fn check_single_table(tid: TableId, expected: TableId) -> Result<(), Error> {
+    if tid != expected {
         return Err(Error::UnknownTable(tid));
     }
     Ok(())
@@ -871,40 +861,21 @@ fn prove_inductive_ruleset(
     hypotheses: &[(VmTerm, VmTerm, VmTerm)],
     ruleset: &RulesetPlan,
     max_iters: usize,
+    smt_assumptions: &[u32],
     regs: &[u32],
 ) -> Result<(), Error> {
     table_ops::rebuild(base)?;
-    let mut surviving = Vec::with_capacity(hypotheses.len());
+    let mut evaluated = Vec::with_capacity(hypotheses.len());
     for (p, i, b) in hypotheses {
-        surviving.push((
+        evaluated.push((
             eval_term_mut(base, program, p, regs)?,
             eval_term_mut(base, program, i, regs)?,
             eval_term_mut(base, program, b, regs)?,
         ));
     }
-    loop {
-        if surviving.is_empty() {
-            return Ok(());
-        }
-        let mut child = scope_ops::fork(base);
-        for &(port, init, _) in &surviving {
-            scope_ops::assume_eq(&mut child, port, init);
-        }
-        saturate_ruleset(&mut child, program, ruleset, max_iters)?;
-        let prev = surviving.len();
-        surviving.retain(|&(_, init, backedge)| {
-            table_ops::find(&child, backedge) == table_ops::find(&child, init)
-        });
-        if surviving.len() == prev {
-            break;
-        }
-    }
-    for &(port, init, _) in &surviving {
-        table_ops::union(base, port, init);
-    }
-    if !surviving.is_empty() {
-        table_ops::rebuild(base)?;
-    }
+    scope_ops::prove_inductive_with(base, evaluated, |child| {
+        saturate_ruleset_with_smt(child, program, ruleset, max_iters, smt_assumptions)
+    })?;
     Ok(())
 }
 
@@ -921,6 +892,7 @@ struct ConstCache {
     ints: Vec<Option<u32>>,
     int_vals: Vec<i64>,
     strings: Vec<Option<u32>>,
+    str_vals: Vec<Vec<u8>>,
     extern_slots: Vec<u32>,
     scalar_none: Option<u32>,
     node_none: Option<u32>,
@@ -970,6 +942,9 @@ impl ConstCache {
         if !self.initialized {
             self.strings.clear();
             self.strings.reserve(program.strings.len());
+            self.str_vals.clear();
+            self.str_vals
+                .extend(program.strings.iter().map(|s| s.as_bytes().to_vec()));
             for s in &program.strings {
                 self.strings.push(table.lookup_string(s));
             }
@@ -1109,25 +1084,145 @@ enum TermCol<'b> {
     Scalar(u32),
     Slice(&'b [u32]),
     Owned(Vec<u32>),
+    Sparse(Vec<Option<u32>>),
 }
 
 impl<'b> TermCol<'b> {
     #[inline]
-    fn at(&self, i: usize) -> u32 {
+    fn get(&self, i: usize) -> Option<u32> {
         match self {
-            TermCol::Scalar(v) => *v,
-            TermCol::Slice(s) => s[i],
-            TermCol::Owned(v) => v[i],
+            TermCol::Scalar(v) => Some(*v),
+            TermCol::Slice(s) => Some(s[i]),
+            TermCol::Owned(v) => Some(v[i]),
+            TermCol::Sparse(v) => v[i],
         }
     }
 
     #[inline]
     fn as_slice(&self) -> Option<&[u32]> {
         match self {
-            TermCol::Scalar(_) => None,
+            TermCol::Scalar(_) | TermCol::Sparse(_) => None,
             TermCol::Slice(s) => Some(s),
             TermCol::Owned(v) => Some(v.as_slice()),
         }
+    }
+}
+
+fn term_has_unset_reg(input: &Batch, term: &VmTerm) -> bool {
+    match term {
+        VmTerm::Reg(r) => matches!(input.slots[*r as usize], ColSlot::Unset),
+        VmTerm::Const(_) | VmTerm::NodeOption(None) | VmTerm::ScalarOption(None) => false,
+        VmTerm::NodeList(items) => items.iter().any(|it| term_has_unset_reg(input, it)),
+        VmTerm::NodeOption(Some(inner)) | VmTerm::ScalarOption(Some(inner)) => {
+            term_has_unset_reg(input, inner)
+        }
+    }
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn consts_equal(consts: &ConstCache, a: ConstVal, b: ConstVal) -> Option<bool> {
+    match (a, b) {
+        (ConstVal::Raw(x), ConstVal::Raw(y)) => Some(x == y),
+        (ConstVal::ExternSlot(i), ConstVal::ExternSlot(j)) => {
+            Some(consts.extern_slots[i as usize] == consts.extern_slots[j as usize])
+        }
+        (ConstVal::Raw(x), ConstVal::ExternSlot(j))
+        | (ConstVal::ExternSlot(j), ConstVal::Raw(x)) => Some(x == consts.extern_slots[j as usize]),
+        (ConstVal::IntPool(i), ConstVal::IntPool(j)) => {
+            Some(consts.int_vals[i as usize] == consts.int_vals[j as usize])
+        }
+        (ConstVal::StrPool(i), ConstVal::StrPool(j)) => Some(bytes_eq(
+            &consts.str_vals[i as usize],
+            &consts.str_vals[j as usize],
+        )),
+        (ConstVal::ScalarOptionNone, ConstVal::ScalarOptionNone)
+        | (ConstVal::NodeOptionNone, ConstVal::NodeOptionNone)
+        | (ConstVal::EmptyNodeList, ConstVal::EmptyNodeList) => Some(true),
+        (ConstVal::ScalarOptionSome(x), ConstVal::ScalarOptionSome(y)) => Some(x == y),
+        (ConstVal::ScalarOptionNone, ConstVal::ScalarOptionSome(_))
+        | (ConstVal::ScalarOptionSome(_), ConstVal::ScalarOptionNone) => Some(false),
+        _ => None,
+    }
+}
+
+fn terms_equal_row(
+    table: &Table,
+    consts: &ConstCache,
+    input: &Batch,
+    a: &VmTerm,
+    b: &VmTerm,
+    i: usize,
+) -> Option<bool> {
+    if term_has_unset_reg(input, a) || term_has_unset_reg(input, b) {
+        return None;
+    }
+    match (
+        input.eval_term_row(table, consts, a, i),
+        input.eval_term_row(table, consts, b, i),
+    ) {
+        (Some(va), Some(vb)) => Some(va == vb),
+        (Some(_), None) | (None, Some(_)) => Some(false),
+        (None, None) => match (a, b) {
+            (VmTerm::Const(ca), VmTerm::Const(cb)) => consts_equal(consts, *ca, *cb),
+            (VmTerm::NodeList(la), VmTerm::NodeList(lb)) => {
+                if la.len() != lb.len() {
+                    return Some(false);
+                }
+                for (xa, xb) in la.iter().zip(lb.iter()) {
+                    if !terms_equal_row(table, consts, input, xa, xb, i)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            (VmTerm::NodeList(la), VmTerm::Const(ConstVal::EmptyNodeList))
+            | (VmTerm::Const(ConstVal::EmptyNodeList), VmTerm::NodeList(la)) => Some(la.is_empty()),
+            (VmTerm::NodeOption(None), VmTerm::NodeOption(None))
+            | (VmTerm::NodeOption(None), VmTerm::Const(ConstVal::NodeOptionNone))
+            | (VmTerm::Const(ConstVal::NodeOptionNone), VmTerm::NodeOption(None))
+            | (VmTerm::ScalarOption(None), VmTerm::ScalarOption(None))
+            | (VmTerm::ScalarOption(None), VmTerm::Const(ConstVal::ScalarOptionNone))
+            | (VmTerm::Const(ConstVal::ScalarOptionNone), VmTerm::ScalarOption(None)) => Some(true),
+            (VmTerm::NodeOption(Some(xa)), VmTerm::NodeOption(Some(xb)))
+            | (VmTerm::ScalarOption(Some(xa)), VmTerm::ScalarOption(Some(xb))) => {
+                terms_equal_row(table, consts, input, xa, xb, i)
+            }
+            (VmTerm::NodeOption(None), VmTerm::NodeOption(Some(_)))
+            | (VmTerm::NodeOption(Some(_)), VmTerm::NodeOption(None))
+            | (VmTerm::Const(ConstVal::NodeOptionNone), VmTerm::NodeOption(Some(_)))
+            | (VmTerm::NodeOption(Some(_)), VmTerm::Const(ConstVal::NodeOptionNone))
+            | (VmTerm::ScalarOption(None), VmTerm::ScalarOption(Some(_)))
+            | (VmTerm::ScalarOption(Some(_)), VmTerm::ScalarOption(None))
+            | (VmTerm::Const(ConstVal::ScalarOptionNone), VmTerm::ScalarOption(Some(_)))
+            | (VmTerm::ScalarOption(Some(_)), VmTerm::Const(ConstVal::ScalarOptionNone)) => {
+                Some(false)
+            }
+            (VmTerm::ScalarOption(Some(xa)), VmTerm::Const(ConstVal::ScalarOptionSome(vb)))
+            | (VmTerm::Const(ConstVal::ScalarOptionSome(vb)), VmTerm::ScalarOption(Some(xa))) => {
+                terms_equal_row(
+                    table,
+                    consts,
+                    input,
+                    xa,
+                    &VmTerm::Const(ConstVal::Raw(*vb)),
+                    i,
+                )
+            }
+            _ => Some(false),
+        },
     }
 }
 
@@ -1146,6 +1241,11 @@ impl Batch {
             ColSlot::Col(c) => c[i],
             ColSlot::Unset => 0,
         }
+    }
+
+    #[inline]
+    fn is_set(&self, reg: usize) -> bool {
+        !matches!(self.slots[reg], ColSlot::Unset)
     }
 
     fn eval_term_row(
@@ -1206,10 +1306,37 @@ impl Batch {
                         .map(TermCol::Scalar);
                 }
                 let mut vals = Vec::with_capacity(self.len);
+                let mut sparse: Option<Vec<Option<u32>>> = None;
+                let mut any_some = false;
                 for i in 0..self.len {
-                    vals.push(self.eval_term_row(table, consts, term, i)?);
+                    match self.eval_term_row(table, consts, term, i) {
+                        Some(v) => {
+                            any_some = true;
+                            if let Some(opts) = &mut sparse {
+                                opts.push(Some(v));
+                            } else {
+                                vals.push(v);
+                            }
+                        }
+                        None => {
+                            if let Some(opts) = &mut sparse {
+                                opts.push(None);
+                            } else {
+                                let mut opts = Vec::with_capacity(self.len);
+                                opts.extend(vals.iter().copied().map(Some));
+                                opts.push(None);
+                                sparse = Some(opts);
+                            }
+                        }
+                    }
                 }
-                Some(TermCol::Owned(vals))
+                if !any_some {
+                    None
+                } else if let Some(opts) = sparse {
+                    Some(TermCol::Sparse(opts))
+                } else {
+                    Some(TermCol::Owned(vals))
+                }
             }
         }
     }
@@ -1382,6 +1509,7 @@ struct EvalScratch {
     smt_schema: smt_ops::SmtSchema,
     smt_assumptions: Vec<u32>,
     smt_engine: smt_ops::SmtEngine,
+    deleted_any: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1637,6 +1765,19 @@ fn scan_indexed_eq(
     }
 }
 
+fn scan_range(part: &Partition, use_delta: bool, since_ts: u32) -> Option<Range<usize>> {
+    let start = if use_delta {
+        if !part.has_delta(since_ts) {
+            return None;
+        }
+        part.delta_start(since_ts)
+    } else {
+        0
+    };
+    let end = part.live.len();
+    (!part.is_empty() && start < end).then_some(start..end)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn exec_scan(
     table: &mut Table,
@@ -1654,28 +1795,11 @@ fn exec_scan(
 ) -> Result<(), Error> {
     let mut child_batch = {
         let idx = ctor.0 as usize;
-        if idx >= table.partitions.len() {
-            return Err(Error::UnknownCtor(ctor));
-        }
-        if table.partitions[idx].is_empty() {
+        let part = table.partition(ctor)?;
+        let Some(rows) = scan_range(part, use_delta, since_ts) else {
             return Ok(());
-        }
-        let (row_start, row_end) = {
-            let part = &table.partitions[idx];
-            let rs = if use_delta {
-                if !part.has_delta(since_ts) {
-                    return Ok(());
-                }
-                part.delta_start(since_ts)
-            } else {
-                0
-            };
-            let re = part.live.len();
-            if rs >= re {
-                return Ok(());
-            }
-            (rs, re)
         };
+        let (row_start, row_end) = (rows.start, rows.end);
 
         let mut rfilters = Vec::with_capacity(filters.len());
         if !resolve_filters(table, &scratch.consts, filters, input, &mut rfilters) {
@@ -1795,10 +1919,10 @@ fn exec_scan(
         }
 
         if input.len == 1 {
-            if binds.is_empty() {
+            let n = scratch.row_sel.len();
+            if binds.is_empty() && n == 1 {
                 input.clone_pooled(&mut scratch.pool)
             } else {
-                let n = scratch.row_sel.len();
                 let mut added = Vec::with_capacity(binds.len());
                 for b in binds {
                     let col = part.join_col(b.col as usize);
@@ -1838,7 +1962,7 @@ fn exec_scan(
         }
     };
 
-    for &ch in children {
+    let result = children.iter().try_for_each(|&ch| {
         exec_node(
             table,
             trie,
@@ -1848,10 +1972,10 @@ fn exec_scan(
             &mut child_batch,
             scratch,
             out,
-        )?;
-    }
+        )
+    });
     child_batch.recycle(&mut scratch.pool);
-    Ok(())
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -1869,7 +1993,7 @@ fn resolve_scan_src(
 ) -> Option<DirectSrc> {
     match term {
         VmTerm::Reg(r) => {
-            if let Some(b) = binds.iter().find(|b| b.reg == *r) {
+            if let Some(b) = binds.iter().rfind(|b| b.reg == *r) {
                 return Some(DirectSrc::Col(b.col as usize));
             }
             match &input.slots[*r as usize] {
@@ -2066,10 +2190,27 @@ fn expand_dense_direct(
                 }
             }
         }
+        TermCol::Sparse(opts) => {
+            for (bi, opt_k) in opts.into_iter().enumerate() {
+                let Some(row) = opt_k.and_then(|k| part.lookup_nat(k)) else {
+                    continue;
+                };
+                let ru = row.0 as usize;
+                if has_filters && !row_matches_filters(part, ru, input, bi, rfilters, usize::MAX) {
+                    continue;
+                }
+                scratch.sel.push(bi as u32);
+                for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                    dst.push(bcol[ru]);
+                }
+            }
+        }
         _ => {
             let ks = tc.as_slice().unwrap();
-            let dmap = &part.dense_map;
-            let dlen = dmap.len();
+            let rows = ks.iter().enumerate().filter_map(|(bi, &key)| {
+                let row = *part.dense_map.get(key as usize)?;
+                (row != crate::TOMBSTONE).then_some((bi, row as usize))
+            });
             scratch.sel.reserve(ks.len());
             for dst in added.iter_mut() {
                 dst.reserve(ks.len());
@@ -2077,69 +2218,37 @@ fn expand_dense_direct(
             if !has_filters {
                 match bslices {
                     [] => {
-                        for (bi, &k) in ks.iter().enumerate() {
-                            let ku = k as usize;
-                            if ku < dlen && dmap[ku] != crate::TOMBSTONE {
-                                scratch.sel.push(bi as u32);
-                            }
+                        for (bi, _) in rows {
+                            scratch.sel.push(bi as u32);
                         }
                     }
                     [b0] => {
                         let d0 = &mut added[0];
-                        for (bi, &k) in ks.iter().enumerate() {
-                            let ku = k as usize;
-                            if ku < dlen {
-                                let row_id = dmap[ku];
-                                if row_id != crate::TOMBSTONE {
-                                    scratch.sel.push(bi as u32);
-                                    d0.push(b0[row_id as usize]);
-                                }
-                            }
+                        for (bi, ru) in rows {
+                            scratch.sel.push(bi as u32);
+                            d0.push(b0[ru]);
                         }
                     }
                     [b0, b1] => {
                         let (left, right) = added.split_at_mut(1);
                         let (d0, d1) = (&mut left[0], &mut right[0]);
-                        for (bi, &k) in ks.iter().enumerate() {
-                            let ku = k as usize;
-                            if ku < dlen {
-                                let row_id = dmap[ku];
-                                if row_id != crate::TOMBSTONE {
-                                    let ru = row_id as usize;
-                                    scratch.sel.push(bi as u32);
-                                    d0.push(b0[ru]);
-                                    d1.push(b1[ru]);
-                                }
-                            }
+                        for (bi, ru) in rows {
+                            scratch.sel.push(bi as u32);
+                            d0.push(b0[ru]);
+                            d1.push(b1[ru]);
                         }
                     }
                     _ => {
-                        for (bi, &k) in ks.iter().enumerate() {
-                            let ku = k as usize;
-                            if ku < dlen {
-                                let row_id = dmap[ku];
-                                if row_id != crate::TOMBSTONE {
-                                    let ru = row_id as usize;
-                                    scratch.sel.push(bi as u32);
-                                    for (dst, &bcol) in added.iter_mut().zip(bslices) {
-                                        dst.push(bcol[ru]);
-                                    }
-                                }
+                        for (bi, ru) in rows {
+                            scratch.sel.push(bi as u32);
+                            for (dst, &bcol) in added.iter_mut().zip(bslices) {
+                                dst.push(bcol[ru]);
                             }
                         }
                     }
                 }
             } else {
-                for (bi, &k) in ks.iter().enumerate() {
-                    let ku = k as usize;
-                    if ku >= dlen {
-                        continue;
-                    }
-                    let row_id = dmap[ku];
-                    if row_id == crate::TOMBSTONE {
-                        continue;
-                    }
-                    let ru = row_id as usize;
+                for (bi, ru) in rows {
                     if !row_matches_filters(part, ru, input, bi, rfilters, usize::MAX) {
                         continue;
                     }
@@ -2464,7 +2573,7 @@ fn exec_expand(
                     break;
                 }
             }
-            for (reg, prev) in saved {
+            for (reg, prev) in saved.into_iter().rev() {
                 let installed = std::mem::replace(&mut input.slots[reg], prev);
                 if let ColSlot::Col(v) = installed {
                     scratch.pool.push(v);
@@ -2475,7 +2584,7 @@ fn exec_expand(
         input.select_pooled(&scratch.sel, binds, added, &mut scratch.pool)
     };
 
-    for &ch in children {
+    let result = children.iter().try_for_each(|&ch| {
         exec_node(
             table,
             trie,
@@ -2485,10 +2594,10 @@ fn exec_expand(
             &mut child_batch,
             scratch,
             out,
-        )?;
-    }
+        )
+    });
     child_batch.recycle(&mut scratch.pool);
-    Ok(())
+    result
 }
 
 fn query_dense_ranges(
@@ -2512,6 +2621,7 @@ fn query_dense_ranges(
         &mut owned_mask_heap
     };
 
+    let mut valid_rows: Option<Vec<bool>> = None;
     for (k, term) in key_terms.iter().enumerate() {
         let Some(tc) = input.eval_term_col(table, &scratch.consts, term) else {
             return false;
@@ -2528,6 +2638,22 @@ fn query_dense_ranges(
             }
             TermCol::Owned(vals) => {
                 scratch.probe_bufs[k] = vals;
+                use_buf[k] = true;
+            }
+            TermCol::Sparse(opts) => {
+                let mask = valid_rows.get_or_insert_with(|| vec![true; n]);
+                let buf = &mut scratch.probe_bufs[k];
+                buf.clear();
+                buf.reserve(n);
+                for (i, opt) in opts.into_iter().enumerate() {
+                    match opt {
+                        Some(v) => buf.push(v),
+                        None => {
+                            mask[i] = false;
+                            buf.push(0);
+                        }
+                    }
+                }
                 use_buf[k] = true;
             }
         }
@@ -2569,6 +2695,13 @@ fn query_dense_ranges(
                 }
             }
             dense.ranges(&slices, &mut scratch.ranges[..n]);
+        }
+    }
+    if let Some(mask) = valid_rows {
+        for (i, keep) in mask.into_iter().enumerate() {
+            if !keep {
+                scratch.ranges[i] = 0..0;
+            }
         }
     }
     true
@@ -2643,6 +2776,30 @@ fn expand_simd_probe(
                 added,
             );
         }
+        TermCol::Sparse(opts) => {
+            for (bi, opt_val) in opts.into_iter().enumerate() {
+                let Some(probe_val) = opt_val else {
+                    continue;
+                };
+                scratch.row_sel.clear();
+                tir_adt::simd::select_eq(kcol, probe_val, &mut scratch.row_sel);
+                for &row_id in &scratch.row_sel {
+                    let ru = row_id as usize;
+                    if !all_live && part.live[ru] == 0 {
+                        continue;
+                    }
+                    if has_filters
+                        && !row_matches_filters(part, ru, input, bi, rfilters, usize::MAX)
+                    {
+                        continue;
+                    }
+                    scratch.sel.push(bi as u32);
+                    for (dst, b) in added.iter_mut().zip(binds) {
+                        dst.push(part.join_col(b.col as usize)[ru]);
+                    }
+                }
+            }
+        }
     }
     true
 }
@@ -2704,7 +2861,7 @@ fn try_emit_expand_unions(
     let resolve = |term: &VmTerm| -> Option<ExpandSrc<'_>> {
         match term {
             VmTerm::Reg(r) => {
-                if let Some(b) = binds.iter().find(|b| b.reg == *r) {
+                if let Some(b) = binds.iter().rfind(|b| b.reg == *r) {
                     return Some(ExpandSrc::PartCol(part.join_col(b.col as usize)));
                 }
                 match &input.slots[*r as usize] {
@@ -2864,7 +3021,7 @@ fn try_emit_lookup_unions(
                 continue;
             };
             if let Some(ru) = check_ru
-                && val != input.at(ru, i)
+                && (!input.is_set(ru) || val != input.at(ru, i))
             {
                 continue;
             }
@@ -2903,6 +3060,42 @@ fn reg_slice<'b>(input: &'b Batch, term: &VmTerm) -> &'b [u32] {
     }
 }
 
+fn lookup_single(
+    table: &Table,
+    ctor: CtorId,
+    keys: &[VmTerm],
+    out_reg: Option<u32>,
+    check_out: bool,
+    input: &Batch,
+    scratch: &mut EvalScratch,
+) -> Result<Option<Batch>, Error> {
+    scratch.key_scratch.clear();
+    for k in keys {
+        let Some(v) = input.eval_term_row(table, &scratch.consts, k, 0) else {
+            return Ok(None);
+        };
+        scratch.key_scratch.push(v);
+    }
+    let Some(row) = table_ops::lookup(table, ctor, &scratch.key_scratch)? else {
+        return Ok(None);
+    };
+    if let Some(r) = out_reg {
+        let Some(row_out) = table.partition(ctor)?.output(row) else {
+            return Ok(None);
+        };
+        let reg = r as usize;
+        if !check_out {
+            let mut next = input.clone_pooled(&mut scratch.pool);
+            next.slots[reg] = ColSlot::Broadcast(row_out);
+            return Ok(Some(next));
+        }
+        if !input.is_set(reg) || input.at(reg, 0) != row_out {
+            return Ok(None);
+        }
+    }
+    Ok(Some(input.clone_pooled(&mut scratch.pool)))
+}
+
 #[expect(clippy::too_many_arguments)]
 fn exec_lookup(
     table: &mut Table,
@@ -2919,74 +3112,81 @@ fn exec_lookup(
     out: &mut TrieOutput,
 ) -> Result<(), Error> {
     let mut child_batch = if input.len == 1 {
-        scratch.key_scratch.clear();
-        for k in keys {
-            let Some(v) = input.eval_term_row(table, &scratch.consts, k, 0) else {
-                return Ok(());
-            };
-            scratch.key_scratch.push(v);
-        }
-        let Some(row) = table_ops::lookup(table, ctor, &scratch.key_scratch)? else {
+        let Some(batch) = lookup_single(table, ctor, keys, out_reg, check_out, input, scratch)?
+        else {
             return Ok(());
         };
-        if let Some(r) = out_reg {
-            let part = table.partition(ctor)?;
-            let Some(row_out) = part.output(row) else {
-                return Ok(());
-            };
-            if check_out {
-                if input.at(r as usize, 0) != row_out {
-                    return Ok(());
-                }
-                input.clone_pooled(&mut scratch.pool)
-            } else {
-                let mut next = input.clone_pooled(&mut scratch.pool);
-                next.slots[r as usize] = ColSlot::Broadcast(row_out);
-                next
-            }
-        } else {
-            input.clone_pooled(&mut scratch.pool)
-        }
+        batch
     } else {
         let n = input.len;
-        while scratch.probe_bufs.len() < keys.len() {
-            scratch.probe_bufs.push(Vec::new());
-        }
-        let mut use_buf = [false; 8];
-        let mut use_buf_heap = Vec::new();
-        let ub: &mut [bool] = if keys.len() <= 8 {
-            &mut use_buf[..keys.len()]
+        if keys.is_empty() {
+            let hit = table_ops::lookup(table, ctor, &[])?;
+            scratch.lookup_hits.clear();
+            scratch.lookup_hits.resize(n, hit);
         } else {
-            use_buf_heap.resize(keys.len(), false);
-            &mut use_buf_heap
-        };
-        for (k, term) in keys.iter().enumerate() {
-            let Some(tc) = input.eval_term_col(table, &scratch.consts, term) else {
-                return Ok(());
-            };
-            match tc {
-                TermCol::Slice(_) => ub[k] = false,
-                TermCol::Scalar(v) => {
-                    let buf = &mut scratch.probe_bufs[k];
-                    buf.clear();
-                    buf.resize(n, v);
-                    ub[k] = true;
-                }
-                TermCol::Owned(vals) => {
-                    scratch.probe_bufs[k] = vals;
-                    ub[k] = true;
-                }
+            while scratch.probe_bufs.len() < keys.len() {
+                scratch.probe_bufs.push(Vec::new());
             }
-        }
-        let mut key_slices: Vec<&[u32]> = Vec::with_capacity(keys.len());
-        for (k, term) in keys.iter().enumerate() {
-            if ub[k] {
-                key_slices.push(&scratch.probe_bufs[k][..n]);
+            let mut use_buf = [false; 8];
+            let mut use_buf_heap = Vec::new();
+            let ub: &mut [bool] = if keys.len() <= 8 {
+                &mut use_buf[..keys.len()]
             } else {
-                key_slices.push(reg_slice(input, term));
+                use_buf_heap.resize(keys.len(), false);
+                &mut use_buf_heap
+            };
+            let mut valid_rows: Option<Vec<bool>> = None;
+            for (k, term) in keys.iter().enumerate() {
+                let Some(tc) = input.eval_term_col(table, &scratch.consts, term) else {
+                    return Ok(());
+                };
+                match tc {
+                    TermCol::Slice(_) => ub[k] = false,
+                    TermCol::Scalar(v) => {
+                        let buf = &mut scratch.probe_bufs[k];
+                        buf.clear();
+                        buf.resize(n, v);
+                        ub[k] = true;
+                    }
+                    TermCol::Owned(vals) => {
+                        scratch.probe_bufs[k] = vals;
+                        ub[k] = true;
+                    }
+                    TermCol::Sparse(opts) => {
+                        let mask = valid_rows.get_or_insert_with(|| vec![true; n]);
+                        let buf = &mut scratch.probe_bufs[k];
+                        buf.clear();
+                        buf.reserve(n);
+                        for (i, opt) in opts.into_iter().enumerate() {
+                            match opt {
+                                Some(v) => buf.push(v),
+                                None => {
+                                    mask[i] = false;
+                                    buf.push(0);
+                                }
+                            }
+                        }
+                        ub[k] = true;
+                    }
+                }
+            }
+            let mut key_slices: Vec<&[u32]> = Vec::with_capacity(keys.len());
+            for (k, term) in keys.iter().enumerate() {
+                if ub[k] {
+                    key_slices.push(&scratch.probe_bufs[k][..n]);
+                } else {
+                    key_slices.push(reg_slice(input, term));
+                }
+            }
+            table_ops::lookup_batch(table, ctor, &key_slices, &mut scratch.lookup_hits)?;
+            if let Some(mask) = valid_rows {
+                for (i, keep) in mask.into_iter().enumerate() {
+                    if !keep {
+                        scratch.lookup_hits[i] = None;
+                    }
+                }
             }
         }
-        table_ops::lookup_batch(table, ctor, &key_slices, &mut scratch.lookup_hits)?;
 
         let part = table.partition(ctor)?;
         // Fused `Lookup -> Emit(Union)` zero-allocation fast path.
@@ -3016,6 +3216,9 @@ fn exec_lookup(
         if let Some(r) = out_reg {
             let ru = r as usize;
             if check_out {
+                if !input.is_set(ru) {
+                    return Ok(());
+                }
                 for (i, hit) in scratch.lookup_hits.iter().enumerate() {
                     if let Some(row) = *hit
                         && let Some(val) = part.output(row)
@@ -3053,23 +3256,10 @@ fn exec_lookup(
                 && !check_out
             {
                 let reg = r as usize;
-                let new_slot = if n == 1 {
-                    let v = out_col[0];
-                    scratch.pool.push(out_col);
-                    ColSlot::Broadcast(v)
-                } else {
-                    ColSlot::Col(out_col)
-                };
-                let prev = std::mem::replace(&mut input.slots[reg], new_slot);
-                let mut res = Ok(());
-                for &ch in children {
-                    if let Err(e) =
-                        exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)
-                    {
-                        res = Err(e);
-                        break;
-                    }
-                }
+                let prev = std::mem::replace(&mut input.slots[reg], ColSlot::Col(out_col));
+                let res = children.iter().try_for_each(|&ch| {
+                    exec_node(table, trie, plan_idx, ch, since_ts, input, scratch, out)
+                });
                 let installed = std::mem::replace(&mut input.slots[reg], prev);
                 if let ColSlot::Col(v) = installed {
                     scratch.pool.push(v);
@@ -3091,7 +3281,7 @@ fn exec_lookup(
         }
     };
 
-    for &ch in children {
+    let result = children.iter().try_for_each(|&ch| {
         exec_node(
             table,
             trie,
@@ -3101,10 +3291,10 @@ fn exec_lookup(
             &mut child_batch,
             scratch,
             out,
-        )?;
-    }
+        )
+    });
     child_batch.recycle(&mut scratch.pool);
-    Ok(())
+    result
 }
 
 fn exec_scalar_cmp_int_guard(
@@ -3141,6 +3331,16 @@ fn exec_scalar_cmp_int_guard(
                         scratch.sel.extend(0..input.len as u32);
                     }
                 }
+                TermCol::Sparse(opts) => {
+                    for (i, opt_va) in opts.into_iter().enumerate() {
+                        if let Some(va) = opt_va
+                            && let Some(a) = table.resolve_int(va)
+                            && eval_i64_cmp(op, a, b)
+                        {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
                 _ => {
                     for (i, &va) in ta.as_slice().unwrap().iter().enumerate() {
                         if let Some(a) = table.resolve_int(va)
@@ -3164,6 +3364,16 @@ fn exec_scalar_cmp_int_guard(
                         scratch.sel.extend(0..input.len as u32);
                     }
                 }
+                TermCol::Sparse(opts) => {
+                    for (i, opt_vb) in opts.into_iter().enumerate() {
+                        if let Some(vb) = opt_vb
+                            && let Some(b) = table.resolve_int(vb)
+                            && eval_i64_cmp(op, a, b)
+                        {
+                            scratch.sel.push(i as u32);
+                        }
+                    }
+                }
                 _ => {
                     for (i, &vb) in tb.as_slice().unwrap().iter().enumerate() {
                         if let Some(b) = table.resolve_int(vb)
@@ -3183,8 +3393,8 @@ fn exec_scalar_cmp_int_guard(
                 return;
             };
             for i in 0..input.len {
-                if let (Some(a), Some(b)) =
-                    (table.resolve_int(ta.at(i)), table.resolve_int(tb.at(i)))
+                if let (Some(va), Some(vb)) = (ta.get(i), tb.get(i))
+                    && let (Some(a), Some(b)) = (table.resolve_int(va), table.resolve_int(vb))
                     && eval_i64_cmp(op, a, b)
                 {
                     scratch.sel.push(i as u32);
@@ -3241,7 +3451,9 @@ fn exec_scalar_cmp_guard(
             }
             (ta, tb) => {
                 for i in 0..input.len {
-                    if eval_u32_cmp(op, ta.at(i), tb.at(i)) {
+                    if let (Some(a), Some(b)) = (ta.get(i), tb.get(i))
+                        && eval_u32_cmp(op, a, b)
+                    {
                         scratch.sel.push(i as u32);
                     }
                 }
@@ -3274,8 +3486,23 @@ fn exec_not_exists_guard(
     }
     if keys.len() == 1 && part.dense_direct {
         return match input.eval_term_col(table, &scratch.consts, &keys[0]) {
-            None => Ok(true),
+            None => Ok(!term_has_unset_reg(input, &keys[0])),
             Some(TermCol::Scalar(v)) => Ok(part.lookup_nat(v).is_none()),
+            Some(TermCol::Sparse(opts)) => {
+                let dmap = &part.dense_map;
+                let dlen = dmap.len();
+                for (i, opt_v) in opts.into_iter().enumerate() {
+                    let Some(v) = opt_v else {
+                        scratch.sel.push(i as u32);
+                        continue;
+                    };
+                    let vu = v as usize;
+                    if vu >= dlen || dmap[vu] == crate::TOMBSTONE {
+                        scratch.sel.push(i as u32);
+                    }
+                }
+                Ok(false)
+            }
             Some(tc) => {
                 let dmap = &part.dense_map;
                 let dlen = dmap.len();
@@ -3296,54 +3523,67 @@ fn exec_not_exists_guard(
         && part.schema.commutative.is_none()
     {
         let mut tcols: Vec<TermCol<'_>> = Vec::with_capacity(keys.len());
+        let mut all_dense = true;
         for k in keys {
+            if term_has_unset_reg(input, k) {
+                return Ok(false);
+            }
             let Some(tc) = input.eval_term_col(table, &scratch.consts, k) else {
                 return Ok(true);
             };
+            if matches!(tc, TermCol::Sparse(_)) {
+                all_dense = false;
+                break;
+            }
             tcols.push(tc);
         }
-        while scratch.probe_bufs.len() < keys.len() {
-            scratch.probe_bufs.push(Vec::new());
-        }
-        let mut use_buf = [false; 8];
-        for (ki, tc) in tcols.iter().enumerate() {
-            if let TermCol::Scalar(v) = *tc {
-                let buf = &mut scratch.probe_bufs[ki];
-                buf.clear();
-                buf.resize(n, v);
-                use_buf[ki] = true;
+        if all_dense {
+            while scratch.probe_bufs.len() < keys.len() {
+                scratch.probe_bufs.push(Vec::new());
             }
-        }
-        let mut qslices = [[].as_slice(); 8];
-        for (ki, tc) in tcols.iter().enumerate() {
-            qslices[ki] = if use_buf[ki] {
-                scratch.probe_bufs[ki].as_slice()
-            } else {
-                match tc {
-                    TermCol::Slice(s) => s,
-                    TermCol::Owned(v) => v.as_slice(),
-                    TermCol::Scalar(_) => unreachable!(),
+            let mut use_buf = [false; 8];
+            for (ki, tc) in tcols.iter().enumerate() {
+                if let TermCol::Scalar(v) = *tc {
+                    let buf = &mut scratch.probe_bufs[ki];
+                    buf.clear();
+                    buf.resize(n, v);
+                    use_buf[ki] = true;
                 }
-            };
-        }
-        let qcols = &qslices[..keys.len()];
-        let mut hashes = scratch.pool.pop(n);
-        hashes.resize(n, 0);
-        tir_adt::simd::hash_rows(qcols, &mut hashes);
-        scratch.lookup_hits.clear();
-        scratch.lookup_hits.resize(n, None);
-        part.hash_index.find_batch_pipelined(
-            &hashes,
-            qcols,
-            &part.key_cols,
-            &mut scratch.lookup_hits,
-        );
-        scratch.pool.push(hashes);
-        for (i, hit) in scratch.lookup_hits.iter().enumerate() {
-            if hit.is_none() {
-                scratch.sel.push(i as u32);
             }
+            let mut qslices = [[].as_slice(); 8];
+            for (ki, tc) in tcols.iter().enumerate() {
+                qslices[ki] = if use_buf[ki] {
+                    scratch.probe_bufs[ki].as_slice()
+                } else {
+                    match tc {
+                        TermCol::Slice(s) => s,
+                        TermCol::Owned(v) => v.as_slice(),
+                        TermCol::Scalar(_) | TermCol::Sparse(_) => unreachable!(),
+                    }
+                };
+            }
+            let qcols = &qslices[..keys.len()];
+            let mut hashes = scratch.pool.pop(n);
+            hashes.resize(n, 0);
+            tir_adt::simd::hash_rows(qcols, &mut hashes);
+            scratch.lookup_hits.clear();
+            scratch.lookup_hits.resize(n, None);
+            part.hash_index.find_batch_pipelined(
+                &hashes,
+                qcols,
+                &part.key_cols,
+                &mut scratch.lookup_hits,
+            );
+            scratch.pool.push(hashes);
+            for (i, hit) in scratch.lookup_hits.iter().enumerate() {
+                if hit.is_none() {
+                    scratch.sel.push(i as u32);
+                }
+            }
+            return Ok(false);
         }
+    }
+    if keys.iter().any(|k| term_has_unset_reg(input, k)) {
         return Ok(false);
     }
     for i in 0..n {
@@ -3370,11 +3610,16 @@ fn exec_neq_guard(
     b: &VmTerm,
     scratch: &mut EvalScratch,
 ) -> Option<bool> {
+    if term_has_unset_reg(input, a) || term_has_unset_reg(input, b) {
+        return Some(false);
+    }
     match (
         input.eval_term_col(table, &scratch.consts, a),
         input.eval_term_col(table, &scratch.consts, b),
     ) {
-        (Some(ta), Some(tb)) => {
+        (Some(ta), Some(tb))
+            if !matches!(ta, TermCol::Sparse(_)) && !matches!(tb, TermCol::Sparse(_)) =>
+        {
             match (ta, tb) {
                 (TermCol::Scalar(va), TermCol::Scalar(vb)) => return Some(va != vb),
                 (TermCol::Slice(sa), TermCol::Scalar(vb)) => {
@@ -3400,7 +3645,7 @@ fn exec_neq_guard(
                 }
                 (ta, tb) => {
                     for i in 0..input.len {
-                        if ta.at(i) != tb.at(i) {
+                        if ta.get(i) != tb.get(i) {
                             scratch.sel.push(i as u32);
                         }
                     }
@@ -3408,8 +3653,14 @@ fn exec_neq_guard(
             }
             None
         }
-        (None, None) => Some(false),
-        _ => Some(true),
+        _ => {
+            for i in 0..input.len {
+                if terms_equal_row(table, &scratch.consts, input, a, b, i) == Some(false) {
+                    scratch.sel.push(i as u32);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -3431,52 +3682,61 @@ fn exec_guard(
 
     match guard {
         VmGuard::Eq(a, b) => {
-            let Some(ta) = input.eval_term_col(table, &scratch.consts, a) else {
+            if term_has_unset_reg(input, a) || term_has_unset_reg(input, b) {
                 return Ok(());
-            };
-            let Some(tb) = input.eval_term_col(table, &scratch.consts, b) else {
-                return Ok(());
-            };
-            match (ta, tb) {
-                (TermCol::Scalar(va), TermCol::Scalar(vb)) => {
-                    if va == vb {
-                        passthrough = true;
-                    } else {
-                        return Ok(());
+            }
+            match (
+                input.eval_term_col(table, &scratch.consts, a),
+                input.eval_term_col(table, &scratch.consts, b),
+            ) {
+                (Some(ta), Some(tb))
+                    if !matches!(ta, TermCol::Sparse(_)) && !matches!(tb, TermCol::Sparse(_)) =>
+                {
+                    match (ta, tb) {
+                        (TermCol::Scalar(va), TermCol::Scalar(vb)) => {
+                            if va != vb {
+                                return Ok(());
+                            }
+                            passthrough = true;
+                        }
+                        (TermCol::Slice(sa), TermCol::Scalar(vb)) => {
+                            tir_adt::simd::select_eq(sa, vb, &mut scratch.sel);
+                        }
+                        (TermCol::Owned(sa), TermCol::Scalar(vb)) => {
+                            tir_adt::simd::select_eq(&sa, vb, &mut scratch.sel);
+                        }
+                        (TermCol::Scalar(va), TermCol::Slice(sb)) => {
+                            tir_adt::simd::select_eq(sb, va, &mut scratch.sel);
+                        }
+                        (TermCol::Scalar(va), TermCol::Owned(sb)) => {
+                            tir_adt::simd::select_eq(&sb, va, &mut scratch.sel);
+                        }
+                        (TermCol::Slice(sa), TermCol::Slice(sb)) => {
+                            tir_adt::simd::select_same(sa, sb, &mut scratch.sel);
+                        }
+                        (ta, tb) => {
+                            for i in 0..n {
+                                if ta.get(i) == tb.get(i) {
+                                    scratch.sel.push(i as u32);
+                                }
+                            }
+                        }
                     }
                 }
-                (TermCol::Slice(sa), TermCol::Scalar(vb)) => {
-                    tir_adt::simd::select_eq(sa, vb, &mut scratch.sel);
-                }
-                (TermCol::Owned(sa), TermCol::Scalar(vb)) => {
-                    tir_adt::simd::select_eq(&sa, vb, &mut scratch.sel);
-                }
-                (TermCol::Scalar(va), TermCol::Slice(sb)) => {
-                    tir_adt::simd::select_eq(sb, va, &mut scratch.sel);
-                }
-                (TermCol::Scalar(va), TermCol::Owned(sb)) => {
-                    tir_adt::simd::select_eq(&sb, va, &mut scratch.sel);
-                }
-                (TermCol::Slice(sa), TermCol::Slice(sb)) => {
-                    tir_adt::simd::select_same(sa, sb, &mut scratch.sel);
-                }
-                (ta, tb) => {
+                _ => {
                     for i in 0..n {
-                        if ta.at(i) == tb.at(i) {
+                        if terms_equal_row(table, &scratch.consts, input, a, b, i) == Some(true) {
                             scratch.sel.push(i as u32);
                         }
                     }
                 }
             }
         }
-        VmGuard::Neq(a, b) => {
-            if let Some(pass) = exec_neq_guard(table, input, a, b, scratch) {
-                if !pass {
-                    return Ok(());
-                }
-                passthrough = true;
-            }
-        }
+        VmGuard::Neq(a, b) => match exec_neq_guard(table, input, a, b, scratch) {
+            Some(false) => return Ok(()),
+            Some(true) => passthrough = true,
+            None => {}
+        },
         VmGuard::Refines { spec, refined } => {
             let Some(ts) = input.eval_term_col(table, &scratch.consts, spec) else {
                 return Ok(());
@@ -3485,28 +3745,26 @@ fn exec_guard(
                 return Ok(());
             };
             for i in 0..n {
-                if refine_ops::refines(table, ts.at(i), tr.at(i)) {
+                if let (Some(s), Some(r)) = (ts.get(i), tr.get(i))
+                    && refine_ops::refines(table, s, r)
+                {
                     scratch.sel.push(i as u32);
                 }
             }
         }
         VmGuard::ExternPred { func, args } => {
-            for i in 0..n {
+            'rows: for i in 0..n {
                 scratch.extern_scratch.clear();
-                let mut ok = true;
                 for a in args {
                     let Some(v) = input.eval_term_row(table, &scratch.consts, a, i) else {
-                        ok = false;
-                        break;
+                        continue 'rows;
                     };
                     scratch.extern_scratch.push(v);
                 }
-                if ok
-                    && matches!(
-                        table.call_extern(*func, &scratch.extern_scratch)?,
-                        Some(v) if v != 0
-                    )
-                {
+                if matches!(
+                    table.call_extern(*func, &scratch.extern_scratch)?,
+                    Some(v) if v != 0
+                ) {
                     scratch.sel.push(i as u32);
                 }
             }
@@ -3518,23 +3776,19 @@ fn exec_guard(
         } => {
             let mut batch_queries: Vec<(u32, Vec<u32>)> = Vec::with_capacity(n);
             let mut valid_rows: Vec<u32> = Vec::with_capacity(n);
-            for i in 0..n {
+            'rows: for i in 0..n {
                 let Some(q) = input.eval_term_row(table, &scratch.consts, query, i) else {
                     continue;
                 };
                 let mut assumes = scratch.smt_assumptions.clone();
-                let mut ok = true;
                 for a in assumptions {
                     let Some(av) = input.eval_term_row(table, &scratch.consts, a, i) else {
-                        ok = false;
-                        break;
+                        continue 'rows;
                     };
                     assumes.push(av);
                 }
-                if ok {
-                    valid_rows.push(i as u32);
-                    batch_queries.push((q, assumes));
-                }
+                valid_rows.push(i as u32);
+                batch_queries.push((q, assumes));
             }
             if !batch_queries.is_empty() {
                 let negate_query = matches!(expect, smt_ops::SmtExpect::Valid);
@@ -3645,9 +3899,9 @@ fn stage_emit(
                     }
                     (tl, tr) => {
                         for i in 0..n {
-                            let l = tl.at(i);
-                            let r = tr.at(i);
-                            if l != r {
+                            if let (Some(l), Some(r)) = (tl.get(i), tr.get(i))
+                                && l != r
+                            {
                                 out.union_lhs.push(l);
                                 out.union_rhs.push(r);
                             }
@@ -3944,7 +4198,11 @@ fn commit_single_row(
                     &scratch.commit_regs,
                     &mut scratch.commit_keys,
                 )?;
-                changed |= table_ops::remove(table, *ctor, &scratch.commit_keys)?;
+                let removed = table_ops::remove(table, *ctor, &scratch.commit_keys)?;
+                if removed {
+                    scratch.deleted_any = true;
+                    changed = true;
+                }
             }
         }
     }
@@ -4134,6 +4392,9 @@ fn commit_output(
     scratch: &mut EvalScratch,
 ) -> Result<bool, Error> {
     let mut changed = table_ops::union_batch(table, &out.union_lhs, &out.union_rhs);
+    if changed {
+        scratch.smt_engine.clear_cache();
+    }
     for sb in out.staged.drain(..) {
         let trie = match sb.plan_idx {
             None => &ruleset.full_plan,
@@ -4145,7 +4406,11 @@ fn commit_output(
         };
         let mut batch = sb.batch;
         if batch.len == 1 {
-            changed |= commit_single_row(table, program, actions, batch, scratch)?;
+            let did_change = commit_single_row(table, program, actions, batch, scratch)?;
+            if did_change {
+                changed = true;
+                scratch.smt_engine.clear_cache();
+            }
             continue;
         }
 
@@ -4156,7 +4421,10 @@ fn commit_output(
             }
             let (did_change, keep_going) =
                 commit_batch_action(table, program, act, &mut batch, scratch)?;
-            changed |= did_change;
+            if did_change {
+                changed = true;
+                scratch.smt_engine.clear_cache();
+            }
             if !keep_going {
                 break;
             }
@@ -4426,6 +4694,9 @@ fn commit_batch_delete(
         &kslices_heap
     };
     let changed = table_ops::remove_batch(table, ctor, kslices, batch.len)?;
+    if changed {
+        scratch.deleted_any = true;
+    }
     for c in kcols {
         c.recycle(&mut scratch.pool);
     }
@@ -4687,3 +4958,6 @@ fn filter_batch_action_guard(
     }
     Ok(true)
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -47,6 +47,7 @@ pub let merge_policy<F: Type_1>(f: F, policy: Merge): Pass<()>;
 pub let alloc_seq<F: Type_1>(f: F, seq: Nat): Pass<()>;
 pub let saturate<R: Type_1>(rules: List<R>): Pass<()>;
 pub let run_once<R: Type_1>(rules: List<R>): Pass<()>;
+pub let on_table<T: Set>(name: String, body: Pass<T>): Pass<T>;
 pub let repeat<T: Set>(count: Nat, body: Pass<T>): Pass<T>;
 pub let extract<T: Set>(root: T): Pass<T>;
 pub let refine<T: Set>(spec: T, refined: T): Prop;

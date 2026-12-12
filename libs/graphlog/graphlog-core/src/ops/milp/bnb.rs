@@ -346,6 +346,7 @@ pub(crate) fn solve_bnb(model: &ReducedModel, node_budget: u32) -> BnbOutput {
 
     let mut current_plunge: Option<BnbNode> = None;
     let mut rins_done = false;
+    let mut incomplete = false;
 
     while nodes_explored < node_budget {
         let Some(mut node) = current_plunge.take().or_else(|| heap.pop()) else {
@@ -368,8 +369,13 @@ pub(crate) fn solve_bnb(model: &ReducedModel, node_budget: u32) -> BnbOutput {
 
         nodes_explored += 1;
         let st = lp.solve(SIMPLEX_MAX_ITERS);
-        if st != LpStatus::Optimal {
-            continue;
+        match st {
+            LpStatus::Optimal => {}
+            LpStatus::Infeasible => continue,
+            LpStatus::IterationLimit | LpStatus::Unbounded => {
+                incomplete = true;
+                continue;
+            }
         }
 
         let node_obj = lp.objective();
@@ -379,12 +385,16 @@ pub(crate) fn solve_bnb(model: &ReducedModel, node_budget: u32) -> BnbOutput {
 
         let x_node = lp.structural_solution();
         if is_integer_feasible(model, &x_node) {
-            if let Some((clean_x, exact_obj)) = verify_and_clean(model, &x_node)
-                && exact_obj < best_obj - 1e-7
-            {
-                best_x = Some(clean_x);
-                best_obj = exact_obj;
+            if let Some((clean_x, exact_obj)) = verify_and_clean(model, &x_node) {
+                if exact_obj < best_obj - 1e-7 {
+                    best_x = Some(clean_x);
+                    best_obj = exact_obj;
+                }
+                continue;
             }
+            // LP is within `EPS_INT` of integer but exact verification failed; do not claim
+            // optimality over this pruned subtree.
+            incomplete = true;
             continue;
         }
 
@@ -479,7 +489,8 @@ pub(crate) fn solve_bnb(model: &ReducedModel, node_budget: u32) -> BnbOutput {
         }
     }
 
-    let exhausted = current_plunge.is_none()
+    let exhausted = !incomplete
+        && current_plunge.is_none()
         && heap
             .peek()
             .is_none_or(|top| is_pruned(model, top.bound, best_obj));
@@ -662,6 +673,21 @@ fn propagate_node_bounds(model: &ReducedModel, lb: &mut [f64], ub: &mut [f64]) -
     true
 }
 
+fn gmi_coefficient(alpha_hat: f64, f0: f64, is_int: bool) -> f64 {
+    if is_int {
+        let fj = alpha_hat - alpha_hat.floor();
+        if fj <= f0 {
+            fj / f0
+        } else {
+            (1.0 - fj) / (1.0 - f0)
+        }
+    } else if alpha_hat > 0.0 {
+        alpha_hat / f0
+    } else {
+        (-alpha_hat) / (1.0 - f0)
+    }
+}
+
 // Separate Gomory Mixed-Integer (GMI) cuts from the optimal simplex tableau.
 fn separate_gmi_cuts(
     model: &ReducedModel,
@@ -691,9 +717,6 @@ fn separate_gmi_cuts(
 
         for &j in &lp.alpha_nz {
             let st = lp.status[j];
-            if st == VarStatus::Fixed {
-                continue;
-            }
             let alpha_hat = match st {
                 VarStatus::AtLower => lp.alpha[j],
                 VarStatus::AtUpper => -lp.alpha[j],
@@ -708,18 +731,7 @@ fn separate_gmi_cuts(
                 let r = j - n;
                 r < row_int_slack.len() && row_int_slack[r]
             };
-            let pi_j = if is_int {
-                let fj = alpha_hat - alpha_hat.floor();
-                if fj <= f0 {
-                    fj / f0
-                } else {
-                    (1.0 - fj) / (1.0 - f0)
-                }
-            } else if alpha_hat > 0.0 {
-                alpha_hat / f0
-            } else {
-                (-alpha_hat) / (1.0 - f0)
-            };
+            let pi_j = gmi_coefficient(alpha_hat, f0, is_int);
             if !pi_j.is_finite() || pi_j <= 1e-12 {
                 continue;
             }
@@ -774,16 +786,28 @@ fn separate_gmi_cuts(
             continue;
         }
 
-        // Normalize by max_abs and check violation at x_star.
+        // Normalize by max_abs, relaxing `norm_rhs` for any dropped tiny coefficients,
+        // and check violation at x_star.
         let mut coeffs = Vec::new();
         let mut lhs_val = 0.0;
-        let norm_rhs = cut_rhs / max_abs;
+        let mut norm_rhs = cut_rhs / max_abs;
+        let mut cut_ok = true;
         for (k, &c) in dense_cut.iter().enumerate() {
             let nc = c / max_abs;
             if nc.abs() > 1e-8 {
                 coeffs.push((k, nc));
                 lhs_val += nc * x_star[k];
+            } else if nc != 0.0 {
+                let bound = if nc > 0.0 { model.lb[k] } else { model.ub[k] };
+                if !bound.is_finite() {
+                    cut_ok = false;
+                    break;
+                }
+                norm_rhs -= nc * bound;
             }
+        }
+        if !cut_ok || !norm_rhs.is_finite() {
+            continue;
         }
         let viol = lhs_val - norm_rhs;
         if !coeffs.is_empty() && viol > 1e-4 {

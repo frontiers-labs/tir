@@ -4,7 +4,7 @@ use tir_adt::DenseTrie;
 
 use crate::node::Table;
 use crate::ops::table as table_ops;
-use crate::types::{Action, CtorId, Error, Guard, Pattern, Term};
+use crate::types::{Action, CtorId, Error, ExternId, Guard, Pattern, Term};
 
 /// Compiled EmptyHeaded WCOJ plan for one [`Pattern`].
 pub struct CompiledPattern {
@@ -47,6 +47,11 @@ pub(crate) enum StagedOp {
     Refine {
         spec: ResolvedTerm,
         refined: ResolvedTerm,
+    },
+    CallExtern {
+        func: ExternId,
+        args: Vec<ResolvedTerm>,
+        bind: usize,
     },
 }
 
@@ -797,26 +802,55 @@ fn stage_actions(
     bound[..pattern.n_query_vars].fill(true);
     bound[pattern.n_query_vars..].fill(false);
     let mut ops = Vec::new();
+    let has_extern = pattern
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::CallExtern { .. }));
+    let mut saved_query_slots: Vec<(usize, u32)> = Vec::new();
 
     for action in &pattern.actions {
         match action {
             Action::CallExtern { func, args, bind } => {
-                let resolved: Vec<u32> = args
+                let rargs: Vec<ResolvedTerm> = args
                     .iter()
-                    .map(|&t| resolve_term(t, env, &pattern.var_to_slot))
+                    .map(|&t| to_resolved(t, env, bound, &pattern.var_to_slot))
                     .collect();
-                let Some(res) = table.call_extern(*func, &resolved)? else {
-                    return Ok(());
-                };
                 let slot = pattern.var_to_slot[bind];
-                env[slot] = res;
-                bound[slot] = true;
+                if ops.is_empty() && rargs.iter().all(|rt| matches!(rt, ResolvedTerm::Val(_))) {
+                    let resolved: Vec<u32> = rargs
+                        .iter()
+                        .map(|rt| match *rt {
+                            ResolvedTerm::Val(v) => v,
+                            ResolvedTerm::Slot(_) => unreachable!(),
+                        })
+                        .collect();
+                    let Some(res) = table.call_extern(*func, &resolved)? else {
+                        for (s, prev) in saved_query_slots.into_iter().rev() {
+                            env[s] = prev;
+                        }
+                        return Ok(());
+                    };
+                    if slot < pattern.n_query_vars {
+                        saved_query_slots.push((slot, env[slot]));
+                    }
+                    env[slot] = res;
+                    bound[slot] = true;
+                } else {
+                    bound[slot] = false;
+                    ops.push(StagedOp::CallExtern {
+                        func: *func,
+                        args: rargs,
+                        bind: slot,
+                    });
+                }
             }
             Action::Union { lhs, rhs } => {
                 let rl = to_resolved(*lhs, env, bound, &pattern.var_to_slot);
                 let rr = to_resolved(*rhs, env, bound, &pattern.var_to_slot);
                 match (rl, rr) {
-                    (ResolvedTerm::Val(a), ResolvedTerm::Val(b)) if ops.is_empty() => {
+                    (ResolvedTerm::Val(a), ResolvedTerm::Val(b))
+                        if ops.is_empty() && !has_extern =>
+                    {
                         let ra = table_ops::find(table, a);
                         let rb = table_ops::find(table, b);
                         if ra != rb {
@@ -864,6 +898,10 @@ fn stage_actions(
                 });
             }
         }
+    }
+
+    for (s, prev) in saved_query_slots.into_iter().rev() {
+        env[s] = prev;
     }
 
     if !ops.is_empty() {

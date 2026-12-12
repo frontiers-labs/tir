@@ -263,18 +263,38 @@ pub fn optimize_ruleset(
     let mut simplified_variants = Vec::new();
     let mut has_refines_guard = false;
 
+    // A different key expression can alias the same row, even in another rule
+    // whose actions commit before ours. Only reuse stable partitions.
+    let mut unstable = HashSet::new();
+    for action in raw_rs.rules.iter().flat_map(|rule| &rule.actions) {
+        match action {
+            RawAction::Delete { ctor, .. } => {
+                unstable.insert(*ctor);
+            }
+            RawAction::Insert {
+                ctor, out, payload, ..
+            } if out.is_some() || !payload.is_empty() => {
+                unstable.insert(*ctor);
+            }
+            _ => {}
+        }
+    }
+
     for raw_rule in &raw_rs.rules {
         let Some(mut r) = simplify_and_chase_fds(raw_rule.clone(), table, stats) else {
             stats.dead_rules_eliminated += 1;
             continue;
         };
-        optimize_actions(&mut r, table, stats);
+        optimize_actions(&mut r, table, &unstable, stats);
         if r.actions.is_empty() {
             continue;
         }
         if r.guards
             .iter()
             .any(|g| matches!(g, RawGuard::Refines { .. }))
+            || r.actions
+                .iter()
+                .any(|a| matches!(a, RawAction::Guard(RawGuard::Refines { .. })))
         {
             has_refines_guard = true;
         }
@@ -330,6 +350,36 @@ pub fn optimize_ruleset(
 
 // ── Pass 1 & 2: Equality propagation + Functional Dependency chasing ────────
 
+fn consts_known_distinct(a: ConstVal, b: ConstVal) -> bool {
+    match (a, b) {
+        (ConstVal::Raw(x), ConstVal::Raw(y)) => x != y,
+        (ConstVal::IntPool(i), ConstVal::IntPool(j)) => i != j,
+        (ConstVal::StrPool(i), ConstVal::StrPool(j)) => i != j,
+        (ConstVal::ScalarOptionSome(x), ConstVal::ScalarOptionSome(y)) => x != y,
+        (ConstVal::ScalarOptionNone, ConstVal::ScalarOptionSome(_))
+        | (ConstVal::ScalarOptionSome(_), ConstVal::ScalarOptionNone) => true,
+        _ => false,
+    }
+}
+
+enum FdMerge<T> {
+    Keep,
+    Attach(T),
+    Equate(T, T),
+}
+
+// A key-only match may acquire its output from a later atom with the same key.
+fn merge_fd_outputs<T: PartialEq + Clone>(previous: &mut Option<T>, next: Option<T>) -> FdMerge<T> {
+    match (&*previous, next) {
+        (Some(a), Some(b)) if *a != b => FdMerge::Equate(a.clone(), b),
+        (None, Some(b)) => {
+            *previous = Some(b.clone());
+            FdMerge::Attach(b)
+        }
+        _ => FdMerge::Keep,
+    }
+}
+
 fn simplify_and_chase_fds(
     mut rule: RawRule,
     table: &TableDecl,
@@ -360,7 +410,9 @@ fn simplify_and_chase_fds(
                             subst.insert(*vb, ra);
                             changed = true;
                         }
-                        (RawTerm::Const(ca), RawTerm::Const(cb)) if ca != cb => {
+                        (RawTerm::Const(ca), RawTerm::Const(cb))
+                            if consts_known_distinct(*ca, *cb) =>
+                        {
                             return None; // Unsatisfiable rule.
                         }
                         _ => next_guards.push(RawGuard::Eq(ra, rb)),
@@ -372,7 +424,9 @@ fn simplify_and_chase_fds(
                     if ra == rb {
                         return None; // Unsatisfiable `x != x`.
                     }
-                    if matches!((&ra, &rb), (RawTerm::Const(_), RawTerm::Const(_))) {
+                    if let (RawTerm::Const(ca), RawTerm::Const(cb)) = (&ra, &rb)
+                        && consts_known_distinct(*ca, *cb)
+                    {
                         changed = true; // Statically satisfied `c1 != c2`.
                         continue;
                     }
@@ -430,7 +484,8 @@ fn simplify_and_chase_fds(
 
         // Pass 2: Functional dependency chasing (`keys -> out`) and duplicate atom elimination.
         let mut deduped: Vec<RawAtom> = Vec::with_capacity(rule.atoms.len());
-        let mut seen_keys: HashMap<(CtorId, Vec<RawTerm>), Option<RawTerm>> = HashMap::new();
+        let mut seen_keys: HashMap<(CtorId, Vec<RawTerm>), (usize, Option<RawTerm>)> =
+            HashMap::new();
         for atom in rule.atoms {
             let Some(cd) = table.ctors.get(atom.ctor.0 as usize) else {
                 deduped.push(atom);
@@ -442,16 +497,17 @@ fn simplify_and_chase_fds(
             let out_opt = (cd.out_type.is_some() && atom.cols.len() > n_keys)
                 .then(|| atom.cols[n_keys].clone());
 
-            if let Some(prev_out) = seen_keys.get(&(atom.ctor, key.clone())) {
+            if let Some((prev_idx, prev_out)) = seen_keys.get_mut(&(atom.ctor, key.clone())) {
                 stats.fd_atoms_eliminated += 1;
                 changed = true;
-                if let (Some(po), Some(co)) = (prev_out, out_opt)
-                    && *po != co
-                {
-                    rule.guards.push(RawGuard::Eq(po.clone(), co));
+                match merge_fd_outputs(prev_out, out_opt) {
+                    FdMerge::Equate(a, b) => rule.guards.push(RawGuard::Eq(a, b)),
+                    FdMerge::Attach(out) => deduped[*prev_idx].cols.push(out),
+                    FdMerge::Keep => {}
                 }
             } else {
-                seen_keys.insert((atom.ctor, key), out_opt);
+                let idx = deduped.len();
+                seen_keys.insert((atom.ctor, key), (idx, out_opt));
                 deduped.push(atom);
             }
         }
@@ -829,13 +885,25 @@ fn canonical_rule_signature(rule: &RawRule, table: &TableDecl) -> String {
             RawAction::Insert {
                 ctor,
                 keys,
+                out,
+                payload,
                 bind_out,
-                ..
             } => {
                 s.push_str(&format!("ins{}(", ctor.0));
                 for k in keys {
                     append_canon_term(k, &mut map_var, &mut s);
                     s.push(',');
+                }
+                if let Some(o) = out {
+                    s.push('=');
+                    append_canon_term(o, &mut map_var, &mut s);
+                }
+                if !payload.is_empty() {
+                    s.push('|');
+                    for p in payload {
+                        append_canon_term(p, &mut map_var, &mut s);
+                        s.push(',');
+                    }
                 }
                 if let Some(b) = bind_out {
                     s.push_str(&format!("->v{}", map_var(*b)));
@@ -1046,7 +1114,30 @@ fn append_canon_term(t: &RawTerm, map_var: &mut impl FnMut(u32) -> u32, out: &mu
 
 // ── Pass 4: RHS Action CSE & Cleanup ────────────────────────────────────────
 
-fn optimize_actions(rule: &mut RawRule, table: &TableDecl, stats: &mut OptStats) {
+enum InsertReuse<T> {
+    Insert,
+    Drop,
+    Bind(u32, T),
+}
+
+fn reuse_insert<T: Clone>(
+    unstable: bool,
+    previous: &Option<T>,
+    bind: Option<u32>,
+) -> InsertReuse<T> {
+    match (unstable, previous, bind) {
+        (false, _, None) => InsertReuse::Drop,
+        (false, Some(out), Some(v)) => InsertReuse::Bind(v, out.clone()),
+        _ => InsertReuse::Insert,
+    }
+}
+
+fn optimize_actions(
+    rule: &mut RawRule,
+    table: &TableDecl,
+    unstable: &HashSet<CtorId>,
+    stats: &mut OptStats,
+) {
     let mut known_exprs: HashMap<(CtorId, Vec<RawTerm>), Option<RawTerm>> = HashMap::new();
     for atom in &rule.atoms {
         let Some(cd) = table.ctors.get(atom.ctor.0 as usize) else {
@@ -1069,39 +1160,32 @@ fn optimize_actions(rule: &mut RawRule, table: &TableDecl, stats: &mut OptStats)
         match act {
             RawAction::Insert {
                 ctor,
-                keys,
+                ref keys,
                 out: None,
                 ref payload,
                 bind_out,
             } if payload.is_empty() => {
-                let Some(cd) = table.ctors.get(ctor.0 as usize) else {
-                    new_actions.push(RawAction::Insert {
-                        ctor,
-                        keys,
-                        out: None,
-                        payload: Vec::new(),
-                        bind_out,
-                    });
-                    continue;
-                };
-                let mut ckey = keys.clone();
-                canonicalize_comm_key(cd, &mut ckey);
-                if let Some(existing_out) = known_exprs.get(&(ctor, ckey.clone())) {
-                    stats.cse_inserts_eliminated += 1;
-                    if let (Some(v), Some(eo)) = (bind_out, existing_out) {
-                        subst.insert(v, eo.clone());
+                if let Some(cd) = table.ctors.get(ctor.0 as usize) {
+                    let mut ckey = keys.clone();
+                    canonicalize_comm_key(cd, &mut ckey);
+                    let key = (ctor, ckey);
+                    if let Some(previous) = known_exprs.get(&key) {
+                        match reuse_insert(unstable.contains(&ctor), previous, bind_out) {
+                            InsertReuse::Insert => {}
+                            InsertReuse::Drop => {
+                                stats.cse_inserts_eliminated += 1;
+                                continue;
+                            }
+                            InsertReuse::Bind(v, out) => {
+                                subst.insert(v, out);
+                                stats.cse_inserts_eliminated += 1;
+                                continue;
+                            }
+                        }
                     }
-                    continue;
+                    known_exprs.insert(key, bind_out.map(RawTerm::Var));
                 }
-                let out_term = bind_out.map(RawTerm::Var);
-                known_exprs.insert((ctor, ckey), out_term);
-                new_actions.push(RawAction::Insert {
-                    ctor,
-                    keys,
-                    out: None,
-                    payload: Vec::new(),
-                    bind_out,
-                });
+                new_actions.push(act);
             }
             RawAction::Union { lhs, rhs } => {
                 if lhs == rhs {

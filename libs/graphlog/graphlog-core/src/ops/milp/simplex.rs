@@ -1065,8 +1065,13 @@ impl DualSimplex {
             simd_f64::axpy(&mut self.x_b, -delta_x, &self.t_col);
             self.x_b[leave_row] = enter_old_val + delta_x;
 
-            // 7. Update dual reduced costs.
-            let delta_dual = self.dj[enter_var] / enter_alpha;
+            // 7. Update dual reduced costs (clamp Harris dual drift to keep delta_dual sign valid).
+            let enter_dj = match self.status[enter_var] {
+                VarStatus::AtLower => self.dj[enter_var].max(0.0),
+                VarStatus::AtUpper => self.dj[enter_var].min(0.0),
+                _ => self.dj[enter_var],
+            };
+            let delta_dual = enter_dj / enter_alpha;
             for &j in &self.alpha_nz {
                 if j == enter_var {
                     continue;

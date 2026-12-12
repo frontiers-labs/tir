@@ -126,7 +126,7 @@ impl SetRepr {
             Self::Inline { len, vals } => {
                 let slice = &vals[..usize::from(*len)];
                 if slice.len() == 1 {
-                    (slice[0] == v).then_some(0)
+                    if slice[0] == v { Some(0) } else { None }
                 } else {
                     slice.binary_search(&v).ok()
                 }
@@ -484,16 +484,31 @@ impl ColumnarTrie {
 
     /// Exact tuple lookup following `order`, returning matching [`RowId`]s.
     pub fn lookup(&self, ordered_tuple: &[u32]) -> &[RowId] {
-        if self.levels.is_empty() || ordered_tuple.len() != self.levels.len() {
-            return &[];
+        if ordered_tuple.len() != self.levels.len() || self.leaf_offsets.len() < 2 {
+            return &self.leaf_rows[0..0];
+        }
+        if self.levels.is_empty() {
+            return self.leaf_rows(0);
         }
         let mut node = 0usize;
-        for (lvl, &v) in ordered_tuple.iter().enumerate() {
-            let Some(next) = self.levels[lvl].step(node, v) else {
-                return &[];
-            };
-            node = next;
+        let mut lvl = 0usize;
+        let mut found = true;
+        while lvl < ordered_tuple.len() && found {
+            let v = ordered_tuple[lvl];
+            match self.levels[lvl].step(node, v) {
+                Some(next) => {
+                    node = next;
+                    lvl += 1;
+                }
+                None => {
+                    found = false;
+                }
+            }
         }
-        self.leaf_rows(node)
+        if found {
+            self.leaf_rows(node)
+        } else {
+            &self.leaf_rows[0..0]
+        }
     }
 }

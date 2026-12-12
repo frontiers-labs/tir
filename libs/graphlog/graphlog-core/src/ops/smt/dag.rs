@@ -446,7 +446,7 @@ pub struct SmtDag {
     pub eclasses: Vec<u32>,
     /// Extra boolean axioms introduced by Ackermannization (must be conjoined with assertions).
     pub extra_axioms: Vec<DagNodeId>,
-    /// Whether any `Select`, `Store`, or `Uf` node is present prior to Ackermannization.
+    /// Whether the DAG contains array states, reads, writes, or uninterpreted functions.
     pub has_arrays_or_uf: bool,
     /// Whether any `Poison` or `Freeze` node is present.
     pub has_poison: bool,
@@ -460,10 +460,12 @@ impl SmtDag {
 
     /// Appends a node, inferring its bit width.
     pub fn push(&mut self, node: SmtNode, width: u32, eclass: u32) -> DagNodeId {
-        if matches!(
-            node,
-            SmtNode::Select { .. } | SmtNode::Store { .. } | SmtNode::Uf { .. }
-        ) {
+        if width == 0
+            || matches!(
+                node,
+                SmtNode::Select { .. } | SmtNode::Store { .. } | SmtNode::Uf { .. }
+            )
+        {
             self.has_arrays_or_uf = true;
         }
         if matches!(node, SmtNode::Poison { .. } | SmtNode::Freeze(_)) {
@@ -508,9 +510,28 @@ impl SmtDag {
 
     /// Eliminates `Select`/`Store` (McCarthy axioms) and `Uf` via Ackermannization, returning
     /// a pure QF_BV + Bool DAG with mapped `roots` and `extra_axioms` populated.
+    /// If a root or axiom cannot be lowered, returns the original DAG and roots
+    /// with `has_arrays_or_uf` still set.
     pub fn lower_arrays_and_uf(&self, roots: &[DagNodeId]) -> (Self, Vec<DagNodeId>) {
+        self.try_lower_arrays_and_uf(roots)
+            .unwrap_or_else(|_| (self.clone(), roots.to_vec()))
+    }
+
+    pub(super) fn extract_qf_bv(
+        table: &Table,
+        schema: &SmtSchema,
+        roots: &[u32],
+    ) -> Result<(Self, Vec<DagNodeId>), Error> {
+        let (dag, ids) = Self::extract_from_table(table, schema, roots)?;
+        dag.try_lower_arrays_and_uf(&ids)
+    }
+
+    fn try_lower_arrays_and_uf(
+        &self,
+        roots: &[DagNodeId],
+    ) -> Result<(Self, Vec<DagNodeId>), Error> {
         if !self.has_arrays_or_uf {
-            return (self.clone(), roots.to_vec());
+            return Ok((self.clone(), roots.to_vec()));
         }
         let mut out = Self::new();
         let mut map: Vec<Option<DagNodeId>> = vec![None; self.nodes.len()];
@@ -523,18 +544,21 @@ impl SmtDag {
         for i in 0..self.nodes.len() {
             let ec = self.eclasses[i];
             let w = self.widths[i];
+            // Array states are only resolved structurally by lower_select_chain.
+            if w == 0 {
+                continue;
+            }
             match &self.nodes[i] {
-                SmtNode::Store { .. } => {
-                    // Purely structural for read-over-write elimination; not lowered to BV.
-                    map[i] = None;
-                }
+                SmtNode::Store { .. } => continue,
                 SmtNode::Select {
                     mem,
                     addr,
                     val_width,
                 } => {
-                    let addr_new = map[addr.0 as usize].expect("mapped addr");
-                    let lowered = lower_select_chain(
+                    let Some(addr_new) = map[addr.0 as usize] else {
+                        continue;
+                    };
+                    map[i] = lower_select_chain(
                         self,
                         *mem,
                         addr_new,
@@ -544,13 +568,22 @@ impl SmtDag {
                         &mut next_synth,
                         &mut base_reads,
                     );
-                    map[i] = Some(lowered);
                 }
                 SmtNode::Uf { tag, args, width } => {
-                    let mapped_args: Vec<DagNodeId> = args
-                        .iter()
-                        .map(|a| map[a.0 as usize].expect("mapped uf arg"))
-                        .collect();
+                    let mut mapped_args = Vec::with_capacity(args.len());
+                    let mut all_mapped = true;
+                    for a in args {
+                        if let Some(ma) = map[a.0 as usize] {
+                            mapped_args.push(ma);
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                    if !all_mapped {
+                        map[i] = None;
+                        continue;
+                    }
                     let sym_id = SYNTHETIC_SYM_BIT | next_synth;
                     next_synth += 1;
                     let res = out.push(
@@ -565,11 +598,27 @@ impl SmtDag {
                     map[i] = Some(res);
                 }
                 other => {
-                    let remapped = remap_node(other, &map);
-                    map[i] = Some(out.push(remapped, w, ec));
+                    if let Some(remapped) = try_remap_node(other, &map) {
+                        map[i] = Some(out.push(remapped, w, ec));
+                    } else {
+                        map[i] = None;
+                    }
                 }
             }
         }
+
+        let remap = |id: &DagNodeId| {
+            let i = id.0 as usize;
+            map[i].ok_or(Error::Unextractable {
+                id: self.eclasses[i],
+            })
+        };
+        let mapped_roots = roots.iter().map(remap).collect::<Result<_, _>>()?;
+        out.extra_axioms = self
+            .extra_axioms
+            .iter()
+            .map(remap)
+            .collect::<Result<_, _>>()?;
 
         // Emit Ackermann congruence axioms for base-memory reads.
         for reads in base_reads.values() {
@@ -606,11 +655,7 @@ impl SmtDag {
             }
         }
 
-        let mapped_roots = roots
-            .iter()
-            .map(|r| map[r.0 as usize].expect("mapped root"))
-            .collect();
-        (out, mapped_roots)
+        Ok((out, mapped_roots))
     }
 
     /// Formats `assumptions` and `query` as a standalone SMT-LIB2 `QF_BV` script for offline
@@ -618,54 +663,160 @@ impl SmtDag {
     pub fn export_smtlib(&self, query: DagNodeId, assumptions: &[DagNodeId]) -> String {
         let mut out = String::from("(set-logic QF_BV)\n");
         let mut declared = HashSet::new();
-        for (idx, node) in self.nodes.iter().enumerate() {
+        for node in &self.nodes {
             if let SmtNode::Sym { sym_id, width } = *node
+                && width > 0
                 && declared.insert(sym_id)
             {
-                let sort = if width == 1 && is_bool_sym(self, DagNodeId(idx as u32)) {
-                    "Bool".to_owned()
-                } else {
-                    format!("(_ BitVec {width})")
-                };
-                let _ = writeln!(out, "(declare-const s_{sym_id} {sort})");
+                let _ = writeln!(out, "(declare-const s_{sym_id} (_ BitVec {width}))");
             }
         }
-        let mut names = Vec::with_capacity(self.nodes.len());
+        let mut is_bool = vec![false; self.nodes.len()];
         for (idx, node) in self.nodes.iter().enumerate() {
-            let expr = format_smtlib_node(node, self.widths[idx], &names);
+            is_bool[idx] = match *node {
+                SmtNode::BoolConst(_)
+                | SmtNode::Implies(_, _)
+                | SmtNode::Eq(_, _)
+                | SmtNode::Ne(_, _)
+                | SmtNode::BvULt(_, _)
+                | SmtNode::BvULe(_, _)
+                | SmtNode::BvUGt(_, _)
+                | SmtNode::BvUGe(_, _)
+                | SmtNode::BvSLt(_, _)
+                | SmtNode::BvSLe(_, _)
+                | SmtNode::BvSGt(_, _)
+                | SmtNode::BvSGe(_, _)
+                | SmtNode::BvUAddNoOvf(_, _)
+                | SmtNode::BvSAddNoOvf(_, _)
+                | SmtNode::BvUSubNoOvf(_, _)
+                | SmtNode::BvSSubNoOvf(_, _)
+                | SmtNode::IsDefined(_) => true,
+                SmtNode::Not(a) => is_bool[a.0 as usize],
+                SmtNode::And(a, b) | SmtNode::Or(a, b) | SmtNode::Xor(a, b) => {
+                    is_bool[a.0 as usize] && is_bool[b.0 as usize]
+                }
+                SmtNode::Ite(_, t, e) => is_bool[t.0 as usize] && is_bool[e.0 as usize],
+                SmtNode::Poison { val, .. } | SmtNode::Freeze(val) => is_bool[val.0 as usize],
+                _ => false,
+            };
+        }
+        let mut names = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let expr = format_smtlib_node(node, &self.widths, &is_bool, &names);
             names.push(expr);
         }
+        let as_bool = |id: DagNodeId| -> String {
+            if is_bool[id.0 as usize] {
+                names[id.0 as usize].clone()
+            } else {
+                format!("(= {} #b1)", names[id.0 as usize])
+            }
+        };
         for &ax in &self.extra_axioms {
-            let _ = writeln!(out, "(assert {})", names[ax.0 as usize]);
+            let _ = writeln!(out, "(assert {})", as_bool(ax));
         }
         for &a in assumptions {
-            let _ = writeln!(out, "(assert {})", names[a.0 as usize]);
+            let _ = writeln!(out, "(assert {})", as_bool(a));
         }
-        let _ = writeln!(out, "(assert {})", names[query.0 as usize]);
+        let _ = writeln!(out, "(assert {})", as_bool(query));
         out.push_str("(check-sat)\n");
         out
     }
 }
 
-fn is_bool_sym(_dag: &SmtDag, _id: DagNodeId) -> bool {
-    false
+fn format_apint_smtlib(ap: &APInt) -> String {
+    let w = ap.width() as usize;
+    if w <= 64 {
+        return format!("(_ bv{} {})", ap.to_u64(), w);
+    }
+    let limbs = ap.limbs();
+    let mut s = String::with_capacity(w + 2);
+    s.push_str("#b");
+    for bit in (0..w).rev() {
+        let b = limbs
+            .get(bit / 64)
+            .is_some_and(|limb| ((limb >> (bit % 64)) & 1) != 0);
+        s.push(if b { '1' } else { '0' });
+    }
+    s
 }
 
-fn format_smtlib_node(node: &SmtNode, _width: u32, names: &[String]) -> String {
+fn format_smtlib_node(
+    node: &SmtNode,
+    widths: &[u32],
+    is_bool: &[bool],
+    names: &[String],
+) -> String {
     let n = |id: DagNodeId| names[id.0 as usize].as_str();
+    let as_bool = |id: DagNodeId| -> String {
+        if is_bool[id.0 as usize] {
+            names[id.0 as usize].clone()
+        } else {
+            format!("(= {} #b1)", names[id.0 as usize])
+        }
+    };
+    let as_bv1 = |id: DagNodeId| -> String {
+        if is_bool[id.0 as usize] {
+            format!("(ite {} #b1 #b0)", names[id.0 as usize])
+        } else {
+            names[id.0 as usize].clone()
+        }
+    };
     match node {
         SmtNode::BoolConst(true) => "true".into(),
         SmtNode::BoolConst(false) => "false".into(),
-        SmtNode::BvConst(ap) => format!("(_ bv{} {})", ap.to_u64(), ap.width()),
+        SmtNode::BvConst(ap) => format_apint_smtlib(ap),
         SmtNode::Sym { sym_id, .. } => format!("s_{sym_id}"),
-        SmtNode::Not(a) => format!("(bvnot {})", n(*a)),
-        SmtNode::And(a, b) => format!("(bvand {} {})", n(*a), n(*b)),
-        SmtNode::Or(a, b) => format!("(bvor {} {})", n(*a), n(*b)),
-        SmtNode::Xor(a, b) => format!("(bvxor {} {})", n(*a), n(*b)),
-        SmtNode::Implies(a, b) => format!("(=> {} {})", n(*a), n(*b)),
-        SmtNode::Eq(a, b) => format!("(= {} {})", n(*a), n(*b)),
-        SmtNode::Ne(a, b) => format!("(distinct {} {})", n(*a), n(*b)),
-        SmtNode::Ite(c, t, e) => format!("(ite {} {} {})", n(*c), n(*t), n(*e)),
+        SmtNode::Not(a) => {
+            if is_bool[a.0 as usize] {
+                format!("(not {})", n(*a))
+            } else {
+                format!("(bvnot {})", n(*a))
+            }
+        }
+        SmtNode::And(a, b) => {
+            if is_bool[a.0 as usize] && is_bool[b.0 as usize] {
+                format!("(and {} {})", n(*a), n(*b))
+            } else {
+                format!("(bvand {} {})", as_bv1(*a), as_bv1(*b))
+            }
+        }
+        SmtNode::Or(a, b) => {
+            if is_bool[a.0 as usize] && is_bool[b.0 as usize] {
+                format!("(or {} {})", n(*a), n(*b))
+            } else {
+                format!("(bvor {} {})", as_bv1(*a), as_bv1(*b))
+            }
+        }
+        SmtNode::Xor(a, b) => {
+            if is_bool[a.0 as usize] && is_bool[b.0 as usize] {
+                format!("(xor {} {})", n(*a), n(*b))
+            } else {
+                format!("(bvxor {} {})", as_bv1(*a), as_bv1(*b))
+            }
+        }
+        SmtNode::Implies(a, b) => format!("(=> {} {})", as_bool(*a), as_bool(*b)),
+        SmtNode::Eq(a, b) => {
+            if is_bool[a.0 as usize] == is_bool[b.0 as usize] {
+                format!("(= {} {})", n(*a), n(*b))
+            } else {
+                format!("(= {} {})", as_bv1(*a), as_bv1(*b))
+            }
+        }
+        SmtNode::Ne(a, b) => {
+            if is_bool[a.0 as usize] == is_bool[b.0 as usize] {
+                format!("(distinct {} {})", n(*a), n(*b))
+            } else {
+                format!("(distinct {} {})", as_bv1(*a), as_bv1(*b))
+            }
+        }
+        SmtNode::Ite(c, t, e) => {
+            if is_bool[t.0 as usize] == is_bool[e.0 as usize] {
+                format!("(ite {} {} {})", as_bool(*c), n(*t), n(*e))
+            } else {
+                format!("(ite {} {} {})", as_bool(*c), as_bv1(*t), as_bv1(*e))
+            }
+        }
         SmtNode::BvAdd(a, b) => format!("(bvadd {} {})", n(*a), n(*b)),
         SmtNode::BvSub(a, b) => format!("(bvsub {} {})", n(*a), n(*b)),
         SmtNode::BvNeg(a) => format!("(bvneg {})", n(*a)),
@@ -688,15 +839,17 @@ fn format_smtlib_node(node: &SmtNode, _width: u32, names: &[String]) -> String {
         SmtNode::BvExtract { src, hi, lo } => format!("((_ extract {hi} {lo}) {})", n(*src)),
         SmtNode::BvConcat(hi, lo) => format!("(concat {} {})", n(*hi), n(*lo)),
         SmtNode::BvZExt { src, target_width } => {
-            format!("((_ zero_extend {}) {})", target_width, n(*src))
+            let delta = target_width.saturating_sub(widths[src.0 as usize]);
+            format!("((_ zero_extend {delta}) {})", n(*src))
         }
         SmtNode::BvSExt { src, target_width } => {
-            format!("((_ sign_extend {}) {})", target_width, n(*src))
+            let delta = target_width.saturating_sub(widths[src.0 as usize]);
+            format!("((_ sign_extend {delta}) {})", n(*src))
         }
-        SmtNode::BvUAddNoOvf(a, b) => format!("(bvuaddo {} {})", n(*a), n(*b)),
-        SmtNode::BvSAddNoOvf(a, b) => format!("(bvsaddo {} {})", n(*a), n(*b)),
-        SmtNode::BvUSubNoOvf(a, b) => format!("(bvusubo {} {})", n(*a), n(*b)),
-        SmtNode::BvSSubNoOvf(a, b) => format!("(bvssubo {} {})", n(*a), n(*b)),
+        SmtNode::BvUAddNoOvf(a, b) => format!("(not (bvuaddo {} {}))", n(*a), n(*b)),
+        SmtNode::BvSAddNoOvf(a, b) => format!("(not (bvsaddo {} {}))", n(*a), n(*b)),
+        SmtNode::BvUSubNoOvf(a, b) => format!("(not (bvusubo {} {}))", n(*a), n(*b)),
+        SmtNode::BvSSubNoOvf(a, b) => format!("(not (bvssubo {} {}))", n(*a), n(*b)),
         SmtNode::Poison { val, .. } | SmtNode::Freeze(val) => n(*val).to_owned(),
         SmtNode::IsDefined(_) => "true".into(),
         SmtNode::Select { mem, addr, .. } => format!("(select {} {})", n(*mem), n(*addr)),
@@ -724,99 +877,105 @@ fn lower_select_chain(
     out: &mut SmtDag,
     next_synth: &mut u32,
     base_reads: &mut HashMap<u32, Vec<(DagNodeId, DagNodeId)>>,
-) -> DagNodeId {
-    if let SmtNode::Store {
-        mem: prev_mem,
-        addr: st_addr,
-        val: st_val,
-    } = src.nodes[mem.0 as usize]
-    {
-        let st_addr_new = map[st_addr.0 as usize].expect("mapped store addr");
-        let st_val_new = map[st_val.0 as usize].expect("mapped store val");
-        let eq = out.push(SmtNode::Eq(addr_new, st_addr_new), 1, u32::MAX);
-        let fallback = lower_select_chain(
-            src, prev_mem, addr_new, val_width, map, out, next_synth, base_reads,
-        );
-        out.push(SmtNode::Ite(eq, st_val_new, fallback), val_width, u32::MAX)
-    } else {
-        let sym_id = SYNTHETIC_SYM_BIT | *next_synth;
-        *next_synth += 1;
-        let res = out.push(
-            SmtNode::Sym {
-                sym_id,
-                width: val_width,
-            },
-            val_width,
-            u32::MAX,
-        );
-        base_reads.entry(mem.0).or_default().push((addr_new, res));
-        res
-    }
+) -> Option<DagNodeId> {
+    Some(match src.nodes[mem.0 as usize] {
+        SmtNode::Store {
+            mem: prev_mem,
+            addr: st_addr,
+            val: st_val,
+        } => {
+            let st_addr_new = map[st_addr.0 as usize]?;
+            let st_val_new = map[st_val.0 as usize]?;
+            let eq = out.push(SmtNode::Eq(addr_new, st_addr_new), 1, u32::MAX);
+            let fallback = lower_select_chain(
+                src, prev_mem, addr_new, val_width, map, out, next_synth, base_reads,
+            )?;
+            out.push(SmtNode::Ite(eq, st_val_new, fallback), val_width, u32::MAX)
+        }
+        SmtNode::Ite(cond, t_mem, e_mem) => {
+            let cond_new = map[cond.0 as usize]?;
+            let t_val = lower_select_chain(
+                src, t_mem, addr_new, val_width, map, out, next_synth, base_reads,
+            )?;
+            let e_val = lower_select_chain(
+                src, e_mem, addr_new, val_width, map, out, next_synth, base_reads,
+            )?;
+            out.push(SmtNode::Ite(cond_new, t_val, e_val), val_width, u32::MAX)
+        }
+        _ => {
+            let sym_id = SYNTHETIC_SYM_BIT | *next_synth;
+            *next_synth += 1;
+            let res = out.push(
+                SmtNode::Sym {
+                    sym_id,
+                    width: val_width,
+                },
+                val_width,
+                u32::MAX,
+            );
+            base_reads.entry(mem.0).or_default().push((addr_new, res));
+            res
+        }
+    })
 }
 
-fn remap_node(node: &SmtNode, map: &[Option<DagNodeId>]) -> SmtNode {
-    let m = |id: DagNodeId| map[id.0 as usize].expect("mapped child");
+fn try_remap_node(node: &SmtNode, map: &[Option<DagNodeId>]) -> Option<SmtNode> {
+    let m = |id: DagNodeId| map[id.0 as usize];
+    let binary = |op: fn(DagNodeId, DagNodeId) -> SmtNode, a, b| Some(op(m(a)?, m(b)?));
     match node {
-        SmtNode::BoolConst(b) => SmtNode::BoolConst(*b),
-        SmtNode::BvConst(ap) => SmtNode::BvConst(ap.clone()),
-        SmtNode::Sym { sym_id, width } => SmtNode::Sym {
-            sym_id: *sym_id,
-            width: *width,
-        },
-        SmtNode::Not(a) => SmtNode::Not(m(*a)),
-        SmtNode::And(a, b) => SmtNode::And(m(*a), m(*b)),
-        SmtNode::Or(a, b) => SmtNode::Or(m(*a), m(*b)),
-        SmtNode::Xor(a, b) => SmtNode::Xor(m(*a), m(*b)),
-        SmtNode::Implies(a, b) => SmtNode::Implies(m(*a), m(*b)),
-        SmtNode::Eq(a, b) => SmtNode::Eq(m(*a), m(*b)),
-        SmtNode::Ne(a, b) => SmtNode::Ne(m(*a), m(*b)),
-        SmtNode::Ite(c, t, e) => SmtNode::Ite(m(*c), m(*t), m(*e)),
-        SmtNode::BvAdd(a, b) => SmtNode::BvAdd(m(*a), m(*b)),
-        SmtNode::BvSub(a, b) => SmtNode::BvSub(m(*a), m(*b)),
-        SmtNode::BvNeg(a) => SmtNode::BvNeg(m(*a)),
-        SmtNode::BvMul(a, b) => SmtNode::BvMul(m(*a), m(*b)),
-        SmtNode::BvUDiv(a, b) => SmtNode::BvUDiv(m(*a), m(*b)),
-        SmtNode::BvURem(a, b) => SmtNode::BvURem(m(*a), m(*b)),
-        SmtNode::BvSDiv(a, b) => SmtNode::BvSDiv(m(*a), m(*b)),
-        SmtNode::BvSRem(a, b) => SmtNode::BvSRem(m(*a), m(*b)),
-        SmtNode::BvShl(a, b) => SmtNode::BvShl(m(*a), m(*b)),
-        SmtNode::BvLShr(a, b) => SmtNode::BvLShr(m(*a), m(*b)),
-        SmtNode::BvAShr(a, b) => SmtNode::BvAShr(m(*a), m(*b)),
-        SmtNode::BvULt(a, b) => SmtNode::BvULt(m(*a), m(*b)),
-        SmtNode::BvULe(a, b) => SmtNode::BvULe(m(*a), m(*b)),
-        SmtNode::BvUGt(a, b) => SmtNode::BvUGt(m(*a), m(*b)),
-        SmtNode::BvUGe(a, b) => SmtNode::BvUGe(m(*a), m(*b)),
-        SmtNode::BvSLt(a, b) => SmtNode::BvSLt(m(*a), m(*b)),
-        SmtNode::BvSLe(a, b) => SmtNode::BvSLe(m(*a), m(*b)),
-        SmtNode::BvSGt(a, b) => SmtNode::BvSGt(m(*a), m(*b)),
-        SmtNode::BvSGe(a, b) => SmtNode::BvSGe(m(*a), m(*b)),
-        SmtNode::BvExtract { src, hi, lo } => SmtNode::BvExtract {
-            src: m(*src),
+        SmtNode::BoolConst(_) | SmtNode::BvConst(_) | SmtNode::Sym { .. } => Some(node.clone()),
+        SmtNode::Not(a) => Some(SmtNode::Not(m(*a)?)),
+        SmtNode::And(a, b) => binary(SmtNode::And, *a, *b),
+        SmtNode::Or(a, b) => binary(SmtNode::Or, *a, *b),
+        SmtNode::Xor(a, b) => binary(SmtNode::Xor, *a, *b),
+        SmtNode::Implies(a, b) => binary(SmtNode::Implies, *a, *b),
+        SmtNode::Eq(a, b) => binary(SmtNode::Eq, *a, *b),
+        SmtNode::Ne(a, b) => binary(SmtNode::Ne, *a, *b),
+        SmtNode::Ite(c, t, e) => Some(SmtNode::Ite(m(*c)?, m(*t)?, m(*e)?)),
+        SmtNode::BvAdd(a, b) => binary(SmtNode::BvAdd, *a, *b),
+        SmtNode::BvSub(a, b) => binary(SmtNode::BvSub, *a, *b),
+        SmtNode::BvNeg(a) => Some(SmtNode::BvNeg(m(*a)?)),
+        SmtNode::BvMul(a, b) => binary(SmtNode::BvMul, *a, *b),
+        SmtNode::BvUDiv(a, b) => binary(SmtNode::BvUDiv, *a, *b),
+        SmtNode::BvURem(a, b) => binary(SmtNode::BvURem, *a, *b),
+        SmtNode::BvSDiv(a, b) => binary(SmtNode::BvSDiv, *a, *b),
+        SmtNode::BvSRem(a, b) => binary(SmtNode::BvSRem, *a, *b),
+        SmtNode::BvShl(a, b) => binary(SmtNode::BvShl, *a, *b),
+        SmtNode::BvLShr(a, b) => binary(SmtNode::BvLShr, *a, *b),
+        SmtNode::BvAShr(a, b) => binary(SmtNode::BvAShr, *a, *b),
+        SmtNode::BvULt(a, b) => binary(SmtNode::BvULt, *a, *b),
+        SmtNode::BvULe(a, b) => binary(SmtNode::BvULe, *a, *b),
+        SmtNode::BvUGt(a, b) => binary(SmtNode::BvUGt, *a, *b),
+        SmtNode::BvUGe(a, b) => binary(SmtNode::BvUGe, *a, *b),
+        SmtNode::BvSLt(a, b) => binary(SmtNode::BvSLt, *a, *b),
+        SmtNode::BvSLe(a, b) => binary(SmtNode::BvSLe, *a, *b),
+        SmtNode::BvSGt(a, b) => binary(SmtNode::BvSGt, *a, *b),
+        SmtNode::BvSGe(a, b) => binary(SmtNode::BvSGe, *a, *b),
+        SmtNode::BvExtract { src, hi, lo } => Some(SmtNode::BvExtract {
+            src: m(*src)?,
             hi: *hi,
             lo: *lo,
-        },
-        SmtNode::BvConcat(hi, lo) => SmtNode::BvConcat(m(*hi), m(*lo)),
-        SmtNode::BvZExt { src, target_width } => SmtNode::BvZExt {
-            src: m(*src),
+        }),
+        SmtNode::BvConcat(hi, lo) => binary(SmtNode::BvConcat, *hi, *lo),
+        SmtNode::BvZExt { src, target_width } => Some(SmtNode::BvZExt {
+            src: m(*src)?,
             target_width: *target_width,
-        },
-        SmtNode::BvSExt { src, target_width } => SmtNode::BvSExt {
-            src: m(*src),
+        }),
+        SmtNode::BvSExt { src, target_width } => Some(SmtNode::BvSExt {
+            src: m(*src)?,
             target_width: *target_width,
-        },
-        SmtNode::BvUAddNoOvf(a, b) => SmtNode::BvUAddNoOvf(m(*a), m(*b)),
-        SmtNode::BvSAddNoOvf(a, b) => SmtNode::BvSAddNoOvf(m(*a), m(*b)),
-        SmtNode::BvUSubNoOvf(a, b) => SmtNode::BvUSubNoOvf(m(*a), m(*b)),
-        SmtNode::BvSSubNoOvf(a, b) => SmtNode::BvSSubNoOvf(m(*a), m(*b)),
-        SmtNode::Poison { cond, val } => SmtNode::Poison {
-            cond: m(*cond),
-            val: m(*val),
-        },
-        SmtNode::Freeze(a) => SmtNode::Freeze(m(*a)),
-        SmtNode::IsDefined(a) => SmtNode::IsDefined(m(*a)),
-        SmtNode::Select { .. } | SmtNode::Store { .. } | SmtNode::Uf { .. } => {
-            unreachable!("Select/Store/Uf handled above")
-        }
+        }),
+        SmtNode::BvUAddNoOvf(a, b) => binary(SmtNode::BvUAddNoOvf, *a, *b),
+        SmtNode::BvSAddNoOvf(a, b) => binary(SmtNode::BvSAddNoOvf, *a, *b),
+        SmtNode::BvUSubNoOvf(a, b) => binary(SmtNode::BvUSubNoOvf, *a, *b),
+        SmtNode::BvSSubNoOvf(a, b) => binary(SmtNode::BvSSubNoOvf, *a, *b),
+        SmtNode::Poison { cond, val } => Some(SmtNode::Poison {
+            cond: m(*cond)?,
+            val: m(*val)?,
+        }),
+        SmtNode::Freeze(a) => Some(SmtNode::Freeze(m(*a)?)),
+        SmtNode::IsDefined(a) => Some(SmtNode::IsDefined(m(*a)?)),
+        SmtNode::Select { .. } | SmtNode::Store { .. } | SmtNode::Uf { .. } => None,
     }
 }
 
@@ -961,18 +1120,35 @@ fn lower_op_row(
         lower_eclass(table, schema, reps, c_ec, dag, memo, visiting)
     };
 
+    if part.key_cols.len() != kind.expected_key_arity() {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: kind.expected_key_arity(),
+            got: part.key_cols.len(),
+        });
+    }
     let (node, width) = match kind {
         SmtOpKind::BoolConst => (SmtNode::BoolConst(part.key(row, 0) != 0), 1),
         SmtOpKind::BvConst => {
             let w = part.key(row, 0).max(1);
             let ap = match part.schema.key_types[1] {
-                Type::Bits => table
-                    .resolve_bits(part.key(row, 1))
-                    .cloned()
-                    .unwrap_or_else(|| APInt::new(u64::from(w), 0)),
+                Type::Bits => {
+                    let raw = table
+                        .resolve_bits(part.key(row, 1))
+                        .cloned()
+                        .unwrap_or_else(|| APInt::new(u64::from(w), 0));
+                    let target = u64::from(w);
+                    if raw.width() == target {
+                        raw
+                    } else if raw.width() < target {
+                        raw.zero_extend(target)
+                    } else {
+                        raw.truncate(target)
+                    }
+                }
                 Type::Int => {
-                    let v = table.resolve_int(part.key(row, 1)).unwrap_or(0) as u64;
-                    APInt::new(u64::from(w), v)
+                    let v = table.resolve_int(part.key(row, 1)).unwrap_or(0);
+                    APInt::new_signed(u64::from(w), v)
                 }
                 _ => APInt::new(u64::from(w), u64::from(part.key(row, 1))),
             };

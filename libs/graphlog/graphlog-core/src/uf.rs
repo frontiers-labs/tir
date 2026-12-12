@@ -49,17 +49,17 @@ impl UnionFind {
     #[inline]
     pub fn make_set(&mut self) -> u32 {
         let id = self.parent.len() as u32;
-        debug_assert_ne!(id, TOMBSTONE, "u32 e-class ID space exhausted");
+        debug_assert!(id != TOMBSTONE);
         self.parent.push(id);
         id
     }
 
-    /// Truncates the union-find back to `len` e-classes (safe when no union merged an ID `< len`).
+    /// Drops IDs at or above `len` without undoing unions among retained IDs.
+    /// Keep `dirty` because `prev_flat` can omit newly merged IDs.
     pub fn truncate(&mut self, len: usize) {
         self.parent.truncate(len);
         self.prev_flat.truncate(len);
         self.displaced.clear();
-        self.dirty = false;
     }
 
     /// Finds the canonical root of `x` without mutating `parent`.
@@ -143,8 +143,11 @@ impl UnionFind {
         self.dirty = false;
         let len = self.parent.len();
         if self.prev_flat.len() < len {
-            let old = self.prev_flat.len();
-            self.prev_flat.extend(old as u32..len as u32);
+            let mut k = self.prev_flat.len();
+            while k < len {
+                self.prev_flat.push(k as u32);
+                k += 1;
+            }
         }
         for i in 0..len {
             let p = self.parent[i];
@@ -165,9 +168,15 @@ impl UnionFind {
             return false;
         }
         self.dirty = false;
-        for i in 0..self.parent.len() {
+        let len = self.parent.len();
+        for i in 0..len {
             let p = self.parent[i] as usize;
             self.parent[i] = self.parent[p];
+        }
+        if !self.prev_flat.is_empty() {
+            self.prev_flat.resize(len, 0);
+            self.prev_flat.copy_from_slice(&self.parent);
+            self.displaced.clear();
         }
         true
     }

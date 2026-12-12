@@ -1030,3 +1030,6 @@ fn luby(x: u64) -> u64 {
         n -= (1u64 << k) - 1;
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -614,8 +614,10 @@ fn build_var_domains(
             entries.sort_unstable();
             entries.dedup_by_key(|e| e.0);
         }
-        let has_forbids =
-            forbid_ctor.is_some_and(|fc| table.partition(fc).is_ok_and(|p| p.live_count > 0));
+        let has_forbids = match forbid_ctor {
+            Some(fc) => table.partition(fc)?.live_count > 0,
+            None => false,
+        };
         let forbid_masks: Vec<ValMask> = if has_forbids {
             let mut masks = vec![ValMask::zeros(n_orig_vals); n_orig_vars];
             if let Some(fc) = forbid_ctor {
@@ -735,7 +737,8 @@ fn intersect_domains(members: &[usize], var_dom: &[DomEntries]) -> DomEntries {
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
                 std::cmp::Ordering::Equal => {
-                    next.push((acc[i].0, acc[i].1.saturating_add(other[j].1)));
+                    let sum = acc[i].1.saturating_add(other[j].1).clamp(-INF + 1, INF - 1);
+                    next.push((acc[i].0, sum));
                     i += 1;
                     j += 1;
                 }
@@ -1368,6 +1371,7 @@ impl CompSolver {
         }
         let cdeg = self.conf_deg[u];
         if cdeg < color_thresh {
+            self.rn_ver[u] = self.rn_ver[u].wrapping_add(1);
             if has_pref {
                 self.q_color_pref.push(u);
             } else if has_free {
@@ -1380,6 +1384,8 @@ impl CompSolver {
             let prio = delta / (cdeg.max(1) as i64);
             self.rn_ver[u] = self.rn_ver[u].wrapping_add(1);
             self.rn_heap.push(Reverse((prio, u, cdeg, self.rn_ver[u])));
+        } else {
+            self.rn_ver[u] = self.rn_ver[u].wrapping_add(1);
         }
     }
 
@@ -1403,7 +1409,11 @@ impl CompSolver {
             }
         }
         while let Some(Reverse((_, u, pushed_cdeg, ver))) = self.rn_heap.pop() {
-            if !self.alive[u] || self.mat_deg[u] != 0 || self.rn_ver[u] != ver {
+            if !self.alive[u]
+                || self.mat_deg[u] != 0
+                || self.rn_ver[u] != ver
+                || !self.meta[u].has_free
+            {
                 continue;
             }
             let cur_cdeg = self.conf_deg[u];

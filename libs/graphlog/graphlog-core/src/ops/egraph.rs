@@ -13,6 +13,26 @@ use crate::types::{
     CtorId, Error, ExtractedArg, ExtractedTerm, Pattern, RowId, SaturateReport, Type,
 };
 
+pub(crate) fn run_rounds(
+    max_iters: usize,
+    round: &mut impl FnMut() -> Result<bool, Error>,
+) -> Result<SaturateReport, Error> {
+    let mut iterations = 0;
+    while iterations < max_iters {
+        iterations += 1;
+        if !round()? {
+            return Ok(SaturateReport {
+                iterations,
+                saturated: true,
+            });
+        }
+    }
+    Ok(SaturateReport {
+        iterations,
+        saturated: false,
+    })
+}
+
 /// Saturates `table` under `patterns` (up to `max_iters` rounds) using seminaive
 /// EmptyHeaded WCOJ joins and SIMD batch union-find merges.
 pub fn saturate(
@@ -29,12 +49,10 @@ pub fn saturate(
 
     let mut union_lhs = Vec::new();
     let mut union_rhs = Vec::new();
-    let mut iterations = 0usize;
     let mut since_ts = 0u32;
     let mut refines_changed = true;
 
-    while iterations < max_iters {
-        iterations += 1;
+    let report = run_rounds(max_iters, &mut || {
         prepare_tries_seminaive(table, &compiled, since_ts, refines_changed)?;
 
         let mut outputs = Vec::with_capacity(compiled.len());
@@ -106,6 +124,17 @@ pub fn saturate(
                             };
                             changed |= refine_ops::refine(table, s, r);
                         }
+                        StagedOp::CallExtern { func, args, bind } => {
+                            let eval = |t: ResolvedTerm| match t {
+                                ResolvedTerm::Val(v) => v,
+                                ResolvedTerm::Slot(s) => slots[s],
+                            };
+                            let rargs: Vec<u32> = args.into_iter().map(eval).collect();
+                            let Some(res) = table.call_extern(func, &rargs)? else {
+                                break;
+                            };
+                            slots[bind] = res;
+                        }
                     }
                 }
             }
@@ -115,24 +144,12 @@ pub fn saturate(
         since_ts = next_since_ts;
         refines_changed = table.refinements.version != prev_refines_ver;
 
-        if !changed && !rebuilt {
-            for part in &mut table.partitions {
-                part.clear_deltas();
-            }
-            return Ok(SaturateReport {
-                iterations,
-                saturated: true,
-            });
-        }
-    }
-
+        Ok(changed || rebuilt)
+    })?;
     for part in &mut table.partitions {
         part.clear_deltas();
     }
-    Ok(SaturateReport {
-        iterations,
-        saturated: false,
-    })
+    Ok(report)
 }
 
 #[derive(Clone, Copy)]
@@ -219,11 +236,7 @@ fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAn
         .collect();
 
     let level = Level::new();
-    let mut round_of = vec![u32::MAX; table.uf.len()];
-    let mut prev_costs = costs.clone();
-    let mut round = 0u32;
     loop {
-        round = round.saturating_add(1);
         let mut changed = false;
         for (idx, meta) in node_cols_per_part.iter().enumerate() {
             let Some((node_cols, has_containers)) = meta else {
@@ -252,14 +265,7 @@ fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAn
             }
         }
 
-        if changed {
-            for (ec, (&c, prev)) in costs.iter().zip(prev_costs.iter_mut()).enumerate() {
-                if c < *prev {
-                    round_of[ec] = round;
-                    *prev = c;
-                }
-            }
-        } else {
+        if !changed {
             break;
         }
     }
@@ -270,7 +276,7 @@ fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAn
         }
     }
 
-    let winners = select_winners(table, &costs, &round_of);
+    let winners = select_winners(table, &costs);
     Ok((canon_roots, costs, winners))
 }
 
@@ -305,8 +311,27 @@ fn relax_partition_simd(
     }
 }
 
+/// Maximum representable finite extraction cost (`u32::MAX` is reserved for infinity).
+pub(crate) const MAX_FINITE_COST: u32 = u32::MAX - 1;
+
+// Caps a cost to the finite range `0..=MAX_FINITE_COST`.
+#[inline]
+pub(crate) const fn cap_cost(c: u32) -> u32 {
+    if c > MAX_FINITE_COST {
+        MAX_FINITE_COST
+    } else {
+        c
+    }
+}
+
+// Saturating addition within the finite extraction cost domain `0..=MAX_FINITE_COST`.
+#[inline]
+pub(crate) const fn sat_add_cost(a: u32, b: u32) -> u32 {
+    cap_cost(a.saturating_add(b))
+}
+
 fn relax_partition_k_node(part: &Partition, node_cols: &[usize], costs: &mut [u32]) -> bool {
-    let base_cost = part.schema().cost;
+    let base_cost = cap_cost(part.schema().cost);
     let mut changed = false;
     for row in part.live_rows() {
         let r = row.0 as usize;
@@ -318,7 +343,7 @@ fn relax_partition_k_node(part: &Partition, node_cols: &[usize], costs: &mut [u3
                 finite = false;
                 break;
             }
-            sum = sum.saturating_add(child_cost).min(u32::MAX - 1);
+            sum = sat_add_cost(sum, child_cost);
         }
         if !finite {
             continue;
@@ -348,78 +373,94 @@ fn relax_partition_general(table: &Table, part: &Partition, costs: &mut [u32]) -
     changed
 }
 
-fn select_winners(table: &Table, final_costs: &[u32], round_of: &[u32]) -> Vec<Option<Winner>> {
-    let mut winners: Vec<Option<Winner>> = vec![None; final_costs.len()];
-    for (idx, part) in table.partitions.iter().enumerate() {
-        if part.schema().out_type != Some(Type::Node) {
-            continue;
-        }
-        for row in part.live_rows() {
-            let Some(ec) = part.output(row) else {
-                continue;
-            };
-            let target = final_costs[ec as usize];
-            if target == u32::MAX || winners[ec as usize].is_some() {
-                continue;
-            }
-            if row_cost_plain(table, part, row, final_costs) == Some(target)
-                && (target < u32::MAX - 1
-                    || row_children_strictly_earlier(
-                        table,
-                        part,
-                        row,
-                        round_of,
-                        round_of[ec as usize],
-                    ))
-            {
-                winners[ec as usize] = Some(Winner::Ctor(CtorId(idx as u32), row));
-            }
-        }
-    }
-    if !table.refinements.is_empty() {
-        for (spec, targets) in table.refinements.adj.iter().enumerate() {
-            let target = final_costs[spec];
-            if target == u32::MAX || winners[spec].is_some() {
+// A positive constructor below the cap strictly decreases cost along every
+// child edge. Equal-cost edges must point to winners assigned earlier.
+fn requires_ready_children(cost: u32, target: u32) -> bool {
+    cost == 0 || target == MAX_FINITE_COST
+}
+
+fn select_winners(table: &Table, final_costs: &[u32]) -> Vec<Option<Winner>> {
+    let mut winners = vec![None; final_costs.len()];
+    loop {
+        let mut progressed = false;
+        let mut deferred = false;
+        for (idx, part) in table.partitions.iter().enumerate() {
+            if part.schema().out_type != Some(Type::Node) {
                 continue;
             }
-            for &refined in targets {
-                if final_costs[refined as usize] == target
-                    && (target < u32::MAX - 1 || round_of[refined as usize] < round_of[spec])
+            for row in part.live_rows() {
+                let Some(ec) = part.output(row) else {
+                    continue;
+                };
+                let ecu = ec as usize;
+                let target = final_costs[ecu];
+                if target == u32::MAX || winners[ecu].is_some() {
+                    continue;
+                }
+                if row_cost_plain(table, part, row, final_costs) != Some(target) {
+                    continue;
+                }
+                if requires_ready_children(part.schema().cost, target)
+                    && !row_children_ready(table, part, row, &winners)
                 {
+                    deferred = true;
+                    continue;
+                }
+                winners[ecu] = Some(Winner::Ctor(CtorId(idx as u32), row));
+                progressed = true;
+            }
+        }
+        if !table.refinements.is_empty() {
+            for (spec, targets) in table.refinements.adj.iter().enumerate() {
+                let target = final_costs[spec];
+                if target == u32::MAX || winners[spec].is_some() {
+                    continue;
+                }
+                for &refined in targets {
+                    if final_costs[refined as usize] != target {
+                        continue;
+                    }
+                    if winners[refined as usize].is_none() {
+                        deferred = true;
+                        continue;
+                    }
                     winners[spec] = Some(Winner::RefinedTo(refined));
+                    progressed = true;
                     break;
                 }
             }
+        }
+        if !deferred || !progressed {
+            break;
         }
     }
     winners
 }
 
-fn row_children_strictly_earlier(
+fn row_children_ready(
     table: &Table,
     part: &Partition,
     row: RowId,
-    round_of: &[u32],
-    parent_round: u32,
+    winners: &[Option<Winner>],
 ) -> bool {
     for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
         let val = part.key(row, c_idx);
         match ty {
             Type::Node => {
-                if round_of[val as usize] >= parent_round {
+                if winners[val as usize].is_none() {
                     return false;
                 }
             }
             Type::NodeList => {
                 if let Some(elems) = table.resolve_node_list(val)
-                    && elems.iter().any(|&e| round_of[e as usize] >= parent_round)
+                    && elems.iter().any(|&e| winners[e as usize].is_none())
                 {
                     return false;
                 }
             }
             Type::NodeOption => {
                 if let Some(Some(e)) = table.resolve_node_option(val)
-                    && round_of[e as usize] >= parent_round
+                    && winners[e as usize].is_none()
                 {
                     return false;
                 }
@@ -431,12 +472,10 @@ fn row_children_strictly_earlier(
 }
 
 fn row_cost_plain(table: &Table, part: &Partition, row: RowId, costs: &[u32]) -> Option<u32> {
-    let mut sum = part.schema().cost;
+    let mut sum = cap_cost(part.schema().cost);
     for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
         let val = part.key(row, c_idx);
-        sum = sum
-            .saturating_add(arg_cost_plain(table, ty, val, costs)?)
-            .min(u32::MAX - 1);
+        sum = sat_add_cost(sum, arg_cost_plain(table, ty, val, costs)?);
     }
     Some(sum)
 }
@@ -576,7 +615,8 @@ mod sssp_simd {
     ) -> bool {
         let lanes = S::u32s::LEN;
         let clen = costs.len();
-        let vbase = S::u32s::splat(simd, base.min(u32::MAX - 1));
+        let capped = base.min(u32::MAX - 1);
+        let vbase = S::u32s::splat(simd, capped);
         let vclen = S::u32s::splat(simd, clen.min(u32::MAX as usize) as u32);
         let zero = S::u32s::splat(simd, 0);
         let mut changed = false;
@@ -600,15 +640,14 @@ mod sssp_simd {
                     let l = better.trailing_zeros() as usize;
                     better &= better - 1;
                     let e = ecs[l] as usize;
-                    if base < costs[e] {
-                        costs[e] = base.min(u32::MAX - 1);
+                    if capped < costs[e] {
+                        costs[e] = capped;
                         changed = true;
                     }
                 }
             }
             i += lanes;
         }
-        let capped = base.min(u32::MAX - 1);
         for idx in i..live.len() {
             if live[idx] == 0 {
                 continue;

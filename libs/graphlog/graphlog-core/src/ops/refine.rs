@@ -19,18 +19,55 @@ pub fn refines(table: &Table, spec: u32, refined: u32) -> bool {
     if s == r {
         return true;
     }
-    if table.refinements.is_empty() || (s as usize) >= table.refinements.adj.len() {
+    if table.refinements.is_empty() {
         return false;
+    }
+    if !table.uf.is_dirty() {
+        if (s as usize) >= table.refinements.adj.len() {
+            return false;
+        }
+        let mut visited = HashSet::new();
+        let mut stack = vec![s];
+        visited.insert(s);
+        while let Some(cur) = stack.pop() {
+            let Some(neighbors) = table.refinements.adj.get(cur as usize) else {
+                continue;
+            };
+            for &next in neighbors {
+                let nc = table.uf.find(next);
+                if nc == r {
+                    return true;
+                }
+                if visited.insert(nc) {
+                    stack.push(nc);
+                }
+            }
+        }
+        return false;
+    }
+    // When `uf` has unflattened merges, edges may still reside under displaced class members.
+    let mut by_root: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (u, neighbors) in table.refinements.adj.iter().enumerate() {
+        if neighbors.is_empty() {
+            continue;
+        }
+        let cu = table.uf.find(u as u32);
+        let entry = by_root.entry(cu).or_default();
+        for &v in neighbors {
+            let cv = table.uf.find(v);
+            if cv != cu {
+                entry.push(cv);
+            }
+        }
     }
     let mut visited = HashSet::new();
     let mut stack = vec![s];
     visited.insert(s);
     while let Some(cur) = stack.pop() {
-        let Some(neighbors) = table.refinements.adj.get(cur as usize) else {
+        let Some(neighbors) = by_root.get(&cur) else {
             continue;
         };
-        for &next in neighbors {
-            let nc = table.uf.find(next);
+        for &nc in neighbors {
             if nc == r {
                 return true;
             }
@@ -152,39 +189,56 @@ struct TarjanState {
     collapsed: bool,
 }
 
-fn tarjan_dfs(v: u32, adj: &[Vec<u32>], uf: &mut crate::uf::UnionFind, st: &mut TarjanState) {
-    let vi = v as usize;
-    st.indices[vi] = st.index;
-    st.lowlink[vi] = st.index;
+fn tarjan_dfs(start: u32, adj: &[Vec<u32>], uf: &mut crate::uf::UnionFind, st: &mut TarjanState) {
+    let mut frames: Vec<(u32, usize)> = vec![(start, 0)];
+    let si = start as usize;
+    st.indices[si] = st.index;
+    st.lowlink[si] = st.index;
     st.index += 1;
-    st.stack.push(v);
-    st.on_stack[vi] = true;
+    st.stack.push(start);
+    st.on_stack[si] = true;
 
-    for &w in &adj[vi] {
-        let wi = w as usize;
-        if st.indices[wi] == u32::MAX {
-            tarjan_dfs(w, adj, uf, st);
-            st.lowlink[vi] = st.lowlink[vi].min(st.lowlink[wi]);
-        } else if st.on_stack[wi] {
-            st.lowlink[vi] = st.lowlink[vi].min(st.indices[wi]);
-        }
-    }
-
-    if st.lowlink[vi] == st.indices[vi] {
-        let mut scc = Vec::new();
-        while let Some(w) = st.stack.pop() {
-            st.on_stack[w as usize] = false;
-            scc.push(w);
-            if w == v {
-                break;
+    while let Some((v, next_edge)) = frames.last_mut() {
+        let v_id = *v;
+        let vi = v_id as usize;
+        if *next_edge < adj[vi].len() {
+            let w = adj[vi][*next_edge];
+            *next_edge += 1;
+            let wi = w as usize;
+            if st.indices[wi] == u32::MAX {
+                st.indices[wi] = st.index;
+                st.lowlink[wi] = st.index;
+                st.index += 1;
+                st.stack.push(w);
+                st.on_stack[wi] = true;
+                frames.push((w, 0));
+            } else if st.on_stack[wi] {
+                st.lowlink[vi] = st.lowlink[vi].min(st.indices[wi]);
             }
-        }
-        if scc.len() > 1 {
-            let first = scc[0];
-            for &member in &scc[1..] {
-                uf.union(first, member);
+        } else {
+            if st.lowlink[vi] == st.indices[vi] {
+                let mut scc = Vec::new();
+                while let Some(w) = st.stack.pop() {
+                    st.on_stack[w as usize] = false;
+                    scc.push(w);
+                    if w == v_id {
+                        break;
+                    }
+                }
+                if scc.len() > 1 {
+                    let first = scc[0];
+                    for &member in &scc[1..] {
+                        uf.union(first, member);
+                    }
+                    st.collapsed = true;
+                }
             }
-            st.collapsed = true;
+            let finished_low = st.lowlink[vi];
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                let pi = parent as usize;
+                st.lowlink[pi] = st.lowlink[pi].min(finished_low);
+            }
         }
     }
 }
@@ -197,26 +251,87 @@ fn propagate_monotonicity(table: &mut Table) -> bool {
         if part.schema.out_type != Some(Type::Node) || part.live_count < 2 {
             continue;
         }
-        let comm = part.schema.commutative;
-        for col in 0..part.key_cols.len() {
-            if matches!(comm, Some((_, cb)) if col == cb)
-                || part.schema.key_types[col] != Type::Node
+        let n_keys = part.key_cols.len();
+        let mut var_cols: Vec<(usize, Variance)> = Vec::new();
+        let mut fixed_cols: Vec<usize> = Vec::new();
+        for col in 0..n_keys {
+            if part.schema.key_types[col] == Type::Node
+                && part.schema.key_variance[col] != Variance::Invariant
             {
-                continue;
+                var_cols.push((col, part.schema.key_variance[col]));
+            } else {
+                fixed_cols.push(col);
             }
-            let variance = part.schema.key_variance[col];
-            if variance == Variance::Invariant {
-                continue;
+        }
+        let Some(&(pivot, variance)) = var_cols.first() else {
+            continue;
+        };
+        let comm = part
+            .schema
+            .commutative
+            .filter(|(a, b)| !fixed_cols.contains(a) && !fixed_cols.contains(b));
+
+        let mut buckets: HashMap<Vec<u32>, Vec<RowId>> = HashMap::new();
+        let mut fixed_key = Vec::with_capacity(fixed_cols.len());
+        for row in part.live_rows() {
+            fixed_key.clear();
+            for &c in &fixed_cols {
+                fixed_key.push(part.key(row, c));
             }
-            let buckets = bucket_rows_for_col(part, col);
-            collect_bucket_refinements(
-                part,
-                &buckets,
-                variance,
-                &table.refinements.adj,
-                &mut reach_cache,
-                &mut new_edges,
-            );
+            buckets.entry(fixed_key.clone()).or_default().push(row);
+        }
+
+        let adj = &table.refinements.adj;
+        let mut candidates = Vec::new();
+        for rows in buckets.values().filter(|rows| rows.len() >= 2) {
+            for swap in std::iter::once(None).chain(comm.map(Some)) {
+                // Follow outgoing edges in either variance by reversing the join
+                // for contravariant keys. Only the right row is permuted.
+                let right = swapped_col(pivot, swap);
+                let reverse = variance == Variance::Contravariant;
+                let (source, target) = if reverse {
+                    (right, pivot)
+                } else {
+                    (pivot, right)
+                };
+                let mut index: HashMap<u32, Vec<RowId>> = HashMap::with_capacity(rows.len());
+                for &row in rows {
+                    index.entry(part.key(row, target)).or_default().push(row);
+                }
+                for &row in rows {
+                    let key = part.key(row, source);
+                    candidates.clear();
+                    // An equal pivot requires a strict change in another column.
+                    let equal = (var_cols.len() > 1).then_some(&key);
+                    for value in reachable_set(adj, key, &mut reach_cache)
+                        .iter()
+                        .chain(equal)
+                    {
+                        if let Some(matches) = index.get(value) {
+                            candidates.extend_from_slice(matches);
+                        }
+                    }
+                    for &other in &candidates {
+                        let (r1, r2) = if reverse { (other, row) } else { (row, other) };
+                        let o1 = part.out_col[r1.0 as usize];
+                        let o2 = part.out_col[r2.0 as usize];
+                        if o1 != o2
+                            && (var_cols.len() == 1
+                                || row_refines_row(
+                                    part,
+                                    r1,
+                                    r2,
+                                    &var_cols,
+                                    swap,
+                                    adj,
+                                    &mut reach_cache,
+                                ))
+                        {
+                            new_edges.push((o1, o2));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -227,77 +342,41 @@ fn propagate_monotonicity(table: &mut Table) -> bool {
     added
 }
 
-fn bucket_rows_for_col(
-    part: &crate::node::Partition,
-    col: usize,
-) -> HashMap<Vec<u32>, Vec<(u32, RowId)>> {
-    let n_keys = part.key_cols.len();
-    let comm = part.schema.commutative;
-    let is_comm_first = matches!(comm, Some((ca, _)) if ca == col);
-    let mut buckets: HashMap<Vec<u32>, Vec<(u32, RowId)>> = HashMap::new();
-    let mut rest_key = Vec::with_capacity(n_keys.saturating_sub(1));
-
-    for row in part.live_rows() {
-        rest_key.clear();
-        for c in 0..n_keys {
-            if c != col {
-                rest_key.push(part.key(row, c));
-            }
-        }
-        buckets
-            .entry(rest_key.clone())
-            .or_default()
-            .push((part.key(row, col), row));
-
-        if is_comm_first && let Some((ca, cb)) = comm {
-            let ka = part.key(row, ca);
-            let kb = part.key(row, cb);
-            if ka != kb {
-                rest_key.clear();
-                for c in 0..n_keys {
-                    if c == cb {
-                        rest_key.push(ka);
-                    } else if c != ca {
-                        rest_key.push(part.key(row, c));
-                    }
-                }
-                buckets.entry(rest_key.clone()).or_default().push((kb, row));
-            }
-        }
+fn swapped_col(col: usize, swap: Option<(usize, usize)>) -> usize {
+    match swap {
+        Some((a, b)) if col == a => b,
+        Some((a, b)) if col == b => a,
+        _ => col,
     }
-    buckets
 }
 
-fn collect_bucket_refinements(
+fn row_refines_row(
     part: &crate::node::Partition,
-    buckets: &HashMap<Vec<u32>, Vec<(u32, RowId)>>,
-    variance: Variance,
+    r1: RowId,
+    r2: RowId,
+    var_cols: &[(usize, Variance)],
+    swap_comm: Option<(usize, usize)>,
     adj: &[Vec<u32>],
     reach_cache: &mut HashMap<u32, HashSet<u32>>,
-    new_edges: &mut Vec<(u32, u32)>,
-) {
-    for entries in buckets.values() {
-        if entries.len() < 2 {
+) -> bool {
+    let mut any_strict = false;
+    for &(col, variance) in var_cols {
+        let k1 = part.key(r1, col);
+        let k2 = part.key(r2, swapped_col(col, swap_comm));
+        if k1 == k2 {
             continue;
         }
-        for &(k1, r1) in entries {
-            let reach = reachable_set(adj, k1, reach_cache);
-            if reach.is_empty() {
-                continue;
-            }
-            let o1 = part.out_col[r1.0 as usize];
-            for &(k2, r2) in entries {
-                if r1 != r2 && k1 != k2 && reach.contains(&k2) {
-                    let o2 = part.out_col[r2.0 as usize];
-                    match variance {
-                        Variance::Covariant => new_edges.push((o1, o2)),
-                        Variance::Contravariant => new_edges.push((o2, o1)),
-                        Variance::Invariant => {}
-                    }
-                }
-            }
+        let ok = match variance {
+            Variance::Covariant => reachable_set(adj, k1, reach_cache).contains(&k2),
+            Variance::Contravariant => reachable_set(adj, k2, reach_cache).contains(&k1),
+            Variance::Invariant => false,
+        };
+        if !ok {
+            return false;
         }
+        any_strict = true;
     }
+    any_strict
 }
 
 fn reachable_set<'a>(

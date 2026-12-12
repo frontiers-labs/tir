@@ -439,6 +439,9 @@ fn insert_batch_nat_minmax(
             }
         }
     }
+    if any_changed {
+        part.maybe_compact();
+    }
     any_changed
 }
 
@@ -458,8 +461,25 @@ pub fn remove(table: &mut Table, ctor: CtorId, keys: &[u32]) -> Result<bool, Err
             _ => return Ok(false),
         }
     } else {
-        let hash = tir_adt::simd::hash_row(keys);
-        let Some(row) = part.hash_index.find(hash, keys, &part.key_cols) else {
+        let mut kbuf = [0u32; 8];
+        let mut kheap = Vec::new();
+        let probe_keys: &[u32] = if let Some((a, b)) = part.schema.commutative
+            && keys[a] > keys[b]
+        {
+            if keys.len() <= 8 {
+                kbuf[..keys.len()].copy_from_slice(keys);
+                kbuf.swap(a, b);
+                &kbuf[..keys.len()]
+            } else {
+                kheap.extend_from_slice(keys);
+                kheap.swap(a, b);
+                &kheap
+            }
+        } else {
+            keys
+        };
+        let hash = tir_adt::simd::hash_row(probe_keys);
+        let Some(row) = part.hash_index.find(hash, probe_keys, &part.key_cols) else {
             return Ok(false);
         };
         row
@@ -565,8 +585,25 @@ pub fn set_payload_col(
             _ => return Ok(false),
         }
     } else {
-        let hash = tir_adt::simd::hash_row(keys);
-        let Some(row) = part.hash_index.find(hash, keys, &part.key_cols) else {
+        let mut kbuf = [0u32; 8];
+        let mut kheap = Vec::new();
+        let probe_keys: &[u32] = if let Some((a, b)) = part.schema.commutative
+            && keys[a] > keys[b]
+        {
+            if keys.len() <= 8 {
+                kbuf[..keys.len()].copy_from_slice(keys);
+                kbuf.swap(a, b);
+                &kbuf[..keys.len()]
+            } else {
+                kheap.extend_from_slice(keys);
+                kheap.swap(a, b);
+                &kheap
+            }
+        } else {
+            keys
+        };
+        let hash = tir_adt::simd::hash_row(probe_keys);
+        let Some(row) = part.hash_index.find(hash, probe_keys, &part.key_cols) else {
             return Ok(false);
         };
         row
@@ -593,12 +630,68 @@ pub fn intern_nat_with(
     }
     let ts = table.timestamp;
     let part = &mut table.partitions[idx];
-    let h = tir_adt::simd::hash_row(keys);
-    match part.hash_index.find_or_empty_slot(h, keys, &part.key_cols) {
+    let n_keys = part.key_cols.len();
+    if keys.len() != n_keys {
+        return Err(Error::KeyArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: n_keys,
+            got: keys.len(),
+        });
+    }
+    if !part.payload_cols.is_empty() {
+        return Err(Error::PayloadArityMismatch {
+            ctor: part.schema.name.clone(),
+            expected: part.payload_cols.len(),
+            got: 0,
+        });
+    }
+    if part.dense_direct && n_keys == 1 {
+        let k = keys[0];
+        let ku = k as usize;
+        if let Some(&existing) = part.dense_map.get(ku)
+            && existing != TOMBSTONE
+        {
+            return Ok((part.out_col[existing as usize], false));
+        }
+        if ku <= 1_048_576 && ku <= (part.live_count + 2).saturating_mul(8).max(65536) {
+            let out_id = alloc_out();
+            let _ = part.push_dense_row(k, Some(out_id), &[], ts);
+            if !table.refinements.is_empty() {
+                table.refinements.dirty = true;
+            }
+            return Ok((out_id, true));
+        }
+        part.fallback_to_hash_index();
+    }
+    let mut kbuf = [0u32; 8];
+    let mut kheap = Vec::new();
+    let probe_keys: &[u32] = if let Some((a, b)) = part.schema.commutative
+        && keys[a] > keys[b]
+    {
+        if n_keys <= 8 {
+            kbuf[..n_keys].copy_from_slice(keys);
+            kbuf.swap(a, b);
+            &kbuf[..n_keys]
+        } else {
+            kheap.extend_from_slice(keys);
+            kheap.swap(a, b);
+            &kheap
+        }
+    } else {
+        keys
+    };
+    let h = tir_adt::simd::hash_row(probe_keys);
+    match part
+        .hash_index
+        .find_or_empty_slot(h, probe_keys, &part.key_cols)
+    {
         Ok(row) => Ok((part.out_col[row.0 as usize], false)),
         Err(slot_idx) => {
             let out_id = alloc_out();
-            part.push_row_at_slot(keys, Some(out_id), &[], h, slot_idx, ts);
+            part.push_row_at_slot(probe_keys, Some(out_id), &[], h, slot_idx, ts);
+            if !table.refinements.is_empty() {
+                table.refinements.dirty = true;
+            }
             Ok((out_id, true))
         }
     }
@@ -674,7 +767,7 @@ fn insert_batch_dense_direct(
         ob.clear();
         ob.reserve(len);
     }
-    let max_k = ks.iter().copied().max().unwrap_or(0) as usize;
+    let max_k = ks[..len].iter().copied().max().unwrap_or(0) as usize;
     if max_k >= part.dense_map.len() {
         part.dense_map.resize(max_k + 1, TOMBSTONE);
     }
@@ -741,6 +834,15 @@ fn insert_batch_dense_direct(
     Ok(any_changed)
 }
 
+fn batch_buffer<'a>(stack: &'a mut [u32], heap: &'a mut Vec<u32>, len: usize) -> &'a mut [u32] {
+    if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        heap
+    }
+}
+
 // Vectorized batch insertion: SIMD-hashes all `len` key rows, prefetches hash buckets,
 // and single-probe inserts or merges into `ctor`. Writes resulting output IDs into `out_bound`.
 pub(crate) fn insert_batch(
@@ -786,7 +888,7 @@ pub(crate) fn insert_batch(
 
     if part.dense_direct && n_keys == 1 {
         let ks = key_cols[0];
-        let max_k = ks.iter().copied().max().unwrap_or(0) as usize;
+        let max_k = ks[..len].iter().copied().max().unwrap_or(0) as usize;
         if max_k <= 1_048_576 && max_k <= (part.live_count + len + 1).saturating_mul(8).max(65536) {
             let any_changed = insert_batch_dense_direct(
                 part,
@@ -830,12 +932,7 @@ pub(crate) fn insert_batch(
 
     let mut hashes_stack = [0u32; 64];
     let mut hashes_heap = Vec::new();
-    let hashes: &mut [u32] = if len <= 64 {
-        &mut hashes_stack[..len]
-    } else {
-        hashes_heap.resize(len, 0);
-        &mut hashes_heap
-    };
+    let hashes = batch_buffer(&mut hashes_stack, &mut hashes_heap, len);
     if n_keys > 0 {
         tir_adt::simd::hash_rows(canon_slices, hashes);
     } else {
@@ -853,12 +950,7 @@ pub(crate) fn insert_batch(
 
     let mut key_buf = [0u32; 8];
     let mut key_heap = Vec::new();
-    let kbuf: &mut [u32] = if n_keys <= 8 {
-        &mut key_buf[..n_keys]
-    } else {
-        key_heap.resize(n_keys, 0);
-        &mut key_heap
-    };
+    let kbuf = batch_buffer(&mut key_buf, &mut key_heap, n_keys);
 
     const PREFETCH_DIST: usize = 16;
     if part.schema.out_type.is_none() && n_pay == 0 && out_bound.is_none() {
@@ -894,12 +986,7 @@ pub(crate) fn insert_batch(
 
     let mut pay_buf = [0u32; 8];
     let mut pay_heap = Vec::new();
-    let pbuf: &mut [u32] = if n_pay <= 8 {
-        &mut pay_buf[..n_pay]
-    } else {
-        pay_heap.resize(n_pay, 0);
-        &mut pay_heap
-    };
+    let pbuf = batch_buffer(&mut pay_buf, &mut pay_heap, n_pay);
 
     let mut any_changed = false;
     for i in 0..len {
@@ -1119,15 +1206,24 @@ fn merge_into_existing(
 ) -> Result<(RowId, u32, bool), Error> {
     let r = row.0 as usize;
     let mut out_changed = false;
+    let mut uf_merged = false;
     let mut final_out = part.output(row);
 
     if let (Some(out_ty), Some(new_out)) = (part.schema.out_type, incoming_out) {
         let old_out = part.out_col[r];
         if out_ty.is_eq() {
             if old_out != new_out {
-                let root = uf.union(old_out, new_out);
-                if root != old_out {
-                    final_out = Some(root);
+                let ra = uf.find(old_out);
+                let rb = uf.find(new_out);
+                if ra != rb {
+                    let root = uf.union(ra, rb);
+                    uf_merged = true;
+                    if root != old_out {
+                        final_out = Some(root);
+                        out_changed = true;
+                    }
+                } else if ra != old_out {
+                    final_out = Some(ra);
                     out_changed = true;
                 }
             }
@@ -1196,7 +1292,10 @@ fn merge_into_existing(
         // and monotonic `timestamp` stay valid.
         if part.dense_direct {
             let k = part.key_cols[0][r];
-            let new_row = part.replace_row_out(row, &[k], final_out, merged_payload, 0, ts);
+            let mut new_row = part.replace_row_out(row, &[k], final_out, merged_payload, 0, ts);
+            if part.maybe_compact() {
+                new_row = RowId((part.live_count - 1) as u32);
+            }
             return Ok((new_row, final_out.unwrap_or(0), true));
         }
         let n_keys = part.key_cols.len();
@@ -1216,7 +1315,10 @@ fn merge_into_existing(
         } else {
             hash
         };
-        let new_row = part.replace_row_out(row, keys, final_out, merged_payload, h, ts);
+        let mut new_row = part.replace_row_out(row, keys, final_out, merged_payload, h, ts);
+        if part.maybe_compact() {
+            new_row = RowId((part.live_count - 1) as u32);
+        }
         return Ok((new_row, final_out.unwrap_or(0), true));
     }
 
@@ -1224,8 +1326,9 @@ fn merge_into_existing(
         for (col, &v) in part.payload_cols.iter_mut().zip(merged_payload.iter()) {
             col[r] = v;
         }
+        part.version = part.version.wrapping_add(1);
     }
-    Ok((row, final_out.unwrap_or(0), payload_changed))
+    Ok((row, final_out.unwrap_or(0), payload_changed || uf_merged))
 }
 
 fn rebuild_partition(

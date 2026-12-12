@@ -208,7 +208,12 @@ pub fn find_pass_entry(
         Some(p) if !p.is_empty() => format!("{p}::run"),
         _ => "run".to_owned(),
     };
-    if sig.interner.lookup(&preferred).is_some() {
+    if let Some(pref_sym) = sig.interner.lookup(&preferred)
+        && sig
+            .decl_order
+            .iter()
+            .any(|d| matches!(d, Decl::Def(s, _, _) if *s == pref_sym))
+    {
         return Ok(preferred);
     }
     for d in &sig.decl_order {

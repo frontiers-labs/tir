@@ -1,6 +1,6 @@
 use crate::node::Table;
 use crate::ops::{egraph, refine as refine_ops, table as table_ops};
-use crate::types::{Error, Pattern};
+use crate::types::{Error, Pattern, SaturateReport};
 
 /// Forks an isolated child scope from `base`.
 ///
@@ -48,7 +48,36 @@ pub fn prove_inductive(
     max_iters: usize,
 ) -> Result<Vec<(u32, u32)>, Error> {
     table_ops::rebuild(base)?;
-    let mut surviving: Vec<(u32, u32, u32)> = hypotheses.to_vec();
+    prove_inductive_with(base, hypotheses.to_vec(), |child| {
+        egraph::saturate(child, patterns, max_iters)
+    })
+}
+
+pub(crate) fn prove_inductive_with(
+    base: &mut Table,
+    mut surviving: Vec<(u32, u32, u32)>,
+    mut saturate: impl FnMut(&mut Table) -> Result<SaturateReport, Error>,
+) -> Result<Vec<(u32, u32)>, Error> {
+    // Drop conflicting hypotheses that assert two distinct inits for the same canonical port.
+    let mut port_init: std::collections::HashMap<u32, Option<u32>> =
+        std::collections::HashMap::new();
+    for &(port, init, _) in &surviving {
+        let p = table_ops::find(base, port);
+        let i = table_ops::find(base, init);
+        port_init
+            .entry(p)
+            .and_modify(|prev| {
+                if *prev != Some(i) {
+                    *prev = None;
+                }
+            })
+            .or_insert(Some(i));
+    }
+    surviving.retain(|&(port, _, _)| {
+        port_init
+            .get(&table_ops::find(base, port))
+            .is_some_and(Option::is_some)
+    });
 
     loop {
         if surviving.is_empty() {
@@ -58,7 +87,11 @@ pub fn prove_inductive(
         for &(port, init, _) in &surviving {
             assume_eq(&mut child, port, init);
         }
-        egraph::saturate(&mut child, patterns, max_iters)?;
+        match saturate(&mut child) {
+            Ok(_) => {}
+            Err(Error::MergeConflict { .. }) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
 
         let prev_len = surviving.len();
         surviving.retain(|&(_, init, backedge)| {

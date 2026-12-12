@@ -296,7 +296,11 @@ impl HashIndex {
     ) {
         const CHUNK: usize = 32;
         let len = hashes.len();
-        if len == 0 || self.slots.is_empty() {
+        if len == 0 {
+            return;
+        }
+        if self.slots.is_empty() {
+            out[..len].fill(None);
             return;
         }
         let slots = self.slots.as_slice();
@@ -436,11 +440,7 @@ fn row_keys_match(row: RowId, keys: &[u32], key_cols: &[Vec<u32>]) -> bool {
     match key_cols.len() {
         1 => key_cols[0][r] == keys[0],
         2 => key_cols[0][r] == keys[0] && key_cols[1][r] == keys[1],
-        3 => {
-            key_cols[0][r] == keys[0]
-                && key_cols[1][r] == keys[1]
-                && key_cols[2][r] == keys[2]
-        }
+        3 => key_cols[0][r] == keys[0] && key_cols[1][r] == keys[1] && key_cols[2][r] == keys[2],
         _ => {
             for (col, &k) in key_cols.iter().zip(keys.iter()) {
                 if col[r] != k {
@@ -1241,15 +1241,16 @@ impl Partition {
     }
 
     // Compacts dead rows once dead exceeds live, preserving monotonic timestamp order.
-    pub(crate) fn maybe_compact(&mut self) {
+    pub(crate) fn maybe_compact(&mut self) -> bool {
         let raw_len = self.live.len();
         if raw_len <= 2 * self.live_count + 128 {
-            return;
+            return false;
         }
         let dst = self.compact_live_rows();
         if !self.dense_direct {
             self.hash_index.insert_unique_batch(&self.row_hashes, dst);
         }
+        true
     }
 }
 
@@ -1315,6 +1316,16 @@ impl RefinementGraph {
     }
 }
 
+// Clones can diverge while retaining identical partition versions.
+#[derive(Default)]
+struct CacheOwner(Arc<()>);
+
+impl Clone for CacheOwner {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Self-contained e-graph table for one sort.
 ///
 /// Owns its min-root lock-free [`UnionFind`], directed refinement graph, fixed-arity
@@ -1322,6 +1333,7 @@ impl RefinementGraph {
 /// mutations, queries, saturation, scoping, and extraction are free functions in [`crate::ops`].
 #[derive(Clone)]
 pub struct Table {
+    cache_owner: CacheOwner,
     pub(crate) name: String,
     pub(crate) uf: UnionFind,
     pub(crate) refinements: RefinementGraph,
@@ -1341,6 +1353,15 @@ pub struct Table {
 }
 
 impl Table {
+    pub(crate) fn cache_owner(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.cache_owner.0)
+    }
+
+    // Detach existing cache stamps when a versioned object can be replaced.
+    fn invalidate_cache_owner(&mut self) {
+        Arc::make_mut(&mut self.cache_owner.0);
+    }
+
     /// Creates a [`TableBuilder`] for a named e-graph table.
     pub fn builder(name: impl Into<String>) -> TableBuilder {
         TableBuilder::new(name)
@@ -1387,6 +1408,7 @@ impl Table {
     /// Returns mutable partition `ctor` as `Option<&mut Partition>`.
     #[inline(always)]
     pub fn partition_mut(&mut self, ctor: CtorId) -> Option<&mut Partition> {
+        self.invalidate_cache_owner();
         self.partitions.get_mut(ctor.0 as usize)
     }
 
@@ -1445,6 +1467,7 @@ impl Table {
 
     /// Truncates transient partitions back to `keep_len` and clears transient extern bindings.
     pub fn truncate_ctors(&mut self, keep_len: usize) {
+        self.invalidate_cache_owner();
         self.partitions.truncate(keep_len);
         self.externs.clear();
     }
@@ -1452,6 +1475,7 @@ impl Table {
     /// Detaches and returns transient partitions `keep_len..` in O(1) without copying rows,
     /// and clears transient extern bindings.
     pub fn drain_ctors_from(&mut self, keep_len: usize) -> Vec<Partition> {
+        self.invalidate_cache_owner();
         self.externs.clear();
         self.partitions.drain(keep_len..).collect()
     }
@@ -1465,6 +1489,7 @@ impl Table {
     /// transient refinements and SMT models while preserving base e-classes (e.g., types)
     /// and all permanent relational partitions and interners.
     pub fn truncate_egraph_state(&mut self, uf_len: usize) {
+        self.invalidate_cache_owner();
         self.uf.truncate(uf_len);
         self.refinements = RefinementGraph::default();
         self.models.clear();
@@ -1642,7 +1667,7 @@ impl Table {
         if idx >= self.seqs.len() {
             self.seqs.resize(idx + 1, 0);
         }
-        self.seqs[idx] = next;
+        self.seqs[idx] = self.seqs[idx].max(next);
     }
 
     /// Invokes a registered external host function.
@@ -1689,6 +1714,7 @@ impl TableBuilder {
     /// Builds the [`Table`].
     pub fn build(self) -> Table {
         Table {
+            cache_owner: CacheOwner::default(),
             name: self.name,
             uf: UnionFind::new(),
             refinements: RefinementGraph::default(),

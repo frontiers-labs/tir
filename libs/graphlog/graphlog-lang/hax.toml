@@ -1,0 +1,15 @@
+[scenario.rule-rewrites]
+backend = "lean"
+include = [
+    "graphlog_lang::optimize::merge_fd_outputs",
+    "graphlog_lang::optimize::reuse_insert",
+    "graphlog_lang::optimize::consts_known_distinct",
+]
+
+[tools]
+aeneas = "build-183e4f0"
+charon = "nightly-2026.09.02"
+
+[versions]
+lean = "leanprover/lean4:v4.31.0"
+hax-lean-lib = "v0.3.30"

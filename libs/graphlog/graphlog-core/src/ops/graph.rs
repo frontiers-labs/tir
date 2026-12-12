@@ -1449,6 +1449,7 @@ fn materialize_pair_slice(
             let k0 = &part.key_cols[0][start as usize..];
             let k1 = &part.key_cols[1][start as usize..];
             tir_adt::simd::hash_rows(&[k0, k1], &mut hashes);
+            part.row_hashes.extend_from_slice(&hashes);
             if start == 0 {
                 part.hash_index.insert_unique_batch(&hashes, len);
             } else {
@@ -1499,6 +1500,16 @@ pub fn compute_interval_overlap(
             if s < e {
                 intervals.push((sc_col[r], s, e, id_col[r]));
             }
+        }
+    }
+    if let Some(pctor) = point_ctor {
+        let ppart = table.partition(pctor)?;
+        if ppart.key_cols.len() < 3 {
+            return Err(Error::KeyArityMismatch {
+                ctor: ppart.schema.name.clone(),
+                expected: 3,
+                got: ppart.key_cols.len(),
+            });
         }
     }
     if intervals.is_empty() {

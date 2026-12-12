@@ -3,13 +3,16 @@ name = "graphlog-core"
 version = "0.1.0"
 edition = "2024"
 
+[package.metadata.kani.flags]
+jobs = "2"
+output-format = "terse"
+
 [dependencies]
 fearless_simd = "1.1"
 tir-adt.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-proptest.workspace = true
 tir-bench.workspace = true
 
 [lints]

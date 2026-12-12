@@ -817,7 +817,6 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "fearless_simd",
- "proptest",
  "tir-adt",
  "tir-bench",
 ]
@@ -827,14 +826,10 @@ name = "graphlog-lang"
 version = "0.1.0"
 dependencies = [
  "chumsky",
- "criterion",
  "graphlog-core",
- "graphlog-macros",
  "logos",
- "proptest",
  "serde",
  "serde_json",
- "tir-bench",
  "tir-cst",
 ]
 
@@ -1140,26 +1135,6 @@ dependencies = [
  "anstyle",
  "clap",
  "escape8259",
-]
-
-[[package]]
-name = "linkme"
-version = "0.3.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e83272d46373fb8decca684579ac3e7c8f3d71d4cc3aa693df8759e260ae41cf"
-dependencies = [
- "linkme-impl",
-]
-
-[[package]]
-name = "linkme-impl"
-version = "0.3.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32d59e20403c7d08fe62b4376edfe5c7fb2ef1e6b1465379686d0f21c8df444b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.118",
 ]
 
 [[package]]
@@ -2015,18 +1990,6 @@ dependencies = [
 [[package]]
 name = "tir"
 version = "0.1.0"
-dependencies = [
- "criterion",
- "graphlog-core",
- "graphlog-lang",
- "linkme",
- "logos",
- "smallvec",
- "tir-adt",
- "tir-bench",
- "tir-macros",
- "tir-symbolic",
-]
 
 [[package]]
 name = "tir-adt"

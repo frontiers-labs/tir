@@ -1,0 +1,115 @@
+[scenario.union-find]
+backend = "lean"
+include = [
+    "graphlog_core::uf::_::new",
+    "graphlog_core::uf::_::len",
+    "graphlog_core::uf::_::is_empty",
+    "graphlog_core::uf::_::make_set",
+    "graphlog_core::uf::_::find",
+    "graphlog_core::uf::_::find_mut",
+    "graphlog_core::uf::_::union",
+    "graphlog_core::uf::_::is_dirty",
+    "graphlog_core::uf::_::flatten",
+    "graphlog_core::uf::_::flatten_fast",
+    "graphlog_core::uf::_::truncate",
+    "graphlog_core::uf::find_one",
+]
+
+[scenario.smt-abstract]
+backend = "lean"
+include = [
+    "graphlog_core::ops::smt::abstract_dom::_::top",
+    "graphlog_core::ops::smt::abstract_dom::_::constant",
+    "graphlog_core::ops::smt::abstract_dom::_::is_bottom",
+    "graphlog_core::ops::smt::abstract_dom::_::normalize",
+    "graphlog_core::ops::smt::abstract_dom::_::meet_with",
+    "graphlog_core::ops::smt::abstract_dom::signed_bounds",
+    "graphlog_core::ops::smt::abstract_dom::has_negative_cycle",
+    "graphlog_core::ops::smt::eval::width_mask",
+    "graphlog_core::ops::smt::eval::sign_extend_u64",
+]
+
+[scenario.bytecode]
+backend = "lean"
+include = [
+    "graphlog_core::bytecode::flat_dag_is_acyclic",
+    "graphlog_core::bytecode::mark_ctor_used",
+    "graphlog_core::bytecode::mark_opt_ctor_used",
+    "graphlog_core::bytecode::mark_ctor_for_table",
+    "graphlog_core::bytecode::mark_opt_ctor_for_table",
+    "graphlog_core::bytecode::remap_ctor_id",
+    "graphlog_core::bytecode::remap_opt_ctor_id",
+    "graphlog_core::bytecode::remap_ctor_for_table",
+    "graphlog_core::bytecode::remap_opt_ctor_for_table",
+    "graphlog_core::bytecode::_::from_u8",
+    "graphlog_core::bytecode::encode_type",
+    "graphlog_core::bytecode::decode_type_opt",
+    "graphlog_core::bytecode::encode_variance",
+    "graphlog_core::bytecode::decode_variance_opt",
+    "graphlog_core::bytecode::encode_const",
+    "graphlog_core::bytecode::decode_const_opt",
+    "graphlog_core::vm::check_single_table",
+    "graphlog_core::vm::table_assumptions",
+    "graphlog_core::vm::eval_u32_cmp",
+    "graphlog_core::vm::eval_i64_cmp",
+    "graphlog_core::vm::consts_equal",
+]
+
+[scenario.egraph-extract]
+backend = "lean"
+include = [
+    "graphlog_core::ops::egraph::cap_cost",
+    "graphlog_core::ops::egraph::sat_add_cost",
+    "graphlog_core::ops::egraph::requires_ready_children",
+    "graphlog_core::trie::_::leaf_rows",
+    "graphlog_core::trie::_::lookup",
+    "graphlog_core::trie::_::step",
+    "graphlog_core::trie::_::contains",
+    "graphlog_core::trie::_::position",
+]
+
+[tools]
+aeneas = "build-183e4f0"
+charon = "nightly-2026.09.02"
+
+[versions]
+lean = "leanprover/lean4:v4.31.0"
+hax-lean-lib = "v0.3.30"
+
+[scenario.cdcl]
+backend = "lean"
+include = [
+    "graphlog_core::ops::smt::cdcl::_::lit_value",
+    "graphlog_core::ops::smt::cdcl::_::value_lit",
+    "graphlog_core::ops::smt::cdcl::_::enqueue",
+    "graphlog_core::ops::smt::cdcl::simd_lit::lit_is_false",
+    "graphlog_core::ops::smt::cdcl::simd_lit::scalar_find_non_false",
+]
+
+[scenario.propagation]
+backend = "lean"
+include = [
+    "graphlog_core::ops::smt::cdcl::_::add_binary_clause",
+]
+
+[scenario.saturation]
+backend = "lean"
+include = [
+    "graphlog_core::ops::egraph::run_rounds",
+    "graphlog_core::vm::full_scan",
+]
+
+[scenario.solver]
+backend = "lean"
+include = [
+    "graphlog_core::ops::smt::eval::satisfies_lane",
+    "graphlog_core::ops::smt::aig::and_clauses",
+    "graphlog_core::ops::smt::_::matches",
+]
+
+[scenario.execution]
+backend = "lean"
+include = [
+    "graphlog_core::vm::run_schedule",
+    "graphlog_core::vm::schedule_registers",
+]

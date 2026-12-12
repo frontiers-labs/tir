@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 
 use super::dag::{DagNodeId, SmtDag, SmtNode};
 use super::eval::{sign_extend_u64, width_mask};
+#[cfg(kani)]
+mod proofs;
 
 /// 3-valued known-bits + unsigned/signed interval abstract domain for a bitvector (`w <= 64`).
 #[derive(Clone, Copy, Debug)]
@@ -78,7 +80,29 @@ impl BvDomain {
             None
         }
     }
+}
 
+#[inline]
+const fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+#[inline]
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+const fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+#[inline]
+const fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+impl BvDomain {
     // Tightens known-bits and intervals mutually. Returns `false` if contradiction reached.
     fn normalize(&mut self) -> bool {
         self.zeros &= self.mask;
@@ -89,8 +113,8 @@ impl BvDomain {
         // Known-bits -> unsigned bounds: min has all unknown bits 0 (`ones`), max has all unknown 1 (`!zeros & mask`).
         let kb_min = self.ones;
         let kb_max = (!self.zeros) & self.mask;
-        self.umin = self.umin.max(kb_min);
-        self.umax = self.umax.min(kb_max);
+        self.umin = max_u64(self.umin, kb_min);
+        self.umax = min_u64(self.umax, kb_max);
         if self.umin > self.umax {
             return false;
         }
@@ -103,7 +127,7 @@ impl BvDomain {
             let hi_mask = if lead == 0 {
                 0
             } else {
-                u64::MAX.wrapping_shl(64 - lead)
+                u64::MAX << (64 - lead)
             };
             hi_mask & self.mask
         };
@@ -113,30 +137,56 @@ impl BvDomain {
             return false;
         }
         // Sign bit sync between known-bits and signed/unsigned bounds.
-        if self.width > 0 {
+        if self.width > 0 && self.width <= 64 {
             let sign_bit = 1u64 << (self.width - 1);
             if (self.zeros & sign_bit) != 0 {
                 // Non-negative: signed and unsigned ranges coincide.
-                self.smin = self.smin.max(self.umin as i64);
-                self.smax = self.smax.min(self.umax as i64);
-                self.umin = self.umin.max(self.smin.max(0) as u64);
-                self.umax = self.umax.min(self.smax.max(0) as u64);
+                self.smin = max_i64(self.smin, self.umin as i64);
+                self.smax = min_i64(self.smax, self.umax as i64);
+                self.umin = max_u64(self.umin, max_i64(self.smin, 0) as u64);
+                self.umax = min_u64(self.umax, max_i64(self.smax, 0) as u64);
             } else if (self.ones & sign_bit) != 0 {
                 // Strictly negative.
-                self.smin = self.smin.max(sign_extend_u64(self.umin, self.width));
-                self.smax = self.smax.min(sign_extend_u64(self.umax, self.width));
+                self.smin = max_i64(self.smin, sign_extend_u64(self.umin, self.width));
+                self.smax = min_i64(self.smax, sign_extend_u64(self.umax, self.width));
             } else if self.smin >= 0 {
                 self.zeros |= sign_bit;
-                self.umin = self.umin.max(self.smin as u64);
-                self.umax = self.umax.min(self.smax as u64);
+                self.umin = max_u64(self.umin, self.smin as u64);
+                self.umax = min_u64(self.umax, self.smax as u64);
             } else if self.smax < 0 {
                 self.ones |= sign_bit;
             }
         }
+        if self.is_bottom() {
+            return false;
+        }
         if self.umin == self.umax {
-            *self = Self::constant(self.width, self.umin);
+            let v = self.umin & self.mask;
+            let sv = sign_extend_u64(v, self.width);
+            if sv < self.smin
+                || sv > self.smax
+                || (v & self.zeros) != 0
+                || (v & self.ones) != self.ones
+            {
+                self.umin = 1;
+                self.umax = 0;
+                return false;
+            }
+            *self = Self::constant(self.width, v);
         } else if self.smin == self.smax {
-            *self = Self::constant(self.width, self.smin as u64);
+            let v = (self.smin as u64) & self.mask;
+            let sv = sign_extend_u64(v, self.width);
+            if sv != self.smin
+                || v < self.umin
+                || v > self.umax
+                || (v & self.zeros) != 0
+                || (v & self.ones) != self.ones
+            {
+                self.umin = 1;
+                self.umax = 0;
+                return false;
+            }
+            *self = Self::constant(self.width, v);
         }
         !self.is_bottom()
     }
@@ -144,10 +194,10 @@ impl BvDomain {
     fn meet_with(&mut self, other: Self) -> bool {
         self.zeros |= other.zeros;
         self.ones |= other.ones;
-        self.umin = self.umin.max(other.umin);
-        self.umax = self.umax.min(other.umax);
-        self.smin = self.smin.max(other.smin);
-        self.smax = self.smax.min(other.smax);
+        self.umin = max_u64(self.umin, other.umin);
+        self.umax = min_u64(self.umax, other.umax);
+        self.smin = max_i64(self.smin, other.smin);
+        self.smax = min_i64(self.smax, other.smax);
         self.normalize()
     }
 }
@@ -431,8 +481,13 @@ fn forward_transfer(node: &SmtNode, width: u32, doms: &[BvDomain]) -> BvDomain {
         SmtNode::BvExtract { src, lo, .. } => {
             let sd = g(src);
             let mut d = BvDomain::top(width);
-            d.zeros = (sd.zeros >> lo) & d.mask;
-            d.ones = (sd.ones >> lo) & d.mask;
+            if lo < 64 {
+                d.zeros = (sd.zeros >> lo) & d.mask;
+                d.ones = (sd.ones >> lo) & d.mask;
+            } else {
+                d.zeros = d.mask;
+                d.ones = 0;
+            }
             d
         }
         _ => BvDomain::top(width),
@@ -625,36 +680,55 @@ fn extract_diff_constraint(
     }
 }
 
-fn has_negative_cycle(n: usize, edges: &[(u32, u32, i128)]) -> bool {
-    if edges.is_empty() {
+pub(crate) fn has_negative_cycle(n: usize, edges: &[(u32, u32, i128)]) -> bool {
+    if n == 0 || edges.is_empty() {
         return false;
     }
-    let mut adj: Vec<Vec<(usize, i128)>> = vec![Vec::new(); n];
+    let mut adj: Vec<Vec<(usize, i128)>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        adj.push(Vec::new());
+    }
     for &(u, v, w) in edges {
-        adj[u as usize].push((v as usize, w));
+        let ui = u as usize;
+        let vi = v as usize;
+        if ui < n && vi < n {
+            adj[ui].push((vi, w));
+        }
     }
     let mut dist = vec![0i128; n];
-    let mut count = vec![0usize; n];
+    let mut path_len = vec![0usize; n];
     let mut in_queue = vec![true; n];
-    let mut queue: VecDeque<usize> = (0..n).collect();
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(n);
+    for i in 0..n {
+        queue.push_back(i);
+    }
 
-    while let Some(u) = queue.pop_front() {
+    let mut found_cycle = false;
+    while !found_cycle {
+        let Some(u) = queue.pop_front() else {
+            break;
+        };
         in_queue[u] = false;
         let du = dist[u];
-        for &(v, w) in &adj[u] {
+        let lu = path_len[u];
+        let edges_u = &adj[u];
+        let mut ei = 0;
+        while ei < edges_u.len() && !found_cycle {
+            let (v, w) = edges_u[ei];
+            ei += 1;
             let nd = du.saturating_add(w);
             if nd < dist[v] {
                 dist[v] = nd;
-                count[v] += 1;
-                if count[v] >= n {
-                    return true;
-                }
-                if !in_queue[v] {
+                let nl = lu + 1;
+                path_len[v] = nl;
+                if nl >= n {
+                    found_cycle = true;
+                } else if !in_queue[v] {
                     in_queue[v] = true;
                     queue.push_back(v);
                 }
             }
         }
     }
-    false
+    found_cycle
 }

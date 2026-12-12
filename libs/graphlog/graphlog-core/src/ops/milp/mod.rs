@@ -646,7 +646,7 @@ pub fn solve_problem(problem: &MilpProblem) -> MilpResult {
         x
     };
     for row in &problem.rows {
-        let mut iter = row.coeffs.iter().filter(|&&(_, c)| c != 0);
+        let mut iter = row.coeffs.iter().filter(|&&(j, c)| c != 0 && j < n_orig);
         let Some(&(first, _)) = iter.next() else {
             // Check empty-coeff row feasibility directly.
             let ok = match row.sense {
@@ -697,17 +697,17 @@ pub fn solve_problem(problem: &MilpProblem) -> MilpResult {
 
     let mut comp_rows: Vec<Vec<usize>> = vec![Vec::new(); comp_vars.len()];
     for (ri, row) in problem.rows.iter().enumerate() {
-        if let Some(&(first, _)) = row.coeffs.iter().find(|&&(_, c)| c != 0) {
+        if let Some(&(first, _)) = row.coeffs.iter().find(|&&(j, c)| c != 0 && j < n_orig) {
             comp_rows[comp_id[first]].push(ri);
         }
     }
 
     let mut local_idx = vec![0usize; n_orig];
-    let mut merged_vals = vec![0i64; n_orig];
-    let mut merged_fvals = vec![0.0f64; n_orig];
+    let mut merged: Vec<(u32, i64, f64)> = Vec::with_capacity(n_orig);
     let mut total_obj: i64 = 0;
     let mut total_nodes: u32 = 0;
     let mut status = MilpStatus::Optimal;
+    let mut saw_unbounded = false;
 
     for (cid, vars_in_comp) in comp_vars.iter().enumerate() {
         for (li, &orig_j) in vars_in_comp.iter().enumerate() {
@@ -722,7 +722,7 @@ pub fn solve_problem(problem: &MilpProblem) -> MilpResult {
                     coeffs: r
                         .coeffs
                         .iter()
-                        .filter(|&&(_, c)| c != 0)
+                        .filter(|&&(j, c)| c != 0 && j < n_orig)
                         .map(|&(j, c)| (local_idx[j], c))
                         .collect(),
                     sense: r.sense,
@@ -740,9 +740,13 @@ pub fn solve_problem(problem: &MilpProblem) -> MilpResult {
         match res.status {
             MilpStatus::Optimal => {}
             MilpStatus::Feasible => status = MilpStatus::Feasible,
-            other => {
+            MilpStatus::Unbounded => {
+                saw_unbounded = true;
+                continue;
+            }
+            MilpStatus::Infeasible => {
                 return MilpResult {
-                    status: other,
+                    status: MilpStatus::Infeasible,
                     objective: 0,
                     vars: Vec::new(),
                     vals: Vec::new(),
@@ -752,18 +756,38 @@ pub fn solve_problem(problem: &MilpProblem) -> MilpResult {
             }
         }
         total_obj = total_obj.saturating_add(res.objective);
-        for (li, &orig_j) in vars_in_comp.iter().enumerate() {
-            merged_vals[orig_j] = res.vals[li];
-            merged_fvals[orig_j] = res.fvals[li];
+        for k in 0..res.vars.len() {
+            merged.push((res.vars[k], res.vals[k], res.fvals[k]));
         }
+    }
+
+    if saw_unbounded {
+        return MilpResult {
+            status: MilpStatus::Unbounded,
+            objective: 0,
+            vars: Vec::new(),
+            vals: Vec::new(),
+            fvals: Vec::new(),
+            nodes_explored: total_nodes,
+        };
+    }
+
+    merged.sort_unstable_by_key(|&(id, _, _)| id);
+    let mut vars = Vec::with_capacity(merged.len());
+    let mut vals = Vec::with_capacity(merged.len());
+    let mut fvals = Vec::with_capacity(merged.len());
+    for (id, v, fv) in merged {
+        vars.push(id);
+        vals.push(v);
+        fvals.push(fv);
     }
 
     MilpResult {
         status,
         objective: total_obj,
-        vars: problem.vars.iter().map(|v| v.id).collect(),
-        vals: merged_vals,
-        fvals: merged_fvals,
+        vars,
+        vals,
+        fvals,
         nodes_explored: total_nodes,
     }
 }
