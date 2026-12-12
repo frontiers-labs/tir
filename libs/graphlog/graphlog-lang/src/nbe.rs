@@ -195,12 +195,7 @@ pub fn vapp(
             Box::new(n.clone()),
             a,
         )))),
-        // Applying an `Operation` record value or partial constructor keeps a stuck application
-        // (lowered/checked via Funclass coercion in `check.rs` and `lower.rs`).
-        _ => Ok(Rc::new(Value::Neutral(Neutral::App(
-            Box::new(Neutral::Global(interner.lookup("__app").unwrap_or(Sym(0)))),
-            Rc::new(Value::Tuple(vec![f.clone(), a])),
-        )))),
+        _ => Err(Error("NbE: applied a non-function".into())),
     }
 }
 
@@ -292,18 +287,10 @@ fn eval_match(
             Ok(Some(env2)) => return eval(g, interner, &env2, rhs),
             Ok(None) => continue,
             Err(()) => {
-                if let Value::Neutral(n) = scrut.as_ref() {
-                    return Ok(Rc::new(Value::Neutral(Neutral::Match(
-                        Box::new(n.clone()),
-                        env.clone(),
-                        Rc::clone(branches),
-                    ))));
-                }
-                // Nested neutral inside a constructor/record scrutinee: suspend with a fresh match.
-                return Ok(Rc::new(Value::Neutral(Neutral::Match(
-                    Box::new(Neutral::Global(interner.lookup("_").unwrap_or(Sym(0)))),
+                return Ok(Rc::new(Value::Neutral(Neutral::BlockedMatch(
+                    scrut,
                     env.clone(),
-                    Rc::clone(branches),
+                    branches.clone(),
                 ))));
             }
         }
@@ -331,9 +318,7 @@ pub fn eval(g: &Globals, interner: &Interner, env: &Env, t: &Term) -> Result<Rc<
             }
         }
         Term::Sort(s) => Ok(Rc::new(Value::Sort(*s))),
-        Term::Hole => Ok(Rc::new(Value::Neutral(Neutral::Global(
-            interner.lookup("_").unwrap_or(Sym(0)),
-        )))),
+        Term::Hole => Err(Error("unresolved implicit argument".into())),
         Term::Pi(x, dom, cod) => {
             let d = eval(g, interner, env, dom)?;
             Ok(Rc::new(Value::Pi(
@@ -357,7 +342,20 @@ pub fn eval(g: &Globals, interner: &Interner, env: &Env, t: &Term) -> Result<Rc<
         Term::App(f, a) => {
             let fv = eval(g, interner, env, f)?;
             let av = eval(g, interner, env, a)?;
-            vapp(g, interner, &fv, av)
+            let result = vapp(g, interner, &fv, av)?;
+            // A stuck elimination retains its global head and arguments. Distinct
+            // open indices must never collapse to the same placeholder.
+            if matches!(result.as_ref(), Value::Neutral(Neutral::BlockedMatch(..))) {
+                let (head, args) = crate::core::peel_app(t);
+                if let Term::Global(s) = head {
+                    let mut neutral = Neutral::Global(*s);
+                    for arg in args {
+                        neutral = Neutral::App(Box::new(neutral), eval(g, interner, env, arg)?);
+                    }
+                    return Ok(Rc::new(Value::Neutral(neutral)));
+                }
+            }
+            Ok(result)
         }
         Term::Let(x, _, rhs, body) => {
             let rv = eval(g, interner, env, rhs)?;
@@ -600,13 +598,13 @@ pub fn conv(
             let r2 = apply_closure(g, interner, c2, var)?;
             conv(g, interner, lvl + 1, &r1, &r2, false)
         }
-        (Value::Lam(x, c1), _) => {
+        (Value::Lam(x, c1), Value::Neutral(_)) => {
             let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
             let r1 = apply_closure(g, interner, c1, var.clone())?;
             let r2 = vapp(g, interner, v2, var)?;
             conv(g, interner, lvl + 1, &r1, &r2, false)
         }
-        (_, Value::Lam(x, c2)) => {
+        (Value::Neutral(_), Value::Lam(x, c2)) => {
             let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
             let r1 = vapp(g, interner, v1, var.clone())?;
             let r2 = apply_closure(g, interner, c2, var)?;

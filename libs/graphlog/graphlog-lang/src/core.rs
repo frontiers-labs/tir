@@ -77,6 +77,10 @@ impl Interner {
         }
     }
 
+    pub(crate) fn fresh(&mut self) -> Sym {
+        self.intern(&format!("#{}", self.strings.len()))
+    }
+
     /// Interns `s`, returning its canonical [`Sym`].
     #[inline]
     pub fn intern(&mut self, s: &str) -> Sym {
@@ -416,8 +420,8 @@ pub enum Decl {
     Impl(ImplDecl),
     /// Value or function definition `let x = e;` / `fn f(...) -> R { ... }`.
     Def(Sym, Option<Term>, Term),
-    /// Opaque axiom / relation `let defined<t: Type>(x: t): Prop;`.
-    Axiom(Sym, Term),
+    /// Axiom symbol, number of leading index binders, and full function type.
+    Axiom(Sym, usize, Term),
 }
 
 // ── NbE Semantic Domain ─────────────────────────────────────────────────────
@@ -515,6 +519,8 @@ pub enum Value {
 /// Stuck neutral expression in NbE.
 #[derive(Clone, Debug)]
 pub enum Neutral {
+    /// Unsolved parameter during speculative application inference.
+    Meta(usize),
     /// Free/bound variable at de Bruijn level `u32`.
     Var(Sym, u32),
     /// Opaque global / axiom / relation head.
@@ -529,6 +535,8 @@ pub enum Neutral {
     AssocProj(Box<Neutral>, Sym),
     /// Stuck pattern match.
     Match(Box<Neutral>, Env, Rc<Vec<(KPat, Term)>>),
+    /// Match blocked by a neutral nested inside a constructor.
+    BlockedMatch(Rc<Value>, Env, Rc<Vec<(KPat, Term)>>),
     /// Stuck primitive op.
     Prim(PrimOp, Vec<Rc<Value>>),
     /// Stuck trait call.
@@ -694,4 +702,14 @@ fn pp_term_into(interner: &Interner, t: &Term, out: &mut String) {
             pp_term_into(interner, b, out);
         }
     }
+}
+
+pub(crate) fn peel_app(mut t: &Term) -> (&Term, Vec<&Term>) {
+    let mut args = Vec::new();
+    while let Term::App(f, a) = t {
+        args.push(a.as_ref());
+        t = f.as_ref();
+    }
+    args.reverse();
+    (t, args)
 }

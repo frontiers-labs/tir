@@ -1,0 +1,13 @@
+id: graphlog-symbols
+valid:
+  - 'let ty = interner.intern("std::Nat");'
+  - 'let field = fields.iter().find(|(k, _)| *k == field_id);'
+  - 'let message = format!("unknown type `{path}`");'
+invalid:
+  - 'if interner.resolve(id) == "Instruction" { return true; }'
+  - 'match short(path) { "Operation" => register(sym), _ => {} }'
+  - 'let field = interner.lookup("operands");'
+  - 'if name.ends_with("::Port") { return true; }'
+  - 'let tag = r#"Widget"#;'
+  - 'let alias = "client::Widget";'
+  - 'let name = path.rsplit("::").next();'

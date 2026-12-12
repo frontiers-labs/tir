@@ -17,6 +17,8 @@ use crate::lexer::{TokenStream, decode_string_inner, parse_int_literal};
 use crate::parser;
 use crate::stdlib;
 
+mod hm;
+
 /// Elaborates standalone Graphlog source text (auto-loading `std` when referenced).
 pub fn elaborate_source(source: &str, label: &str) -> Result<(Interner, Vec<Decl>), Error> {
     let ast = parse_ast(source, label)?;
@@ -43,7 +45,8 @@ pub fn elaborate_file_with_packages(
 
 /// Elaborates a pre-parsed zero-copy [`Ast`] directly.
 pub fn elaborate_ast(ast: &Ast<'_>) -> Result<(Interner, Vec<Decl>), Error> {
-    let needs_std = ast.idents.contains(&"std") && !has_top_level_mod(ast, ast.root_decls(), "std");
+    reserve_std(ast)?;
+    let needs_std = references_std(ast);
     let mut interner = Interner::new();
     let mut ctx = ElabState::new(&mut interner);
 
@@ -190,7 +193,7 @@ fn collect_root_names(file: &ModuleFile) -> Result<BTreeSet<String>, Error> {
 
 fn file_tree_references_std(file: &ModuleFile) -> Result<bool, Error> {
     let ast = parse_ast(&file.source, &file.label)?;
-    if ast.idents.contains(&"std") {
+    if references_std(&ast) {
         return Ok(true);
     }
     for (_, child) in &file.children {
@@ -256,7 +259,7 @@ fn elaborate_module_tree(
             }
         }
     }
-    needs_std = needs_std && !has_top_level_mod(&root_ast, root_ast.root_decls(), "std");
+    reserve_std(&root_ast)?;
 
     let mut interner = Interner::new();
     let mut ctx = ElabState::new(&mut interner);
@@ -339,10 +342,19 @@ fn parse_ast<'src>(source: &'src str, label: &str) -> Result<Ast<'src>, Error> {
     })
 }
 
-fn has_top_level_mod(ast: &Ast<'_>, decls: &[DeclId], target: &str) -> bool {
-    decls
+fn references_std(ast: &Ast<'_>) -> bool {
+    ast.idents.contains(&"std") || ast.exprs.iter().any(|e| matches!(e, SExpr::List(_)))
+}
+
+fn reserve_std(ast: &Ast<'_>) -> Result<(), Error> {
+    if ast
+        .root_decls()
         .iter()
-        .any(|&d| matches!(ast.decl(d), SDecl::Mod { name, .. } if name == target))
+        .any(|&d| matches!(ast.decl(d), SDecl::Mod { name: "std", .. }))
+    {
+        return Err(Error("the std module is reserved".into()));
+    }
+    Ok(())
 }
 
 fn join_mod(prefix: &str, name: &str) -> String {
@@ -396,7 +408,7 @@ struct ModScope {
     prefix: String,
     pkg_root: String,
     imports: HashMap<String, String>,
-    locals: Vec<String>,
+    locals: Vec<(String, usize)>,
     self_ty: Option<Term>,
     impl_assocs: HashMap<String, Term>,
 }
@@ -414,13 +426,25 @@ impl ModScope {
     }
 
     fn is_local(&self, name: &str) -> bool {
-        self.locals.iter().rev().any(|l| l == name)
+        self.local_arity(name).is_some()
+    }
+
+    fn local_arity(&self, name: &str) -> Option<usize> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, n)| *n)
     }
 
     fn push_local(&mut self, name: &str) -> usize {
+        self.push_scheme(name, 0)
+    }
+
+    fn push_scheme(&mut self, name: &str, arity: usize) -> usize {
         let mark = self.locals.len();
         if name != "_" {
-            self.locals.push(name.to_owned());
+            self.locals.push((name.to_owned(), arity));
         }
         mark
     }
@@ -1027,6 +1051,7 @@ impl<'a> ElabState<'a> {
         match body_term {
             None => {
                 // Bodyless `let r<..>(..): Prop;` -> Axiom / relation.
+                let indices = tps.len();
                 let mut full_ty = ann_ty.unwrap_or(Term::Sort(Sort::Prop));
                 for (p, pt) in vps.into_iter().rev() {
                     full_ty = Term::Pi(p, Box::new(pt), Rc::new(full_ty));
@@ -1034,9 +1059,13 @@ impl<'a> ElabState<'a> {
                 for (p, pt) in tps.into_iter().rev() {
                     full_ty = Term::Pi(p, Box::new(pt), Rc::new(full_ty));
                 }
-                Ok(Decl::Axiom(name, full_ty))
+                Ok(Decl::Axiom(name, indices, full_ty))
             }
             Some(mut b) => {
+                if ann_ty.is_none() && vps.is_empty() && tps.is_empty() {
+                    let arity = hm::generalize(self.interner, &mut b)?;
+                    self.def_tparams.insert(qn.to_owned(), arity);
+                }
                 for (p, pt) in vps.iter().rev() {
                     b = Term::Lam(*p, Some(Box::new(pt.clone())), Rc::new(b));
                 }
@@ -1118,7 +1147,7 @@ impl<'a> ElabState<'a> {
                 Ok(Term::Tuple(out))
             }
             SExpr::List(elems) => {
-                let list_sym = self.resolve_list_sym(scope);
+                let list_sym = self.interner.intern("std::List");
                 let nil_sym = self.interner.intern("Nil");
                 let cons_sym = self.interner.intern("Cons");
                 let mut acc = Term::Ctor(list_sym, nil_sym, Vec::new());
@@ -1232,7 +1261,7 @@ impl<'a> ElabState<'a> {
         };
         match *first {
             Stmt::Let { pat, ty, rhs } => {
-                let rv = self.elab_expr(ast, rhs, scope)?;
+                let mut rv = self.elab_expr(ast, rhs, scope)?;
                 let ann = match ty {
                     Some(t) => Some(Box::new(self.elab_expr(ast, t, scope)?)),
                     None => None,
@@ -1243,7 +1272,12 @@ impl<'a> ElabState<'a> {
                     && ast.ident_slice(p).len() == 1
                 {
                     let name = ast.ident_slice(p)[0];
-                    scope.push_local(name);
+                    let arity = if ann.is_none() {
+                        hm::generalize(self.interner, &mut rv)?
+                    } else {
+                        0
+                    };
+                    scope.push_scheme(name, arity);
                     let body = self.elab_block_stmts(ast, rest, final_expr, scope)?;
                     Term::Let(
                         self.interner.intern(name),
@@ -1290,6 +1324,15 @@ impl<'a> ElabState<'a> {
                     if let Some(ItemKind::Enum) = self.items.get(&owner_qn) {
                         let e_sym = self.interner.intern(&owner_qn);
                         let c_sym = self.interner.intern(last_seg.name);
+                        let variant = &self.enum_meta[&owner_qn].variants;
+                        if let Some(v) = variant.get(last_seg.name)
+                            && arg_terms.len() != v.field_order.len()
+                        {
+                            return Err(Error(format!(
+                                "wrong number of arguments for `{}`",
+                                last_seg.name
+                            )));
+                        }
                         let mut full_args = Vec::new();
                         for seg in segs {
                             for &ta in ast.expr_slice(seg.ty_args) {
@@ -1324,12 +1367,14 @@ impl<'a> ElabState<'a> {
             let segs = ast.path_seg_slice(segs_slice);
             let names: Vec<&str> = segs.iter().map(|s| s.name).collect();
             let supplied_targs: usize = segs.iter().map(|s| s.ty_args.len as usize).sum();
-            let is_local_head = segs.len() == 1 && scope.is_local(segs[0].name);
-            if !is_local_head
-                && let Some(qn) = self.resolve_qualified(scope, &names)
-                && let Some(&expected_targs) = self.def_tparams.get(&qn)
-                && supplied_targs < expected_targs
-            {
+            let local = (segs.len() == 1)
+                .then(|| scope.local_arity(segs[0].name))
+                .flatten();
+            let arity = local.or_else(|| {
+                let qn = self.resolve_qualified(scope, &names)?;
+                self.def_tparams.get(&qn).copied()
+            });
+            if let Some(expected_targs) = arity {
                 for _ in supplied_targs..expected_targs {
                     fterm = Term::App(Box::new(fterm), Box::new(Term::Hole));
                 }
@@ -1431,7 +1476,7 @@ impl<'a> ElabState<'a> {
                 other => {
                     if let Some(rest) = other.strip_prefix("Type_")
                         && let Ok(lvl) = rest.parse::<u32>()
-                        && lvl >= 1
+                        && (1..u32::MAX).contains(&lvl)
                     {
                         return Ok(Term::Sort(Sort::Type(lvl)));
                     }
@@ -1527,6 +1572,9 @@ impl<'a> ElabState<'a> {
                     .ok_or_else(|| {
                         Error(format!("unknown variant `{vname}` on enum `{owner_qn}`"))
                     })?;
+                if inits.len() != order.len() || base.is_some() {
+                    return Err(Error(format!("invalid fields for `{vname}`")));
+                }
                 let mut ordered_args = Vec::with_capacity(order.len());
                 for fname in &order {
                     let (_, val) = inits.iter().find(|(k, _)| k == fname).ok_or_else(|| {
@@ -1642,13 +1690,6 @@ impl<'a> ElabState<'a> {
                 Ok(KPat::Rec(self.interner.intern(&qn), fpats))
             }
         }
-    }
-
-    fn resolve_list_sym(&mut self, scope: &ModScope) -> Sym {
-        let qn = self
-            .resolve_qualified(scope, &["List"])
-            .unwrap_or_else(|| "std::List".to_owned());
-        self.interner.intern(&qn)
     }
 }
 

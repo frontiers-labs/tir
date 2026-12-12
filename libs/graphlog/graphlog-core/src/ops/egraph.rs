@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use fearless_simd::{Level, dispatch};
 
@@ -165,53 +165,93 @@ pub fn extract(table: &mut Table, root: u32) -> Result<ExtractedTerm, Error> {
     Ok(terms.remove(0))
 }
 
-/// Extracts minimum-cost [`ExtractedTerm`]s for all `roots` sharing one SIMD SSSP pass.
-/// Extracts the minimum-cost term for every root e-class using SIMD SSSP.
+/// Extracts minimum-cost DAGs, returning the first error if any root fails.
 pub fn extract_many(table: &mut Table, roots: &[u32]) -> Result<Vec<ExtractedTerm>, Error> {
-    let (canon_roots, costs, winners) = compute_costs_and_winners(table, roots)?;
-    let mut visiting = HashSet::new();
-    let mut results = Vec::with_capacity(canon_roots.len());
-    for &rc in &canon_roots {
-        visiting.clear();
-        let mut budget = usize::MAX;
-        let term = build_extracted(table, rc, &costs, &winners, &mut visiting, &mut budget)?
-            .ok_or(Error::Unextractable { id: rc })?;
-        results.push(term);
-    }
-    Ok(results)
+    extract_outcomes(table, roots, usize::MAX)?
+        .into_iter()
+        .collect()
 }
 
-/// Extracts minimum-cost terms for `roots`, returning `None` for any root whose
-/// expanded tree exceeds `max_nodes` (preventing exponential tree blowup on shared DAGs).
+/// Returns `None` for roots exceeding the per-root distinct e-class budget.
 pub fn extract_many_bounded(
     table: &mut Table,
     roots: &[u32],
     max_nodes: usize,
 ) -> Result<Vec<Option<ExtractedTerm>>, Error> {
-    let (canon_roots, costs, winners) = compute_costs_and_winners(table, roots)?;
-    let mut visiting = HashSet::new();
-    let mut results = Vec::with_capacity(canon_roots.len());
-    for &rc in &canon_roots {
-        visiting.clear();
-        let mut budget = max_nodes;
-        results.push(build_extracted(
-            table,
-            rc,
-            &costs,
-            &winners,
-            &mut visiting,
-            &mut budget,
-        )?);
-    }
-    Ok(results)
+    extract_outcomes(table, roots, max_nodes)?
+        .into_iter()
+        .map(|r| match r {
+            Err(Error::ExtractionBudget { .. }) => Ok(None),
+            other => other.map(Some),
+        })
+        .collect()
 }
 
-type CostsAndWinners = (Vec<u32>, Vec<u32>, Vec<Option<Winner>>);
-
-fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAndWinners, Error> {
+/// Extracts one result per input root, in order, sharing a cost relaxation pass.
+/// Repeated uses contribute their cost on each edge but share one allocated node.
+pub fn extract_outcomes(
+    table: &mut Table,
+    roots: &[u32],
+    max_nodes: usize,
+) -> Result<Vec<Result<ExtractedTerm, Error>>, Error> {
     table_ops::rebuild(table)?;
-    let canon_roots: Vec<u32> = roots.iter().map(|&r| table_ops::find(table, r)).collect();
+    let costs = compute_costs(table);
+    let mut winners = select_winners(table, &costs);
+    // Infinite-cost classes have no winner. Keep a witness only for diagnosing
+    // a cycle versus a missing derivation, never as an extractable term.
+    if roots.iter().any(|&r| {
+        (r as usize) < costs.len() && costs[table_ops::find(table, r) as usize] == u32::MAX
+    }) {
+        for (i, part) in table.partitions.iter().enumerate() {
+            if part.schema().out_type != Some(Type::Node) {
+                continue;
+            }
+            for row in part.live_rows() {
+                if let Some(ec) = part.output(row) {
+                    winners[ec as usize].get_or_insert(Winner::Ctor(CtorId(i as u32), row));
+                }
+            }
+        }
+        for (ec, targets) in table.refinements.adj.iter().enumerate() {
+            if let Some(&target) = targets.first() {
+                winners[ec].get_or_insert(Winner::RefinedTo(target));
+            }
+        }
+    }
+    let mut states = vec![Visit::New; costs.len()];
+    let mut memo = vec![None; costs.len()];
+    let mut touched = Vec::new();
+    Ok(map_roots(roots, |id| {
+        if id as usize >= costs.len() {
+            return Err(Error::Unextractable { id });
+        }
+        let root = table_ops::find(table, id);
+        let result = build_extracted(
+            table,
+            root,
+            &costs,
+            &winners,
+            max_nodes,
+            &mut states,
+            &mut memo,
+            &mut touched,
+        );
+        for ec in touched.drain(..) {
+            states[ec as usize] = Visit::New;
+            memo[ec as usize] = None;
+        }
+        result
+    }))
+}
 
+fn map_roots<T>(
+    roots: &[u32],
+    extract: impl FnMut(u32) -> Result<T, Error>,
+) -> Vec<Result<T, Error>> {
+    roots.iter().copied().map(extract).collect()
+}
+
+fn compute_costs(table: &Table) -> Vec<u32> {
     let mut costs = vec![u32::MAX; table.uf.len()];
 
     // Pre-classify each constructor partition so the SIMD SSSP loop does zero per-round work.
@@ -270,14 +310,7 @@ fn compute_costs_and_winners(table: &mut Table, roots: &[u32]) -> Result<CostsAn
         }
     }
 
-    for &rc in &canon_roots {
-        if costs.get(rc as usize).copied().unwrap_or(u32::MAX) == u32::MAX {
-            return Err(Error::Unextractable { id: rc });
-        }
-    }
-
-    let winners = select_winners(table, &costs);
-    Ok((canon_roots, costs, winners))
+    costs
 }
 
 fn relax_partition_simd(
@@ -509,90 +542,181 @@ fn arg_cost_plain(table: &Table, ty: Type, val: u32, costs: &[u32]) -> Option<u3
     }
 }
 
-fn build_extracted(
-    table: &Table,
-    ec: u32,
-    costs: &[u32],
-    winners: &[Option<Winner>],
-    visiting: &mut HashSet<u32>,
-    budget: &mut usize,
-) -> Result<Option<ExtractedTerm>, Error> {
-    if *budget == 0 {
-        return Ok(None);
-    }
-    *budget -= 1;
-    if !visiting.insert(ec) {
-        return Err(Error::Unextractable { id: ec });
-    }
-    let winner = winners[ec as usize].ok_or(Error::Unextractable { id: ec })?;
-    let res = match winner {
-        Winner::RefinedTo(target) => {
-            build_extracted(table, target, costs, winners, visiting, budget)?
-        }
-        Winner::Ctor(ctor, row) => {
-            let part = &table.partitions[ctor.0 as usize];
-            let mut children = Vec::with_capacity(part.n_keys());
-            let mut complete = true;
-            for (c_idx, &ty) in part.schema().key_types.iter().enumerate() {
-                let val = part.key(row, c_idx);
-                if let Some(arg) =
-                    build_extracted_arg(table, ty, val, costs, winners, visiting, budget)?
-                {
-                    children.push(arg);
-                } else {
-                    complete = false;
-                    break;
-                }
-            }
-            complete.then_some(ExtractedTerm {
-                ctor,
-                row,
-                eclass: ec,
-                cost: costs[ec as usize],
-                children,
-            })
-        }
-    };
-    visiting.remove(&ec);
-    Ok(res)
+#[derive(Clone, Copy, Default)]
+struct Cursor {
+    column: usize,
+    item: usize,
 }
 
-fn build_extracted_arg(
-    table: &Table,
-    ty: Type,
-    val: u32,
-    costs: &[u32],
-    winners: &[Option<Winner>],
-    visiting: &mut HashSet<u32>,
-    budget: &mut usize,
-) -> Result<Option<ExtractedArg>, Error> {
-    match ty {
-        Type::Node => Ok(
-            build_extracted(table, val, costs, winners, visiting, budget)?
-                .map(|t| ExtractedArg::Term(Box::new(t))),
-        ),
-        Type::NodeList => {
-            let elems = table.resolve_node_list(val).unwrap_or(&[]);
-            let mut out = Vec::with_capacity(elems.len());
-            for &e in elems {
-                let Some(t) = build_extracted(table, e, costs, winners, visiting, budget)? else {
-                    return Ok(None);
-                };
-                out.push(t);
+#[derive(Clone, Copy)]
+enum Visit {
+    New,
+    Active { parent: u32, cursor: Cursor },
+    Built,
+}
+
+// Parent links and cursors bound scratch space by classes, even for long
+// lists of repeated children. Finishing a class publishes its shared handle.
+fn walk_selected<T>(
+    root: u32,
+    limit: usize,
+    states: &mut [Visit],
+    memo: &mut [Option<T>],
+    mut next_child: impl FnMut(u32, &mut Cursor) -> Result<Option<u32>, Error>,
+    mut finish: impl FnMut(u32, &[Option<T>]) -> Result<T, Error>,
+) -> Result<usize, Error> {
+    let mut count = 0;
+    let mut parent = root;
+    let mut ec = root;
+    loop {
+        let state = &mut states[ec as usize];
+        if matches!(state, Visit::New) {
+            if count == limit {
+                return Err(Error::ExtractionBudget { limit });
             }
-            Ok(Some(ExtractedArg::List(out)))
+            *state = Visit::Active {
+                parent,
+                cursor: Cursor::default(),
+            };
+            count += 1;
         }
-        Type::NodeOption => match table.resolve_node_option(val).flatten() {
-            Some(e) => Ok(build_extracted(table, e, costs, winners, visiting, budget)?
-                .map(|t| ExtractedArg::NodeOption(Some(Box::new(t))))),
-            None => Ok(Some(ExtractedArg::NodeOption(None))),
-        },
-        Type::ScalarOption => Ok(Some(ExtractedArg::ScalarOption(
-            table.resolve_scalar_option(val).flatten(),
-        ))),
-        _ => Ok(Some(ExtractedArg::Scalar(val))),
+        let Visit::Active {
+            parent: prev,
+            cursor,
+        } = state
+        else {
+            unreachable!()
+        };
+        if let Some(child) = next_child(ec, cursor)? {
+            match states[child as usize] {
+                Visit::Active { .. } => return Err(Error::ExtractionCycle { id: child }),
+                Visit::Built => continue,
+                Visit::New => {
+                    parent = ec;
+                    ec = child;
+                }
+            }
+        } else {
+            memo[ec as usize] = Some(finish(ec, memo)?);
+            let previous = *prev;
+            *state = Visit::Built;
+            if ec == root {
+                return Ok(count);
+            }
+            ec = previous;
+        }
     }
 }
+
+fn shared_child<T>(memo: &[Option<Arc<T>>], id: u32) -> Arc<T> {
+    Arc::clone(memo[id as usize].as_ref().unwrap())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_extracted(
+    table: &Table,
+    root: u32,
+    costs: &[u32],
+    winners: &[Option<Winner>],
+    limit: usize,
+    states: &mut [Visit],
+    memo: &mut [Option<Arc<ExtractedTerm>>],
+    touched: &mut Vec<u32>,
+) -> Result<ExtractedTerm, Error> {
+    let next_child = |ec: u32, cursor: &mut Cursor| {
+        if cursor.column == 0 && cursor.item == 0 {
+            touched.push(ec);
+        }
+        match winners[ec as usize].ok_or(Error::Unextractable { id: ec })? {
+            Winner::RefinedTo(target) if cursor.column == 0 => {
+                cursor.column = 1;
+                return Ok(Some(target));
+            }
+            Winner::RefinedTo(_) => {}
+            Winner::Ctor(ctor, row) => {
+                let part = &table.partitions[ctor.0 as usize];
+                while cursor.column < part.n_keys() {
+                    let i = cursor.column;
+                    let key = part.key(row, i);
+                    let child = match part.schema().key_types[i] {
+                        Type::Node => Some(key),
+                        Type::NodeList => {
+                            let list = table
+                                .resolve_node_list(key)
+                                .ok_or(Error::Unextractable { id: ec })?;
+                            if let Some(&v) = list.get(cursor.item) {
+                                cursor.item += 1;
+                                return Ok(Some(v));
+                            }
+                            cursor.item = 0;
+                            None
+                        }
+                        Type::NodeOption => table.resolve_node_option(key).flatten(),
+                        _ => None,
+                    };
+                    cursor.column += 1;
+                    if child.is_some() {
+                        return Ok(child);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    };
+    let finish = |ec: u32, memo: &[Option<Arc<ExtractedTerm>>]| {
+        if costs[ec as usize] == u32::MAX {
+            return Err(Error::Unextractable { id: ec });
+        }
+        let child = |id: u32| shared_child(memo, id);
+        let node = match winners[ec as usize].unwrap() {
+            Winner::RefinedTo(target) => child(target),
+            Winner::Ctor(ctor, row) => {
+                let part = &table.partitions[ctor.0 as usize];
+                let children = part
+                    .schema()
+                    .key_types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| {
+                        let key = part.key(row, i);
+                        match ty {
+                            Type::Node => ExtractedArg::Term(child(key)),
+                            Type::NodeList => ExtractedArg::List(
+                                table
+                                    .resolve_node_list(key)
+                                    .unwrap()
+                                    .iter()
+                                    .copied()
+                                    .map(child)
+                                    .collect(),
+                            ),
+                            Type::NodeOption => ExtractedArg::NodeOption(
+                                table.resolve_node_option(key).flatten().map(child),
+                            ),
+                            Type::ScalarOption => ExtractedArg::ScalarOption(
+                                table.resolve_scalar_option(key).flatten(),
+                            ),
+                            _ => ExtractedArg::Scalar(key),
+                        }
+                    })
+                    .collect();
+                Arc::new(ExtractedTerm {
+                    ctor,
+                    row,
+                    eclass: ec,
+                    cost: costs[ec as usize],
+                    children,
+                })
+            }
+        };
+        Ok(node)
+    };
+    walk_selected(root, limit, states, memo, next_child, finish)?;
+    Ok(Arc::unwrap_or_clone(memo[root as usize].take().unwrap()))
+}
+
+#[cfg(kani)]
+mod proofs;
 
 mod sssp_simd {
     use fearless_simd::{Simd, prelude::*};

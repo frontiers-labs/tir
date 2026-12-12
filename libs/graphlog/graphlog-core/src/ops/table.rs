@@ -32,6 +32,34 @@ pub fn union_batch(table: &mut Table, lhs: &[u32], rhs: &[u32]) -> bool {
     table.uf.union_batch(lhs, rhs)
 }
 
+#[derive(Default)]
+pub(crate) struct KeyScratch {
+    stack: [u32; 8],
+    heap: Vec<u32>,
+}
+
+impl KeyScratch {
+    pub(crate) fn canonical<'a>(
+        &'a mut self,
+        keys: &'a [u32],
+        pair: Option<(usize, usize)>,
+    ) -> &'a [u32] {
+        let Some((a, b)) = pair else { return keys };
+        if keys[a] <= keys[b] {
+            return keys;
+        }
+        let buf = if keys.len() <= self.stack.len() {
+            &mut self.stack[..keys.len()]
+        } else {
+            self.heap.resize(keys.len(), 0);
+            &mut self.heap[..]
+        };
+        buf.copy_from_slice(keys);
+        buf.swap(a, b);
+        buf
+    }
+}
+
 /// Point lookup in `table`'s `ctor` partition by `HashCons::Key` columns.
 #[inline]
 pub fn lookup(table: &Table, ctor: CtorId, keys: &[u32]) -> Result<Option<RowId>, Error> {
@@ -48,14 +76,8 @@ pub fn lookup(table: &Table, ctor: CtorId, keys: &[u32]) -> Result<Option<RowId>
             .filter(|&r| r != TOMBSTONE)
             .map(RowId));
     }
-    if let Some((a, b)) = part.schema.commutative
-        && keys[a] > keys[b]
-    {
-        let mut canon = keys.to_vec();
-        canon.swap(a, b);
-        let hash = tir_adt::simd::hash_row(&canon);
-        return Ok(part.hash_index.find(hash, &canon, &part.key_cols));
-    }
+    let mut scratch = KeyScratch::default();
+    let keys = scratch.canonical(keys, part.schema.commutative);
     let hash = tir_adt::simd::hash_row(keys);
     Ok(part.hash_index.find(hash, keys, &part.key_cols))
 }
@@ -1160,25 +1182,8 @@ fn insert_into_partition(
         part.fallback_to_hash_index();
     }
 
-    // Canonicalize commutative key pair on insert (`key[a] <= key[b]`).
-    let mut swapped_stack = [0u32; 8];
-    let mut swapped_heap = Vec::new();
-    let canon_keys: &[u32] = if let Some((a, b)) = part.schema.commutative
-        && keys[a] > keys[b]
-    {
-        if keys.len() <= 8 {
-            swapped_stack[..keys.len()].copy_from_slice(keys);
-            swapped_stack.swap(a, b);
-            &swapped_stack[..keys.len()]
-        } else {
-            swapped_heap.extend_from_slice(keys);
-            swapped_heap.swap(a, b);
-            &swapped_heap
-        }
-    } else {
-        keys
-    };
-
+    let mut scratch = KeyScratch::default();
+    let canon_keys = scratch.canonical(keys, part.schema.commutative);
     let hash = tir_adt::simd::hash_row(canon_keys);
     match part
         .hash_index

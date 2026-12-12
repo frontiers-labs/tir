@@ -3,6 +3,10 @@ name = "graphlog-lang"
 version = "0.1.0"
 edition = "2024"
 
+[package.metadata.kani.flags]
+jobs = "2"
+output-format = "terse"
+
 [dependencies]
 chumsky.workspace = true
 graphlog-core.workspace = true

@@ -1,8 +1,9 @@
 use std::{
-    String, Nat, Int, Bool, List, Option, Bits, State, Any, Pass,
+    String, Nat, Int, Bool, List, Option, Bits, State, Any, Pass, Rule,
     bits, mem, map, append, saturate, extract,
 };
-use std::target::{Rust, Lean, rust, lean};
+use std::target::{Rust, Lean, rust, lean, Target};
+use std::graph::constructor;
 
 // ── 1. Traits (Rocq Type Classes, Rust `trait`/`impl`) ──────────────────────
 
@@ -13,12 +14,6 @@ pub trait HashCons {
     type Key: Set;
     fn key(self) -> Self::Key;
     fn merge(old: Self, _new: Self) -> Self { old }
-}
-
-// Target backend for code/proof extraction (replaces CDSL `extract rust/lean`).
-pub trait Target {
-    type TypeDecl: Set;
-    type Expr: Set;
 }
 
 // Maps a type's definition (`emit_def`) and value instantiations (`emit_inst`) to `T`.
@@ -100,7 +95,7 @@ impl HashCons for OpNode {
     fn key(self) -> Self::Key { (self.op, self.operands, self.results) }
 }
 
-// SSA value of IR type `t` (Rocq Sortclass coercion: `x: Integer<w>` is `Operand<Integer<w>>`).
+// SSA value of IR type `t`.
 // `depth` is de Bruijn depth into enclosing regions so open regions hash-cons.
 pub enum Operand<t: Type> {
     Result { op: OpNode, index: Nat },
@@ -122,7 +117,7 @@ pub enum DynExpr {
 
 // ── 4. Operation Schema & Ops (No Attributes: Typed Operands Only) ──────────
 
-// Tarski universe for operand/metadata types (Rocq coercion `Ir : Type >-> ExprTy`).
+// Tarski universe for operand and metadata types.
 pub enum ExprTy {
     Ir(Type),
     Int,
@@ -160,8 +155,8 @@ pub enum Interface {
 pub fn result_sem(outs: List<Type>) -> Set {
     match outs {
         List::Nil => (),
-        List::Cons(t, List::Nil) => sem(t),
-        List::Cons(t, rest) => (sem(t), result_sem(rest)),
+        List::Cons(t, List::Nil) => sem(ExprTy::Ir(t)),
+        List::Cons(t, rest) => (sem(ExprTy::Ir(t)), result_sem(rest)),
     }
 }
 
@@ -172,7 +167,7 @@ pub fn sem_fn(ins: List<Port>, ret: Set) -> Set {
     }
 }
 
-// Dependent record (Rocq telescope); Funclass coercion lets `op(..)` build an `OpNode`.
+// Each implementation must match the semantic types of its ports and results.
 pub type Operation {
     name: String,
     operands: List<Port>,
@@ -185,9 +180,9 @@ pub let op = Operation {
     name: "", operands: [], results: [], interfaces: [], exec: Option::None,
 };
 pub let port = |name: String, ty: ExprTy| Port { name, ty };
-pub let ports = |name: String, ts: List<Type>| map(|t| Port { name, ty: t }, ts);
+pub let ports = |name: String, ts: List<Type>| map(|t| Port { name, ty: ExprTy::Ir(t) }, ts);
 
-pub let constant<w: Nat> = Operation {
+pub let constant_op<w: Nat> = Operation {
     name: "builtin.constant",
     operands: [port("value", ExprTy::Int)],
     results: [Integer<w>],
@@ -197,11 +192,11 @@ pub let constant<w: Nat> = Operation {
 };
 
 // `nsw` is an `Option<Bool>` operand: load-bearing and part of hash-consing.
-pub let addi<w: Nat> = Operation {
+pub let addi_op<w: Nat> = Operation {
     name: "builtin.addi",
     operands: [
-        port("lhs", Integer<w>),
-        port("rhs", Integer<w>),
+        port("lhs", ExprTy::Ir(Integer<w>)),
+        port("rhs", ExprTy::Ir(Integer<w>)),
         port("nsw", ExprTy::Option(ExprTy::Bool)),
     ],
     results: [Integer<w>],
@@ -210,27 +205,27 @@ pub let addi<w: Nat> = Operation {
     ..op
 };
 
-pub let muli<w: Nat> = Operation {
+pub let muli_op<w: Nat> = Operation {
     name: "builtin.muli",
-    operands: [port("lhs", Integer<w>), port("rhs", Integer<w>)],
+    operands: [port("lhs", ExprTy::Ir(Integer<w>)), port("rhs", ExprTy::Ir(Integer<w>))],
     results: [Integer<w>],
     interfaces: [Interface::Commutative, Interface::Speculatable, Interface::OpCost(4)],
     exec: Option::Some(|lhs, rhs| bits::mul_wrapping(lhs, rhs)),
     ..op
 };
 
-pub let load<t: Type> = Operation {
+pub let load_op<t: Type> = Operation {
     name: "ptr.load",
-    operands: [port("ptr", Ptr), port("state", Memory)],
+    operands: [port("ptr", ExprTy::Ir(Ptr)), port("state", ExprTy::Ir(Memory))],
     results: [t, Memory],
     interfaces: [Interface::MemoryRead, Interface::ResourceEffects],
     exec: Option::Some(|ptr, state| (mem::load(ptr, state), state)),
     ..op
 };
 
-pub let store<t: Type> = Operation {
+pub let store_op<t: Type> = Operation {
     name: "ptr.store",
-    operands: [port("value", t), port("ptr", Ptr), port("state", Memory)],
+    operands: [port("value", ExprTy::Ir(t)), port("ptr", ExprTy::Ir(Ptr)), port("state", ExprTy::Ir(Memory))],
     results: [Memory],
     interfaces: [Interface::MemoryWrite, Interface::ResourceEffects],
     exec: Option::Some(|value, ptr, state| mem::store(value, ptr, state)),
@@ -238,54 +233,124 @@ pub let store<t: Type> = Operation {
 };
 
 // `cases: List<Int>` and `arms: List<Region>` are typed operands; no separate attr/region lists.
-pub let switch<w: Nat, ts: List<Type>, us: List<Type>> = Operation {
+pub let switch_op<w: Nat, ts: List<Type>, us: List<Type>> = Operation {
     name: "scf.switch",
     operands: append(
-        [port("pred", Integer<w>), port("cases", ExprTy::List(ExprTy::Int))],
+        [port("pred", ExprTy::Ir(Integer<w>)), port("cases", ExprTy::List(ExprTy::Int))],
         append(ports("in", ts), [port("arms", ExprTy::List(ExprTy::Region))]),
     ),
     results: us,
     interfaces: [Interface::ExitScope, Interface::Gamma],
+    exec: Option::None,
     ..op
 };
 
-// ── 5. Rules & EqSat Pass (HOAS `Forall`, Monadic `Pass` Schedule) ──────────
-
-pub let defined<t: Type>(x: t): Prop;
-
-pub enum Rewrite {
-    Forall<A: Set>(A -> Rewrite),
-    Uncond<t: Type>(lhs: t, rhs: t),
-    Cond<t: Type>(guard: Prop, lhs: t, rhs: t),
-    Infer<t: Type>(pattern: t, fact: Prop),
-    Fold(op: Operation),
+pub fn input(e: ExprTy) -> Set {
+    match e {
+        ExprTy::Ir(t) => Operand<t>,
+        ExprTy::Int => Int,
+        ExprTy::Bool => Bool,
+        ExprTy::String => String,
+        ExprTy::Type => Type,
+        ExprTy::Region => Region,
+        ExprTy::Option(t) => Option<input(t)>,
+        ExprTy::List(t) => List<input(t)>,
+    }
 }
 
-pub let rule1<w: Nat> = |x: Integer<w>, nsw: Option<Bool>| {
-    Rewrite::Uncond(addi(x, constant(0), nsw), x)
-};
+pub fn output(ts: List<Type>) -> Set {
+    match ts {
+        List::Nil => OpNode,
+        List::Cons(t, List::Nil) => Operand<t>,
+        List::Cons(t, rest) => (Operand<t>, output(rest)),
+    }
+}
 
-pub let const_defined<w: Nat> = |k: Int| Rewrite::Infer(constant<w>(k), defined(constant<w>(k)));
+pub fn signature(ins: List<Port>, ret: Set) -> Set {
+    match ins {
+        List::Nil => ret,
+        List::Cons(p, rest) => input(p.ty) -> signature(rest, ret),
+    }
+}
 
-pub let mul_zero<w: Nat> = |x: Integer<w>| {
-    Rewrite::Cond(defined(x), muli(x, constant(0)), constant(0))
-};
+pub fn callable(o: Operation) -> Set {
+    signature(o.operands, output(o.results))
+}
 
-pub let store_load<t: Type> = |v: t, p: Ptr, m: Memory| {
-    Rewrite::Uncond(load<t>(p, store(v, p, m)).0, v)
-};
+pub let constant<w: Nat>: callable(constant_op<w>);
+pub let addi<w: Nat>: callable(addi_op<w>);
+pub let muli<w: Nat>: callable(muli_op<w>);
+pub let load<t: Type>: callable(load_op<t>);
+pub let store<t: Type>: callable(store_op<t>);
+pub let switch<w: Nat, ts: List<Type>, us: List<Type>>: callable(switch_op<w, ts, us>);
 
-pub let switch_id<w: Nat, t: Type> = |p: Integer<w>, cs: List<Int>, x: t| {
-    let id = Region::Nodes {
-        ports: [t],
-        results: [DynExpr::Val { ty: t, val: Operand::RegionPort { depth: 0, index: 0 } }],
+pub fn cost(flags: List<Interface>) -> Nat {
+    match flags {
+        List::Nil => 1,
+        List::Cons(Interface::OpCost(n), _) => n,
+        List::Cons(_, tail) => cost(tail),
+    }
+}
+
+pub fn symmetric(flags: List<Interface>) -> Bool {
+    match flags {
+        List::Nil => false,
+        List::Cons(Interface::Commutative, _) => true,
+        List::Cons(_, tail) => symmetric(tail),
+    }
+}
+
+pub fn properties(o: Operation) -> (String, Nat, Bool, Bool) {
+    let executable = match o.exec {
+        Option::None => false,
+        Option::Some(_) => true,
     };
-    Rewrite::Uncond(switch<w, [t], [t]>(p, cs, x, [id, id]), x)
-};
+    (o.name, cost(o.interfaces), symmetric(o.interfaces), executable)
+}
 
-pub let fold_addi<w: Nat> = Rewrite::Fold(addi<w>);
+pub let constant_node<w: Nat> = constructor(constant<w>, properties(constant_op<w>));
+pub let addi_node<w: Nat> = constructor(addi<w>, properties(addi_op<w>));
+pub let muli_node<w: Nat> = constructor(muli<w>, properties(muli_op<w>));
+pub let load_node<t: Type> = constructor(load<t>, properties(load_op<t>));
+pub let store_node<t: Type> = constructor(store<t>, properties(store_op<t>));
+pub let switch_node<w: Nat, t: Type> = constructor(switch<w, [t], [t]>, properties(switch_op<w, [t], [t]>));
 
-// `Pass<T>` is a monadic egglog schedule (CDSL `executable`), run on `root`'s e-graph.
+// ── 5. Rules & EqSat Pass ──────────────────────────────────────────────────
+
+pub let defined<t: Type>(x: Operand<t>): Prop;
+
+pub let rule1 = Rule::Forall(|w: Nat| Rule::Forall(|x: Operand<Integer<w>>|
+    Rule::Forall(|nsw: Option<Bool>| Rule::Uncond(addi(x, constant(0), nsw), x))
+));
+
+pub let const_defined = Rule::Forall(|w: Nat| Rule::Forall(|k: Int|
+    Rule::Infer(constant<w>(k), defined(constant<w>(k)))
+));
+
+pub let mul_zero = Rule::Forall(|w: Nat| Rule::Forall(|x: Operand<Integer<w>>|
+    Rule::Cond(defined(x), muli(x, constant(0)), constant<w>(0))
+));
+
+pub let store_load = Rule::Forall(|t: Type| Rule::Forall(|v: Operand<t>|
+    Rule::Forall(|p: Operand<Ptr>| Rule::Forall(|m: Operand<Memory>|
+        Rule::Uncond(load<t>(p, store(v, p, m)).0, v)
+    ))
+));
+
+pub let switch_id = Rule::Forall(|w: Nat| Rule::Forall(|t: Type|
+    Rule::Forall(|p: Operand<Integer<w>>| Rule::Forall(|cs: List<Int>| Rule::Forall(|x: Operand<t>| {
+        let id = Region::Nodes {
+            ports: [t],
+            results: [DynExpr::Val { ty: t, val: Operand::RegionPort { depth: 0, index: 0 } }],
+        };
+        Rule::Uncond(switch<w, [t], [t]>(p, cs, x, [id, id]), x)
+    })))
+));
+
+pub let fold_addi = Rule::Forall(|w: Nat| Rule::Fold(
+    addi<w>, constant<w>, addi_op<w>.exec, constant_op<w>.exec, bits::to_int<w>
+));
+
 pub fn run(root: OpNode) -> Pass<OpNode> {
     saturate([rule1, const_defined, mul_zero, store_load, switch_id, fold_addi]);
     extract(root)

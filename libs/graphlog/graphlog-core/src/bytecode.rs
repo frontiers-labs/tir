@@ -109,13 +109,96 @@ pub enum ScalarArithOp {
     NatToInt = 8,
     /// interned non-negative `Int` (`i64`) -> `Nat` (`u32`)
     IntToNat = 9,
+    /// Truncate or sign-extend an integer. Width is the first argument.
+    IntToBits = 10,
+    /// Convert a representable bit pattern to an integer. Width is the first argument.
+    BitsToInt = 11,
+    /// Wrapping addition. Width is the first argument.
+    BitsAdd = 12,
+    /// Wrapping subtraction. Width is the first argument.
+    BitsSub = 13,
+    /// Wrapping multiplication. Width is the first argument.
+    BitsMul = 14,
+    /// Bitwise and. Width is the first argument.
+    BitsAnd = 15,
+    /// Bitwise or. Width is the first argument.
+    BitsOr = 16,
+    /// Bitwise xor. Width is the first argument.
+    BitsXor = 17,
+    /// Logical shift left. Width is the first argument.
+    BitsShl = 18,
 }
 
 impl ScalarArithOp {
+    /// Number of operands, including the width of bit-vector operations.
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Neg | Self::NatToInt | Self::IntToNat => 1,
+            Self::BitsAdd
+            | Self::BitsSub
+            | Self::BitsMul
+            | Self::BitsAnd
+            | Self::BitsOr
+            | Self::BitsXor
+            | Self::BitsShl => 3,
+            _ => 2,
+        }
+    }
+
+    pub(crate) const fn is_bits(self) -> bool {
+        matches!(self, Self::IntToBits | Self::BitsToInt) || self.arity() == 3
+    }
+
+    /// Executes the bit-vector fragment representable by a VM integer literal.
+    /// Integers use their two's-complement bit patterns at the conversion boundary.
+    pub fn bit_word(
+        self,
+        args: &[u32],
+        int: impl Fn(u32) -> Option<i64>,
+        bits: impl Fn(u32) -> Option<(u64, u64)>,
+    ) -> Option<u64> {
+        let width = *args.first()?;
+        if !(1..=64).contains(&width) || !self.is_bits() || args.len() != self.arity() {
+            return None;
+        }
+        let read = |id| {
+            let (w, v) = bits(id)?;
+            (w == u64::from(width)).then_some(v)
+        };
+        let lhs = if self == Self::IntToBits {
+            int(args[1])? as u64
+        } else {
+            read(args[1])?
+        };
+        let rhs = if args.len() == 3 {
+            Some(read(args[2])?)
+        } else {
+            None
+        };
+        let value = match self {
+            Self::IntToBits | Self::BitsToInt => lhs,
+            Self::BitsAdd => lhs.wrapping_add(rhs?),
+            Self::BitsSub => lhs.wrapping_sub(rhs?),
+            Self::BitsMul => lhs.wrapping_mul(rhs?),
+            Self::BitsAnd => lhs & rhs?,
+            Self::BitsOr => lhs | rhs?,
+            Self::BitsXor => lhs ^ rhs?,
+            Self::BitsShl => {
+                if rhs? >= u64::from(width) {
+                    0
+                } else {
+                    lhs << rhs?
+                }
+            }
+            _ => return None,
+        };
+        Some(value & (u64::MAX >> (64 - width)))
+    }
+
     /// Decodes a byte tag into a [`ScalarArithOp`].
     #[inline]
     pub const fn from_u8(tag: u8) -> Option<Self> {
-        const TABLE: [ScalarArithOp; 10] = [
+        const TABLE: [ScalarArithOp; 19] = [
             ScalarArithOp::Add,
             ScalarArithOp::Sub,
             ScalarArithOp::Mul,
@@ -126,6 +209,15 @@ impl ScalarArithOp {
             ScalarArithOp::Max,
             ScalarArithOp::NatToInt,
             ScalarArithOp::IntToNat,
+            ScalarArithOp::IntToBits,
+            ScalarArithOp::BitsToInt,
+            ScalarArithOp::BitsAdd,
+            ScalarArithOp::BitsSub,
+            ScalarArithOp::BitsMul,
+            ScalarArithOp::BitsAnd,
+            ScalarArithOp::BitsOr,
+            ScalarArithOp::BitsXor,
+            ScalarArithOp::BitsShl,
         ];
         if (tag as usize) < TABLE.len() {
             Some(TABLE[tag as usize])
@@ -1343,15 +1435,7 @@ impl Program {
             }
             VmAction::Guard(g) => self.validate_guard(td, g, n_regs),
             VmAction::ScalarArith { op, args, bind, .. } => {
-                let expected = if matches!(
-                    op,
-                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat
-                ) {
-                    1
-                } else {
-                    2
-                };
-                if args.len() != expected {
+                if args.len() != op.arity() {
                     return Err(Error::InvalidBytecode(
                         "ScalarArith operand arity mismatch".into(),
                     ));
@@ -2863,16 +2947,54 @@ fn decode_const(r: &mut Reader<'_>) -> Result<ConstVal, Error> {
     decode_const_opt(r).ok_or_else(|| Error::InvalidBytecode("invalid ConstVal tag".into()))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Cell {
+    Reg(u32),
+    Const(ConstVal),
+}
+
+impl Cell {
+    fn encode(self, w: &mut Writer) {
+        match self {
+            Self::Reg(r) => {
+                w.u8(0);
+                w.u32(r);
+            }
+            Self::Const(cv) => {
+                w.u8(1);
+                encode_const(w, cv);
+            }
+        }
+    }
+
+    fn decode(tag: u8, r: &mut Reader<'_>) -> Result<Self, Error> {
+        match tag {
+            0 => Ok(Self::Reg(r.u32()?)),
+            1 => Ok(Self::Const(decode_const(r)?)),
+            _ => Err(Error::InvalidBytecode("invalid cell tag".into())),
+        }
+    }
+
+    pub(crate) fn resolve(
+        self,
+        regs: &[u32],
+        constant: impl FnOnce(ConstVal) -> u32,
+    ) -> Result<u32, Error> {
+        match self {
+            Self::Reg(r) => regs
+                .get(r as usize)
+                .copied()
+                .ok_or(Error::InvalidRegister(r)),
+            Self::Const(ConstVal::Raw(v)) => Ok(v),
+            Self::Const(cv) => Ok(constant(cv)),
+        }
+    }
+}
+
 fn encode_term(w: &mut Writer, term: &VmTerm) {
     match term {
-        VmTerm::Reg(r) => {
-            w.u8(0);
-            w.u32(*r);
-        }
-        VmTerm::Const(cv) => {
-            w.u8(1);
-            encode_const(w, *cv);
-        }
+        VmTerm::Reg(r) => Cell::Reg(*r).encode(w),
+        VmTerm::Const(cv) => Cell::Const(*cv).encode(w),
         VmTerm::NodeList(items) => {
             w.u8(2);
             w.u32(items.len() as u32);
@@ -2912,8 +3034,10 @@ fn decode_term_depth(r: &mut Reader<'_>, depth: usize) -> Result<VmTerm, Error> 
         return Err(Error::InvalidBytecode("term nesting depth exceeded".into()));
     }
     match r.u8()? {
-        0 => Ok(VmTerm::Reg(r.u32()?)),
-        1 => Ok(VmTerm::Const(decode_const(r)?)),
+        tag @ (0 | 1) => Ok(match Cell::decode(tag, r)? {
+            Cell::Reg(r) => VmTerm::Reg(r),
+            Cell::Const(cv) => VmTerm::Const(cv),
+        }),
         2 => {
             let n = r.vec_len(1)?;
             let mut items = Vec::with_capacity(n);
@@ -4125,3 +4249,6 @@ fn decode_schedule_depth(r: &mut Reader<'_>, depth: usize) -> Result<ScheduleOp,
         ))),
     }
 }
+
+#[cfg(kani)]
+mod proofs;

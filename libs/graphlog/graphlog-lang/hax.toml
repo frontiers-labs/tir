@@ -1,6 +1,7 @@
 [scenario.rule-rewrites]
 backend = "lean"
 include = [
+    "graphlog_lang::lower::key_source",
     "graphlog_lang::optimize::merge_fd_outputs",
     "graphlog_lang::optimize::reuse_insert",
     "graphlog_lang::optimize::consts_known_distinct",

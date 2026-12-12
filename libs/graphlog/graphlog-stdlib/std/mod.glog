@@ -45,8 +45,19 @@ pub enum Merge {
 
 pub let merge_policy<F: Type_1>(f: F, policy: Merge): Pass<()>;
 pub let alloc_seq<F: Type_1>(f: F, seq: Nat): Pass<()>;
-pub let saturate<R: Type_1>(rules: List<R>): Pass<()>;
-pub let run_once<R: Type_1>(rules: List<R>): Pass<()>;
+pub enum Rule {
+    Forall<A: Set>(A -> Rule),
+    Uncond<A: Set>(lhs: A, rhs: A),
+    Cond<A: Set>(guard: Prop, lhs: A, rhs: A),
+    Infer<A: Set>(pattern: A, fact: Prop),
+    InferCond(cond: Prop, fact: Prop),
+    Fold<F: Set, A: Set, B: Set, E: Set, R: Set>(
+        f: F, literal: B -> A, eval: Option<E>, decode: Option<B -> R>, encode: R -> B
+    ),
+}
+
+pub let saturate(rules: List<Rule>): Pass<()>;
+pub let run_once(rules: List<Rule>): Pass<()>;
 pub let on_table<T: Set>(name: String, body: Pass<T>): Pass<T>;
 pub let repeat<T: Set>(count: Nat, body: Pass<T>): Pass<T>;
 pub let extract<T: Set>(root: T): Pass<T>;
@@ -147,6 +158,7 @@ pub mod ops {
 pub mod bits {
     use std::{Nat, Int, Bits};
     pub let from_int<w: Nat>(v: Int): Bits<w>;
+    pub let to_int<w: Nat>(v: Bits<w>): Int;
     pub let add_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
     pub let sub_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
     pub let mul_wrapping<w: Nat>(a: Bits<w>, b: Bits<w>): Bits<w>;
@@ -201,11 +213,9 @@ pub mod sem {
         fn sort_desc() -> SortDesc { SortDesc::Array(SortDesc::BitVec(64), SortDesc::BitVec(8)) }
     }
 
-    // Deterministic tagged symbolic constant of sort `T`.
-    pub type Sym<T: Set>;
-
     // Hash-consed semantic / SMT expression of sort `T` stored in `Table`.
     pub type Expr<T: Set>;
+    pub let Sym<T: Set> = Expr<T>;
 
     // Alive2-style pair separating value semantics from definedness (non-poison).
     pub type Defined<T: Set> {
@@ -402,7 +412,10 @@ pub mod smt {
 
 // Vectorized graph and sweep-line schedule operators.
 pub mod graph {
-    use std::{Nat, Option, Pass};
+    use std::{Nat, Option, Pass, String, Bool};
+
+    pub type Schema;
+    pub let constructor<F: Type_1>(f: F, properties: (String, Nat, Bool, Bool)): Schema;
 
     pub enum PointMatch {
         StrictInside,

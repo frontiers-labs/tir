@@ -141,7 +141,7 @@ impl CheckedProgram {
                 core::Decl::Def(n, _, _) => {
                     out.push_str(&format!("def {}\n", self.signature.interner.resolve(*n)));
                 }
-                core::Decl::Axiom(n, _) => {
+                core::Decl::Axiom(n, _, _) => {
                     out.push_str(&format!("axiom {}\n", self.signature.interner.resolve(*n)));
                 }
             }

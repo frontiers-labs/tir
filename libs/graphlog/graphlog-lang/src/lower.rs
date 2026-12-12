@@ -11,7 +11,7 @@ use graphlog_core::{
 };
 
 use crate::check::Signature;
-use crate::core::{Decl, Lit, Neutral, Sym, Term, Value};
+use crate::core::{Decl, Lit, Neutral, Sym, Term, Value, env_extend, peel_app};
 use crate::error::Error;
 use crate::nbe;
 
@@ -392,6 +392,23 @@ fn schedule_reg(term: &Term, args: &HashMap<Sym, u32>, what: &str) -> Result<u32
     Err(Error(format!("{what} requires a pass entry parameter")))
 }
 
+// A checked call has its indices first. The table stores them last, outside
+// the range of commutative operand permutations. Both sides use this layout.
+fn key_source(arity: usize, indices: usize, column: usize) -> usize {
+    let payload = arity - indices;
+    if column < payload {
+        indices + column
+    } else {
+        column - payload
+    }
+}
+
+fn ordered_keys<T: Copy>(args: &[T], indices: usize) -> Vec<T> {
+    (0..args.len())
+        .map(|i| args[key_source(args.len(), indices, i)])
+        .collect()
+}
+
 struct LowerCtx<'a> {
     sig: &'a Signature,
     ints: Vec<i64>,
@@ -403,31 +420,21 @@ struct LowerCtx<'a> {
     ctors: Vec<CtorDecl>,
     tables: Vec<TableConfig>,
     ctor_by_name: HashMap<String, CtorId>,
-    // Maps Graphlog `let addi` symbol -> (CtorId, Option<ExternId>, op_name)
-    op_by_sym: HashMap<Sym, OpEntry>,
     // Maps bodyless Prop relation or scalar function symbol -> CtorId
     rel_by_sym: HashMap<Sym, CtorId>,
+    index_count: HashMap<CtorId, usize>,
     // Maps bodyless scalar-returning function symbol -> (CtorId, out_type)
     func_by_sym: HashMap<Sym, (CtorId, Type)>,
     // Maps enum variant `(enum_sym, ctor_sym)` -> CtorId
     enum_ctor_map: HashMap<(Sym, Sym), CtorId>,
+    record_ctors: HashMap<Sym, CtorId>,
     // Maps tuple projection index `idx` -> `tuple::proj_{idx}` CtorId
     proj_ctor_map: HashMap<u32, CtorId>,
     externs: Vec<ExternDecl>,
-    constant_ctor: Option<CtorId>,
     rulesets: Vec<RawRuleset>,
     smt_schema: SmtSchema,
     sem_ctor_map: HashMap<(SmtOpKind, Option<Type>), CtorId>,
     has_node_keyed_sym: bool,
-}
-
-#[derive(Clone)]
-struct OpEntry {
-    ctor: CtorId,
-    exec: Option<ExternId>,
-    n_keys: usize,
-    n_results: usize,
-    key_types: Vec<Type>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -443,13 +450,13 @@ impl<'a> LowerCtx<'a> {
             ctors: Vec::new(),
             tables: Vec::new(),
             ctor_by_name: HashMap::new(),
-            op_by_sym: HashMap::new(),
             rel_by_sym: HashMap::new(),
+            index_count: HashMap::new(),
             func_by_sym: HashMap::new(),
             enum_ctor_map: HashMap::new(),
+            record_ctors: HashMap::new(),
             proj_ctor_map: HashMap::new(),
             externs: Vec::new(),
-            constant_ctor: None,
             rulesets: Vec::new(),
             smt_schema: SmtSchema::new(),
             sem_ctor_map: HashMap::new(),
@@ -489,33 +496,15 @@ impl<'a> LowerCtx<'a> {
         ConstVal::ExternSlot(slot)
     }
 
-    fn is_unit_enum(&self, sym: Sym) -> bool {
-        self.sig.inds.get(&sym).is_some_and(|ind| {
-            !ind.ictors.is_empty() && ind.ictors.iter().all(|c| c.cparams.is_empty())
-        })
-    }
-
     fn unit_enum_index(&self, enum_sym: Sym, ctor_sym: Sym) -> Option<u32> {
         let ind = self.sig.inds.get(&enum_sym)?;
-        if ind.ictors.is_empty() || !ind.ictors.iter().all(|c| c.cparams.is_empty()) {
+        if !self.sig.is_unit_enum(enum_sym) {
             return None;
         }
         ind.ictors
             .iter()
             .position(|c| c.cname == ctor_sym)
             .map(|i| i as u32)
-    }
-
-    fn has_emit_rust(&self, sym: Sym) -> bool {
-        self.sig.impls.iter().any(|imp| {
-            let tname = self.sig.interner.resolve(imp.trait_name);
-            let is_emit = tname == "Emit" || tname.ends_with("::Emit");
-            let is_rust = imp.trait_args.first().is_some_and(|arg| {
-                matches!(arg, Term::Ind(s, _) if self.sig.interner.resolve(*s) == "std::target::Rust")
-            });
-            let matches_target = matches!(&imp.target, Term::Ind(s, _) if *s == sym);
-            is_emit && is_rust && matches_target
-        })
     }
 
     fn add_ctor(&mut self, decl: CtorDecl) -> CtorId {
@@ -528,419 +517,118 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
-    fn collect_schema(&mut self) {
-        let op_rec_sym = self.sig.sym_operation;
+    fn collect_schema(&mut self) -> Result<(), Error> {
         for d in &self.sig.decl_order {
-            match d {
-                Decl::Def(sym, _, _) => {
-                    if let Some(op_sym) = op_rec_sym
-                        && self.def_returns_record(*sym, op_sym)
-                    {
-                        self.register_operation(*sym);
-                    }
-                }
-                Decl::Axiom(sym, ty) => {
-                    let name = self.sig.interner.resolve(*sym);
-                    if !name.starts_with("std::") {
-                        if self.is_prop_axiom(ty) {
-                            self.register_relation(*sym, ty);
-                        } else if let Some(out_ty) = self.scalar_func_ret_type(ty) {
-                            self.register_scalar_func(*sym, ty, out_ty);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn def_returns_record(&self, sym: Sym, target_rec: Sym) -> bool {
-        let Some(mut ty) = self.sig.types.get(&sym).cloned() else {
-            return false;
-        };
-        let mut lvl = 0u32;
-        while let Value::Pi(x, _, cod) = ty.as_ref() {
-            let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
-            let Ok(next) = nbe::apply_closure(&self.sig.values, &self.sig.interner, cod, var)
-            else {
-                return false;
+            let Decl::Axiom(sym, index_count, _) = d else {
+                continue;
             };
-            ty = next;
-            lvl += 1;
-        }
-        matches!(ty.as_ref(), Value::Ind(s, _) if *s == target_rec)
-    }
-
-    fn is_prop_axiom(&self, ty: &Term) -> bool {
-        let mut cur = ty;
-        while let Term::Pi(_, _, cod) = cur {
-            cur = cod;
-        }
-        matches!(cur, Term::Sort(crate::core::Sort::Prop))
-    }
-
-    fn scalar_func_ret_type(&self, ty: &Term) -> Option<Type> {
-        let mut cur = ty;
-        let mut has_pi = false;
-        while let Term::Pi(_, _, cod) = cur {
-            has_pi = true;
-            cur = cod;
-        }
-        if !has_pi {
-            return None;
-        }
-        match cur {
-            Term::Ind(s, _) => match self.sig.interner.resolve(*s) {
-                "std::Int" => Some(Type::Int),
-                "std::Nat" => Some(Type::Nat),
-                "std::Bool" => Some(Type::Bool),
-                "std::String" => Some(Type::String),
-                "std::Bits" => Some(Type::Bits),
-                "std::EClass" => Some(Type::Node),
-                name if !name.starts_with("std::")
-                    && (self.sig.opaque_types.contains_key(s)
-                        || self.is_unit_enum(*s)
-                        || (self.sig.records.contains_key(s)
-                            && !self.sig.hash_cons.contains_key(s)
-                            && self.has_emit_rust(*s))) =>
-                {
-                    Some(Type::Nat)
-                }
-                name if !name.starts_with("std::")
-                    && self.sig.inds.contains_key(s)
-                    && !self.is_unit_enum(*s) =>
-                {
-                    Some(Type::Node)
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn register_scalar_func(&mut self, sym: Sym, ty: &Term, out_ty: Type) {
-        let name = self.sig.interner.resolve(sym).to_owned();
-        let mut key_types = Vec::new();
-        let mut cur = ty;
-        while let Term::Pi(param_sym, dom, cod) = cur {
-            let is_ty_param = match dom.as_ref() {
-                Term::Sort(_) => true,
-                Term::Ind(s, _)
-                    if Some(*s) == self.sig.sym_type
-                        || self.sig.interner.resolve(*s) == "std::Nat" =>
-                {
-                    term_mentions_var(cod, *param_sym)
-                }
-                _ => false,
-            };
-            if !is_ty_param {
-                key_types.push(self.term_to_col_type(dom));
+            let path = self.sig.interner.resolve(*sym);
+            if path.starts_with("std::") {
+                continue;
             }
-            cur = cod;
-        }
-        let n = key_types.len();
-        let ctor = self.add_ctor(CtorDecl {
-            name,
-            key_types,
-            key_variance: vec![Variance::Invariant; n],
-            commutative: None,
-            out_type: Some(out_ty),
-            payload_types: Vec::new(),
-            merge: MergeKind::Old,
-            cost: 1,
-            alloc_seq: None,
-        });
-        self.rel_by_sym.insert(sym, ctor);
-        self.func_by_sym.insert(sym, (ctor, out_ty));
-    }
-
-    fn register_relation(&mut self, sym: Sym, ty: &Term) {
-        let name = self.sig.interner.resolve(sym).to_owned();
-        let mut key_types = Vec::new();
-        let mut cur = ty;
-        while let Term::Pi(param_sym, dom, cod) = cur {
-            let is_ty_param = match dom.as_ref() {
-                Term::Sort(_) => true,
-                Term::Ind(s, _)
-                    if Some(*s) == self.sig.sym_type
-                        || self.sig.interner.resolve(*s) == "std::Nat" =>
-                {
-                    term_mentions_var(cod, *param_sym)
-                }
-                _ => false,
-            };
-            if !is_ty_param {
-                key_types.push(self.term_to_col_type(dom));
-            }
-            cur = cod;
-        }
-        let n = key_types.len();
-        let ctor = self.add_ctor(CtorDecl {
-            name,
-            key_types,
-            key_variance: vec![Variance::Invariant; n],
-            commutative: None,
-            out_type: None,
-            payload_types: Vec::new(),
-            merge: MergeKind::Old,
-            cost: 1,
-            alloc_seq: None,
-        });
-        self.rel_by_sym.insert(sym, ctor);
-    }
-
-    fn register_operation(&mut self, sym: Sym) {
-        let Some(mut val) = self.sig.values.get(&sym).cloned() else {
-            return;
-        };
-        let mut lvl = 0u32;
-        while let Value::Lam(x, clos) = val.as_ref() {
-            let var = Rc::new(Value::Neutral(Neutral::Var(*x, lvl)));
-            let Ok(next) = nbe::apply_closure(&self.sig.values, &self.sig.interner, clos, var)
-            else {
-                return;
-            };
-            val = next;
-            lvl += 1;
-        }
-        let Value::Rec(_, fields) = val.as_ref() else {
-            return;
-        };
-        let name = self
-            .find_field(fields, "name")
-            .and_then(|v| match v.as_ref() {
-                Value::Lit(Lit::Str(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .unwrap_or_default();
-        if name.is_empty() {
-            // Skip empty base template (`pub let op = Operation { name: "", ... }`).
-            return;
-        }
-
-        let mut key_types = Vec::new();
-        if let Some(ops_val) = self.find_field(fields, "operands") {
-            self.collect_operand_types(ops_val, &mut key_types);
-        }
-
-        let n_results = self
-            .find_field(fields, "results")
-            .and_then(|rv| self.collect_list_len(rv))
-            .unwrap_or(1);
-
-        let mut is_comm = false;
-        let mut cost = 1u32;
-        if let Some(ifaces_val) = self.find_field(fields, "interfaces") {
-            for iface in self.collect_list_elems(ifaces_val) {
-                if let Value::Ctor(_, cname, args) = iface.as_ref() {
-                    match self.sig.interner.resolve(*cname) {
-                        "Commutative" => is_comm = true,
-                        "OpCost" => {
-                            if let Some(Value::Lit(Lit::Int(c))) = args.first().map(Rc::as_ref) {
-                                cost = (*c).max(0) as u32;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let commutative = if is_comm {
-            let node_cols: Vec<u8> = key_types
-                .iter()
-                .enumerate()
-                .filter_map(|(i, t)| (*t == Type::Node).then_some(i as u8))
-                .collect();
-            if node_cols.len() >= 2 {
-                Some((node_cols[0], node_cols[1]))
+            let node = self.sig.nodes.get(sym);
+            let function = self.sig.function(self.sig.types[sym].clone(), 0)?;
+            let (mut keys, out_type) = if let Some(node) = node {
+                (node.inputs.clone(), Some(Type::Node))
             } else {
-                None
+                let inputs = function
+                    .inputs
+                    .get(*index_count..)
+                    .ok_or_else(|| Error("invalid graph parameter count".into()))?;
+                let output = match function.result.as_ref() {
+                    Value::Sort(crate::core::Sort::Prop) => None,
+                    Value::Ind(..) if !inputs.is_empty() => {
+                        Some(self.sig.column(&function.result)?)
+                    }
+                    _ => continue,
+                };
+                let keys = inputs
+                    .iter()
+                    .map(|t| self.sig.column(t))
+                    .collect::<Result<_, _>>()?;
+                (keys, output)
+            };
+            // Operand columns stay first (including commutative positions).
+            // Indices are invariant keys, shared by every read and write path.
+            let mut key_variance = vec![
+                if node.is_some() {
+                    Variance::Covariant
+                } else {
+                    Variance::Invariant
+                };
+                keys.len()
+            ];
+            for index in &function.inputs[..*index_count] {
+                keys.push(self.sig.column(index)?);
+                key_variance.push(Variance::Invariant);
             }
-        } else {
-            None
-        };
-
-        let has_exec = self
-            .find_field(fields, "exec")
-            .is_some_and(|v| matches!(v.as_ref(), Value::Ctor(_, c, _) if self.sig.interner.resolve(*c) == "Some"));
-
-        let exec_id = if has_exec {
-            let id = ExternId(self.externs.len() as u32);
-            // Constant-folding externs take scalarized arguments (Int for IR int operands) and return Int.
-            let arg_types = key_types
-                .iter()
-                .map(|&t| if t == Type::Node { Type::Int } else { t })
-                .collect();
-            self.externs.push(ExternDecl {
-                name: format!("{name}::exec"),
-                arg_types,
-                ret_type: Type::Int,
+            if keys.len() > u8::MAX as usize {
+                return Err(Error("graph key exceeds VM column range".into()));
+            }
+            let name = node.map_or_else(|| path.to_owned(), |d| d.name.clone());
+            if self.ctor_by_name.contains_key(&name) {
+                return Err(Error(format!("duplicate graph declaration `{name}`")));
+            }
+            let ctor = self.add_ctor(CtorDecl {
+                name,
+                key_variance,
+                key_types: keys,
+                commutative: node.filter(|d| d.symmetric).map(|_| (0, 1)),
+                out_type,
+                payload_types: Vec::new(),
+                merge: MergeKind::Old,
+                cost: node.map_or(1, |d| d.cost),
+                alloc_seq: None,
             });
-            Some(id)
-        } else {
-            None
-        };
-
-        let n_keys = key_types.len();
-        let ctor = self.add_ctor(CtorDecl {
-            name: name.clone(),
-            key_types: key_types.clone(),
-            key_variance: vec![Variance::Covariant; n_keys],
-            commutative,
-            out_type: Some(Type::Node),
-            payload_types: Vec::new(),
-            merge: MergeKind::Old,
-            cost,
-            alloc_seq: None,
-        });
-
-        if name == "builtin.constant" || name == "const" || name == "constant" {
-            self.constant_ctor = Some(ctor);
-        }
-
-        self.op_by_sym.insert(
-            sym,
-            OpEntry {
-                ctor,
-                exec: exec_id,
-                n_keys,
-                n_results,
-                key_types,
-            },
-        );
-    }
-
-    fn find_field<'b>(&self, fields: &'b [(Sym, Rc<Value>)], name: &str) -> Option<&'b Rc<Value>> {
-        let s = self.sig.interner.lookup(name)?;
-        fields.iter().find(|(k, _)| *k == s).map(|(_, v)| v)
-    }
-
-    fn collect_list_elems(&self, v: &Rc<Value>) -> Vec<Rc<Value>> {
-        let mut out = Vec::new();
-        let mut cur = v.clone();
-        while let Value::Ctor(_, cname, args) = cur.as_ref() {
-            if self.sig.interner.resolve(*cname) == "Cons" && args.len() >= 2 {
-                let drop = args.len() - 2;
-                out.push(args[drop].clone());
-                cur = args[drop + 1].clone();
-            } else {
-                break;
+            self.rel_by_sym.insert(*sym, ctor);
+            self.index_count.insert(ctor, *index_count);
+            if let Some(out) = out_type {
+                self.func_by_sym.insert(*sym, (ctor, out));
             }
         }
-        out
+        Ok(())
     }
 
-    fn collect_list_len(&self, v: &Rc<Value>) -> Option<usize> {
-        let mut n = 0usize;
-        let mut cur = v.clone();
-        loop {
-            match cur.as_ref() {
-                Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
-                    "Nil" => return Some(n),
-                    "Cons" if args.len() >= 2 => {
-                        n += 1;
-                        cur = args[args.len() - 1].clone();
-                    }
-                    _ => return None,
-                },
-                _ => return None,
-            }
+    fn runtime_args<'b>(&self, ctor: CtorId, args: &[&'b Term]) -> Result<Vec<&'b Term>, Error> {
+        let decl = &self.ctors[ctor.0 as usize];
+        let index_count = self.index_count[&ctor];
+        if args.len() != decl.key_types.len() {
+            return Err(Error(format!(
+                "application of `{}` does not match the declared graph arity",
+                decl.name
+            )));
         }
+        Ok(ordered_keys(args, index_count))
     }
 
-    fn collect_operand_types(&self, v: &Rc<Value>, out: &mut Vec<Type>) {
-        let mut cur = v.clone();
-        loop {
-            match cur.as_ref() {
-                Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
-                    "Nil" => break,
-                    "Cons" if args.len() >= 2 => {
-                        let drop = args.len() - 2;
-                        out.push(self.port_val_to_type(&args[drop]));
-                        cur = args[drop + 1].clone();
-                    }
-                    _ => break,
-                },
-                Value::Neutral(_) => {
-                    // Variadic operand tail (e.g. `append(ports("in", ts), ...)` in `switch`).
-                    out.push(Type::Node);
-                    break;
-                }
-                _ => break,
-            }
+    fn enum_application<'b>(
+        &mut self,
+        enum_sym: Sym,
+        ctor_sym: Sym,
+        args: &'b [Term],
+    ) -> Result<(CtorId, &'b [Term]), Error> {
+        let ind = &self.sig.inds[&enum_sym];
+        let ctor = ind
+            .ictors
+            .iter()
+            .find(|c| c.cname == ctor_sym)
+            .ok_or_else(|| Error("unknown graph variant".into()))?;
+        if args.len() != ind.iparams.len() + ctor.ty_params.len() + ctor.cparams.len() {
+            return Err(Error("invalid graph variant arity".into()));
         }
-    }
-
-    fn port_val_to_type(&self, port: &Rc<Value>) -> Type {
-        if let Value::Rec(_, fields) = port.as_ref()
-            && let Some(ty_val) = self.find_field(fields, "ty")
-        {
-            return self.expr_ty_val_to_col(ty_val);
-        }
-        Type::Node
-    }
-
-    fn expr_ty_val_to_col(&self, v: &Rc<Value>) -> Type {
-        match v.as_ref() {
-            Value::Ctor(_, cname, args) => match self.sig.interner.resolve(*cname) {
-                "Ir" | "Type" | "Region" => Type::Node,
-                "Int" => Type::Int,
-                "Bool" => Type::Bool,
-                "String" => Type::String,
-                "Option" => match args.last().map(|a| self.expr_ty_val_to_col(a)) {
-                    Some(Type::Node) => Type::NodeOption,
-                    _ => Type::ScalarOption,
-                },
-                "List" => Type::NodeList,
-                _ => Type::Node,
-            },
-            _ => Type::Node,
-        }
-    }
-
-    fn term_to_col_type(&self, t: &Term) -> Type {
-        match t {
-            Term::Ind(s, _) => match self.sig.interner.resolve(*s) {
-                "std::Nat" | "std::smt::SatResult" => Type::Nat,
-                "std::Int" => Type::Int,
-                "std::Bool" => Type::Bool,
-                "std::String" => Type::String,
-                "std::Bits" => Type::Bits,
-                "std::EClass" => Type::Node,
-                "std::smt::Model" => Type::Model,
-                _ if self.sig.opaque_types.contains_key(s)
-                    || self.is_unit_enum(*s)
-                    || (self.sig.records.contains_key(s)
-                        && !self.sig.hash_cons.contains_key(s)
-                        && self.has_emit_rust(*s)) =>
-                {
-                    Type::Nat
-                }
-                _ => Type::Node,
-            },
-            _ => Type::Node,
-        }
-    }
-
-    fn ensure_enum_ctor(&mut self, enum_sym: Sym, ctor_sym: Sym, arity: usize) -> CtorId {
+        let fields = args;
         if let Some(&id) = self.enum_ctor_map.get(&(enum_sym, ctor_sym)) {
-            return id;
+            return Ok((id, fields));
         }
         let ename = self.sig.interner.resolve(enum_sym);
         let cname = self.sig.interner.resolve(ctor_sym);
-        let mut key_types = Vec::with_capacity(arity);
-        if let Some(ind) = self.sig.inds.get(&enum_sym)
-            && let Some(cdecl) = ind.ictors.iter().find(|c| c.cname == ctor_sym)
-        {
-            for (_, pty) in &cdecl.cparams {
-                key_types.push(self.term_to_col_type(pty));
-            }
-        }
-        while key_types.len() < arity {
-            key_types.push(Type::Node);
-        }
-        key_types.truncate(arity);
+        let key_types: Vec<_> = ind
+            .iparams
+            .iter()
+            .chain(&ctor.ty_params)
+            .chain(&ctor.cparams)
+            .map(|(_, ty)| self.sig.term_column(ty))
+            .collect::<Result<_, _>>()?;
         let n = key_types.len();
         let id = self.add_ctor(CtorDecl {
             name: format!("{ename}::{cname}"),
@@ -954,7 +642,39 @@ impl<'a> LowerCtx<'a> {
             alloc_seq: None,
         });
         self.enum_ctor_map.insert((enum_sym, ctor_sym), id);
-        id
+        Ok((id, fields))
+    }
+
+    fn record_ctor(&mut self, sym: Sym) -> Result<CtorId, Error> {
+        if let Some(&id) = self.record_ctors.get(&sym) {
+            return Ok(id);
+        }
+        let rec = &self.sig.records[&sym];
+        if !rec.params.is_empty() {
+            return Err(Error("generic record keys require explicit indices".into()));
+        }
+        let key_types = rec
+            .fields
+            .iter()
+            .map(|(_, ty)| self.sig.term_column(ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        let name = self.sig.interner.resolve(sym).to_owned();
+        if self.ctor_by_name.contains_key(&name) {
+            return Err(Error(format!("duplicate graph declaration `{name}`")));
+        }
+        let id = self.add_ctor(CtorDecl {
+            name,
+            key_variance: vec![Variance::Invariant; key_types.len()],
+            key_types,
+            commutative: None,
+            out_type: Some(Type::Node),
+            payload_types: Vec::new(),
+            merge: MergeKind::Old,
+            cost: 1,
+            alloc_seq: None,
+        });
+        self.record_ctors.insert(sym, id);
+        Ok(id)
     }
 
     fn ensure_proj_ctor(&mut self, idx: u32) -> CtorId {
@@ -1493,16 +1213,19 @@ impl<'a> LowerCtx<'a> {
                         .as_deref()
                         .is_some_and(|t| matches!(t, Term::Sort(_)));
                     if !is_sort_param {
-                        let col_ty = ty_opt
+                        let ty = ty_opt
                             .as_deref()
-                            .map(|t| self.term_to_col_type(t))
-                            .unwrap_or(Type::Node);
+                            .ok_or_else(|| Error("missing rule binder type".into()))?;
+                        let col_ty = self.sig.term_column(ty)?;
                         env.insert(*x, RuleBinding::Var(next_var, col_ty));
                         next_var += 1;
                     }
                     cur = inner;
                 }
-                Term::Ctor(_, cname, args) if self.sig.interner.resolve(*cname) == "Forall" => {
+                Term::Ctor(e, cname, args)
+                    if self.sig.interner.resolve(*e) == "std::Rule"
+                        && self.sig.interner.resolve(*cname) == "Forall" =>
+                {
                     if let Some(last) = args.last() {
                         cur = last;
                     } else {
@@ -1513,7 +1236,7 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // Handle local `let id = ...;` bindings inside rules (e.g. `switch_id`).
+        // Inline local bindings inside rules.
         while let Term::Let(x, _, rhs, inner) = cur {
             env.insert(*x, RuleBinding::InlineTerm((**rhs).clone()));
             cur = inner;
@@ -1530,31 +1253,19 @@ impl<'a> LowerCtx<'a> {
         next_var: &mut u32,
         out: &mut Vec<RawRule>,
     ) -> Result<(), Error> {
-        let Term::Ctor(_, cname, args) = body else {
+        let Term::Ctor(e, cname, args) = body else {
             return Err(Error(format!(
-                "rule `{rule_name}` did not reduce to a `Rewrite` constructor"
+                "rule `{rule_name}` did not reduce to a rule constructor"
             )));
         };
+        if self.sig.interner.resolve(*e) != "std::Rule" {
+            return Err(Error("expected a standard rule".into()));
+        }
         match self.sig.interner.resolve(*cname) {
             "Uncond" if args.len() >= 2 => {
                 let lhs_term = &args[args.len() - 2];
                 let rhs_term = &args[args.len() - 1];
-                let mut atoms = Vec::new();
-                let guards = Vec::new();
-                let lhs_v = self.flatten_lhs(lhs_term, env, next_var, &mut atoms)?;
-                let mut actions = Vec::new();
-                let rhs_v = self.flatten_rhs(rhs_term, env, next_var, &mut actions)?;
-                actions.push(RawAction::Union {
-                    lhs: lhs_v,
-                    rhs: rhs_v,
-                });
-                out.push(RawRule {
-                    name: rule_name.to_owned(),
-                    atoms,
-                    guards,
-                    actions,
-                });
-                Ok(())
+                self.lower_equation(rule_name, lhs_term, rhs_term, env, next_var, out)
             }
             "Cond" if args.len() >= 3 => {
                 let guard_term = &args[args.len() - 3];
@@ -1624,100 +1335,106 @@ impl<'a> LowerCtx<'a> {
                 });
                 Ok(())
             }
-            "Fold" if !args.is_empty() => {
-                let op_term = &args[args.len() - 1];
-                self.lower_fold_rule(rule_name, op_term, out)
-            }
-            other => Err(Error(format!("unsupported Rewrite variant `{other}`"))),
+            "Fold" => self.lower_fold_rule(rule_name, args, env, next_var, out),
+            other => Err(Error(format!("unsupported rule variant `{other}`"))),
         }
     }
 
     fn lower_fold_rule(
         &mut self,
-        rule_name: &str,
-        op_term: &Term,
+        name: &str,
+        args: &[Term],
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
         out: &mut Vec<RawRule>,
     ) -> Result<(), Error> {
-        let (head, _) = peel_app(op_term);
-        let Term::Global(op_sym) = head else {
-            return Err(Error(format!(
-                "Rewrite::Fold in `{rule_name}` requires a concrete Operation"
-            )));
+        let [.., function, literal, evaluator, decode, encode] = args else {
+            return Err(Error("invalid fold".into()));
         };
-        let Some(entry) = self.op_by_sym.get(op_sym).cloned() else {
-            return Err(Error(format!(
-                "unknown Operation `{}` in Rewrite::Fold",
-                self.sig.interner.resolve(*op_sym)
-            )));
+        let operands = |term: &Term| -> Result<Vec<Type>, Error> {
+            let (Term::Global(sym), indices) = peel_app(term) else {
+                return Err(Error("fold requires declared graph constructors".into()));
+            };
+            let node = self
+                .sig
+                .nodes
+                .get(sym)
+                .filter(|n| n.executable)
+                .ok_or_else(|| Error("missing executable graph declaration".into()))?;
+            if self.index_count[&self.rel_by_sym[sym]] != indices.len() {
+                return Err(Error("fold requires fully indexed constructors".into()));
+            }
+            Ok(node.inputs.clone())
         };
-        let Some(const_ctor) = self.constant_ctor else {
-            return Err(Error(
-                "Rewrite::Fold requires a `builtin.constant` operation".into(),
-            ));
+        let inputs = operands(function)?;
+        let [storage] = operands(literal)?[..] else {
+            return Err(Error("fold literal must be unary".into()));
         };
-        let Some(exec_id) = entry.exec else {
-            return Err(Error(format!(
-                "Operation `{}` has no `exec` body for Rewrite::Fold",
-                self.sig.interner.resolve(*op_sym)
-            )));
-        };
-
-        let mut next_var = 0u32;
-        let mut atoms = Vec::new();
-        let mut op_cols = Vec::with_capacity(entry.n_keys + 1);
-        let mut extern_args = Vec::with_capacity(entry.n_keys);
-
-        for &kt in &entry.key_types {
-            if kt == Type::Node {
-                let k_var = next_var;
-                next_var += 1;
-                let node_var = next_var;
-                next_var += 1;
-                atoms.push(RawAtom {
-                    ctor: const_ctor,
-                    cols: vec![RawTerm::Var(k_var), RawTerm::Var(node_var)],
-                });
-                op_cols.push(RawTerm::Var(node_var));
-                extern_args.push(RawTerm::Var(k_var));
-            } else {
-                let v = next_var;
-                next_var += 1;
-                op_cols.push(RawTerm::Var(v));
-                extern_args.push(RawTerm::Var(v));
+        let mut locals = None;
+        for (&s, binding) in env {
+            if let RuleBinding::Var(v, _) = binding {
+                locals = env_extend(&locals, s, Rc::new(Value::Neutral(Neutral::Var(s, *v))));
             }
         }
-        let op_out = next_var;
-        next_var += 1;
-        op_cols.push(RawTerm::Var(op_out));
-        atoms.push(RawAtom {
-            ctor: entry.ctor,
-            cols: op_cols,
-        });
+        let sig = self.sig;
+        let eval = |t| nbe::eval(&sig.values, &sig.interner, &locals, t);
+        let some = |term| {
+            let option = eval(term)?;
+            if let Value::Ctor(_, _, args) = option.as_ref()
+                && let [f] = args.as_slice()
+            {
+                return Ok(f.clone());
+            }
+            Err(Error("fold requires a concrete evaluator".into()))
+        };
+        let mut result = some(evaluator)?;
+        let decode = some(decode)?;
+        let apply = |f: &Rc<Value>, arg| nbe::vapp(&sig.values, &sig.interner, f, arg);
+        let app = |f, arg| Term::App(Box::new(f), Box::new(arg));
+        let mut pattern = function.clone();
+        let mut names = sig.interner.clone();
+        let mut bindings = env.clone();
+        for ty in inputs {
+            let sym = names.fresh();
+            let x = Rc::new(Value::Neutral(Neutral::Var(sym, *next_var)));
+            let (column, arg, value) = if ty == Type::Node {
+                (
+                    storage,
+                    app(literal.clone(), Term::Var(sym)),
+                    apply(&decode, x)?,
+                )
+            } else {
+                (ty, Term::Var(sym), x)
+            };
+            bindings.insert(sym, RuleBinding::Var(*next_var, column));
+            *next_var += 1;
+            pattern = app(pattern, arg);
+            result = apply(&result, value)?;
+        }
+        let encoded = apply(&eval(encode)?, result)?;
+        let replacement = app(
+            literal.clone(),
+            crate::check::quote(sig, *next_var, &encoded)?,
+        );
+        self.lower_equation(name, &pattern, &replacement, &bindings, next_var, out)
+    }
 
-        let res_scalar = next_var;
-        next_var += 1;
-        let res_const = next_var;
-        let actions = vec![
-            RawAction::CallExtern {
-                func: exec_id,
-                args: extern_args,
-                bind: res_scalar,
-            },
-            RawAction::Insert {
-                ctor: const_ctor,
-                keys: vec![RawTerm::Var(res_scalar)],
-                out: None,
-                payload: Vec::new(),
-                bind_out: Some(res_const),
-            },
-            RawAction::Union {
-                lhs: RawTerm::Var(op_out),
-                rhs: RawTerm::Var(res_const),
-            },
-        ];
-
+    fn lower_equation(
+        &mut self,
+        name: &str,
+        lhs: &Term,
+        rhs: &Term,
+        env: &HashMap<Sym, RuleBinding>,
+        next_var: &mut u32,
+        out: &mut Vec<RawRule>,
+    ) -> Result<(), Error> {
+        let mut atoms = Vec::new();
+        let mut actions = Vec::new();
+        let lhs = self.flatten_lhs(lhs, env, next_var, &mut atoms)?;
+        let rhs = self.flatten_rhs(rhs, env, next_var, &mut actions)?;
+        actions.push(RawAction::Union { lhs, rhs });
         out.push(RawRule {
-            name: rule_name.to_owned(),
+            name: name.to_owned(),
             atoms,
             guards: Vec::new(),
             actions,
@@ -1748,8 +1465,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
                     let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &rel_args[rel_args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(rel_ctor, &rel_args)?;
                     let mut keys = Vec::with_capacity(val_args.len());
                     for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                         keys.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
@@ -1818,8 +1534,7 @@ impl<'a> LowerCtx<'a> {
             Term::Eq(a, b) => {
                 if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(a) {
                     let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(f_ctor, &f_args)?;
                     let mut cols = Vec::with_capacity(val_args.len() + 1);
                     for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
                         cols.push(self.flatten_lhs_typed(arg, ty, env, next_var, atoms)?);
@@ -1831,8 +1546,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(b) {
                     let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(f_ctor, &f_args)?;
                     let mut cols = Vec::with_capacity(val_args.len() + 1);
                     for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
                         cols.push(self.flatten_lhs_typed(arg, ty, env, next_var, atoms)?);
@@ -1897,8 +1611,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
                     let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &args[args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(rel_ctor, &args)?;
                     let mut cols = Vec::with_capacity(val_args.len());
                     for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                         cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
@@ -1930,8 +1643,7 @@ impl<'a> LowerCtx<'a> {
             Term::Eq(a, b) => {
                 if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(a) {
                     let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(f_ctor, &f_args)?;
                     let mut keys = Vec::with_capacity(val_args.len());
                     for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
                         keys.push(self.flatten_rhs_typed(arg, ty, env, next_var, actions)?);
@@ -1948,8 +1660,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 if let Some((f_ctor, out_ty, f_args)) = self.match_scalar_func_app(b) {
                     let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &f_args[f_args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(f_ctor, &f_args)?;
                     let mut keys = Vec::with_capacity(val_args.len());
                     for (arg, &ty) in val_args.iter().zip(key_types.iter()) {
                         keys.push(self.flatten_rhs_typed(arg, ty, env, next_var, actions)?);
@@ -1998,8 +1709,7 @@ impl<'a> LowerCtx<'a> {
                         )));
                     };
                     let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &targs[targs.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(rel_ctor, &targs)?;
                     let mut keys = Vec::with_capacity(val_args.len());
                     for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                         keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
@@ -2012,8 +1722,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 if let Some(&rel_ctor) = self.rel_by_sym.get(hsym) {
                     let key_types = self.ctors[rel_ctor.0 as usize].key_types.clone();
-                    let arity = key_types.len();
-                    let val_args = &args[args.len().saturating_sub(arity)..];
+                    let val_args = self.runtime_args(rel_ctor, &args)?;
                     let mut keys = Vec::with_capacity(val_args.len());
                     for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                         keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
@@ -2070,6 +1779,23 @@ impl<'a> LowerCtx<'a> {
                 });
                 Ok(RawTerm::Var(out_v))
             }
+            Term::Rec {
+                ty_name, fields, ..
+            } => {
+                let ctor = self.record_ctor(*ty_name)?;
+                let mut keys = Vec::new();
+                for ((_, value), ty) in fields
+                    .iter()
+                    .zip(self.ctors[ctor.0 as usize].key_types.clone())
+                {
+                    keys.push(self.flatten_lhs_typed(value, ty, env, next_var, atoms)?);
+                }
+                let v = *next_var;
+                *next_var += 1;
+                keys.push(RawTerm::Var(v));
+                atoms.push(RawAtom { ctor, cols: keys });
+                Ok(RawTerm::Var(v))
+            }
             Term::Ctor(esym, csym, args) => {
                 let ename = self.sig.interner.resolve(*esym);
                 let cname = self.sig.interner.resolve(*csym);
@@ -2109,10 +1835,13 @@ impl<'a> LowerCtx<'a> {
                     }
                     return Ok(RawTerm::NodeList(r_elems));
                 }
-                let ctor_id = self.ensure_enum_ctor(*esym, *csym, args.len());
+                let (ctor_id, args) = self.enum_application(*esym, *csym, args)?;
                 let mut cols = Vec::with_capacity(args.len() + 1);
-                for a in args {
-                    cols.push(self.flatten_lhs(a, env, next_var, atoms)?);
+                for (a, ty) in args
+                    .iter()
+                    .zip(self.ctors[ctor_id.0 as usize].key_types.clone())
+                {
+                    cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
                 }
                 let out_v = *next_var;
                 *next_var += 1;
@@ -2131,8 +1860,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if let Some((f_ctor, _)) = self.func_by_sym.get(op_sym).copied() {
                         let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                        let arity = key_types.len();
-                        let val_args = &args[args.len().saturating_sub(arity)..];
+                        let val_args = self.runtime_args(f_ctor, &args)?;
                         let mut cols = Vec::with_capacity(val_args.len() + 1);
                         for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                             cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
@@ -2143,45 +1871,13 @@ impl<'a> LowerCtx<'a> {
                         atoms.push(RawAtom { ctor: f_ctor, cols });
                         return Ok(RawTerm::Var(out_v));
                     }
-                    if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
-                        let n_skip = args.len().saturating_sub(entry.n_keys);
-                        let mut op_args = &args[n_skip..];
-                        if op_args.len() > entry.n_keys {
-                            op_args = &op_args[..entry.n_keys];
-                        }
-                        let mut cols = Vec::with_capacity(entry.n_keys + 1);
-                        for (a, &ty) in op_args.iter().zip(entry.key_types.iter()) {
-                            cols.push(self.flatten_lhs_typed(a, ty, env, next_var, atoms)?);
-                        }
-                        while cols.len() < entry.n_keys {
-                            let v = *next_var;
-                            *next_var += 1;
-                            cols.push(RawTerm::Var(v));
-                        }
-                        let out_v = *next_var;
-                        *next_var += 1;
-                        cols.push(RawTerm::Var(out_v));
-                        atoms.push(RawAtom {
-                            ctor: entry.ctor,
-                            cols,
-                        });
-                        let _ = entry.n_results;
-                        return Ok(RawTerm::Var(out_v));
-                    }
                 }
-                // Fallback for opaque type constructors (`Integer<w>`, `Ptr`) used inside patterns:
-                let v = *next_var;
-                *next_var += 1;
-                Ok(RawTerm::Var(v))
+                Err(Error("unsupported LHS application".into()))
             }
             Term::Prim(op, _) => Err(Error(format!(
                 "scalar operator `{op:?}` cannot appear inside a pattern atom argument; bind a variable and equate it separately"
             ))),
-            _ => {
-                let v = *next_var;
-                *next_var += 1;
-                Ok(RawTerm::Var(v))
-            }
+            _ => Err(Error("unsupported pattern term".into())),
         }
     }
 
@@ -2227,6 +1923,28 @@ impl<'a> LowerCtx<'a> {
                 });
                 Ok(RawTerm::Var(out_v))
             }
+            Term::Rec {
+                ty_name, fields, ..
+            } => {
+                let ctor = self.record_ctor(*ty_name)?;
+                let mut keys = Vec::new();
+                for ((_, value), ty) in fields
+                    .iter()
+                    .zip(self.ctors[ctor.0 as usize].key_types.clone())
+                {
+                    keys.push(self.flatten_rhs_typed(value, ty, env, next_var, actions)?);
+                }
+                let v = *next_var;
+                *next_var += 1;
+                actions.push(RawAction::Insert {
+                    ctor,
+                    keys,
+                    out: None,
+                    payload: Vec::new(),
+                    bind_out: Some(v),
+                });
+                Ok(RawTerm::Var(v))
+            }
             Term::Ctor(esym, csym, args) => {
                 let ename = self.sig.interner.resolve(*esym);
                 let cname = self.sig.interner.resolve(*csym);
@@ -2266,10 +1984,13 @@ impl<'a> LowerCtx<'a> {
                     }
                     return Ok(RawTerm::NodeList(r_elems));
                 }
-                let ctor_id = self.ensure_enum_ctor(*esym, *csym, args.len());
+                let (ctor_id, args) = self.enum_application(*esym, *csym, args)?;
                 let mut keys = Vec::with_capacity(args.len());
-                for a in args {
-                    keys.push(self.flatten_rhs(a, env, next_var, actions)?);
+                for (a, ty) in args
+                    .iter()
+                    .zip(self.ctors[ctor_id.0 as usize].key_types.clone())
+                {
+                    keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
                 }
                 let out_v = *next_var;
                 *next_var += 1;
@@ -2286,6 +2007,27 @@ impl<'a> LowerCtx<'a> {
                 let (head, args) = peel_app(term);
                 if let Term::Global(op_sym) = head {
                     let hname = self.sig.interner.resolve(*op_sym);
+                    if let Some(op) = bit_operation(hname) {
+                        let inputs = bit_operands(op, &args, |arg, ty| {
+                            self.flatten_rhs_typed(arg, ty, env, next_var, actions)
+                        })?;
+                        if let RawTerm::Const(ConstVal::Raw(width)) = inputs[0]
+                            && !(1..=64).contains(&width)
+                        {
+                            return Err(Error(
+                                "integer bit-vector folds require widths from 1 to 64".into(),
+                            ));
+                        }
+                        let bind = *next_var;
+                        *next_var += 1;
+                        actions.push(RawAction::ScalarArith {
+                            op,
+                            is_int: false,
+                            args: inputs,
+                            bind,
+                        });
+                        return Ok(RawTerm::Var(bind));
+                    }
                     if hname == "std::id_to_nat" && !args.is_empty() {
                         return self.flatten_rhs_typed(
                             args[args.len() - 1],
@@ -2336,8 +2078,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if let Some((f_ctor, _)) = self.func_by_sym.get(op_sym).copied() {
                         let key_types = self.ctors[f_ctor.0 as usize].key_types.clone();
-                        let arity = key_types.len();
-                        let val_args = &args[args.len().saturating_sub(arity)..];
+                        let val_args = self.runtime_args(f_ctor, &args)?;
                         let mut keys = Vec::with_capacity(val_args.len());
                         for (a, &ty) in val_args.iter().zip(key_types.iter()) {
                             keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
@@ -2353,35 +2094,19 @@ impl<'a> LowerCtx<'a> {
                         });
                         return Ok(RawTerm::Var(out_v));
                     }
-                    if let Some(entry) = self.op_by_sym.get(op_sym).cloned() {
-                        let n_skip = args.len().saturating_sub(entry.n_keys);
-                        let op_args = &args[n_skip..];
-                        let mut keys = Vec::with_capacity(entry.n_keys);
-                        for (a, &ty) in op_args.iter().zip(entry.key_types.iter()) {
-                            keys.push(self.flatten_rhs_typed(a, ty, env, next_var, actions)?);
-                        }
-                        let out_v = *next_var;
-                        *next_var += 1;
-                        actions.push(RawAction::Insert {
-                            ctor: entry.ctor,
-                            keys,
-                            out: None,
-                            payload: Vec::new(),
-                            bind_out: Some(out_v),
-                        });
-                        return Ok(RawTerm::Var(out_v));
-                    }
                 }
                 Err(Error("unsupported RHS application".into()))
             }
-            _ => Err(Error("unsupported RHS term".into())),
+            _ => Err(Error(format!(
+                "unsupported RHS term: {}",
+                crate::core::pp_term(&self.sig.interner, term)
+            ))),
         }
     }
 
     fn resolve_rel_arg(&self, term: &Term, label: &str) -> Result<CtorId, Error> {
-        let (head, _) = peel_app(term);
-        let Term::Global(sym) = head else {
-            return Err(Error(format!("{label} must name a relation")));
+        let Term::Global(sym) = term else {
+            return Err(Error(format!("{label} must name an unindexed relation")));
         };
         self.rel_by_sym.get(sym).copied().ok_or_else(|| {
             Error(format!(
@@ -2585,34 +2310,24 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn nat_lit_const(term: &Term, expected: Type) -> Option<RawTerm> {
+    fn eval_closed_const(&mut self, term: &Term, expected: Type) -> Result<Option<RawTerm>, Error> {
         if expected == Type::Nat
             && let Term::Lit(Lit::Int(n)) = term
         {
-            Some(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)))
-        } else {
-            None
-        }
-    }
-
-    fn eval_closed_const(&mut self, term: &Term, expected: Type) -> Option<RawTerm> {
-        if let Some(c) = Self::nat_lit_const(term, expected) {
-            return Some(c);
+            return Ok(Some(RawTerm::Const(nat_key(*n)?)));
         }
         if !matches!(
             term,
             Term::App(_, _) | Term::Global(_) | Term::Proj(_, _) | Term::Rec { .. }
         ) {
-            return None;
+            return Ok(None);
         }
         if !matches!(expected, Type::Nat | Type::Int | Type::Bool | Type::String) {
-            return None;
+            return Ok(None);
         }
-        let val = crate::nbe::eval(&self.sig.values, &self.sig.interner, &None, term).ok()?;
-        match (val.as_ref(), expected) {
-            (crate::core::Value::Lit(Lit::Int(n)), Type::Nat) => {
-                Some(RawTerm::Const(ConstVal::Raw((*n).max(0) as u32)))
-            }
+        let val = crate::nbe::eval(&self.sig.values, &self.sig.interner, &None, term)?;
+        Ok(match (val.as_ref(), expected) {
+            (crate::core::Value::Lit(Lit::Int(n)), Type::Nat) => Some(RawTerm::Const(nat_key(*n)?)),
             (crate::core::Value::Lit(Lit::Int(n)), Type::Int) => {
                 Some(RawTerm::Const(self.intern_int(*n)))
             }
@@ -2625,11 +2340,11 @@ impl<'a> LowerCtx<'a> {
             (crate::core::Value::Ctor(esym, csym, args), Type::Nat) if args.is_empty() => self
                 .unit_enum_index(*esym, *csym)
                 .map(|idx| RawTerm::Const(ConstVal::Raw(idx))),
-            (crate::core::Value::Rec(rsym, _), Type::Nat) if self.has_emit_rust(*rsym) => {
+            (crate::core::Value::Rec(_, _), Type::Nat) => {
                 Some(RawTerm::Const(self.intern_extern_const(val)))
             }
             _ => None,
-        }
+        })
     }
 
     fn flatten_lhs_typed(
@@ -2670,7 +2385,7 @@ impl<'a> LowerCtx<'a> {
                 _ => Err(Error(format!("unknown Option ctor `{cname}`"))),
             };
         }
-        match self.eval_closed_const(term, expected) {
+        match self.eval_closed_const(term, expected)? {
             Some(c) => Ok(c),
             None => self.flatten_lhs(term, env, next_var, atoms),
         }
@@ -2714,7 +2429,7 @@ impl<'a> LowerCtx<'a> {
                 _ => Err(Error(format!("unknown Option ctor `{cname}`"))),
             };
         }
-        if let Some(c) = self.eval_closed_const(term, expected) {
+        if let Some(c) = self.eval_closed_const(term, expected)? {
             return Ok(c);
         }
         if let Term::Prim(op, args) = term {
@@ -2995,24 +2710,7 @@ fn sem_op_of_name(name: &str) -> Option<SmtOpKind> {
         .find_map(|&(k, op)| (k == suffix).then_some(op))
 }
 
-fn term_mentions_var(t: &Term, sym: Sym) -> bool {
-    match t {
-        Term::Var(s) => *s == sym,
-        Term::Pi(x, dom, cod) => {
-            term_mentions_var(dom, sym) || (*x != sym && term_mentions_var(cod, sym))
-        }
-        Term::Lam(x, ty, body) => {
-            ty.as_deref().is_some_and(|t| term_mentions_var(t, sym))
-                || (*x != sym && term_mentions_var(body, sym))
-        }
-        Term::App(f, a) => term_mentions_var(f, sym) || term_mentions_var(a, sym),
-        Term::Ind(_, args) | Term::Ctor(_, _, args) | Term::Tuple(args) | Term::TupleTy(args) => {
-            args.iter().any(|a| term_mentions_var(a, sym))
-        }
-        _ => false,
-    }
-}
-
+#[derive(Clone)]
 enum RuleBinding {
     Var(u32, Type),
     InlineTerm(Term),
@@ -3033,22 +2731,14 @@ fn term_has_scalar_arith(term: &Term) -> bool {
     )
 }
 
-fn peel_app(mut t: &Term) -> (&Term, Vec<&Term>) {
-    let mut args = Vec::new();
-    while let Term::App(f, a) = t {
-        args.push(a.as_ref());
-        t = f.as_ref();
-    }
-    args.reverse();
-    (t, args)
-}
-
 fn collect_term_list<'a>(
     mut t: &'a Term,
     interner: &crate::core::Interner,
     out: &mut Vec<&'a Term>,
 ) {
-    while let Term::Ctor(_, cname, args) = t {
+    while let Term::Ctor(e, cname, args) = t
+        && interner.resolve(*e) == "std::List"
+    {
         match interner.resolve(*cname) {
             "Cons" if args.len() >= 2 => {
                 out.push(&args[args.len() - 2]);
@@ -3106,6 +2796,52 @@ fn encode_value_key(interner: &crate::core::Interner, val: &Value, out: &mut Str
 /// Lowers `entry_fn` (returning `Pass<T>`) from a checked [`Signature`] into relational IR.
 pub fn lower_pass(sig: &Signature, entry_fn: &str) -> Result<LoweredProgram, Error> {
     let mut ctx = LowerCtx::new(sig);
-    ctx.collect_schema();
+    ctx.collect_schema()?;
     ctx.lower_entry(entry_fn)
+}
+
+fn bit_operation(name: &str) -> Option<ScalarArithOp> {
+    Some(match name {
+        "std::bits::from_int" => ScalarArithOp::IntToBits,
+        "std::bits::to_int" => ScalarArithOp::BitsToInt,
+        "std::bits::add_wrapping" => ScalarArithOp::BitsAdd,
+        "std::bits::sub_wrapping" => ScalarArithOp::BitsSub,
+        "std::bits::mul_wrapping" => ScalarArithOp::BitsMul,
+        "std::bits::and" => ScalarArithOp::BitsAnd,
+        "std::bits::or" => ScalarArithOp::BitsOr,
+        "std::bits::xor" => ScalarArithOp::BitsXor,
+        "std::bits::shl" => ScalarArithOp::BitsShl,
+        _ => return None,
+    })
+}
+
+fn nat_key(n: i64) -> Result<ConstVal, Error> {
+    u32::try_from(n)
+        .map(ConstVal::Raw)
+        .map_err(|_| Error("natural number exceeds VM column width".into()))
+}
+
+#[cfg(kani)]
+mod proofs;
+
+fn bit_operands<T, V>(
+    op: ScalarArithOp,
+    args: &[T],
+    mut lower: impl FnMut(&T, Type) -> Result<V, Error>,
+) -> Result<Vec<V>, Error> {
+    if args.len() != op.arity() {
+        return Err(Error("invalid bit-vector arity".into()));
+    }
+    let mut inputs = Vec::with_capacity(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let ty = if i == 0 {
+            Type::Nat
+        } else if op == ScalarArithOp::IntToBits {
+            Type::Int
+        } else {
+            Type::Bits
+        };
+        inputs.push(lower(arg, ty)?);
+    }
+    Ok(inputs)
 }

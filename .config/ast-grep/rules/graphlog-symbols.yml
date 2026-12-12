@@ -1,0 +1,28 @@
+id: graphlog-symbols
+language: rust
+severity: error
+message: Use declared types or a qualified standard interface to check and lower Graphlog programs.
+files:
+  - libs/graphlog/graphlog-lang/src/**/*.rs
+ignores:
+  - libs/graphlog/graphlog-lang/src/{ast,lexer,parser,syntax,emit_rust,build_script,compiler_sources,optimize,stdlib,lib,error}.rs
+rule:
+  any:
+    - pattern: $NAME.rsplit("::")
+    - pattern: $NAME.rsplit_once("::")
+    - all:
+        - any:
+            - kind: string_literal
+            - kind: raw_string_literal
+        - regex: '^(r#*)?"[:.\w]+("#*)$'
+        - not:
+            any:
+              - regex: '^"std::'
+              - regex: '^"(_|::|\.|mod\.glog|self|Self|Type_|Prop|Set|std|Nil|builtin|inline_rule|EGraph|saturate|run_once)"$'
+              - all:
+                  - inside: { kind: function_item, regex: '^fn prim_op_trait', stopBy: end }
+                  - regex: '^"[a-z_]+"$'
+              - all:
+                  - inside: { kind: const_item, regex: '^const SEM_OPS', stopBy: end }
+                  - regex: '^"[a-z_]+"$'
+              - regex: '^"(eq|Some|None|Cons|Sat|Unsat|Unknown|Spec|StrictInside|HalfOpen|Forward|Backward|Union|Intersect|Old|New|AssertEq|Min|Max|Sum|Forall|Uncond|Cond|Infer|InferCond|Fold)"$'

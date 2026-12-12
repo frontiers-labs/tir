@@ -226,28 +226,31 @@ theorem scalar_cmp_op_from_u8_spec (tag : U8) :
 theorem scalar_arith_tag_spec (op : bytecode.ScalarArithOp) :
     bytecode.ScalarArithOp.from_u8 (match op with
       | .Add => 0#u8 | .Sub => 1#u8 | .Mul => 2#u8 | .Div => 3#u8 | .Rem => 4#u8
-      | .Neg => 5#u8 | .Min => 6#u8 | .Max => 7#u8 | .NatToInt => 8#u8 | .IntToNat => 9#u8) =
+      | .Neg => 5#u8 | .Min => 6#u8 | .Max => 7#u8 | .NatToInt => 8#u8 | .IntToNat => 9#u8
+      | .IntToBits => 10#u8 | .BitsToInt => 11#u8 | .BitsAdd => 12#u8
+      | .BitsSub => 13#u8 | .BitsMul => 14#u8 | .BitsAnd => 15#u8
+      | .BitsOr => 16#u8 | .BitsXor => 17#u8 | .BitsShl => 18#u8) =
       ok (core.option.Option.Some op) := by
   cases op <;> simp [bytecode.ScalarArithOp.from_u8, lift, Array.to_slice,
     core.slice.Slice.len, rust_primitives.slice.slice_length, Slice.len,
     bytecode.ScalarArithOp.from_u8.TABLE, Array.make, Array.index_usize]
 
 theorem scalar_arith_op_from_u8_total (tag : U8) :
-    ∃ o, bytecode.ScalarArithOp.from_u8 tag = ok o ∧ (o.isSome ↔ tag.val < 10) := by
+    ∃ o, bytecode.ScalarArithOp.from_u8 tag = ok o ∧ (o.isSome ↔ tag.val < 19) := by
   unfold bytecode.ScalarArithOp.from_u8
   simp only [lift, Bind.bind, Aeneas.Std.bind_ok]
   have hcast : (UScalar.cast .Usize tag).val = tag.val := U8.cast_Usize_val_eq tag
   have hlen : core.slice.Slice.len (Array.to_slice bytecode.ScalarArithOp.from_u8.TABLE) =
-      ok 10#usize := by
+      ok 19#usize := by
     simp [core.slice.Slice.len, rust_primitives.slice.slice_length, Slice.len,
       Array.to_slice, bytecode.ScalarArithOp.from_u8.TABLE]
     rfl
   rw [hlen]
   simp only [Aeneas.Std.bind_ok]
-  by_cases hlt : tag.val < 10
-  · have hc : UScalar.cast .Usize tag < 10#usize := by
-      show (UScalar.cast .Usize tag).val < (10#usize).val
-      have : (10#usize).val = 10 := by scalar_tac
+  by_cases hlt : tag.val < 19
+  · have hc : UScalar.cast .Usize tag < 19#usize := by
+      show (UScalar.cast .Usize tag).val < (19#usize).val
+      have : (19#usize).val = 19 := by scalar_tac
       omega
     rw [if_pos hc]
     have htb : tag.val < bytecode.ScalarArithOp.from_u8.TABLE.val.length := by
@@ -260,10 +263,10 @@ theorem scalar_arith_op_from_u8_total (tag : U8) :
     rw [hidx]
     simp only [Aeneas.Std.bind_ok]
     exact ⟨core.option.Option.Some _, rfl, by simp [hlt]⟩
-  · have hc : ¬ (UScalar.cast .Usize tag < 10#usize) := by
+  · have hc : ¬ (UScalar.cast .Usize tag < 19#usize) := by
       intro h
-      have hv : (UScalar.cast .Usize tag).val < (10#usize).val := h
-      have : (10#usize).val = 10 := by scalar_tac
+      have hv : (UScalar.cast .Usize tag).val < (19#usize).val := h
+      have : (19#usize).val = 19 := by scalar_tac
       omega
     rw [if_neg hc]
     exact ⟨core.option.Option.None, rfl, by simp [hlt]⟩

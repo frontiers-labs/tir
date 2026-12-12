@@ -174,4 +174,64 @@ theorem reuse_insert_preserves_effect {T V : Type}
 #guard_msgs in
 #print axioms RuleRewrites.reuse_insert_preserves_effect
 
+
+private theorem diff_ok (a b : Usize) (h : b.val ≤ a.val) :
+    ∃ c, a - b = ok c ∧ c.val = a.val - b.val := by
+  have hs := UScalar.sub_equiv a b
+  cases heq : a - b with
+  | ok c => simp only [heq] at hs; exact ⟨c, rfl, by omega⟩
+  | fail e => simp only [heq] at hs; omega
+  | div => simp [heq] at hs
+
+/-- Each column selects the corresponding operand or index, within the call. -/
+theorem key_position (n k col : Usize) (hk : k.val ≤ n.val) (hc : col.val < n.val) :
+    ∃ j, graphlog_lang.lower.key_source n k col = ok j ∧ j.val < n.val ∧
+      (col.val < n.val - k.val → j.val = k.val + col.val) ∧
+      (n.val - k.val ≤ col.val → j.val = col.val - (n.val - k.val)) := by
+  obtain ⟨p,hp,hpv⟩ := diff_ok n k hk
+  unfold graphlog_lang.lower.key_source
+  rw [hp]
+  simp only [Bind.bind, Aeneas.Std.bind_ok]
+  by_cases h : col < p
+  · rw [if_pos h]
+    have hlt : col.val < p.val := h
+    have hs := UScalar.add_equiv k col
+    cases heq : k + col with
+    | ok c => simp only [heq] at hs; exact ⟨c,rfl,by omega⟩
+    | fail e =>
+      simp only [heq] at hs
+      have := n.hBounds
+      exact False.elim (hs.2 (by scalar_tac))
+    | div => simp [heq] at hs
+  · rw [if_neg h]
+    have hle : p.val ≤ col.val := Nat.le_of_not_gt h
+    obtain ⟨c, he, hv⟩ := diff_ok col p hle
+    exact ⟨c,he,by omega⟩
+
+/-- After evaluating binders and canonicalizing the payload, two keys with
+    the same payload agree exactly when all their index values agree. -/
+theorem key_isolation {V : Type} (n k : Usize) (hk : k.val ≤ n.val)
+    (build pattern : Nat → V)
+    (payload : ∀ i, k.val ≤ i → i < n.val → build i = pattern i) :
+    (∀ col : Usize, col.val < n.val →
+      ∃ j, graphlog_lang.lower.key_source n k col = ok j ∧ build j.val = pattern j.val) ↔
+      ∀ i, i < k.val → build i = pattern i := by
+  constructor
+  · intro matched i hi
+    have bound := n.hBounds
+    let col := Usize.ofNatCore (n.val - k.val + i) (by scalar_tac)
+    have hcol : col.val = n.val - k.val + i := by simp [col]
+    obtain ⟨j,hj,_,_,hp⟩ := key_position n k col hk (by omega)
+    obtain ⟨m,hm,eq⟩ := matched col (by omega)
+    rw [hj] at hm
+    cases hm
+    have : j.val = i := by omega
+    rwa [this] at eq
+  · intro indices col hc
+    obtain ⟨j,hj,lt,_⟩ := key_position n k col hk hc
+    exact ⟨j,hj,if h : j.val < k.val then indices _ h else payload _ (by omega) lt⟩
+
+/-- info: 'RuleRewrites.key_isolation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms RuleRewrites.key_isolation
 end RuleRewrites

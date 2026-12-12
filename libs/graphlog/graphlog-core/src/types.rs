@@ -346,13 +346,13 @@ pub struct SaturateReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtractedArg {
     /// Nested extracted e-node for a `Type::Node` column.
-    Term(Box<ExtractedTerm>),
+    Term(Arc<ExtractedTerm>),
     /// Scalar (`Nat`, `Int`, `Bool`, `String`) `u32` ID.
     Scalar(u32),
     /// Extracted `Type::NodeList` elements.
-    List(Vec<ExtractedTerm>),
+    List(Vec<Arc<ExtractedTerm>>),
     /// Extracted `Type::NodeOption` element.
-    NodeOption(Option<Box<ExtractedTerm>>),
+    NodeOption(Option<Arc<ExtractedTerm>>),
     /// Extracted `Type::ScalarOption` element.
     ScalarOption(Option<u32>),
 }
@@ -409,6 +409,16 @@ pub enum Error {
         /// Canonical e-class ID.
         id: u32,
     },
+    /// The extraction budget counts distinct reachable e-classes per root.
+    ExtractionBudget {
+        /// Maximum number of distinct e-classes.
+        limit: usize,
+    },
+    /// A selected derivation depends on itself.
+    ExtractionCycle {
+        /// Repeated canonical e-class.
+        id: u32,
+    },
     /// A pattern referenced a variable that was never bound by any query atom.
     UnboundVariable(u32),
     /// VM bitcode failed magic, version, structural, or bounds validation.
@@ -446,6 +456,8 @@ impl fmt::Display for Error {
             Self::MergeConflict { ctor } => {
                 write!(f, "conflicting merge values in constructor `{ctor}`")
             }
+            Self::ExtractionBudget { limit } => write!(f, "extraction exceeded {limit} e-classes"),
+            Self::ExtractionCycle { id } => write!(f, "cyclic derivation at e-class {id}"),
             Self::Unextractable { id } => write!(f, "no finite derivation for e-class {id}"),
             Self::UnboundVariable(v) => write!(f, "unbound pattern variable {v}"),
             Self::InvalidBytecode(msg) => write!(f, "invalid VM bitcode: {msg}"),

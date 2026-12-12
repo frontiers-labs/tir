@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::bytecode::{
-    Assumption, ColBind, ColFilter, ConstVal, PlanNodeId, PlanOp, Program, QueryTrie, RulesetId,
-    RulesetPlan, ScalarArithOp, ScalarCmpOp, ScheduleOp, VmAction, VmGuard, VmTerm,
+    Assumption, Cell, ColBind, ColFilter, ConstVal, PlanNodeId, PlanOp, Program, QueryTrie,
+    RulesetId, RulesetPlan, ScalarArithOp, ScalarCmpOp, ScheduleOp, VmAction, VmGuard, VmTerm,
 };
 use crate::database::Database;
 use crate::node::{ExternFn, Partition, Table};
@@ -44,15 +44,60 @@ impl ExternRegistry {
     }
 }
 
+/// One scheduled extraction, including failed roots.
+#[derive(Clone, Debug)]
+pub struct Extraction {
+    /// Table containing the requested e-class.
+    pub table: TableId,
+    /// Original root before canonicalization or refinement.
+    pub root: u32,
+    /// Index in [`VmResult::extracted`] on success, or the extraction failure.
+    pub result: Result<usize, Error>,
+}
+
 /// Output produced by executing a [`Program`] schedule.
 #[derive(Clone, Debug, Default)]
 pub struct VmResult {
     /// Final values of schedule-level registers (`0..program.n_schedule_regs`).
     pub regs: Vec<u32>,
-    /// Terms extracted by [`ScheduleOp::Extract`] in execution order.
+    /// One outcome per extraction in schedule order.
+    pub extractions: Vec<Extraction>,
+    /// Successful terms extracted by [`ScheduleOp::Extract`] in execution order.
     pub extracted: Vec<ExtractedTerm>,
     /// Saturation reports emitted by [`ScheduleOp::Saturate`] in execution order.
     pub reports: Vec<SaturateReport>,
+}
+
+impl VmResult {
+    fn extract(&mut self, table: &mut Table, id: TableId, root: u32) -> Result<(), Error> {
+        let outcome = egraph::extract_outcomes(table, &[root], 16_384)?.remove(0);
+        record_extraction(
+            &mut self.extractions,
+            &mut self.extracted,
+            id,
+            root,
+            outcome,
+        );
+        Ok(())
+    }
+}
+
+fn record_extraction<T>(
+    outcomes: &mut Vec<Extraction>,
+    terms: &mut Vec<T>,
+    id: TableId,
+    root: u32,
+    outcome: Result<T, Error>,
+) {
+    let result = outcome.map(|term| {
+        terms.push(term);
+        terms.len() - 1
+    });
+    outcomes.push(Extraction {
+        table: id,
+        root,
+        result,
+    });
 }
 
 /// Instantiates a fresh [`Database`] matching `program.tables` with host externs bound.
@@ -92,6 +137,7 @@ fn init_vm_result(program: &Program, args: &[u32]) -> Result<VmResult, Error> {
     let regs = schedule_registers(program.n_schedule_regs, args);
     Ok(VmResult {
         regs,
+        extractions: Vec::new(),
         extracted: Vec::new(),
         reports: Vec::new(),
     })
@@ -418,12 +464,7 @@ fn exec_schedule_op(
         ScheduleOp::Extract { table, root } => {
             let tbl = db.table_mut(*table)?;
             let r = eval_term_mut(tbl, program, root, &result.regs)?;
-            if let Some(term) = egraph::extract_many_bounded(tbl, &[r], 16_384)?
-                .pop()
-                .flatten()
-            {
-                result.extracted.push(term);
-            }
+            result.extract(tbl, *table, r)?;
         }
         ScheduleOp::Seq(body) => exec_schedule_list(db, program, body, scopes, result)?,
         ScheduleOp::ComputeDomTree { table, .. }
@@ -607,12 +648,7 @@ fn exec_schedule_list_single(
             ScheduleOp::Extract { table: tid, root } => {
                 check_single_table(*tid, expected_table)?;
                 let r = eval_term_mut(table, program, root, &result.regs)?;
-                if let Some(term) = egraph::extract_many_bounded(table, &[r], 16_384)?
-                    .pop()
-                    .flatten()
-                {
-                    result.extracted.push(term);
-                }
+                result.extract(table, *tid, r)?;
             }
             ScheduleOp::Seq(body) => exec_schedule_list_single(
                 table,
@@ -1008,11 +1044,8 @@ fn eval_term_mut(
     regs: &[u32],
 ) -> Result<u32, Error> {
     match term {
-        VmTerm::Reg(r) => regs
-            .get(*r as usize)
-            .copied()
-            .ok_or(Error::InvalidRegister(*r)),
-        VmTerm::Const(cv) => Ok(eval_const_mut(table, program, *cv)),
+        VmTerm::Reg(r) => Cell::Reg(*r).resolve(regs, |_| unreachable!()),
+        VmTerm::Const(cv) => Cell::Const(*cv).resolve(regs, |v| eval_const_mut(table, program, v)),
         VmTerm::NodeList(items) => {
             let mut vals = Vec::with_capacity(items.len());
             for it in items {
@@ -1713,23 +1746,38 @@ fn row_matches_filters(
     filters: &[ResolvedFilter],
     skip_idx: usize,
 ) -> bool {
+    matches_cells(
+        filters,
+        skip_idx,
+        |c| part.join_col(c)[row],
+        |r| input.at(r, batch_row),
+    )
+}
+
+#[inline]
+fn matches_cells(
+    filters: &[ResolvedFilter],
+    skip_idx: usize,
+    cell: impl Fn(usize) -> u32,
+    reg_value: impl Fn(usize) -> u32,
+) -> bool {
     for (idx, f) in filters.iter().enumerate() {
         if idx == skip_idx {
             continue;
         }
         match *f {
             ResolvedFilter::EqVal { col, val } => {
-                if part.join_col(col)[row] != val {
+                if cell(col) != val {
                     return false;
                 }
             }
             ResolvedFilter::EqBatchReg { col, reg } => {
-                if part.join_col(col)[row] != input.at(reg, batch_row) {
+                if cell(col) != reg_value(reg) {
                     return false;
                 }
             }
             ResolvedFilter::SameCol { col_a, col_b } => {
-                if part.join_col(col_a)[row] != part.join_col(col_b)[row] {
+                if cell(col_a) != cell(col_b) {
                     return false;
                 }
             }
@@ -4185,7 +4233,8 @@ fn commit_single_row(
                     &scratch.commit_regs,
                     &mut scratch.commit_keys,
                 )?;
-                let Some(res) = eval_scalar_arith(table, *op, *is_int, &scratch.commit_keys) else {
+                let Some(res) = eval_scalar_arith(table, *op, *is_int, &scratch.commit_keys)?
+                else {
                     break;
                 };
                 scratch.commit_regs[*bind as usize] = res;
@@ -4323,6 +4372,34 @@ fn eval_scalar_arith(
     op: ScalarArithOp,
     is_int: bool,
     args: &[u32],
+) -> Result<Option<u32>, Error> {
+    if op.is_bits() {
+        let result = op
+            .bit_word(
+                args,
+                |id| table.resolve_int(id),
+                |id| {
+                    let x = table.resolve_bits(id)?;
+                    Some((x.width(), x.to_u64()))
+                },
+            )
+            .ok_or_else(|| {
+                Error::InvalidBytecode("invalid bit-vector operand or unsupported width".into())
+            })?;
+        return Ok(Some(if op == ScalarArithOp::BitsToInt {
+            table.intern_int(result as i64)
+        } else {
+            table.intern_bits(tir_adt::APInt::new(u64::from(args[0]), result))
+        }));
+    }
+    Ok(eval_integer_arith(table, op, is_int, args))
+}
+
+fn eval_integer_arith(
+    table: &mut Table,
+    op: ScalarArithOp,
+    is_int: bool,
+    args: &[u32],
 ) -> Option<u32> {
     if matches!(op, ScalarArithOp::NatToInt) {
         return Some(table.intern_int(i64::from(*args.first()?)));
@@ -4344,9 +4421,7 @@ fn eval_scalar_arith(
                     ScalarArithOp::Rem => a.checked_rem(b)?,
                     ScalarArithOp::Min => a.min(b),
                     ScalarArithOp::Max => a.max(b),
-                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat => {
-                        unreachable!()
-                    }
+                    _ => unreachable!(),
                 }
             }
         };
@@ -4365,9 +4440,7 @@ fn eval_scalar_arith(
                     ScalarArithOp::Rem => a.checked_rem(b)?,
                     ScalarArithOp::Min => a.min(b),
                     ScalarArithOp::Max => a.max(b),
-                    ScalarArithOp::Neg | ScalarArithOp::NatToInt | ScalarArithOp::IntToNat => {
-                        unreachable!()
-                    }
+                    _ => unreachable!(),
                 }
             }
         };
@@ -4716,7 +4789,7 @@ fn commit_scalar_arith_action(
 ) -> Result<bool, Error> {
     let n = batch.len;
     let infallible = !matches!(op, ScalarArithOp::Div | ScalarArithOp::Rem);
-    if !infallible || args.len() != 2 {
+    if !infallible || args.len() != 2 || op.is_bits() {
         let mut res_col = scratch.pool.pop(n);
         scratch.sel.clear();
         for i in 0..n {
@@ -4726,7 +4799,7 @@ fn commit_scalar_arith_action(
                     .commit_keys
                     .push(eval_term_batch_row_mut(table, program, a, batch, i)?);
             }
-            if let Some(res) = eval_scalar_arith(table, op, is_int, &scratch.commit_keys) {
+            if let Some(res) = eval_scalar_arith(table, op, is_int, &scratch.commit_keys)? {
                 scratch.sel.push(i as u32);
                 res_col.push(res);
             }
