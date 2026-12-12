@@ -1,0 +1,10 @@
+name = "graphlog-spec"
+defaultTargets = ["Graphlog"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Graphlog"
+roots = ["Graphlog", "Audit"]

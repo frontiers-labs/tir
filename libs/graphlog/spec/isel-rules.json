@@ -1,0 +1,13 @@
+{"targets":
+ [{"term": "add(x, sext₃₂(i₁₂))", "symbol": "riscv.ADDI"},
+  {"term": "xor(x, sext₃₂(i₁₂))", "symbol": "riscv.XORI"}],
+ "sources":
+ [{"term": "add(x, k)", "symbol": "builtin.addi"},
+  {"term": "add(x, k)", "symbol": "demo.sum"},
+  {"term": "xor(x, k)", "symbol": "demo.xor"},
+  {"term": "mul(x, k)", "symbol": "builtin.muli"}],
+ "rules":
+ [{"target": 0, "source": 0, "decoder": "signed"},
+  {"target": 0, "source": 1, "decoder": "signed"},
+  {"target": 1, "source": 2, "decoder": "signed"}],
+ "profile": "rv32i-unflagged-i32-imm12-v1"}
